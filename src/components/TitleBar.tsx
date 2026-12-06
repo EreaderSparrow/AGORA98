@@ -10,9 +10,11 @@ import {
   relayStatus,
   runtimeTelemetry,
   selectHandleIdentity,
+  setRelayModalOpen,
   toggleCrispPixelMode,
   toggleTraySuspension,
   traySuspended,
+  webrtcStats,
 } from '../state/consoleStore';
 
 export const TitleBar: Component = () => {
@@ -28,18 +30,20 @@ export const TitleBar: Component = () => {
       </div>
 
       <div class="nt98-titlebar-right">
-        <span
-          class={`nt98-badge ${relayStatus().mode === 'LIVE' ? 'nt98-badge-green' : 'nt98-badge-amber'}`}
+        <button
+          type="button"
+          class={`win98-btn ${relayStatus().mode === 'LIVE' ? 'win98-btn-green' : 'win98-btn-amber'}`}
+          onClick={() => setRelayModalOpen(true)}
           title={
             relayStatus().mode === 'LIVE'
-              ? `Connected to Blind Relay ${relayStatus().baseUrl} (${relayStatus().activeSubscribers} subscriber tabs)`
-              : relayStatus().lastError ?? 'Local simulator mode'
+              ? `Connected to Blind Relay ${relayStatus().baseUrl} (${relayStatus().activeSubscribers} subs · ${webrtcStats().connectedPeers} WebRTC P2P) — click to configure`
+              : `${relayStatus().lastError ?? 'Local simulator mode'} — click to configure Blind Relay & 256-bit Invites`
           }
         >
           {relayStatus().mode === 'LIVE'
-            ? `LIVE E2EE :${relayStatus().portLabel} (${relayStatus().activeSubscribers} tabs)`
+            ? `${relayStatus().tls ? 'TLS ' : ''}LIVE E2EE :${relayStatus().portLabel} (${relayStatus().activeSubscribers}${webrtcStats().connectedPeers > 0 ? ` · ${webrtcStats().connectedPeers}P2P` : ''})`
             : 'LOCAL SIM MODE'}
-        </span>
+        </button>
 
         <select
           class="nt98-handle-select"

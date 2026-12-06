@@ -228,6 +228,9 @@ export const CryptoInspectorModal: Component = () => {
                       <span class="nt98-badge">
                         USERNAMES STORED: {snap().usernames_stored ?? 0}
                       </span>
+                      <span class="nt98-badge nt98-badge-green">
+                        CLIENT IPs LOGGED: {snap().client_ips_logged ?? 0}
+                      </span>
                       <span class="nt98-badge nt98-badge-amber">
                         400 PLAINTEXT REJECTS: {snap().plaintext_rejections ?? 0}
                       </span>

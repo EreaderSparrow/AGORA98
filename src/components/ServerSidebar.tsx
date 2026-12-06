@@ -18,6 +18,7 @@ import {
   selectServer,
   servers,
   setCryptoModalOpen,
+  setRelayModalOpen,
   setScreenShareModalOpen,
   testUnauthorizedKick,
   toggleVoiceRoom,
@@ -42,7 +43,7 @@ export const ServerSidebar: Component = () => {
 
   return (
     <aside class="nt98-sidebar win98-outset-thin" aria-label="Servers and Channels">
-      {/* Multi-Tenant Server Selector Tabs */}
+      {/* Multi-Tenant Server Selector Tabs + 256-Bit Invite/Join Trigger */}
       <div class="nt98-server-tabs">
         <For each={servers()}>
           {(srv) => (
@@ -59,6 +60,16 @@ export const ServerSidebar: Component = () => {
           )}
         </For>
       </div>
+
+      <button
+        type="button"
+        class="win98-btn win98-btn-green"
+        style={{ width: '100%', 'font-weight': '700', 'font-size': '11px' }}
+        onClick={() => setRelayModalOpen(true)}
+        title="Copy 256-bit agora98:// invite link, join a friend's room, or configure Blind Relay & WebRTC P2P"
+      >
+        [+ INVITE / JOIN]
+      </button>
 
       {/* Blind Relay & TreeKEM Metadata Header */}
       <div class="nt98-sidebar-card win98-inset">

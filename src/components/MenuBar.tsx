@@ -1,17 +1,22 @@
 import { type Component, Show, createSignal } from 'solid-js';
 import {
+  RELAY_PRESET_URLS,
   activeServer,
+  connectToRelayEndpoint,
   connectedVoiceRoomId,
   crispPixelMode,
+  generateNew256BitRoom,
   injectStaleOutOfOrderBurst,
   liveScreenStats,
   liveVoiceStats,
   mediaTelemetry,
   openSecondPeerTab,
   refreshRelayInspect,
+  relayStatus,
   rotateCurrentChannelEpoch,
   seedRealLocalFile,
   setCryptoModalOpen,
+  setRelayModalOpen,
   setScreenShareModalOpen,
   startNew100GbSeed,
   testUnauthorizedKick,
@@ -22,9 +27,10 @@ import {
   traySuspended,
   triggerPeerTypoBackspaceDemo,
   udpChaosEnabled,
+  webrtcStats,
 } from '../state/consoleStore';
 
-type MenuKey = 'file' | 'server' | 'crypto' | 'media' | 'transfer' | 'view' | null;
+type MenuKey = 'file' | 'network' | 'server' | 'crypto' | 'media' | 'transfer' | 'view' | null;
 
 export const MenuBar: Component = () => {
   const [openMenu, setOpenMenu] = createSignal<MenuKey>(null);
@@ -114,6 +120,73 @@ export const MenuBar: Component = () => {
                 >
                   <span>Target Policy: Win/Mac/Linux/Android</span>
                   <span>NO-iOS</span>
+                </button>
+              </div>
+            </Show>
+          </div>
+
+          {/* Network Menu */}
+          <div style={{ position: 'relative' }}>
+            <button
+              type="button"
+              class={`nt98-menu-trigger ${openMenu() === 'network' ? 'is-open' : ''}`}
+              onClick={() => toggleMenu('network')}
+            >
+              <u>N</u>etwork
+            </button>
+            <Show when={openMenu() === 'network'}>
+              <div class="nt98-menu-dropdown">
+                <button
+                  type="button"
+                  class="nt98-menu-option"
+                  onClick={() => closeAndRun(() => setRelayModalOpen(true))}
+                >
+                  <span>Relay &amp; Invites...</span>
+                  <span>F8</span>
+                </button>
+                <button
+                  type="button"
+                  class="nt98-menu-option"
+                  onClick={() =>
+                    closeAndRun(() => {
+                      generateNew256BitRoom();
+                      setRelayModalOpen(true);
+                    })
+                  }
+                >
+                  <span>Generate New 256-Bit Encrypted Room...</span>
+                  <span>256-Bit</span>
+                </button>
+                <div class="nt98-menu-sep" />
+                <button
+                  type="button"
+                  class="nt98-menu-option"
+                  onClick={() =>
+                    closeAndRun(() => void connectToRelayEndpoint(RELAY_PRESET_URLS.CLOUD_DEFAULT))
+                  }
+                >
+                  <span>Connect Cloud Default (HTTPS TLS)</span>
+                  <span>Edge</span>
+                </button>
+                <button
+                  type="button"
+                  class="nt98-menu-option"
+                  onClick={() =>
+                    closeAndRun(() => void connectToRelayEndpoint(RELAY_PRESET_URLS.LOCALHOST))
+                  }
+                >
+                  <span>Connect Localhost Blind Relay (:4198)</span>
+                  <span>LAN</span>
+                </button>
+                <button
+                  type="button"
+                  class="nt98-menu-option"
+                  onClick={() =>
+                    closeAndRun(() => void connectToRelayEndpoint(RELAY_PRESET_URLS.OFFLINE_SIM))
+                  }
+                >
+                  <span>Switch to Offline Autonomous Simulator</span>
+                  <span>SIM</span>
                 </button>
               </div>
             </Show>
@@ -357,6 +430,17 @@ export const MenuBar: Component = () => {
           title="Inspect MLS Exporters, RBAC ACL, 26B Wire AAD & Live Blind Relay /v1/blind/inspect"
         >
           [CRYPTO &amp; RELAY INSPECTOR]
+        </button>
+
+        <button
+          type="button"
+          class={`win98-btn ${relayStatus().mode === 'LIVE' ? 'win98-btn-green' : 'win98-btn-amber'}`}
+          onClick={() => setRelayModalOpen(true)}
+          title="Configure Public/Custom Blind Relay Endpoint, Encrypted WebRTC P2P Mesh & 256-Bit Invites"
+        >
+          {webrtcStats().connectedPeers > 0
+            ? `[NETWORK / INVITE · ${webrtcStats().connectedPeers} P2P]`
+            : '[NETWORK / INVITE]'}
         </button>
 
         <Show when={traySuspended()}>

@@ -1,0 +1,660 @@
+// AGORA98 / NT98 Blind Relay — Cloudflare Workers + Durable Object (100% Ephemeral RAM)
+// Zero external dependencies; conforms to PHASE_7_CONTRACTS.md §1.
+//
+// Cryptographic blindness by construction:
+//   * routes ONLY opaque `payload_b64` AEAD/SFrame/WebRTC ciphertext by rotating 16-byte tag
+//   * rejects (400) any JSON body containing cleartext keys recursively
+//   * NEVER calls `ctx.storage` (`persistent_db_bytes: 0`, `disk_bytes_written: 0`)
+//   * NEVER stores raw client IP strings; rate-limiter buckets use SHA-256(boot_salt || ip)
+
+export const RELAY_VERSION = '1.1.0';
+export const FORBIDDEN_KEYS = Object.freeze(['plaintext', 'message', 'username', 'handle', 'live_text']);
+export const ENVELOPE_KINDS = Object.freeze([
+  'keystroke_dg',
+  'mls_app_msg',
+  'mls_commit',
+  'viewport_receipt',
+  'sframe_media',
+  'p2p_offer',
+  'p2p_vanish',
+  'rbac_proposal',
+  'webrtc_signal',
+  'p2p_chunk_ready',
+  'sealed_welcome',
+]);
+
+export const MAX_BODY_BYTES = 131_072; // 128 KiB raw HTTP JSON body cap
+export const MAX_PAYLOAD_BYTES = 65_536; // 64 KiB decoded payload_b64 cap
+export const MAX_P2P_WINDOW = 32;
+export const MAX_TRANSFERS = 256;
+export const TRANSFER_TTL_MS = 10 * 60 * 1000;
+export const INSPECT_RING = 64;
+export const MAX_RATE_BUCKETS = 4096;
+export const DEFAULT_KEEPALIVE_MS = 15_000;
+export const DEFAULT_RATE_BURST = 300;
+export const DEFAULT_RATE_REFILL_PER_SEC = 150;
+
+const TAG_RE = /^[0-9a-f]{32}$/;
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const B64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+const BAO_RE = /^[0-9a-f]{64}$/;
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+const SECURITY_HEADERS = Object.freeze({
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
+  'access-control-allow-headers': 'content-type, authorization',
+  'access-control-max-age': '600',
+  'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
+});
+
+/** Recursively finds a forbidden cleartext key (case-insensitive) anywhere in a parsed JSON value. */
+export function findForbiddenKey(value, depth = 0) {
+  if (depth > 16 || value === null || typeof value !== 'object') return null;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = findForbiddenKey(item, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  for (const [k, v] of Object.entries(value)) {
+    if (FORBIDDEN_KEYS.includes(k.toLowerCase())) return k;
+    const hit = findForbiddenKey(v, depth + 1);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function decodeBase64(str) {
+  if (typeof str !== 'string' || str.length % 4 === 1 || !B64_RE.test(str)) return null;
+  try {
+    const padded = str.length % 4 === 0 ? str : str + '='.repeat(4 - (str.length % 4));
+    const bin = atob(padded);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function encodeBase64(bytes) {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function toHex(buf) {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0');
+  return out;
+}
+
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return toHex(digest);
+}
+
+function parsePositiveNumber(raw, fallback) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function jsonResponse(status, obj, extraHeaders = {}) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: {
+      ...SECURITY_HEADERS,
+      'content-type': 'application/json; charset=utf-8',
+      ...extraHeaders,
+    },
+  });
+}
+
+function errorResponse(status, code, extra = {}, extraHeaders = {}) {
+  return jsonResponse(status, { ok: false, error: code, ...extra }, extraHeaders);
+}
+
+async function readBodyWithLimit(request, maxBytes) {
+  const contentLength = request.headers.get('content-length');
+  if (contentLength !== null) {
+    const len = Number(contentLength);
+    if (Number.isFinite(len) && len > maxBytes) return { tooLarge: true, bytes: null };
+  }
+  if (!request.body) return { tooLarge: false, bytes: new Uint8Array(0) };
+
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { tooLarge: true, bytes: null };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { tooLarge: false, bytes: null, readError: true };
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return { tooLarge: false, bytes: out };
+}
+
+/**
+ * Ephemeral in-RAM Durable Object hub for AGORA98 / NT98 blind routing.
+ * Never touches `ctx.storage` so `persistent_db_bytes` stays strictly 0.
+ */
+export class Agora98BlindRelayDO {
+  constructor(state, env = {}, opts = {}) {
+    this.ctx = state ?? null;
+    this.env = env ?? {};
+    this.bootSalt = crypto.getRandomValues(new Uint8Array(32));
+
+    const rateOpt = opts.rateLimit ?? {};
+    this.rateBurst = parsePositiveNumber(rateOpt.burst ?? this.env.RATE_LIMIT_BURST, DEFAULT_RATE_BURST);
+    this.rateRefillPerSec = parsePositiveNumber(
+      rateOpt.refillPerSec ?? this.env.RATE_LIMIT_REFILL_PER_SEC,
+      DEFAULT_RATE_REFILL_PER_SEC,
+    );
+    this.keepaliveMs = parsePositiveNumber(opts.keepaliveMs ?? this.env.KEEPALIVE_MS, DEFAULT_KEEPALIVE_MS);
+
+    this.seq = 0;
+    this.subscribers = new Set(); // { tags:Set<string>, client:string, write, close, timer, closed }
+    this.highestCommitted = new Map(); // routing_tag_hex -> epoch
+    this.ring = []; // opaque audit entries
+    this.seenTags = new Map(); // routing_tag_hex -> last seq
+    this.transfers = new Map(); // transfer_id -> { tag, total, chunks: Map<idx,{bao,ct:Uint8Array}>, createdAt }
+    this.rateBuckets = new Map(); // sha256(salt || ip) -> { tokens, lastMs }
+    this.counters = {
+      routed_envelopes: 0,
+      routed_datagrams: 0,
+      routed_sframe_packets: 0,
+      routed_p2p_chunks: 0,
+      cas_epoch_conflicts_rejected: 0,
+      rate_limited_drops: 0,
+      plaintext_rejections: 0,
+      p2p_purges: 0,
+    };
+  }
+
+  async allowRequest(request) {
+    const rawIp =
+      request.headers.get('cf-connecting-ip') ??
+      request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ??
+      request.headers.get('x-real-ip') ??
+      'anonymous';
+    const ipBytes = textEncoder.encode(rawIp);
+    const combined = new Uint8Array(this.bootSalt.length + ipBytes.length);
+    combined.set(this.bootSalt, 0);
+    combined.set(ipBytes, this.bootSalt.length);
+    const bucketKey = await sha256Hex(combined);
+
+    const now = Date.now();
+    let bucket = this.rateBuckets.get(bucketKey);
+    if (bucket) {
+      const elapsedSec = Math.max(0, (now - bucket.lastMs) / 1000);
+      bucket.tokens = Math.min(this.rateBurst, bucket.tokens + elapsedSec * this.rateRefillPerSec);
+      bucket.lastMs = now;
+      this.rateBuckets.delete(bucketKey);
+    } else {
+      bucket = { tokens: this.rateBurst, lastMs: now };
+    }
+
+    if (bucket.tokens < 1) {
+      this.rateBuckets.set(bucketKey, bucket);
+      while (this.rateBuckets.size > MAX_RATE_BUCKETS) {
+        this.rateBuckets.delete(this.rateBuckets.keys().next().value);
+      }
+      this.counters.rate_limited_drops++;
+      return false;
+    }
+
+    bucket.tokens -= 1;
+    this.rateBuckets.set(bucketKey, bucket);
+    while (this.rateBuckets.size > MAX_RATE_BUCKETS) {
+      this.rateBuckets.delete(this.rateBuckets.keys().next().value);
+    }
+    return true;
+  }
+
+  sweepExpiredTransfers() {
+    const now = Date.now();
+    for (const [id, t] of this.transfers) {
+      if (now - t.createdAt > TRANSFER_TTL_MS) this.purgeTransfer(id);
+    }
+  }
+
+  purgeTransfer(id) {
+    const t = this.transfers.get(id);
+    if (!t) return null;
+    let bytes = 0;
+    for (const c of t.chunks.values()) {
+      bytes += c.ct.byteLength;
+      c.ct.fill(0);
+    }
+    const out = { tag: t.tag, chunks: t.chunks.size, bytes };
+    t.chunks.clear();
+    this.transfers.delete(id);
+    this.counters.p2p_purges++;
+    return out;
+  }
+
+  fanout(env) {
+    const frame = `event: envelope\ndata: ${JSON.stringify(env)}\n\n`;
+    let delivered = 0;
+    for (const sub of this.subscribers) {
+      if (sub.closed) continue;
+      if (sub.tags.has(env.routing_tag_hex) && sub.client !== env.sender_nonce) {
+        sub.write(frame);
+        delivered++;
+      }
+    }
+    return delivered;
+  }
+
+  async recordAudit(env, byteLen, payloadBytes) {
+    const digestHex = await sha256Hex(payloadBytes);
+    this.ring.push({
+      seq: env.seq,
+      routing_tag_hex: env.routing_tag_hex,
+      kind: env.kind,
+      epoch: env.epoch,
+      byte_len: byteLen,
+      ciphertext_sha256_prefix: digestHex.slice(0, 16),
+      has_plaintext_fields: false,
+    });
+    if (this.ring.length > INSPECT_RING) this.ring.shift();
+    this.seenTags.delete(env.routing_tag_hex);
+    this.seenTags.set(env.routing_tag_hex, env.seq);
+    if (this.seenTags.size > 1024) {
+      this.seenTags.delete(this.seenTags.keys().next().value);
+    }
+  }
+
+  async readValidatedJson(request) {
+    const { tooLarge, bytes, readError } = await readBodyWithLimit(request, MAX_BODY_BYTES);
+    if (tooLarge) return { error: errorResponse(413, 'PAYLOAD_TOO_LARGE') };
+    if (readError || !bytes) return { error: errorResponse(400, 'INVALID_BODY') };
+
+    let parsed;
+    try {
+      parsed = JSON.parse(textDecoder.decode(bytes));
+    } catch {
+      return { error: errorResponse(400, 'INVALID_JSON') };
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { error: errorResponse(400, 'INVALID_BODY') };
+    }
+
+    const forbidden = findForbiddenKey(parsed);
+    if (forbidden) {
+      this.counters.plaintext_rejections++;
+      return { error: errorResponse(400, 'PLAINTEXT_FIELD_REJECTED', { field: forbidden.toLowerCase() }) };
+    }
+    return { body: parsed };
+  }
+
+  healthPayload() {
+    const c = this.counters;
+    return {
+      ok: true,
+      service: 'nt98-blind-relay',
+      runtime: 'cloudflare-workers-do',
+      version: RELAY_VERSION,
+      zero_plaintext_storage: true,
+      zero_disk_cache_bytes: 0,
+      active_subscribers: this.subscribers.size,
+      routed_envelopes: c.routed_envelopes,
+      routed_datagrams: c.routed_datagrams,
+      routed_sframe_packets: c.routed_sframe_packets,
+      routed_p2p_chunks: c.routed_p2p_chunks,
+      cas_epoch_conflicts_rejected: c.cas_epoch_conflicts_rejected,
+      rate_limited_drops: c.rate_limited_drops,
+    };
+  }
+
+  inspectPayload() {
+    this.sweepExpiredTransfers();
+    const active = new Set(this.seenTags.keys());
+    for (const sub of this.subscribers) {
+      if (!sub.closed) {
+        for (const t of sub.tags) active.add(t);
+      }
+    }
+    let ramBytes = 0;
+    let ramChunks = 0;
+    for (const t of this.transfers.values()) {
+      for (const c of t.chunks.values()) {
+        ramBytes += c.ct.byteLength;
+        ramChunks++;
+      }
+    }
+    return {
+      zero_plaintext_verified: this.ring.every((r) => r.has_plaintext_fields === false),
+      persistent_db_bytes: 0,
+      disk_bytes_written: 0,
+      usernames_stored: 0,
+      client_ips_logged: 0,
+      rate_limited_drops: this.counters.rate_limited_drops,
+      plaintext_rejections: this.counters.plaintext_rejections,
+      p2p_transfers_in_ram: this.transfers.size,
+      p2p_chunks_in_ram: ramChunks,
+      p2p_bytes_in_ram: ramBytes,
+      p2p_purges: this.counters.p2p_purges,
+      active_routing_tags: [...active],
+      recent_opaque_envelopes: this.ring.slice(),
+    };
+  }
+
+  async handlePublish(request) {
+    const { body: b, error } = await this.readValidatedJson(request);
+    if (error) return error;
+
+    if (typeof b.routing_tag_hex !== 'string' || !TAG_RE.test(b.routing_tag_hex)) {
+      return errorResponse(400, 'INVALID_ROUTING_TAG');
+    }
+    if (typeof b.sender_nonce !== 'string' || b.sender_nonce.length < 1 || b.sender_nonce.length > 128) {
+      return errorResponse(400, 'INVALID_SENDER_NONCE');
+    }
+    if (!ENVELOPE_KINDS.includes(b.kind)) {
+      return errorResponse(400, 'UNKNOWN_KIND');
+    }
+    if (!Number.isSafeInteger(b.epoch) || b.epoch < 0) {
+      return errorResponse(400, 'INVALID_EPOCH');
+    }
+
+    const payloadBytes = decodeBase64(b.payload_b64);
+    if (!payloadBytes) {
+      return errorResponse(400, 'INVALID_PAYLOAD_B64');
+    }
+    if (payloadBytes.byteLength > MAX_PAYLOAD_BYTES) {
+      return errorResponse(413, 'PAYLOAD_TOO_LARGE');
+    }
+
+    if (b.kind === 'mls_commit') {
+      const cur = this.highestCommitted.get(b.routing_tag_hex);
+      if (cur !== undefined && b.epoch <= cur) {
+        this.counters.cas_epoch_conflicts_rejected++;
+        return errorResponse(409, 'CAS_EPOCH_CONFLICT', { current_epoch: cur });
+      }
+      this.highestCommitted.delete(b.routing_tag_hex);
+      this.highestCommitted.set(b.routing_tag_hex, b.epoch);
+      while (this.highestCommitted.size > 4096) {
+        this.highestCommitted.delete(this.highestCommitted.keys().next().value);
+      }
+    }
+
+    const env = {
+      routing_tag_hex: b.routing_tag_hex,
+      sender_nonce: b.sender_nonce,
+      kind: b.kind,
+      epoch: b.epoch,
+      payload_b64: b.payload_b64,
+      seq: ++this.seq,
+    };
+
+    if (b.kind === 'p2p_vanish') {
+      const ids =
+        typeof b.transfer_id === 'string' && ID_RE.test(b.transfer_id)
+          ? [b.transfer_id]
+          : [...this.transfers].filter(([, t]) => t.tag === b.routing_tag_hex).map(([id]) => id);
+      for (const id of ids) this.purgeTransfer(id);
+      if (ids.length === 1) env.transfer_id = ids[0];
+    }
+
+    this.counters.routed_envelopes++;
+    if (b.kind === 'keystroke_dg') this.counters.routed_datagrams++;
+    if (b.kind === 'sframe_media') this.counters.routed_sframe_packets++;
+
+    await this.recordAudit(env, payloadBytes.byteLength, payloadBytes);
+    const deliveredTo = this.fanout(env);
+    return jsonResponse(200, { ok: true, seq: env.seq, delivered_to: deliveredTo });
+  }
+
+  async handleP2pChunk(request) {
+    this.sweepExpiredTransfers();
+    const { body: b, error } = await this.readValidatedJson(request);
+    if (error) return error;
+
+    if (typeof b.routing_tag_hex !== 'string' || !TAG_RE.test(b.routing_tag_hex)) {
+      return errorResponse(400, 'INVALID_ROUTING_TAG');
+    }
+    if (typeof b.sender_nonce !== 'string' || b.sender_nonce.length < 1 || b.sender_nonce.length > 128) {
+      return errorResponse(400, 'INVALID_SENDER_NONCE');
+    }
+    if (typeof b.transfer_id !== 'string' || !ID_RE.test(b.transfer_id)) {
+      return errorResponse(400, 'INVALID_TRANSFER_ID');
+    }
+    if (!Number.isSafeInteger(b.chunk_index) || b.chunk_index < 0) {
+      return errorResponse(400, 'INVALID_CHUNK_INDEX');
+    }
+    if (!Number.isSafeInteger(b.total_chunks) || b.total_chunks < 1 || b.chunk_index >= b.total_chunks) {
+      return errorResponse(400, 'INVALID_TOTAL_CHUNKS');
+    }
+    if (typeof b.bao_hash_hex !== 'string' || !BAO_RE.test(b.bao_hash_hex)) {
+      return errorResponse(400, 'INVALID_BAO_HASH');
+    }
+
+    const ct = decodeBase64(b.ciphertext_b64);
+    if (!ct) {
+      return errorResponse(400, 'INVALID_CIPHERTEXT_B64');
+    }
+
+    let t = this.transfers.get(b.transfer_id);
+    if (!t) {
+      if (this.transfers.size >= MAX_TRANSFERS) {
+        return errorResponse(429, 'TOO_MANY_TRANSFERS');
+      }
+      t = { tag: b.routing_tag_hex, total: b.total_chunks, chunks: new Map(), createdAt: Date.now() };
+      this.transfers.set(b.transfer_id, t);
+    } else if (t.tag !== b.routing_tag_hex) {
+      return errorResponse(409, 'TRANSFER_TAG_MISMATCH');
+    }
+
+    const prev = t.chunks.get(b.chunk_index);
+    if (prev) prev.ct.fill(0);
+    t.chunks.set(b.chunk_index, { bao: b.bao_hash_hex, ct });
+
+    while (t.chunks.size > MAX_P2P_WINDOW) {
+      const lowest = Math.min(...t.chunks.keys());
+      t.chunks.get(lowest).ct.fill(0);
+      t.chunks.delete(lowest);
+    }
+
+    this.counters.routed_p2p_chunks++;
+    const meta = {
+      transfer_id: b.transfer_id,
+      chunk_index: b.chunk_index,
+      total_chunks: b.total_chunks,
+      bao_hash_hex: b.bao_hash_hex,
+    };
+    const env = {
+      routing_tag_hex: b.routing_tag_hex,
+      sender_nonce: b.sender_nonce,
+      kind: 'p2p_chunk_ready',
+      epoch: 0,
+      payload_b64: encodeBase64(textEncoder.encode(JSON.stringify(meta))),
+      seq: ++this.seq,
+      ...meta,
+    };
+
+    this.counters.routed_envelopes++;
+    await this.recordAudit(env, ct.byteLength, ct);
+    const deliveredTo = this.fanout(env);
+    return jsonResponse(200, { ok: true, seq: env.seq, delivered_to: deliveredTo, chunks_in_ram: t.chunks.size });
+  }
+
+  handleStream(request, url) {
+    const tagsParam = url.searchParams.get('tags') ?? '';
+    const tags = tagsParam
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+
+    if (!tags.length || tags.length > 16 || !tags.every((t) => TAG_RE.test(t))) {
+      return errorResponse(400, 'INVALID_TAGS');
+    }
+    const client = (url.searchParams.get('client') ?? '').slice(0, 128);
+
+    const { readable, writable } = new TransformStream();
+    const writer = writable.getWriter();
+
+    const sub = {
+      tags: new Set(tags),
+      client,
+      closed: false,
+      timer: null,
+      write: (text) => {
+        if (sub.closed) return;
+        writer.write(textEncoder.encode(text)).catch(() => sub.close());
+      },
+      close: () => {
+        if (sub.closed) return;
+        sub.closed = true;
+        if (sub.timer !== null) {
+          clearInterval(sub.timer);
+          sub.timer = null;
+        }
+        this.subscribers.delete(sub);
+        writer.close().catch(() => {});
+      },
+    };
+
+    this.subscribers.add(sub);
+    request.signal?.addEventListener('abort', sub.close, { once: true });
+    writer.closed.then(sub.close, sub.close);
+
+    sub.write('event: ready\ndata: {"ok":true}\n\n');
+    sub.timer = setInterval(() => sub.write(': keepalive\n\n'), this.keepaliveMs);
+    sub.timer?.unref?.();
+
+    return new Response(readable, {
+      status: 200,
+      headers: {
+        ...SECURITY_HEADERS,
+        'content-type': 'text/event-stream; charset=utf-8',
+        'x-accel-buffering': 'no',
+      },
+    });
+  }
+
+  async handleDeleteTransfer(transferId) {
+    this.sweepExpiredTransfers();
+    if (!ID_RE.test(transferId)) return errorResponse(404, 'TRANSFER_NOT_FOUND');
+    const purged = this.purgeTransfer(transferId);
+    if (!purged) return errorResponse(404, 'TRANSFER_NOT_FOUND');
+
+    const env = {
+      routing_tag_hex: purged.tag,
+      sender_nonce: 'relay',
+      kind: 'p2p_vanish',
+      epoch: 0,
+      payload_b64: '',
+      transfer_id: transferId,
+      seq: ++this.seq,
+    };
+    this.counters.routed_envelopes++;
+    await this.recordAudit(env, 0, new Uint8Array(0));
+    const deliveredTo = this.fanout(env);
+    return jsonResponse(200, {
+      ok: true,
+      purged_chunks: purged.chunks,
+      purged_bytes: purged.bytes,
+      delivered_to: deliveredTo,
+    });
+  }
+
+  async fetch(request) {
+    const method = request.method.toUpperCase();
+    const url = new URL(request.url);
+    const pathname = url.pathname;
+
+    if (method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: SECURITY_HEADERS });
+    }
+
+    if (method === 'GET' && (pathname === '/' || pathname === '/health')) {
+      return jsonResponse(200, this.healthPayload());
+    }
+
+    if (pathname.startsWith('/v1/blind/')) {
+      const allowed = await this.allowRequest(request);
+      if (!allowed) {
+        return errorResponse(429, 'RATE_LIMITED', {}, { 'retry-after': '1' });
+      }
+    }
+
+    if (method === 'GET' && pathname === '/v1/blind/inspect') {
+      return jsonResponse(200, this.inspectPayload());
+    }
+    if (method === 'GET' && pathname === '/v1/blind/stream') {
+      return this.handleStream(request, url);
+    }
+    if (method === 'POST' && pathname === '/v1/blind/publish') {
+      return this.handlePublish(request);
+    }
+    if (method === 'POST' && pathname === '/v1/blind/p2p-chunk') {
+      return this.handleP2pChunk(request);
+    }
+
+    let match;
+    if (method === 'GET' && (match = /^\/v1\/blind\/p2p-chunk\/([^/]+)\/(\d+)$/.exec(pathname))) {
+      this.sweepExpiredTransfers();
+      const t = this.transfers.get(match[1]);
+      const c = t?.chunks.get(Number(match[2]));
+      if (!c) return errorResponse(404, 'CHUNK_NOT_FOUND');
+      return jsonResponse(200, {
+        ok: true,
+        transfer_id: match[1],
+        chunk_index: Number(match[2]),
+        total_chunks: t.total,
+        bao_hash_hex: c.bao,
+        ciphertext_b64: encodeBase64(c.ct),
+      });
+    }
+
+    if (method === 'DELETE' && (match = /^\/v1\/blind\/p2p-transfer\/([^/]+)$/.exec(pathname))) {
+      return this.handleDeleteTransfer(match[1]);
+    }
+
+    if (method !== 'GET' && method !== 'POST' && method !== 'DELETE') {
+      return errorResponse(405, 'METHOD_NOT_ALLOWED');
+    }
+    return errorResponse(404, 'NOT_FOUND');
+  }
+}
+
+export default {
+  async fetch(request, env, _ctx) {
+    if (request.method.toUpperCase() === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: SECURITY_HEADERS });
+    }
+    const ns = env?.BLIND_RELAY_DO ?? env?.RELAY_HUB;
+    if (!ns) {
+      return errorResponse(500, 'BLIND_RELAY_DO_BINDING_MISSING');
+    }
+    const id = ns.idFromName('agora98-global-hub');
+    const stub = ns.get(id);
+    return stub.fetch(request);
+  },
+};

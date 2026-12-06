@@ -11,12 +11,26 @@ import {
   mediaTelemetry,
   relayStatus,
   runtimeTelemetry,
+  setRelayModalOpen,
+  webrtcStats,
 } from '../state/consoleStore';
 
 export const StatusBar: Component = () => {
   return (
     <footer class="nt98-statusbar" aria-label="System and Telemetry Status Bar">
-      <div class="nt98-status-cell win98-inset-panel">
+      <div
+        class="nt98-status-cell win98-inset-panel nt98-status-clickable"
+        role="button"
+        tabIndex={0}
+        onClick={() => setRelayModalOpen(true)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            setRelayModalOpen(true);
+          }
+        }}
+        title="Click to configure Blind Relay Endpoint, WebRTC P2P Mesh & 256-Bit Server Invites"
+      >
         <span
           style={{
             color:
@@ -27,7 +41,7 @@ export const StatusBar: Component = () => {
           }}
         >
           {relayStatus().mode === 'LIVE'
-            ? `[LIVE E2EE RELAY :${relayStatus().portLabel}]`
+            ? `[${relayStatus().tls ? 'TLS' : 'LIVE'} E2EE RELAY :${relayStatus().portLabel}]`
             : '[LOCAL SIM MODE]'}
         </span>
         <span>
@@ -58,7 +72,8 @@ export const StatusBar: Component = () => {
 
       <div class="nt98-status-cell win98-inset-panel">
         <span>
-          P2P: {ephemeralTransfers().length} | Cache: {runtimeTelemetry().zero_app_cache_bytes} B
+          P2P: {ephemeralTransfers().length} | WebRTC: {webrtcStats().connectedPeers} | Cache:{' '}
+          {runtimeTelemetry().zero_app_cache_bytes} B
         </span>
       </div>
 

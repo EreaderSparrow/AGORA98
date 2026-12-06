@@ -25,25 +25,35 @@ import {
 } from '../bridge/liveMediaWebAudio';
 import {
   type AclAction,
+  CLOUD_DEFAULT_RELAY_URL,
+  DEFAULT_PUBLIC_RELAY_URL,
+  DEFAULT_RELAY_URL,
   LiveRelayClient,
   P2P_CHUNK_BYTES,
   P2P_SLIDING_WINDOW,
   type P2pControlMsg,
   type SwarmKeys,
-  openSwarmChunk,
+  consumeStartupInviteFromLocation,
+  encodeAgoraInviteUri,
+  generateWorkspaceSecretB64Url,
+  loadPersistedNetworkConfig,
   openPeerWindow,
+  openSwarmChunk,
+  parseAgoraInviteUri,
   permissionsOf,
   randomBytes,
   resolveLocalHandle,
   roleLabelOf,
   rosterLeafOf,
+  sanitizeHandle,
   sealSwarmChunk,
   swarmLeafHashHex,
-  switchHandleAndReload,
   toHex,
   treePathNodes,
   verifyCommitAuthorization,
+  workspaceSecretFingerprintHex,
 } from '../bridge/liveRelayClient';
+import { WebRtcPeerMesh } from '../bridge/webrtcPeerMesh';
 import {
   deriveSimulatedMlsExporters,
   formatHms,
@@ -82,26 +92,79 @@ import type {
   RbacLogEntry,
   RbacMemberRow,
   RelayInspectSnapshot,
+  RelayProbeResult,
   RemoteScreenPeer,
   RemoteVoicePeer,
   RuntimeTelemetryDto,
   UncappedScreenShareConfig,
+  WebRtcMeshStats,
 } from '../types/nt98';
 
 /* ==========================================================================
-   Local Identity (`?handle=cypher`, `?handle=kestrel`, etc.)
+   Local Identity (`?handle=cypher`, `nt98.network.v2`) & Startup Invite Import
    ========================================================================== */
 
+const STARTUP_INVITE = consumeStartupInviteFromLocation();
+const INITIAL_NETWORK_CFG = loadPersistedNetworkConfig();
 const INITIAL_HANDLE = resolveLocalHandle();
 const relayClient = new LiveRelayClient(INITIAL_HANDLE);
 const sframeRing = new SFrameKeyRing();
 
-const INITIAL_SERVERS: Nt98Server[] = [
+function buildCustomWorkspaceServer(wsId: string, name: string, relayUrl?: string): Nt98Server {
+  const shortTag = name
+    .toUpperCase()
+    .replace(/[^A-Z0-9-]/g, '')
+    .slice(0, 8) || wsId.slice(-7).toUpperCase();
+  const endpointLabel = relayUrl
+    ? `${relayUrl} [256-BIT INVITE]`
+    : `${DEFAULT_PUBLIC_RELAY_URL} [256-BIT E2EE]`;
+  return {
+    id: wsId,
+    shortTag,
+    name,
+    relayEndpoint: endpointLabel,
+    treeKemLeaves: 64,
+    sealedSenderEnabled: true,
+    textChannels: [
+      {
+        id: `${wsId}-general`,
+        name: 'general-console',
+        topic: '256-Bit CSPRNG Room Key | WebRTC P2P DataChannel + Blind Relay SSE',
+        mlsEpoch: 1,
+        cipherSuiteLabel: 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (0x0003)',
+        rolePolicy: 'nt98_acl_tree [256-Bit Verified]',
+        memberHandles: [INITIAL_HANDLE],
+      },
+      {
+        id: `${wsId}-drops`,
+        name: 'ephemeral-drops',
+        topic: 'Zero-Cache P2P File Swarm | Vanishes in 0ms on Completion',
+        mlsEpoch: 1,
+        cipherSuiteLabel: 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (0x0003)',
+        rolePolicy: 'nt98_acl_tree [Swarm Peers]',
+        memberHandles: [INITIAL_HANDLE],
+      },
+    ],
+    voiceRooms: [
+      {
+        id: `${wsId}-voice`,
+        name: 'Room-Comms [48kHz DSP]',
+        codecSummary: '48kHz WebAudio RNNoise+AGC | SFrame AES-128-GCM [3-Epoch Ring]',
+        sframeCipher: 'SFrame AES-128-GCM [Epoch #1]',
+        connectedPeers: [],
+      },
+    ],
+  };
+}
+
+const BUILTIN_SERVER_IDS = new Set(['srv-nt98-core', 'srv-quake-lan', 'srv-sealed-dm']);
+
+const BASE_SERVERS: Nt98Server[] = [
   {
     id: 'srv-nt98-core',
     shortTag: 'NT98-DEV',
-    name: 'NT98 // ZERO-TRUST CORE',
-    relayEndpoint: 'http://127.0.0.1:4198 [BLIND SSE/HTTP]',
+    name: INITIAL_NETWORK_CFG.workspaces['srv-nt98-core']?.name ?? 'NT98 // ZERO-TRUST CORE',
+    relayEndpoint: `${INITIAL_NETWORK_CFG.workspaces['srv-nt98-core']?.relayUrl || DEFAULT_PUBLIC_RELAY_URL} [BLIND SSE/HTTPS]`,
     treeKemLeaves: 128,
     sealedSenderEnabled: true,
     textChannels: [
@@ -221,12 +284,23 @@ const INITIAL_SERVERS: Nt98Server[] = [
   },
 ];
 
-// Register every text channel with the Blind Relay client
+const INITIAL_SERVERS: Nt98Server[] = [
+  ...BASE_SERVERS,
+  ...Object.values(INITIAL_NETWORK_CFG.workspaces)
+    .filter((ws) => !BUILTIN_SERVER_IDS.has(ws.id))
+    .map((ws) => buildCustomWorkspaceServer(ws.id, ws.name, ws.relayUrl)),
+];
+
+// Register every text channel with the Blind Relay client under its isolated workspaceId
 for (const srv of INITIAL_SERVERS) {
   for (const ch of srv.textChannels) {
-    relayClient.registerGroup(ch.id, ch.mlsEpoch);
+    relayClient.registerGroup(ch.id, ch.mlsEpoch, srv.id);
   }
 }
+
+const INITIAL_ACTIVE_SERVER =
+  INITIAL_SERVERS.find((s) => s.id === STARTUP_INVITE?.workspaceId) ?? INITIAL_SERVERS[0];
+const INITIAL_ACTIVE_CHANNEL = INITIAL_ACTIVE_SERVER.textChannels[0];
 
 function createSeededMessages(myHandle: string): Record<string, ConsoleHistoricMessage[]> {
   const baseMs = Date.now() - 190_000;
@@ -399,10 +473,10 @@ const PEER_SCRIPTS: PeerTypingScript[] = [
    Reactive Signals
    ========================================================================== */
 
-const [localHandle] = createSignal<string>(INITIAL_HANDLE);
+const [localHandle, setLocalHandle] = createSignal<string>(INITIAL_HANDLE);
 const [servers, setServers] = createSignal<Nt98Server[]>(INITIAL_SERVERS);
-const [activeServerId, setActiveServerId] = createSignal<string>('srv-nt98-core');
-const [activeChannelId, setActiveChannelId] = createSignal<string>('general-console');
+const [activeServerId, setActiveServerId] = createSignal<string>(INITIAL_ACTIVE_SERVER.id);
+const [activeChannelId, setActiveChannelId] = createSignal<string>(INITIAL_ACTIVE_CHANNEL.id);
 // Starts disconnected so joining a voice room executes inside a real user gesture for WebAudio 48kHz!
 const [connectedVoiceRoomId, setConnectedVoiceRoomId] = createSignal<string | null>(null);
 
@@ -543,6 +617,45 @@ const [mediaTelemetry, setMediaTelemetry] = createSignal<MediaTelemetrySnapshot>
 
 const [screenShareModalOpen, setScreenShareModalOpen] = createSignal<boolean>(false);
 const [cryptoModalOpen, setCryptoModalOpen] = createSignal<boolean>(false);
+const [relayModalOpen, setRelayModalOpen] = createSignal<boolean>(false);
+
+const [webrtcStats, setWebrtcStats] = createSignal<WebRtcMeshStats>({
+  supported: typeof RTCPeerConnection !== 'undefined',
+  connectedPeers: 0,
+  peerHandles: [],
+  ksDataChannelsOpen: 0,
+  swarmDataChannelsOpen: 0,
+  txKsP2p: 0,
+  rxKsP2p: 0,
+  txSwarmP2p: 0,
+  rxSwarmP2p: 0,
+  signalsSent: 0,
+  signalsReceived: 0,
+});
+
+const webrtcMesh = new WebRtcPeerMesh(relayClient, {
+  signalGroupId: INITIAL_ACTIVE_CHANNEL.id,
+  onStatsChange: (st) => setWebrtcStats(st),
+});
+
+const [lastRelayProbe, setLastRelayProbe] = createSignal<RelayProbeResult | null>(null);
+const [activeWorkspaceFingerprint, setActiveWorkspaceFingerprint] = createSignal<string>('computing...');
+const [inviteStatusBanner, setInviteStatusBanner] = createSignal<
+  { kind: 'ok' | 'err'; text: string } | null
+>(
+  STARTUP_INVITE
+    ? {
+        kind: 'ok',
+        text: `Auto-imported 256-bit invite for "${STARTUP_INVITE.workspaceName}"`,
+      }
+    : null,
+);
+
+export const RELAY_PRESET_URLS = {
+  CLOUD_DEFAULT: DEFAULT_PUBLIC_RELAY_URL || CLOUD_DEFAULT_RELAY_URL,
+  LOCALHOST: DEFAULT_RELAY_URL,
+  OFFLINE_SIM: 'offline',
+} as const;
 
 /* ==========================================================================
    Derived Memos
@@ -658,16 +771,198 @@ function pushRbacLog(
 }
 
 /* ==========================================================================
-   Server / Channel / Identity Navigation
+   Server / Channel / Identity / Relay & 256-Bit Invite Actions
    ========================================================================== */
 
+export async function refreshActiveWorkspaceFingerprint(wsId = activeServer().id): Promise<void> {
+  try {
+    if (relayClient.isUsingQuerySecretOverride()) {
+      setActiveWorkspaceFingerprint('?secret= LAB OVERRIDE');
+      return;
+    }
+    const sec = relayClient.getWorkspaceSecretB64Url(wsId);
+    const fp = await workspaceSecretFingerprintHex(sec);
+    if (activeServer().id === wsId) {
+      setActiveWorkspaceFingerprint(fp);
+    }
+  } catch {
+    setActiveWorkspaceFingerprint('unavailable');
+  }
+}
+
+export function applyLocalHandle(rawHandle: string): string {
+  const clean = sanitizeHandle(rawHandle);
+  if (!clean) return localHandle();
+  const applied = relayClient.setHandle(clean);
+  batch(() => {
+    setLocalHandle(applied);
+    setOnlineHandles((prev) => (prev.includes(applied) ? prev : [...prev, applied]));
+  });
+  if (typeof window !== 'undefined' && typeof window.history?.replaceState === 'function') {
+    const u = new URL(window.location.href);
+    if (u.searchParams.has('handle')) {
+      u.searchParams.set('handle', applied);
+      window.history.replaceState(null, '', u.toString());
+    }
+  }
+  pushRbacLog(
+    'INFO',
+    applied,
+    'Identity Updated',
+    `Local handle switched to @${applied} [${roleLabelOf(applied)} · 0x${permissionsOf(applied).toString(16)}]`,
+    false,
+  );
+  return applied;
+}
+
 export function selectHandleIdentity(handle: string): void {
-  switchHandleAndReload(handle);
+  applyLocalHandle(handle);
 }
 
 export function openSecondPeerTab(handle?: string): void {
   const others = ['cypher', 'kestrel', 'operator', 'nullptr'].filter((h) => h !== localHandle());
   openPeerWindow(handle || others[0] || 'kestrel');
+}
+
+export function getConfiguredRelayEndpoint(): string {
+  return relayClient.getConfiguredRelayUrl();
+}
+
+export function isQuerySecretOverrideActive(): boolean {
+  return relayClient.isUsingQuerySecretOverride();
+}
+
+export async function probeRelayEndpointOnly(url: string): Promise<RelayProbeResult> {
+  const res = await relayClient.probeRelayHealth(url);
+  setLastRelayProbe(res);
+  return res;
+}
+
+export async function connectToRelayEndpoint(url: string): Promise<RelayProbeResult> {
+  const res = await relayClient.setRelayUrl(url);
+  setLastRelayProbe(res);
+  const ch = activeChannel();
+  await syncExportersAndSFrameRing(ch.id, ch.mlsEpoch);
+  if (relayClient.isLive()) {
+    void refreshRelayInspect();
+  }
+  return res;
+}
+
+export function getActiveWorkspaceInviteUri(): string {
+  const srv = activeServer();
+  const cfgUrl = relayClient.getConfiguredRelayUrl();
+  const relayUrl =
+    relayStatus().baseUrl ??
+    (cfgUrl && cfgUrl !== 'offline' ? cfgUrl : DEFAULT_PUBLIC_RELAY_URL || CLOUD_DEFAULT_RELAY_URL);
+  const secretB64Url = relayClient.getWorkspaceSecretB64Url(srv.id);
+  return encodeAgoraInviteUri({
+    relayUrl,
+    workspaceId: srv.id,
+    workspaceName: srv.name,
+    secretB64Url,
+  });
+}
+
+export function generateNew256BitRoom(customRoomName?: string): { inviteUri: string; serverId: string } {
+  const tagHex = toHex(randomBytes(2)).toUpperCase();
+  const serverId = `srv-room-${tagHex.toLowerCase()}-${Date.now().toString(36).slice(-4)}`;
+  const cleanName = (customRoomName ?? '').trim() || `AGORA-ROOM // #${tagHex}`;
+  const secretB64Url = generateWorkspaceSecretB64Url();
+  const cfgUrl = relayClient.getConfiguredRelayUrl();
+  const relayUrl =
+    relayStatus().baseUrl ??
+    (cfgUrl && cfgUrl !== 'offline' ? cfgUrl : DEFAULT_PUBLIC_RELAY_URL || CLOUD_DEFAULT_RELAY_URL);
+
+  const newSrv = buildCustomWorkspaceServer(serverId, cleanName, relayUrl);
+  for (const ch of newSrv.textChannels) {
+    relayClient.registerGroup(ch.id, ch.mlsEpoch, newSrv.id);
+  }
+  relayClient.setWorkspaceSecret(newSrv.id, secretB64Url, { name: cleanName, relayUrl });
+
+  setServers((prev) => [...prev, newSrv]);
+  selectServer(newSrv.id);
+  void refreshActiveWorkspaceFingerprint(newSrv.id);
+
+  const inviteUri = encodeAgoraInviteUri({
+    relayUrl,
+    workspaceId: newSrv.id,
+    workspaceName: cleanName,
+    secretB64Url,
+  });
+  setInviteStatusBanner({
+    kind: 'ok',
+    text: `Generated fresh 256-bit room "${cleanName}" — copy invite URI to share!`,
+  });
+  return { inviteUri, serverId: newSrv.id };
+}
+
+export function rotateActiveWorkspace256BitKey(): string {
+  const srv = activeServer();
+  const secretB64Url = generateWorkspaceSecretB64Url();
+  relayClient.setWorkspaceSecret(srv.id, secretB64Url, { name: srv.name });
+  const ch = activeChannel();
+  void syncExportersAndSFrameRing(ch.id, ch.mlsEpoch);
+  void refreshActiveWorkspaceFingerprint(srv.id);
+  const uri = getActiveWorkspaceInviteUri();
+  setInviteStatusBanner({
+    kind: 'ok',
+    text: `Rotated 256-bit root secret for "${srv.name}" — old invites revoked.`,
+  });
+  return uri;
+}
+
+export async function joinWorkspaceFromInviteUri(
+  rawUri: string,
+): Promise<{ ok: true; workspaceName: string; relayUrl: string } | { ok: false; error: string }> {
+  try {
+    const parsed = parseAgoraInviteUri(rawUri);
+    let targetSrv = servers().find((s) => s.id === parsed.workspaceId);
+    if (!targetSrv) {
+      targetSrv = buildCustomWorkspaceServer(parsed.workspaceId, parsed.workspaceName, parsed.relayUrl);
+      for (const ch of targetSrv.textChannels) {
+        relayClient.registerGroup(ch.id, ch.mlsEpoch, targetSrv.id);
+      }
+      setServers((prev) => [...prev, targetSrv!]);
+    } else {
+      setServers((prev) =>
+        prev.map((s) =>
+          s.id === parsed.workspaceId
+            ? {
+                ...s,
+                name: parsed.workspaceName || s.name,
+                relayEndpoint: parsed.relayUrl ? `${parsed.relayUrl} [256-BIT INVITE]` : s.relayEndpoint,
+              }
+            : s,
+        ),
+      );
+    }
+
+    relayClient.setWorkspaceSecret(parsed.workspaceId, parsed.secretBytes, {
+      name: parsed.workspaceName,
+      relayUrl: parsed.relayUrl,
+    });
+
+    selectServer(parsed.workspaceId);
+    await refreshActiveWorkspaceFingerprint(parsed.workspaceId);
+
+    if (parsed.relayUrl && parsed.relayUrl !== relayStatus().baseUrl) {
+      await connectToRelayEndpoint(parsed.relayUrl);
+    } else {
+      const ch = activeChannel();
+      await syncExportersAndSFrameRing(ch.id, ch.mlsEpoch);
+    }
+
+    setInviteStatusBanner({
+      kind: 'ok',
+      text: `Joined 256-bit encrypted workspace "${parsed.workspaceName}"`,
+    });
+    return { ok: true, workspaceName: parsed.workspaceName, relayUrl: parsed.relayUrl };
+  } catch (err) {
+    const message = (err as Error)?.message ?? 'Invalid Agora98 invite URI';
+    setInviteStatusBanner({ kind: 'err', text: message });
+    return { ok: false, error: message };
+  }
 }
 
 export function selectServer(serverId: string): void {
@@ -679,8 +974,13 @@ export function selectServer(serverId: string): void {
     if (firstCh) setActiveChannelId(firstCh.id);
     setPeerLiveStreams({});
   });
+  void refreshActiveWorkspaceFingerprint(serverId);
   if (firstCh) {
     relayClient.setFocus({ active: firstCh.id });
+    if (relayClient.isLive()) {
+      void relayClient.sendHello();
+      webrtcMesh.onRelayConnected(firstCh.id);
+    }
     void syncExportersAndSFrameRing(firstCh.id, firstCh.mlsEpoch);
     void refreshChannelTransfers(firstCh.id);
   }
@@ -1555,7 +1855,8 @@ export async function seedRealLocalFile(file: File): Promise<void> {
   const firstSlice = new Uint8Array(await file.slice(0, Math.min(file.size, P2P_CHUNK_BYTES)).arrayBuffer());
   const previewBao = await swarmLeafHashHex(swarmKeys, 0, firstSlice);
 
-  const hasRemotePeers = relayClient.isLive() && relayStatus().activeSubscribers > 1;
+  const hasRemotePeers =
+    (relayClient.isLive() && relayStatus().activeSubscribers > 1) || webrtcStats().connectedPeers > 0;
 
   const job: OutboundFileJob = {
     transferId,
@@ -2261,6 +2562,7 @@ export function initConsoleRuntime(): () => void {
   relayClient.setFocus({ active: activeChannel().id, general: 'general-console' });
   relayClient.start();
   void syncExportersAndSFrameRing(activeChannel().id, activeChannel().mlsEpoch);
+  void refreshActiveWorkspaceFingerprint(activeServer().id);
 
   void (async () => {
     const [rt, caps, transfers] = await Promise.all([
@@ -2358,6 +2660,7 @@ export function initConsoleRuntime(): () => void {
     if (epochSoakTimer !== null) window.clearInterval(epochSoakTimer);
     void leaveVoiceRoom();
     void stopUncappedScreenShare();
+    webrtcMesh.dispose();
     relayClient.stop();
   };
 }
@@ -2376,6 +2679,11 @@ export {
   lastStaleDropBanner,
   relayStatus,
   relayInspect,
+  webrtcStats,
+  lastRelayProbe,
+  activeWorkspaceFingerprint,
+  inviteStatusBanner,
+  setInviteStatusBanner,
   rbacLogs,
   liveVoiceStats,
   remoteVoicePeers,
@@ -2393,4 +2701,6 @@ export {
   setScreenShareModalOpen,
   cryptoModalOpen,
   setCryptoModalOpen,
+  relayModalOpen,
+  setRelayModalOpen,
 };

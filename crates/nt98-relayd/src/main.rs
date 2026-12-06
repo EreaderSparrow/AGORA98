@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! nt98-relayd [--bind ADDR:PORT] [--udp-bind ADDR:PORT | --no-udp] [--p2p-budget-mib N]
+//!             [--rate-burst N] [--rate-per-sec N] [--keepalive-ms MS]
 //!             [--threads N] [--self-test] [--help]
 //! ```
 
@@ -9,21 +10,25 @@
 compile_error!("NT98 explicitly excludes iOS/iPadOS targets to preserve lean binaries, direct OS hardware encoders, and unrestricted P2P/UDP networking.");
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use nt98_relayd::{run_self_test, spawn_server, ServerConfig, SERVICE_NAME, SERVICE_VERSION};
 
 const USAGE: &str = "\
-nt98-relayd — NT98 Blind Relay (0 usernames, 0 disk writes, opaque 16-byte rotating routes)
+nt98-relayd — NT98 Blind Relay (0 usernames, 0 client IPs, 0 disk writes, opaque 16-byte rotating routes)
 
 USAGE:
     nt98-relayd [OPTIONS]
 
 OPTIONS:
-    --bind <ADDR:PORT>        HTTP/SSE listen address            [default: 127.0.0.1:4198]
-    --udp-bind <ADDR:PORT>    UDP datagram listen address        [default: same as --bind]
+    --bind <ADDR:PORT>        HTTP/SSE listen address                  [default: 127.0.0.1:4198]
+    --udp-bind <ADDR:PORT>    UDP datagram listen address              [default: same as --bind]
     --no-udp                  Disable the UDP datagram plane
-    --p2p-budget-mib <N>      RAM budget for in-flight P2P chunks [default: 6]
-    --threads <N>             Worker threads (0 = single-threaded runtime) [default: 0]
+    --p2p-budget-mib <N>      RAM budget for in-flight P2P chunks      [default: 6]
+    --rate-burst <N>          Salted token-bucket burst limit          [default: 300]
+    --rate-per-sec <N>        Salted token-bucket refill tokens/sec    [default: 150]
+    --keepalive-ms <MS>       SSE `: keepalive` heartbeat interval ms  [default: 15000]
+    --threads <N>             Worker threads (0 = single-threaded)     [default: 0]
     --self-test               Boot an ephemeral relay, verify all blind-relay guarantees, exit 0/1
     -h, --help                Print this help
     -V, --version             Print version
@@ -51,6 +56,23 @@ fn parse_args() -> Result<Option<Cli>, String> {
             "--p2p-budget-mib" => {
                 let n: usize = val("--p2p-budget-mib")?.parse().map_err(|e| format!("--p2p-budget-mib: {e}"))?;
                 cfg.p2p_budget_bytes = n.saturating_mul(1024 * 1024);
+            }
+            "--rate-burst" => {
+                let n: u32 = val("--rate-burst")?.parse().map_err(|e| format!("--rate-burst: {e}"))?;
+                if n == 0 {
+                    return Err("--rate-burst must be >= 1".into());
+                }
+                cfg.rate_burst = n;
+            }
+            "--rate-per-sec" => {
+                cfg.rate_per_sec = val("--rate-per-sec")?.parse().map_err(|e| format!("--rate-per-sec: {e}"))?;
+            }
+            "--keepalive-ms" => {
+                let ms: u64 = val("--keepalive-ms")?.parse().map_err(|e| format!("--keepalive-ms: {e}"))?;
+                if ms < 5 {
+                    return Err("--keepalive-ms must be >= 5".into());
+                }
+                cfg.sse_keepalive = Duration::from_millis(ms);
             }
             "--threads" => threads = val("--threads")?.parse().map_err(|e| format!("--threads: {e}"))?,
             "--self-test" => self_test = true,

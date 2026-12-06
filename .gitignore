@@ -10,9 +10,17 @@ release-stage/
 .DS_Store
 *.log
 
-# Signing keys & keystores (never commit secrets)
+# Signing keys, local env overrides & cloud caches (keep .env.production tracked)
 *.jks
 *.keystore
+.env*.local
+.wrangler/
+**/.wrangler/
+.terraform/
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
 
 # Android generated build/local artifacts (keep src-tauri/gen/android/** sources tracked)
 .kotlin/

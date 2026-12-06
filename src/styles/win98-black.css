@@ -1391,3 +1391,62 @@ body,
   font-size: 11px;
   color: var(--nt98-text-silver);
 }
+
+/* ==========================================================================
+   Phase 7 Network, Encrypted WebRTC P2P Mesh & 256-Bit Invite Modal Controls
+   ========================================================================== */
+
+.nt98-status-clickable {
+  cursor: pointer;
+}
+
+.nt98-status-clickable:hover {
+  background-color: #101a13;
+}
+
+.nt98-net-input-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.nt98-text-input {
+  flex: 1;
+  min-width: 180px;
+  background-color: var(--nt98-bg-void);
+  color: var(--nt98-accent-green);
+  border: 0;
+  outline: none;
+  font-family: var(--nt98-font-stack);
+  font-size: 12px;
+  padding: 4px 7px;
+  caret-color: var(--nt98-accent-green);
+}
+
+.nt98-text-input::placeholder {
+  color: #3f5949;
+}
+
+.nt98-net-telemetry-box {
+  margin-top: 8px;
+  padding: 6px 8px;
+  background-color: var(--nt98-bg-void);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.nt98-invite-uri-box {
+  padding: 6px 8px;
+  background-color: var(--nt98-bg-void);
+  overflow-x: auto;
+  user-select: all;
+}
+
+.nt98-invite-uri-code {
+  font-family: var(--nt98-font-stack);
+  font-size: 11px;
+  color: var(--nt98-accent-green);
+  word-break: break-all;
+}

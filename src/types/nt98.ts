@@ -305,6 +305,10 @@ export interface LiveRelayStatus {
   casConflictsRejected: number;
   relayRssMb: number;
   subscribedTagCount: number;
+  tls?: boolean;
+  rttMs?: number;
+  relayVersion?: string | null;
+  webrtcPeers?: number;
 }
 
 export type BlindEnvelopeKind =
@@ -315,12 +319,13 @@ export type BlindEnvelopeKind =
   | 'sframe_media'
   | 'p2p_offer'
   | 'p2p_vanish'
-  | 'rbac_proposal';
+  | 'rbac_proposal'
+  | 'webrtc_signal';
 
 export interface BlindWireEnvelope {
   routing_tag_hex: string;
   sender_nonce: string;
-  kind: BlindEnvelopeKind | 'p2p_chunk_ready';
+  kind: BlindEnvelopeKind | 'p2p_chunk_ready' | 'sealed_welcome';
   epoch: number;
   payload_b64: string;
   seq?: number;
@@ -328,6 +333,50 @@ export interface BlindWireEnvelope {
   chunk_index?: number;
   total_chunks?: number;
   bao_hash_hex?: string;
+}
+
+export interface StoredWorkspaceConfig {
+  id: string;
+  name: string;
+  secretB64Url: string;
+  relayUrl?: string;
+}
+
+export interface PersistedNetworkConfigV2 {
+  handle: string;
+  relayUrl: string;
+  workspaces: Record<string, StoredWorkspaceConfig>;
+}
+
+export interface AgoraInviteParsed {
+  relayUrl: string;
+  workspaceId: string;
+  workspaceName: string;
+  secretB64Url: string;
+  secretBytes: Uint8Array;
+}
+
+export interface RelayProbeResult {
+  ok: boolean;
+  rttMs: number;
+  tls: boolean;
+  version: string | null;
+  activeSubscribers: number;
+  error: string | null;
+}
+
+export interface WebRtcMeshStats {
+  supported: boolean;
+  connectedPeers: number;
+  peerHandles: string[];
+  ksDataChannelsOpen: number;
+  swarmDataChannelsOpen: number;
+  txKsP2p: number;
+  rxKsP2p: number;
+  txSwarmP2p: number;
+  rxSwarmP2p: number;
+  signalsSent: number;
+  signalsReceived: number;
 }
 
 export interface RelayInspectEnvelopeRow {
@@ -345,7 +394,9 @@ export interface RelayInspectSnapshot {
   persistent_db_bytes: number;
   disk_bytes_written?: number;
   usernames_stored?: number;
+  client_ips_logged?: number;
   plaintext_rejections?: number;
+  rate_limited_drops?: number;
   active_routing_tags: string[];
   recent_opaque_envelopes: RelayInspectEnvelopeRow[];
   p2p_transfers_in_ram?: number;

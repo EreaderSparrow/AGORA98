@@ -44,11 +44,15 @@ pub const BLIND_ROUTE_LABEL: &str = "nt98-blind-route-v1";
 pub type RouteTag = [u8; 16];
 
 pub const MAX_HTTP_HEAD_BYTES: usize = 16 * 1024;
-pub const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
-pub const MAX_PAYLOAD_BYTES: usize = 96 * 1024;
+pub const MAX_HTTP_BODY_BYTES: usize = 128 * 1024;
+pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 pub const MAX_P2P_CHUNK_BYTES: usize = 128 * 1024;
 pub const MAX_P2P_CHUNKS_PER_TRANSFER: usize = 32;
 pub const DEFAULT_P2P_BUDGET_BYTES: usize = 6 * 1024 * 1024;
+pub const DEFAULT_RATE_BURST: u32 = 300;
+pub const DEFAULT_RATE_PER_SEC: u32 = 150;
+pub const DEFAULT_SSE_KEEPALIVE: Duration = Duration::from_secs(15);
+pub const MAX_RATE_BUCKETS: usize = 4096;
 pub const MAX_SUBSCRIBERS: usize = 4096;
 pub const MAX_TAGS_PER_SUBSCRIBER: usize = 64;
 pub const SUBSCRIBER_QUEUE_DEPTH: usize = 64;
@@ -68,7 +72,7 @@ const MAX_UDP_SUBS_TOTAL: usize = 8192;
 pub const FORBIDDEN_PLAINTEXT_KEYS: [&str; 5] = ["plaintext", "message", "username", "handle", "live_text"];
 
 /// Valid `BlindWireEnvelope.kind` values.
-pub const ENVELOPE_KINDS: [&str; 10] = [
+pub const ENVELOPE_KINDS: [&str; 11] = [
     "keystroke_dg",
     "mls_app_msg",
     "mls_commit",
@@ -77,6 +81,7 @@ pub const ENVELOPE_KINDS: [&str; 10] = [
     "p2p_offer",
     "p2p_vanish",
     "rbac_proposal",
+    "webrtc_signal",
     "p2p_chunk_ready",
     "sealed_welcome",
 ];
@@ -220,6 +225,7 @@ pub enum RelayError {
     CapabilityInvalid,
     CapabilityMissing,
     PayloadTooLarge,
+    RateLimited,
     CapacityExceeded(&'static str),
     NotFound,
 }
@@ -239,6 +245,7 @@ impl RelayError {
             Self::NotFound => 404,
             Self::CasEpochConflict { .. } => 409,
             Self::PayloadTooLarge => 413,
+            Self::RateLimited => 429,
             Self::CapacityExceeded(_) => 503,
         }
     }
@@ -251,6 +258,7 @@ impl RelayError {
             Self::CapabilityInvalid => "CAPABILITY_MAC_INVALID",
             Self::CapabilityMissing => "CAPABILITY_REQUIRED",
             Self::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
+            Self::RateLimited => "RATE_LIMITED",
             Self::CapacityExceeded(c) => c,
             Self::NotFound => "NOT_FOUND",
         }
@@ -774,6 +782,107 @@ impl P2pStore {
 }
 
 // ===========================================================================
+// Privacy-preserving salted token-bucket rate limiter (0 raw IPs stored)
+// ===========================================================================
+
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+    last_seq: u64,
+}
+
+#[derive(Default)]
+struct RateInner {
+    buckets: HashMap<[u8; 32], TokenBucket>,
+    access_seq: u64,
+}
+
+/// Token-bucket rate limiter keyed strictly by `SHA-256(boot_salt || client_ip_or_key)`.
+/// Raw client IP addresses are never stored in memory, logs, or inspect outputs.
+pub struct SaltedRateLimiter {
+    boot_salt: [u8; 32],
+    burst: f64,
+    refill_per_sec: f64,
+    max_buckets: usize,
+    inner: Mutex<RateInner>,
+}
+
+impl Drop for SaltedRateLimiter {
+    fn drop(&mut self) {
+        self.boot_salt.zeroize();
+    }
+}
+
+impl SaltedRateLimiter {
+    pub fn new(burst: u32, refill_per_sec: u32) -> Self {
+        Self::with_capacity(burst, refill_per_sec, MAX_RATE_BUCKETS)
+    }
+
+    pub fn with_capacity(burst: u32, refill_per_sec: u32, max_buckets: usize) -> Self {
+        let mut boot_salt = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut boot_salt);
+        Self {
+            boot_salt,
+            burst: burst.max(1) as f64,
+            refill_per_sec: refill_per_sec as f64,
+            max_buckets: max_buckets.max(1),
+            inner: Mutex::new(RateInner::default()),
+        }
+    }
+
+    /// Computes the pseudonymous per-process bucket key `SHA-256(boot_salt || client_key)`.
+    pub fn bucket_id(&self, client_key: &[u8]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(self.boot_salt);
+        h.update(client_key);
+        h.finalize().into()
+    }
+
+    /// Consumes 1 token for `client_key` if available; returns `false` when exhausted (`429`).
+    pub fn allow(&self, client_key: &[u8]) -> bool {
+        let key = self.bucket_id(client_key);
+        let now = Instant::now();
+        let mut g = self.inner.lock();
+        g.access_seq = g.access_seq.wrapping_add(1);
+        let seq = g.access_seq;
+        let burst = self.burst;
+        let refill = self.refill_per_sec;
+
+        if let Some(b) = g.buckets.get_mut(&key) {
+            let elapsed = now.duration_since(b.last_refill).as_secs_f64();
+            b.tokens = (b.tokens + elapsed * refill).min(burst);
+            b.last_refill = now;
+            b.last_seq = seq;
+            if b.tokens < 1.0 {
+                return false;
+            }
+            b.tokens -= 1.0;
+            return true;
+        }
+
+        if g.buckets.len() >= self.max_buckets {
+            if let Some(oldest_key) = g.buckets.iter().min_by_key(|(_, b)| b.last_seq).map(|(k, _)| *k) {
+                g.buckets.remove(&oldest_key);
+            }
+        }
+
+        g.buckets.insert(
+            key,
+            TokenBucket {
+                tokens: (burst - 1.0).max(0.0),
+                last_refill: now,
+                last_seq: seq,
+            },
+        );
+        true
+    }
+
+    pub fn bucket_count(&self) -> usize {
+        self.inner.lock().buckets.len()
+    }
+}
+
+// ===========================================================================
 // Relay core state
 // ===========================================================================
 
@@ -806,6 +915,7 @@ pub struct Stats {
     pub sealed_rejected: AtomicU64,
     pub plaintext_rejected: AtomicU64,
     pub capability_rejected: AtomicU64,
+    pub rate_limited_drops: AtomicU64,
 }
 
 struct UdpSub {
@@ -818,6 +928,8 @@ pub struct Relay {
     pub sequencer: EpochSequencer,
     pub capabilities: CapabilityRegistry,
     pub p2p: P2pStore,
+    pub rate_limiter: SaltedRateLimiter,
+    pub sse_keepalive: Duration,
     pub stats: Stats,
     recent: Mutex<VecDeque<RecentEnvelope>>,
     seq: AtomicU64,
@@ -838,11 +950,17 @@ fn sse_frame(env: &BlindEnvelope) -> Arc<str> {
 
 impl Relay {
     pub fn new(p2p_budget_bytes: usize) -> Self {
+        Self::with_limits(p2p_budget_bytes, DEFAULT_RATE_BURST, DEFAULT_RATE_PER_SEC, DEFAULT_SSE_KEEPALIVE)
+    }
+
+    pub fn with_limits(p2p_budget_bytes: usize, rate_burst: u32, rate_per_sec: u32, sse_keepalive: Duration) -> Self {
         Self {
             router: BlindRouter::new(),
             sequencer: EpochSequencer::new(),
             capabilities: CapabilityRegistry::new(),
             p2p: P2pStore::new(p2p_budget_bytes),
+            rate_limiter: SaltedRateLimiter::new(rate_burst, rate_per_sec),
+            sse_keepalive,
             stats: Stats::default(),
             recent: Mutex::new(VecDeque::with_capacity(RECENT_RING)),
             seq: AtomicU64::new(0),
@@ -1002,7 +1120,13 @@ impl Relay {
             "zero_plaintext_verified": true,
             "persistent_db_bytes": 0,
             "disk_write_bytes": 0,
+            "disk_bytes_written": 0,
             "usernames_stored": 0,
+            "client_ips_logged": 0,
+            "rate_limited_drops": self.stats.rate_limited_drops.load(Ordering::Relaxed),
+            "plaintext_rejections": self.stats.plaintext_rejected.load(Ordering::Relaxed),
+            "p2p_transfers_in_ram": self.p2p.transfer_count(),
+            "p2p_bytes_in_ram": self.p2p.bytes_used(),
             "active_routing_tags": tags,
             "recent_opaque_envelopes": recent,
         })
@@ -1015,13 +1139,19 @@ impl Relay {
             "service": SERVICE_NAME,
             "version": SERVICE_VERSION,
             "zero_plaintext_storage": true,
+            "zero_plaintext_verified": true,
             "zero_disk_cache_bytes": 0,
+            "persistent_db_bytes": 0,
+            "disk_bytes_written": 0,
+            "usernames_stored": 0,
+            "client_ips_logged": 0,
             "active_subscribers": self.router.active_subscribers(),
             "routed_envelopes": s.routed_envelopes.load(Ordering::Relaxed),
             "routed_datagrams": s.routed_datagrams.load(Ordering::Relaxed),
             "routed_sframe_packets": s.routed_sframe_packets.load(Ordering::Relaxed),
             "routed_p2p_chunks": s.routed_p2p_chunks.load(Ordering::Relaxed),
             "cas_epoch_conflicts_rejected": self.sequencer.conflicts_rejected(),
+            "rate_limited_drops": s.rate_limited_drops.load(Ordering::Relaxed),
             "dropped_zero_storage": s.dropped_zero_storage.load(Ordering::Relaxed),
             "sealed_accepted": s.sealed_accepted.load(Ordering::Relaxed),
             "p2p_ram_bytes": self.p2p.bytes_used(),
@@ -1201,7 +1331,18 @@ struct Request {
     method: String,
     path: String,
     query: String,
+    origin: Option<String>,
+    forwarded_ip: Option<String>,
     body: Vec<u8>,
+}
+
+fn allow_origin_header(origin: Option<&str>) -> &'static str {
+    match origin {
+        Some("tauri://localhost") => "tauri://localhost",
+        Some("https://tauri.localhost") => "https://tauri.localhost",
+        Some("http://tauri.localhost") => "http://tauri.localhost",
+        _ => "*",
+    }
 }
 
 fn percent_decode(s: &str) -> String {
@@ -1246,6 +1387,7 @@ fn status_text(code: u16) -> &'static str {
         409 => "Conflict",
         411 => "Length Required",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
         503 => "Service Unavailable",
@@ -1276,16 +1418,44 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, RelayError> {
     let target = rl.next().ok_or(RelayError::BadRequest("BAD_REQUEST_LINE"))?;
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let mut content_length = 0usize;
+    let mut origin: Option<String> = None;
+    let mut cf_ip: Option<String> = None;
+    let mut xff_ip: Option<String> = None;
+    let mut xri_ip: Option<String> = None;
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
+            let v = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().map_err(|_| RelayError::BadRequest("BAD_CONTENT_LENGTH"))?;
+                content_length = v.parse().map_err(|_| RelayError::BadRequest("BAD_CONTENT_LENGTH"))?;
             } else if k.eq_ignore_ascii_case("transfer-encoding") {
                 return Err(RelayError::BadRequest("CHUNKED_UNSUPPORTED"));
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("cf-connecting-ip") && !v.is_empty() {
+                cf_ip = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("x-forwarded-for") && !v.is_empty() {
+                if let Some(first) = v.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+                    xff_ip = Some(first.to_string());
+                }
+            } else if k.eq_ignore_ascii_case("x-real-ip") && !v.is_empty() {
+                xri_ip = Some(v.to_string());
             }
         }
     }
     if content_length > MAX_HTTP_BODY_BYTES {
+        let already = buf.len().saturating_sub(head_end + 4);
+        let remaining = content_length.saturating_sub(already);
+        if remaining <= 1024 * 1024 {
+            let mut left = remaining;
+            let mut sink = [0u8; 4096];
+            while left > 0 {
+                let want = left.min(sink.len());
+                match stream.read(&mut sink[..want]).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => left -= n,
+                }
+            }
+        }
         return Err(RelayError::PayloadTooLarge);
     }
     let mut body: Vec<u8> = buf[head_end + 4..].to_vec();
@@ -1297,12 +1467,16 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, RelayError> {
         body.extend_from_slice(&tmp[..n]);
     }
     body.truncate(content_length);
-    Ok(Request { method, path: path.to_string(), query: query.to_string(), body })
+    let forwarded_ip = cf_ip.or(xff_ip).or(xri_ip);
+    Ok(Request { method, path: path.to_string(), query: query.to_string(), origin, forwarded_ip, body })
 }
 
-async fn write_response(w: &mut (impl AsyncWriteExt + Unpin), code: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
+async fn write_response(w: &mut (impl AsyncWriteExt + Unpin), code: u16, ctype: &str, origin: Option<&str>, body: &[u8]) -> std::io::Result<()> {
+    let ao = allow_origin_header(origin);
+    let vary = if ao == "*" { "" } else { "Vary: Origin\r\n" };
+    let retry_after = if code == 429 { "Retry-After: 1\r\n" } else { "" };
     let head = format!(
-        "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: {ao}\r\n{vary}Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, authorization\r\n{retry_after}Connection: close\r\n\r\n",
         status_text(code),
         body.len()
     );
@@ -1311,8 +1485,8 @@ async fn write_response(w: &mut (impl AsyncWriteExt + Unpin), code: u16, ctype: 
     w.flush().await
 }
 
-async fn write_json(w: &mut (impl AsyncWriteExt + Unpin), code: u16, v: &serde_json::Value) -> std::io::Result<()> {
-    write_response(w, code, "application/json", v.to_string().as_bytes()).await
+async fn write_json(w: &mut (impl AsyncWriteExt + Unpin), code: u16, origin: Option<&str>, v: &serde_json::Value) -> std::io::Result<()> {
+    write_response(w, code, "application/json", origin, v.to_string().as_bytes()).await
 }
 
 struct SubGuard {
@@ -1343,29 +1517,67 @@ fn ack_json(a: &PublishAck) -> serde_json::Value {
     })
 }
 
-async fn handle_conn(relay: Arc<Relay>, mut stream: TcpStream, mut shutdown: watch::Receiver<bool>) {
+fn is_rate_limited_route(method: &str, path: &str) -> bool {
+    matches!(
+        (method, path),
+        ("POST", "/v1/blind/publish" | "/v1/blind/sealed" | "/v1/blind/capability" | "/v1/blind/p2p-chunk")
+    ) || (method == "GET" && path.starts_with("/v1/blind/p2p-chunk/"))
+        || (method == "DELETE" && path.starts_with("/v1/blind/p2p-transfer/"))
+}
+
+fn check_rate_limit(relay: &Relay, peer_ip: std::net::IpAddr, forwarded_ip: Option<&str>) -> Result<(), RelayError> {
+    let allowed = if peer_ip.is_loopback() {
+        if let Some(fwd) = forwarded_ip {
+            relay.rate_limiter.allow(fwd.trim_start_matches("::ffff:").as_bytes())
+        } else {
+            let ip_str = peer_ip.to_string();
+            relay.rate_limiter.allow(ip_str.trim_start_matches("::ffff:").as_bytes())
+        }
+    } else {
+        let ip_str = peer_ip.to_string();
+        relay.rate_limiter.allow(ip_str.trim_start_matches("::ffff:").as_bytes())
+    };
+    if allowed {
+        Ok(())
+    } else {
+        relay.stats.rate_limited_drops.fetch_add(1, Ordering::Relaxed);
+        Err(RelayError::RateLimited)
+    }
+}
+
+async fn handle_conn(relay: Arc<Relay>, mut stream: TcpStream, peer_ip: std::net::IpAddr, mut shutdown: watch::Receiver<bool>) {
     let req = match tokio::time::timeout(Duration::from_secs(10), read_request(&mut stream)).await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
-            let _ = write_json(&mut stream, e.status(), &e.to_json()).await;
+            let _ = write_json(&mut stream, e.status(), None, &e.to_json()).await;
+            let _ = stream.shutdown().await;
             return;
         }
         Err(_) => {
-            let _ = write_json(&mut stream, 408, &serde_json::json!({"ok": false, "error": "TIMEOUT"})).await;
+            let _ = write_json(&mut stream, 408, None, &serde_json::json!({"ok": false, "error": "TIMEOUT"})).await;
             return;
         }
     };
 
+    let origin = req.origin.as_deref();
+
     if req.method == "OPTIONS" {
-        let _ = write_response(&mut stream, 204, "text/plain", b"").await;
+        let _ = write_response(&mut stream, 204, "text/plain", origin, b"").await;
         return;
+    }
+
+    if is_rate_limited_route(&req.method, &req.path) {
+        if let Err(e) = check_rate_limit(&relay, peer_ip, req.forwarded_ip.as_deref()) {
+            let _ = write_json(&mut stream, e.status(), origin, &e.to_json()).await;
+            return;
+        }
     }
 
     let result: Result<(u16, serde_json::Value), RelayError> = match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => Ok((200, relay.health_json())),
         ("GET", "/v1/blind/inspect") => Ok((200, relay.inspect_json())),
         ("GET", "/v1/blind/stream") => {
-            serve_sse(relay, stream, &req.query, &mut shutdown).await;
+            serve_sse(relay, stream, &req.query, origin, &mut shutdown).await;
             return;
         }
         ("POST", "/v1/blind/publish") => parse_json_guarded(&req.body, &relay)
@@ -1439,33 +1651,38 @@ async fn handle_conn(relay: Arc<Relay>, mut stream: TcpStream, mut shutdown: wat
     };
 
     let _ = match result {
-        Ok((code, v)) => write_json(&mut stream, code, &v).await,
-        Err(e) => write_json(&mut stream, e.status(), &e.to_json()).await,
+        Ok((code, v)) => write_json(&mut stream, code, origin, &v).await,
+        Err(e) => write_json(&mut stream, e.status(), origin, &e.to_json()).await,
     };
 }
 
-async fn serve_sse(relay: Arc<Relay>, stream: TcpStream, query: &str, shutdown: &mut watch::Receiver<bool>) {
+async fn serve_sse(relay: Arc<Relay>, stream: TcpStream, query: &str, origin: Option<&str>, shutdown: &mut watch::Receiver<bool>) {
     let (mut rd, mut wr) = stream.into_split();
     let tags: Option<Vec<RouteTag>> = query_param(query, "tags").map(|t| t.split(',').filter(|s| !s.is_empty()).map(parse_tag).collect::<Option<Vec<_>>>()).unwrap_or(None);
     let client = query_param(query, "client").unwrap_or_default();
     let Some(tags) = tags else {
         let e = RelayError::BadRequest("BAD_TAGS");
-        let _ = write_json(&mut wr, e.status(), &e.to_json()).await;
+        let _ = write_json(&mut wr, e.status(), origin, &e.to_json()).await;
         return;
     };
     let (id, mut rx) = match relay.router.subscribe(&tags, &client) {
         Ok(v) => v,
         Err(e) => {
-            let _ = write_json(&mut wr, e.status(), &e.to_json()).await;
+            let _ = write_json(&mut wr, e.status(), origin, &e.to_json()).await;
             return;
         }
     };
     let _guard = SubGuard { relay: relay.clone(), id };
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\nX-Accel-Buffering: no\r\n\r\nevent: ready\ndata: {\"ok\":true}\n\n";
+    let ao = allow_origin_header(origin);
+    let vary = if ao == "*" { "" } else { "Vary: Origin\r\n" };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: {ao}\r\n{vary}Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nX-Accel-Buffering: no\r\n\r\nevent: ready\ndata: {{\"ok\":true}}\n\n"
+    );
     if wr.write_all(head.as_bytes()).await.is_err() {
         return;
     }
-    let mut hb = tokio::time::interval(Duration::from_secs(15));
+    let period = relay.sse_keepalive.max(Duration::from_millis(5));
+    let mut hb = tokio::time::interval(period);
     hb.tick().await;
     let mut sink = [0u8; 64];
     loop {
@@ -1474,7 +1691,7 @@ async fn serve_sse(relay: Arc<Relay>, stream: TcpStream, query: &str, shutdown: 
                 Some(f) => { if wr.write_all(f.as_bytes()).await.is_err() { break; } }
                 None => break,
             },
-            _ = hb.tick() => { if wr.write_all(b": ping\n\n").await.is_err() { break; } }
+            _ = hb.tick() => { if wr.write_all(b": keepalive\n\n").await.is_err() { break; } }
             r = rd.read(&mut sink) => { if matches!(r, Ok(0) | Err(_)) { break; } }
             _ = shutdown.changed() => break,
         }
@@ -1522,18 +1739,33 @@ pub struct ServerConfig {
     /// `None` disables the UDP datagram plane.
     pub udp_bind: Option<SocketAddr>,
     pub p2p_budget_bytes: usize,
+    pub rate_burst: u32,
+    pub rate_per_sec: u32,
+    pub sse_keepalive: Duration,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         let a: SocketAddr = "127.0.0.1:4198".parse().unwrap();
-        Self { http_bind: a, udp_bind: Some(a), p2p_budget_bytes: DEFAULT_P2P_BUDGET_BYTES }
+        Self {
+            http_bind: a,
+            udp_bind: Some(a),
+            p2p_budget_bytes: DEFAULT_P2P_BUDGET_BYTES,
+            rate_burst: DEFAULT_RATE_BURST,
+            rate_per_sec: DEFAULT_RATE_PER_SEC,
+            sse_keepalive: DEFAULT_SSE_KEEPALIVE,
+        }
     }
 }
 
 /// Binds the TCP (HTTP/SSE) and UDP sockets and spawns the accept loops.
 pub async fn spawn_server(cfg: ServerConfig) -> std::io::Result<ServerHandle> {
-    let relay = Arc::new(Relay::new(cfg.p2p_budget_bytes));
+    let relay = Arc::new(Relay::with_limits(
+        cfg.p2p_budget_bytes,
+        cfg.rate_burst,
+        cfg.rate_per_sec,
+        cfg.sse_keepalive,
+    ));
     let listener = TcpListener::bind(cfg.http_bind).await?;
     let http_addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1557,13 +1789,14 @@ pub async fn spawn_server(cfg: ServerConfig) -> std::io::Result<ServerHandle> {
         loop {
             tokio::select! {
                 acc = listener.accept() => {
-                    let Ok((stream, _)) = acc else { continue };
+                    let Ok((stream, peer_addr)) = acc else { continue };
                     let Ok(permit) = sem.clone().try_acquire_owned() else { continue };
                     let _ = stream.set_nodelay(true);
+                    let peer_ip = peer_addr.ip();
                     let relay = r2.clone();
                     let sdr = sd.clone();
                     tokio::spawn(async move {
-                        handle_conn(relay, stream, sdr).await;
+                        handle_conn(relay, stream, peer_ip, sdr).await;
                         drop(permit);
                     });
                 }
@@ -1642,6 +1875,7 @@ pub async fn run_self_test() -> Result<Vec<String>, String> {
         http_bind: "127.0.0.1:0".parse().unwrap(),
         udp_bind: Some("127.0.0.1:0".parse().unwrap()),
         p2p_budget_bytes: DEFAULT_P2P_BUDGET_BYTES,
+        ..ServerConfig::default()
     })
     .await
     .map_err(|e| format!("bind: {e}"))?;
@@ -2049,6 +2283,7 @@ mod tests {
             http_bind: "127.0.0.1:0".parse().unwrap(),
             udp_bind: None,
             p2p_budget_bytes: 1 << 20,
+            ..ServerConfig::default()
         })
         .await
         .unwrap();
@@ -2078,7 +2313,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sse_disconnect_unsubscribes() {
-        let h = spawn_server(ServerConfig { http_bind: "127.0.0.1:0".parse().unwrap(), udp_bind: None, p2p_budget_bytes: 1 << 20 }).await.unwrap();
+        let h = spawn_server(ServerConfig {
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            udp_bind: None,
+            p2p_budget_bytes: 1 << 20,
+            ..ServerConfig::default()
+        })
+        .await
+        .unwrap();
         let th = to_hex(&tag(3));
         let s = sse_connect(h.http_addr, &th, "c1").await.unwrap();
         assert_eq!(h.relay.router.active_subscribers(), 1);
@@ -2090,6 +2332,199 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(h.relay.router.active_subscribers(), 0);
+        h.shutdown().await;
+    }
+
+    async fn http_request_with_headers(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> std::io::Result<(u16, String, Vec<u8>)> {
+        let mut s = TcpStream::connect(addr).await?;
+        let mut extra = String::new();
+        for (k, v) in extra_headers {
+            extra.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await?;
+        s.write_all(body).await?;
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await?;
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| std::io::Error::other("no header end"))?;
+        let head_str = std::str::from_utf8(&resp[..split]).map_err(|_| std::io::Error::other("bad utf8 head"))?.to_string();
+        let status = head_str
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse::<u16>().ok())
+            .ok_or_else(|| std::io::Error::other("bad status"))?;
+        Ok((status, head_str, resp[split + 4..].to_vec()))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn webrtc_signal_routes_over_sse() {
+        let h = spawn_server(ServerConfig {
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            udp_bind: None,
+            ..ServerConfig::default()
+        })
+        .await
+        .unwrap();
+        let th = to_hex(&tag(0x77));
+        let mut rx = sse_connect(h.http_addr, &th, "peer-b").await.unwrap();
+        let cipher_sdp = b"\x01\x02encrypted-webrtc-sdp-ice-blob";
+        let body = envelope_json(&th, "peer-a", "webrtc_signal", 4, cipher_sdp);
+        let (st, resp) = http_request(h.http_addr, "POST", "/v1/blind/publish", &body).await.unwrap();
+        let ack: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(ack["delivered_to"], 1);
+        let frame = sse_read_until(&mut rx, "webrtc_signal").await.unwrap();
+        assert!(frame.contains(&b64::encode(cipher_sdp)));
+        h.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn salted_rate_limiter_enforces_429_and_never_logs_ips() {
+        let limiter = SaltedRateLimiter::with_capacity(2, 0, 4);
+        for i in 0..10u8 {
+            assert!(limiter.allow(&[i]));
+        }
+        assert_eq!(limiter.bucket_count(), 4, "bounded LRU map eviction at max_buckets");
+
+        let h = spawn_server(ServerConfig {
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            udp_bind: None,
+            rate_burst: 5,
+            rate_per_sec: 1,
+            ..ServerConfig::default()
+        })
+        .await
+        .unwrap();
+        let a = h.http_addr;
+        let th = to_hex(&tag(0x29));
+        let body = envelope_json(&th, "client-1", "keystroke_dg", 1, b"opaque");
+
+        for i in 0..5 {
+            let (st, _, _) = http_request_with_headers(a, "POST", "/v1/blind/publish", &[("X-Forwarded-For", "198.51.100.42")], &body).await.unwrap();
+            assert_eq!(st, 200, "burst request {i} should pass");
+        }
+        let (st, head, err_body) = http_request_with_headers(a, "POST", "/v1/blind/publish", &[("X-Forwarded-For", "198.51.100.42")], &body).await.unwrap();
+        assert_eq!(st, 429);
+        assert!(head.to_ascii_lowercase().contains("retry-after: 1"), "missing Retry-After: 1 in {head}");
+        let err_json: serde_json::Value = serde_json::from_slice(&err_body).unwrap();
+        assert_eq!(err_json, serde_json::json!({"ok": false, "error": "RATE_LIMITED"}));
+
+        // Independent client IP bucket is unaffected.
+        let (st_other, _, _) = http_request_with_headers(a, "POST", "/v1/blind/publish", &[("X-Forwarded-For", "198.51.100.99")], &body).await.unwrap();
+        assert_eq!(st_other, 200);
+
+        // /health and /v1/blind/inspect stay accessible and never expose client IPs.
+        let (hst, _, hbody) = http_request_with_headers(a, "GET", "/health", &[("X-Forwarded-For", "198.51.100.42")], b"").await.unwrap();
+        let (ist, _, ibody) = http_request_with_headers(a, "GET", "/v1/blind/inspect", &[("X-Forwarded-For", "198.51.100.42")], b"").await.unwrap();
+        assert_eq!(hst, 200);
+        assert_eq!(ist, 200);
+        let hj: serde_json::Value = serde_json::from_slice(&hbody).unwrap();
+        let ij: serde_json::Value = serde_json::from_slice(&ibody).unwrap();
+        assert_eq!(hj["rate_limited_drops"], 1);
+        assert_eq!(hj["client_ips_logged"], 0);
+        assert_eq!(ij["rate_limited_drops"], 1);
+        assert_eq!(ij["client_ips_logged"], 0);
+        assert_eq!(ij["disk_bytes_written"], 0);
+        let combined = format!("{hj}{ij}");
+        assert!(!combined.contains("198.51.100.42") && !combined.contains("198.51.100.99"));
+        h.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn payload_caps_64kib_decoded_and_128kib_raw() {
+        let h = spawn_server(ServerConfig {
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            udp_bind: None,
+            ..ServerConfig::default()
+        })
+        .await
+        .unwrap();
+        let a = h.http_addr;
+        let th = to_hex(&tag(0x41));
+
+        // Exactly 64 KiB decoded publish payload succeeds.
+        let ok_64k = envelope_json(&th, "alice", "mls_app_msg", 1, &vec![0x5au8; 65_536]);
+        let (st_ok, _) = http_request(a, "POST", "/v1/blind/publish", &ok_64k).await.unwrap();
+        assert_eq!(st_ok, 200);
+
+        // 64 KiB + 1 byte decoded publish payload (~87.5 KiB JSON < 128 KiB raw) rejected with 413 PAYLOAD_TOO_LARGE.
+        let over_64k = envelope_json(&th, "alice", "mls_app_msg", 1, &vec![0x5au8; 65_537]);
+        assert!(over_64k.len() < MAX_HTTP_BODY_BYTES);
+        let (st_413, b_413) = http_request(a, "POST", "/v1/blind/publish", &over_64k).await.unwrap();
+        assert_eq!(st_413, 413);
+        let j_413: serde_json::Value = serde_json::from_slice(&b_413).unwrap();
+        assert_eq!(j_413, serde_json::json!({"ok": false, "error": "PAYLOAD_TOO_LARGE"}));
+
+        // 64 KiB encrypted P2P chunk (~88 KiB JSON <= 128 KiB raw) passes cleanly.
+        let p2p_64k = serde_json::to_vec(&serde_json::json!({
+            "routing_tag_hex": th,
+            "sender_nonce": "alice",
+            "transfer_id": "xfer-64k",
+            "chunk_index": 0,
+            "total_chunks": 1,
+            "bao_hash_hex": to_hex(&[0x11u8; 32]),
+            "ciphertext_b64": b64::encode(&vec![0x99u8; 65_536 + 16]),
+        }))
+        .unwrap();
+        let (st_chunk, _) = http_request(a, "POST", "/v1/blind/p2p-chunk", &p2p_64k).await.unwrap();
+        assert_eq!(st_chunk, 200);
+
+        // > 128 KiB raw HTTP body rejected with 413 PAYLOAD_TOO_LARGE.
+        let over_raw = envelope_json(&th, "alice", "mls_app_msg", 1, &vec![0x5au8; 100_000]);
+        assert!(over_raw.len() > MAX_HTTP_BODY_BYTES);
+        let (st_raw, b_raw) = http_request(a, "POST", "/v1/blind/publish", &over_raw).await.unwrap();
+        assert_eq!(st_raw, 413);
+        let j_raw: serde_json::Value = serde_json::from_slice(&b_raw).unwrap();
+        assert_eq!(j_raw["error"], "PAYLOAD_TOO_LARGE");
+
+        h.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sse_keepalive_and_security_tauri_cors_headers() {
+        let h = spawn_server(ServerConfig {
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            udp_bind: None,
+            sse_keepalive: Duration::from_millis(35),
+            ..ServerConfig::default()
+        })
+        .await
+        .unwrap();
+        let a = h.http_addr;
+
+        // Verify OPTIONS preflight & Tauri CORS + security headers.
+        let (st, head, _) = http_request_with_headers(a, "OPTIONS", "/v1/blind/publish", &[("Origin", "tauri://localhost")], b"").await.unwrap();
+        assert_eq!(st, 204);
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("x-content-type-options: nosniff"), "{head}");
+        assert!(lower.contains("cache-control: no-store"), "{head}");
+        assert!(lower.contains("access-control-allow-origin: tauri://localhost"), "{head}");
+        assert!(lower.contains("access-control-allow-methods: get, post, delete, options"), "{head}");
+        assert!(lower.contains("access-control-allow-headers: content-type, authorization"), "{head}");
+
+        // Verify /health headers without Origin default to `*`.
+        let (hst, hhead, _) = http_request_with_headers(a, "GET", "/health", &[], b"").await.unwrap();
+        assert_eq!(hst, 200);
+        let hlower = hhead.to_ascii_lowercase();
+        assert!(hlower.contains("x-content-type-options: nosniff"), "{hhead}");
+        assert!(hlower.contains("cache-control: no-store"), "{hhead}");
+        assert!(hlower.contains("access-control-allow-origin: *"), "{hhead}");
+
+        // Verify SSE `: keepalive\n\n` heartbeat frames arrive on schedule.
+        let th = to_hex(&tag(0x55));
+        let mut s = sse_connect(a, &th, "keepalive-rx").await.unwrap();
+        let ka = sse_read_until(&mut s, ": keepalive\n\n").await.unwrap();
+        assert!(ka.contains(": keepalive\n\n"));
+        drop(s);
         h.shutdown().await;
     }
 }

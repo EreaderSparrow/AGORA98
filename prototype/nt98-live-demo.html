@@ -1773,17 +1773,24 @@
         </button>
       </div>
 
-      <!-- 3b. LIVE LAB: optional E2EE blind relay + real file seeding (self-loopback works offline) -->
+      <!-- 3b. LIVE LAB: optional E2EE blind relay + 256-bit invites + real file seeding (offline-ready) -->
       <div class="nt98-livebar" id="live-lab-bar">
         <span class="livebar-label">LIVE LAB</span>
-        <button type="button" class="nt98-btn" id="btn-relay-toggle" title="Connect to a local NT98 blind relay (SSE + AEAD-only publish). Off = fully local simulation.">[RELAY: OFF]</button>
+        <button type="button" class="nt98-btn" id="btn-relay-toggle" title="Connect to an NT98 blind relay (SSE + AEAD-only publish). Off = fully local simulation.">[RELAY: OFF]</button>
         <input type="text" id="relay-url-input" class="nt98-number" spellcheck="false" autocomplete="off" aria-label="Relay base URL" />
+        <button type="button" class="nt98-btn nt98-btn-green" id="btn-proto-cloud" title="Preset: Global HTTPS Cloud Blind Relay (https://relay.agora98.workers.dev)">[CLOUD]</button>
+        <button type="button" class="nt98-btn" id="btn-proto-local" title="Preset: Localhost Blind Relay (http://127.0.0.1:4198)">[:4198]</button>
         <span class="live-chip" id="relay-status-chip">[LOCAL SIM MODE]</span>
         <span class="livebar-detail" id="relay-detail">no network used</span>
         <div class="toolbar-divider"></div>
-        <button type="button" class="nt98-btn nt98-btn-amber" id="btn-seed-real-file" title="Pick a real file: file.slice() 64 KiB chunks, SHA-256 + AES-256-GCM per chunk, 0 bytes stored anywhere">[+ Seed Real File (Zero-Cache P2P)]</button>
+        <span class="pixel-tag" id="proto-key-chip" title="Active 256-bit CSPRNG workspace secret fingerprint (never transmitted over HTTP)">KEY: 256b</span>
+        <button type="button" class="nt98-btn" id="btn-proto-new-key" title="Generate a fresh 256-bit (32-byte) CSPRNG room secret">[NEW 256b]</button>
+        <button type="button" class="nt98-btn nt98-btn-green" id="btn-proto-copy-invite" title="Copy agora98://join?...#k=... 256-bit invite URI (#k= fragment never sent over HTTP)">[COPY INVITE]</button>
+        <input type="text" id="proto-invite-input" class="nt98-number" placeholder="agora98://join?...#k=..." spellcheck="false" autocomplete="off" aria-label="Paste Agora98 256-bit invite URI" style="width:148px;" />
+        <button type="button" class="nt98-btn nt98-btn-amber" id="btn-proto-join-invite" title="Import agora98://join?...#k=... 256-bit invite URI and connect">[JOIN INVITE]</button>
+        <div class="toolbar-divider"></div>
+        <button type="button" class="nt98-btn nt98-btn-amber" id="btn-seed-real-file" title="Pick a real file: file.slice() 64 KiB chunks, SHA-256 + AES-256-GCM per chunk, 0 bytes stored anywhere">[+ Seed Real File]</button>
         <input type="file" id="real-file-input" multiple hidden />
-        <span class="livebar-detail">or drop file(s) anywhere on this window</span>
       </div>
 
       <!-- 4. Main 3-Column Console Workspace -->
@@ -4336,8 +4343,9 @@
       const H = window.NT98_HOOKS;
       if (!H) { return; }
 
-      const DEFAULT_RELAY_URL = 'http://127.0.0.1:4198';
-      const DEMO_SECRET = 'nt98-lab';
+      const CLOUD_RELAY_URL = 'https://relay.agora98.workers.dev';
+      const LOCAL_RELAY_URL = 'http://127.0.0.1:4198';
+      const PROTO_NET_STORAGE_KEY = 'nt98.proto.network.v2';
       const LBL_ROUTE = 'nt98-blind-route-v1';
       const LBL_KS = 'nt98-keystroke-dg-v1';
       const LBL_APP = 'nt98-app-msg-v1';
@@ -4379,6 +4387,17 @@
         for (let i = 0; i < bin.length; i++) o[i] = bin.charCodeAt(i);
         return o;
       }
+      function toB64Url(u8) {
+        return toB64(u8).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      }
+      function fromB64Url(s) {
+        const clean = String(s || '').trim();
+        if (!clean || !/^[A-Za-z0-9\-_]+=*$/.test(clean)) throw new Error('bad base64url');
+        const noPad = clean.replace(/=+$/, '');
+        if (!noPad || (noPad.length % 4) === 1) throw new Error('bad base64url len');
+        const pad = '='.repeat((4 - (noPad.length % 4)) % 4);
+        return fromB64(noPad.replace(/-/g, '+').replace(/_/g, '/') + pad);
+      }
       function be64(n) {
         const o = new Uint8Array(8);
         new DataView(o.buffer).setBigUint64(0, BigInt(n), false);
@@ -4397,6 +4416,67 @@
         return d === 0;
       }
 
+      /* 256-Bit CSPRNG Room Secret + Explicit ?secret= Lab Compatibility */
+      const roomKeyState = {
+        explicitSecret: null,
+        secretB64Url: '',
+        secretBytes: null,
+        workspaceId: 'nt98-proto',
+        workspaceName: 'NT98 Prototype Lab',
+        savedRelayUrl: ''
+      };
+
+      (function initProtoRoomSecret() {
+        try {
+          const sp = new URLSearchParams(window.location.search);
+          if (sp.has('secret')) {
+            roomKeyState.explicitSecret = sp.get('secret') || 'nt98-lab';
+          }
+          if (sp.get('relay')) {
+            roomKeyState.savedRelayUrl = sp.get('relay').trim().replace(/\/+$/, '');
+          }
+        } catch (e) { /* file:// or restricted */ }
+
+        try {
+          const raw = localStorage.getItem(PROTO_NET_STORAGE_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed.secretB64Url === 'string') {
+              const b = fromB64Url(parsed.secretB64Url);
+              if (b.length >= 16) {
+                roomKeyState.secretBytes = b;
+                roomKeyState.secretB64Url = toB64Url(b);
+                if (parsed.workspaceId) roomKeyState.workspaceId = String(parsed.workspaceId);
+                if (parsed.workspaceName) roomKeyState.workspaceName = String(parsed.workspaceName);
+                if (!roomKeyState.savedRelayUrl && parsed.relayUrl) {
+                  roomKeyState.savedRelayUrl = String(parsed.relayUrl).trim().replace(/\/+$/, '');
+                }
+              }
+            }
+          }
+        } catch (e) { /* storage blocked */ }
+
+        if (!roomKeyState.secretBytes) {
+          roomKeyState.secretBytes = rand(32);
+          roomKeyState.secretB64Url = toB64Url(roomKeyState.secretBytes);
+          try {
+            localStorage.setItem(PROTO_NET_STORAGE_KEY, JSON.stringify({
+              secretB64Url: roomKeyState.secretB64Url,
+              workspaceId: roomKeyState.workspaceId,
+              workspaceName: roomKeyState.workspaceName,
+              relayUrl: roomKeyState.savedRelayUrl || CLOUD_RELAY_URL
+            }));
+          } catch (e) { /* ignore */ }
+        }
+      })();
+
+      function activeRoomSecretBytes() {
+        if (roomKeyState.explicitSecret !== null) {
+          return enc.encode(roomKeyState.explicitSecret);
+        }
+        return roomKeyState.secretBytes;
+      }
+
       async function hkdf(secretBytes, saltBytes, infoBytes, len) {
         const k = await crypto.subtle.importKey('raw', secretBytes, 'HKDF', false, ['deriveBits']);
         return new Uint8Array(await crypto.subtle.deriveBits(
@@ -4407,7 +4487,7 @@
         return hkdf(secret, new Uint8Array(0), cat(enc.encode(label), Uint8Array.of(0), context), len);
       }
       async function deriveEpochKeys(epoch) {
-        const root = enc.encode(DEMO_SECRET);
+        const root = activeRoomSecretBytes();
         const es = await exporter(root, 'nt98-epoch-secret', be64(epoch), 32);
         const route = await exporter(es, LBL_ROUTE, be64(epoch), 16);
         const ks = await exporter(es, LBL_KS, be64(epoch), 32);
@@ -4617,7 +4697,72 @@
       const elRelayUrl = $('relay-url-input');
       const elRelayChip = $('relay-status-chip');
       const elRelayDetail = $('relay-detail');
-      elRelayUrl.value = DEFAULT_RELAY_URL;
+      const elKeyChip = $('proto-key-chip');
+      const elInviteInput = $('proto-invite-input');
+      elRelayUrl.value = roomKeyState.savedRelayUrl || CLOUD_RELAY_URL;
+
+      function persistProtoNet() {
+        try {
+          localStorage.setItem(PROTO_NET_STORAGE_KEY, JSON.stringify({
+            secretB64Url: roomKeyState.secretB64Url,
+            workspaceId: roomKeyState.workspaceId,
+            workspaceName: roomKeyState.workspaceName,
+            relayUrl: (elRelayUrl.value || '').trim().replace(/\/+$/, '') || CLOUD_RELAY_URL
+          }));
+        } catch (e) { /* ignore */ }
+      }
+
+      async function refreshKeyChip() {
+        if (!elKeyChip) return;
+        if (roomKeyState.explicitSecret !== null) {
+          elKeyChip.textContent = 'KEY: ?secret=LAB';
+          return;
+        }
+        if (subtle) {
+          const d = new Uint8Array(await crypto.subtle.digest('SHA-256', roomKeyState.secretBytes));
+          elKeyChip.textContent = 'KEY: 256b #' + toHex(d.subarray(0, 3));
+        } else {
+          elKeyChip.textContent = 'KEY: 256b #' + roomKeyState.secretB64Url.slice(0, 6);
+        }
+      }
+      refreshKeyChip();
+
+      function encodeProtoInviteUri() {
+        const r = readRelayUrl() || CLOUD_RELAY_URL;
+        const w = roomKeyState.workspaceId || 'nt98-proto';
+        const n = roomKeyState.workspaceName || 'NT98 Prototype Lab';
+        return 'agora98://join?r=' + encodeURIComponent(r) + '&w=' + encodeURIComponent(w) + '&n=' + encodeURIComponent(n) + '#k=' + roomKeyState.secretB64Url;
+      }
+
+      function parseProtoInviteUri(raw) {
+        const s = String(raw || '').trim();
+        if (!s) throw new Error('empty invite URI');
+        if (s.indexOf('#agora98-join=') === 0 || s.indexOf('agora98-join=') === 0) {
+          const inner = s.replace(/^#?agora98-join=/, '');
+          return parseProtoInviteUri(/^(?:agora98|https?):\/\//i.test(inner) ? inner : decodeURIComponent(inner));
+        }
+        const u = (s.charAt(0) === '?' || s.charAt(0) === '#') ? new URL(s, 'agora98://join') : new URL(s);
+        const rawHash = u.hash.replace(/^#/, '');
+        if (rawHash.indexOf('agora98-join=') === 0) {
+          const innerH = rawHash.slice('agora98-join='.length);
+          return parseProtoInviteUri(/^(?:agora98|https?):\/\//i.test(innerH) ? innerH : decodeURIComponent(innerH));
+        }
+        const q = u.searchParams;
+        const h = new URLSearchParams(rawHash);
+        const kRaw = h.get('k') || h.get('key') || q.get('k') || q.get('key');
+        if (!kRaw) throw new Error('missing #k= 256-bit key');
+        const secretBytes = fromB64Url(kRaw);
+        if (secretBytes.length < 16) throw new Error('key < 16 bytes');
+        const rParam = q.get('r') || q.get('relay') || h.get('r');
+        const relayUrl = String(rParam !== null && rParam !== undefined ? rParam : ((u.protocol === 'https:' || u.protocol === 'http:') ? u.origin : '')).trim().replace(/\/+$/, '');
+        return {
+          relayUrl: relayUrl,
+          workspaceId: (q.get('w') || 'nt98-proto').trim(),
+          workspaceName: (q.get('n') || 'NT98 Invited Room').trim(),
+          secretBytes: secretBytes,
+          secretB64Url: toB64Url(secretBytes)
+        };
+      }
 
       function setRelayUi(mode, detail) {
         // mode: 'sim' | 'connecting' | 'live' | 'reconnecting'
@@ -4685,7 +4830,7 @@
 
       function readRelayUrl() {
         let v = (elRelayUrl.value || '').trim().replace(/\/+$/, '');
-        if (!v) v = DEFAULT_RELAY_URL;
+        if (!v) v = CLOUD_RELAY_URL;
         if (!/^https?:/i.test(v)) return '';
         return v;
       }
@@ -4950,10 +5095,97 @@
 
       elRelayBtn.addEventListener('click', toggleRelay);
       elRelayUrl.addEventListener('keydown', function (ev) {
-        if (ev.key === 'Enter') { ev.preventDefault(); if (!relay.want && !relay.live) toggleRelay(); }
+        if (ev.key === 'Enter') { ev.preventDefault(); persistProtoNet(); if (!relay.want && !relay.live) toggleRelay(); }
         ev.stopPropagation();
       });
       elRelayUrl.addEventListener('input', function (ev) { ev.stopPropagation(); });
+
+      $('btn-proto-cloud').addEventListener('click', function () {
+        elRelayUrl.value = CLOUD_RELAY_URL;
+        persistProtoNet();
+        if (relay.want || relay.live) relayStart().catch(function (e) { relayFail(shortErr(e)); });
+      });
+      $('btn-proto-local').addEventListener('click', function () {
+        elRelayUrl.value = LOCAL_RELAY_URL;
+        persistProtoNet();
+        if (relay.want || relay.live) relayStart().catch(function (e) { relayFail(shortErr(e)); });
+      });
+
+      $('btn-proto-new-key').addEventListener('click', function () {
+        roomKeyState.explicitSecret = null;
+        roomKeyState.secretBytes = rand(32);
+        roomKeyState.secretB64Url = toB64Url(roomKeyState.secretBytes);
+        relay.keyCache.clear();
+        persistProtoNet();
+        refreshKeyChip();
+        if (relay.live) openStream(relay.token).catch(function (e) { relayFail(shortErr(e)); });
+        H.flashStatusNotice('Generated new 256-bit CSPRNG room secret — click [COPY INVITE] to share agora98:// link');
+      });
+
+      $('btn-proto-copy-invite').addEventListener('click', function () {
+        roomKeyState.explicitSecret = null;
+        const uri = encodeProtoInviteUri();
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(uri).then(function () {
+            H.flashStatusNotice('Copied 256-bit Agora98 invite URI to clipboard (#k= stays client-side)');
+          }, function () {
+            elInviteInput.value = uri;
+            elInviteInput.select();
+            H.flashStatusNotice('Invite URI placed in input box — press Ctrl+C / Cmd+C to copy');
+          });
+        } else {
+          elInviteInput.value = uri;
+          elInviteInput.select();
+          H.flashStatusNotice('Invite URI placed in input box — press Ctrl+C / Cmd+C to copy');
+        }
+      });
+
+      function applyProtoInvite(raw) {
+        let p;
+        try { p = parseProtoInviteUri(raw); } catch (err) {
+          H.flashStatusNotice('Invalid Agora98 invite URI: ' + shortErr(err));
+          return;
+        }
+        roomKeyState.explicitSecret = null;
+        roomKeyState.secretBytes = p.secretBytes;
+        roomKeyState.secretB64Url = p.secretB64Url;
+        roomKeyState.workspaceId = p.workspaceId;
+        roomKeyState.workspaceName = p.workspaceName;
+        if (p.relayUrl) elRelayUrl.value = p.relayUrl;
+        relay.keyCache.clear();
+        persistProtoNet();
+        refreshKeyChip();
+        elInviteInput.value = '';
+        relayStart().catch(function (e) { relayFail(shortErr(e)); });
+        H.flashStatusNotice('Joined 256-bit room "' + p.workspaceName + '" — connecting to Blind Relay');
+      }
+
+      $('btn-proto-join-invite').addEventListener('click', function () {
+        applyProtoInvite(elInviteInput.value);
+      });
+      elInviteInput.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter') { ev.preventDefault(); applyProtoInvite(elInviteInput.value); }
+        ev.stopPropagation();
+      });
+      elInviteInput.addEventListener('input', function (ev) { ev.stopPropagation(); });
+
+      /* Startup auto-import of #agora98-join=... or ?invite=... if present */
+      (function checkProtoStartupInvite() {
+        try {
+          const hash = window.location.hash || '';
+          const sp = new URLSearchParams(window.location.search);
+          const inv = sp.get('invite');
+          if (inv || hash.indexOf('#agora98-join=') === 0 || /[#&?]k=[A-Za-z0-9\-_]{22,}/.test(hash)) {
+            applyProtoInvite(inv || window.location.href);
+            if (window.history && window.history.replaceState) {
+              const cu = new URL(window.location.href);
+              cu.searchParams.delete('invite');
+              cu.hash = '';
+              window.history.replaceState(null, '', cu.toString());
+            }
+          }
+        } catch (e) { /* ignore */ }
+      })();
 
       /* ======================================================================
          2. REAL FILE SEED: file.slice() 64 KiB -> SHA-256 -> AES-256-GCM -> vanish
@@ -5089,7 +5321,7 @@
       async function runSeed(t) {
         const size = t.size;
         const name = t.name;
-        const rawKey = await hkdf(enc.encode(DEMO_SECRET), new Uint8Array(0),
+        const rawKey = await hkdf(activeRoomSecretBytes(), new Uint8Array(0),
           cat(enc.encode(LBL_P2P), Uint8Array.of(0), enc.encode(t.id)), 32);
         const keyFp = toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', rawKey)).subarray(0, 4));
         const ck = await crypto.subtle.importKey('raw', rawKey, 'AES-GCM', false, ['encrypt', 'decrypt']);

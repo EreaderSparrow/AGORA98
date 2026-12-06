@@ -2,6 +2,7 @@ import { type Component, onCleanup, onMount } from 'solid-js';
 import { ConsoleViewport } from './components/ConsoleViewport';
 import { CryptoInspectorModal } from './components/CryptoInspectorModal';
 import { MenuBar } from './components/MenuBar';
+import { RelaySettingsModal } from './components/RelaySettingsModal';
 import { ServerSidebar } from './components/ServerSidebar';
 import { StatusBar } from './components/StatusBar';
 import { TitleBar } from './components/TitleBar';
@@ -37,6 +38,7 @@ export const App: Component = () => {
       {/* Beveled Win98 Modals */}
       <UncappedScreenShareModal />
       <CryptoInspectorModal />
+      <RelaySettingsModal />
     </main>
   );
 };

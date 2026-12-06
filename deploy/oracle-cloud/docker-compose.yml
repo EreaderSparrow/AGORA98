@@ -1,0 +1,78 @@
+# AGORA98 / NT98 — Oracle Cloud Always Free Full Stack ($0/month)
+# Runs:
+#   - nt98-relayd (HTTP/SSE Blind Relay on 127.0.0.1:4198)
+#   - nt98-sfud   (Blind UDP Media SFU on 0.0.0.0:4199/udp)
+#   - caddy       (Auto-TLS HTTP/2 + HTTP/3 proxy on 80/tcp, 443/tcp, 443/udp)
+#
+# Usage:
+#   export RELAY_DOMAIN="$(curl -s ifconfig.me | tr '.' '-').sslip.io"
+#   docker compose up -d --build
+
+services:
+  nt98-relayd:
+    build:
+      context: ../..
+      dockerfile: crates/nt98-relayd/Dockerfile
+    command: ["--bind", "0.0.0.0:4198", "--p2p-budget-mib", "6"]
+    ports:
+      - "127.0.0.1:4198:4198/tcp"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 32m
+    pids_limit: 64
+    restart: unless-stopped
+
+  nt98-sfud:
+    build:
+      context: ../..
+      dockerfile_inline: |
+        FROM rust:1-alpine AS build
+        RUN apk add --no-cache musl-dev
+        WORKDIR /src
+        COPY crates/nt98-sfud/Cargo.toml crates/nt98-sfud/Cargo.toml
+        COPY crates/nt98-sfud/src crates/nt98-sfud/src
+        RUN printf '[workspace]\nresolver = "2"\nmembers = ["crates/nt98-sfud"]\n\n[profile.release]\nopt-level = "z"\nlto = "fat"\ncodegen-units = 1\npanic = "abort"\nstrip = "symbols"\n' > Cargo.toml \
+         && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release -p nt98-sfud
+
+        FROM scratch
+        COPY --from=build /src/target/release/nt98-sfud /nt98-sfud
+        USER 65532:65532
+        EXPOSE 4199/udp
+        ENTRYPOINT ["/nt98-sfud"]
+    command: ["--listen", "0.0.0.0:4199"]
+    environment:
+      NT98_E2EE_REQUIRED: "1"
+    ports:
+      - "4199:4199/udp"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 32m
+    pids_limit: 64
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    depends_on:
+      - nt98-relayd
+    environment:
+      RELAY_DOMAIN: "${RELAY_DOMAIN:?Set RELAY_DOMAIN (e.g. 203-0-113-10.sslip.io)}"
+      RELAY_UPSTREAM: "nt98-relayd:4198"
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

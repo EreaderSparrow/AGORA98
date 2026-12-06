@@ -165,7 +165,7 @@ log('▶ Zero-cache P2P: positional read_at/write_at into a preallocated SPARSE 
 // ───────────────────── 5. live relay latency + RSS table ─────────────────────
 log('▶ Blind relay: publish -> SSE fan-out latency and process RSS…');
 {
-  const relay = createBlindRelayServer(); const { url } = await relay.start(0);
+  const relay = createBlindRelayServer({ rateLimit: { burst: 100_000, refillPerSec: 100_000 } }); const { url } = await relay.start(0);
   const agent = new http.Agent({ keepAlive: true, maxSockets: 8 });
   const tag = randomBytes(16).toString('hex'); const waiters = new Map();
   const sse = await new Promise((resolve) => {
@@ -195,7 +195,7 @@ log('▶ Blind relay: publish -> SSE fan-out latency and process RSS…');
 }
 {
   // RSS: measured on a real, separate relay process (idle vs after load) so the harness itself is not counted.
-  const child = spawn(process.execPath, [path.join(ROOT, 'server', 'nt98-blind-relay.mjs')], { env: { ...process.env, NT98_PORT: '0', NT98_HOST: '127.0.0.1' }, stdio: ['ignore', 'pipe', 'inherit'] });
+  const child = spawn(process.execPath, [path.join(ROOT, 'server', 'nt98-blind-relay.mjs')], { env: { ...process.env, NT98_PORT: '0', NT98_HOST: '127.0.0.1', NT98_RATE_BURST: '100000', NT98_RATE_PER_SEC: '100000' }, stdio: ['ignore', 'pipe', 'inherit'] });
   const url = await new Promise((resolve, reject) => { let b = ''; child.stdout.on('data', (d) => { b += d; const m = /listening on (http:\/\/[\d.]+:\d+)/.exec(b); if (m) resolve(m[1]); }); child.on('exit', () => reject(new Error('relay exited'))); });
   try {
     const health = async () => (await (await fetch(`${url}/health`)).json()).memory_rss_mb;

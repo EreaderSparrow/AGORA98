@@ -1,0 +1,19 @@
+# AGORA98 / NT98 — Caddy Reverse Proxy for Oracle Cloud Always Free
+# Automatically provisions Let's Encrypt TLS (via <IP-DASHED>.sslip.io or custom domain)
+# and disables response buffering on /v1/blind/stream* for 0 ms SSE keystroke delivery.
+
+{$RELAY_DOMAIN} {
+    handle /v1/blind/stream* {
+        reverse_proxy {$RELAY_UPSTREAM:127.0.0.1:4198} {
+            flush_interval -1
+            transport http {
+                read_timeout 0
+                write_timeout 0
+            }
+        }
+    }
+
+    handle {
+        reverse_proxy {$RELAY_UPSTREAM:127.0.0.1:4198}
+    }
+}

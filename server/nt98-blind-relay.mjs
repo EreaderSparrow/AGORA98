@@ -11,7 +11,7 @@
 // Also hosts the compiled SolidJS `dist/` app (SPA fallback) and `/demo` (prototype/nt98-live-demo.html).
 
 import http from 'node:http';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
@@ -19,15 +19,25 @@ import path from 'node:path';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const RELAY_VERSION = '1.0.0';
 export const FORBIDDEN_KEYS = Object.freeze(['plaintext', 'message', 'username', 'handle', 'live_text']);
-export const ENVELOPE_KINDS = Object.freeze(['keystroke_dg', 'mls_app_msg', 'mls_commit', 'viewport_receipt', 'sframe_media', 'p2p_offer', 'p2p_vanish', 'rbac_proposal']);
+export const ENVELOPE_KINDS = Object.freeze([
+  'keystroke_dg', 'mls_app_msg', 'mls_commit', 'viewport_receipt', 'sframe_media',
+  'p2p_offer', 'p2p_vanish', 'rbac_proposal', 'webrtc_signal', 'p2p_chunk_ready', 'sealed_welcome',
+]);
 export const MAX_P2P_WINDOW = 32;
-const MAX_BODY = 2 * 1024 * 1024;
+export const MAX_HTTP_BODY_BYTES = 131_072; // 128 KiB raw JSON cap (allows 64 KiB Base64 P2P chunks ~88 KiB)
+export const MAX_PAYLOAD_BYTES = 65_536; // 64 KiB decoded publish payload_b64 cap
+export const DEFAULT_RATE_BURST = 300;
+export const DEFAULT_RATE_PER_SEC = 150;
+export const DEFAULT_KEEPALIVE_MS = 15_000;
+const MAX_BODY = MAX_HTTP_BODY_BYTES;
+const MAX_RATE_BUCKETS = 4096;
 const MAX_TRANSFERS = 256;
 const TRANSFER_TTL_MS = 10 * 60 * 1000;
 const INSPECT_RING = 64;
 const TAG_RE = /^[0-9a-f]{32}$/;
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const B64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+const TAURI_ORIGINS = new Set(['tauri://localhost', 'https://tauri.localhost', 'http://tauri.localhost']);
 
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
@@ -35,12 +45,21 @@ const MIME = {
   '.ico': 'image/x-icon', '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.map': 'application/json', '.txt': 'text/plain; charset=utf-8',
 };
 
-const CORS = {
-  'access-control-allow-origin': '*',
-  'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
-  'access-control-allow-headers': 'content-type',
-  'access-control-max-age': '600',
-};
+function securityHeaders(req, extra = {}) {
+  const origin = req?.headers?.origin;
+  const allowOrigin = origin && TAURI_ORIGINS.has(origin) ? origin : '*';
+  const hdrs = {
+    'access-control-allow-origin': allowOrigin,
+    'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
+    'access-control-allow-headers': 'content-type, authorization',
+    'access-control-max-age': '600',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    ...extra,
+  };
+  if (allowOrigin !== '*') hdrs.vary = 'Origin';
+  return hdrs;
+}
 
 /** Recursively finds a forbidden cleartext key (case-insensitive) anywhere in a parsed JSON value. */
 export function findForbiddenKey(value, depth = 0) {
@@ -60,6 +79,13 @@ export function findForbiddenKey(value, depth = 0) {
 export function createBlindRelayServer(opts = {}) {
   const distDir = path.resolve(opts.distDir ?? path.join(ROOT, 'dist'));
   const demoFile = opts.demoFile ?? path.join(ROOT, 'prototype', 'nt98-live-demo.html');
+  const rateBurst = Math.max(1, Number(opts.rateLimit?.burst ?? process.env.NT98_RATE_BURST ?? DEFAULT_RATE_BURST));
+  const ratePerSec = Math.max(0, Number(opts.rateLimit?.refillPerSec ?? opts.rateLimit?.refill_per_sec ?? process.env.NT98_RATE_PER_SEC ?? DEFAULT_RATE_PER_SEC));
+  const keepaliveMs = Math.max(5, Number(opts.keepaliveMs ?? process.env.NT98_KEEPALIVE_MS ?? DEFAULT_KEEPALIVE_MS));
+
+  // Per-process random 32-byte salt: bucket keys are SHA-256(bootSalt || ephemeral_key); raw client IPs are NEVER stored.
+  const bootSalt = randomBytes(32);
+  const rateBuckets = new Map(); // saltedSha256Hex -> { tokens: number, lastMs: number }
 
   const state = {
     seq: 0,
@@ -68,35 +94,87 @@ export function createBlindRelayServer(opts = {}) {
     ring: [], // opaque audit rows
     seenTags: new Map(), // routing tag -> last seq (opaque pseudonymous tags only)
     transfers: new Map(), // transfer_id -> { tag, total, chunks: Map<idx,{bao,ct:Buffer}>, createdAt }
-    counters: { routed_envelopes: 0, routed_datagrams: 0, routed_sframe_packets: 0, routed_p2p_chunks: 0, cas_epoch_conflicts_rejected: 0, plaintext_rejections: 0, p2p_purges: 0 },
+    counters: {
+      routed_envelopes: 0, routed_datagrams: 0, routed_sframe_packets: 0, routed_p2p_chunks: 0,
+      cas_epoch_conflicts_rejected: 0, plaintext_rejections: 0, p2p_purges: 0, rate_limited_drops: 0,
+    },
     startedAt: Date.now(),
   };
 
   const timers = new Set();
   let listening = null;
 
-  function json(res, status, obj) {
+  function bucketIdFor(req) {
+    const sockIp = (req.socket?.remoteAddress ?? 'unknown').replace(/^::ffff:/, '');
+    const isLoopback = sockIp === '127.0.0.1' || sockIp === '::1' || sockIp === 'unknown';
+    let rawKey = sockIp;
+    if (isLoopback) {
+      const cf = req.headers['cf-connecting-ip'];
+      const xff = req.headers['x-forwarded-for'];
+      const xri = req.headers['x-real-ip'];
+      const forwarded = typeof cf === 'string' && cf.trim() ? cf.trim()
+        : typeof xff === 'string' && xff.trim() ? xff.split(',')[0].trim()
+        : typeof xri === 'string' && xri.trim() ? xri.trim()
+        : '';
+      if (forwarded) rawKey = forwarded.replace(/^::ffff:/, '');
+    }
+    return createHash('sha256').update(bootSalt).update(rawKey).digest('hex');
+  }
+
+  function allowRequest(req) {
+    const key = bucketIdFor(req);
+    const now = performance.now();
+    let b = rateBuckets.get(key);
+    if (b) {
+      rateBuckets.delete(key);
+      const elapsedSec = Math.max(0, (now - b.lastMs) / 1000);
+      b.tokens = Math.min(rateBurst, b.tokens + elapsedSec * ratePerSec);
+      b.lastMs = now;
+    } else {
+      if (rateBuckets.size >= MAX_RATE_BUCKETS) rateBuckets.delete(rateBuckets.keys().next().value);
+      b = { tokens: rateBurst, lastMs: now };
+    }
+    rateBuckets.set(key, b);
+    if (b.tokens < 1) {
+      state.counters.rate_limited_drops++;
+      return false;
+    }
+    b.tokens -= 1;
+    return true;
+  }
+
+  function json(req, res, status, obj, extraHeaders = {}) {
     const body = JSON.stringify(obj);
-    res.writeHead(status, { ...CORS, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'content-length': Buffer.byteLength(body) });
+    res.writeHead(status, securityHeaders(req, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body), ...extraHeaders }));
     res.end(body);
   }
-  const bad = (res, status, code, extra = {}) => json(res, status, { ok: false, error: code, ...extra });
+  const bad = (req, res, status, code, extra = {}, extraHeaders = {}) => json(req, res, status, { ok: false, error: code, ...extra }, extraHeaders);
 
   function readJson(req, res) {
     return new Promise((resolve) => {
-      let size = 0; const chunks = [];
+      const declared = Number(req.headers['content-length'] ?? 0);
+      let size = 0;
+      let tooLarge = declared > MAX_BODY;
+      const chunks = [];
       req.on('data', (c) => {
         size += c.length;
-        if (size > MAX_BODY) { bad(res, 413, 'PAYLOAD_TOO_LARGE'); req.destroy(); resolve(null); return; }
-        chunks.push(c);
+        if (size > MAX_BODY) tooLarge = true;
+        if (!tooLarge) chunks.push(c);
+        else if (size > MAX_BODY * 8) {
+          req.pause();
+          bad(req, res, 413, 'PAYLOAD_TOO_LARGE', {}, { connection: 'close' });
+          res.once('finish', () => req.destroy());
+          resolve(null);
+        }
       });
       req.on('end', () => {
         if (res.writableEnded) return resolve(null);
+        if (tooLarge) { bad(req, res, 413, 'PAYLOAD_TOO_LARGE'); return resolve(null); }
         let parsed;
-        try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { bad(res, 400, 'INVALID_JSON'); return resolve(null); }
-        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) { bad(res, 400, 'INVALID_BODY'); return resolve(null); }
+        try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { bad(req, res, 400, 'INVALID_JSON'); return resolve(null); }
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) { bad(req, res, 400, 'INVALID_BODY'); return resolve(null); }
         const forbidden = findForbiddenKey(parsed);
-        if (forbidden) { state.counters.plaintext_rejections++; bad(res, 400, 'PLAINTEXT_FIELD_REJECTED', { field: forbidden.toLowerCase() }); return resolve(null); }
+        if (forbidden) { state.counters.plaintext_rejections++; bad(req, res, 400, 'PLAINTEXT_FIELD_REJECTED', { field: forbidden.toLowerCase() }); return resolve(null); }
         resolve(parsed);
       });
       req.on('error', () => resolve(null));
@@ -142,16 +220,17 @@ export function createBlindRelayServer(opts = {}) {
 
   async function handlePublish(req, res) {
     const b = await readJson(req, res); if (!b) return;
-    const err = validateEnvelope(b); if (err) return bad(res, 400, err);
+    const err = validateEnvelope(b); if (err) return bad(req, res, 400, err);
+    const payload = Buffer.from(b.payload_b64, 'base64');
+    if (payload.length > MAX_PAYLOAD_BYTES) return bad(req, res, 413, 'PAYLOAD_TOO_LARGE');
     if (b.kind === 'mls_commit') { // R-01 CAS epoch sequencer: first commit wins
       const cur = state.highestCommitted.get(b.routing_tag_hex);
       if (cur !== undefined && b.epoch <= cur) {
         state.counters.cas_epoch_conflicts_rejected++;
-        return bad(res, 409, 'CAS_EPOCH_CONFLICT', { current_epoch: cur });
+        return bad(req, res, 409, 'CAS_EPOCH_CONFLICT', { current_epoch: cur });
       }
       state.highestCommitted.set(b.routing_tag_hex, b.epoch);
     }
-    const payload = Buffer.from(b.payload_b64, 'base64');
     const env = { routing_tag_hex: b.routing_tag_hex, sender_nonce: b.sender_nonce, kind: b.kind, epoch: b.epoch, payload_b64: b.payload_b64, seq: ++state.seq };
     if (b.kind === 'p2p_vanish') {
       const ids = typeof b.transfer_id === 'string' && ID_RE.test(b.transfer_id) ? [b.transfer_id] : [...state.transfers].filter(([, t]) => t.tag === b.routing_tag_hex).map(([id]) => id);
@@ -162,24 +241,24 @@ export function createBlindRelayServer(opts = {}) {
     if (b.kind === 'keystroke_dg') state.counters.routed_datagrams++;
     if (b.kind === 'sframe_media') state.counters.routed_sframe_packets++;
     recordAudit(env, payload.length, payload);
-    json(res, 200, { ok: true, seq: env.seq, delivered_to: fanout(env) });
+    json(req, res, 200, { ok: true, seq: env.seq, delivered_to: fanout(env) });
   }
 
   async function handleP2pChunk(req, res) {
     const b = await readJson(req, res); if (!b) return;
-    if (typeof b.routing_tag_hex !== 'string' || !TAG_RE.test(b.routing_tag_hex)) return bad(res, 400, 'INVALID_ROUTING_TAG');
-    if (typeof b.sender_nonce !== 'string' || !b.sender_nonce || b.sender_nonce.length > 128) return bad(res, 400, 'INVALID_SENDER_NONCE');
-    if (typeof b.transfer_id !== 'string' || !ID_RE.test(b.transfer_id)) return bad(res, 400, 'INVALID_TRANSFER_ID');
-    if (!Number.isSafeInteger(b.chunk_index) || b.chunk_index < 0) return bad(res, 400, 'INVALID_CHUNK_INDEX');
-    if (!Number.isSafeInteger(b.total_chunks) || b.total_chunks < 1 || b.chunk_index >= b.total_chunks) return bad(res, 400, 'INVALID_TOTAL_CHUNKS');
-    if (typeof b.bao_hash_hex !== 'string' || !/^[0-9a-f]{64}$/.test(b.bao_hash_hex)) return bad(res, 400, 'INVALID_BAO_HASH');
-    if (typeof b.ciphertext_b64 !== 'string' || !B64_RE.test(b.ciphertext_b64)) return bad(res, 400, 'INVALID_CIPHERTEXT_B64');
+    if (typeof b.routing_tag_hex !== 'string' || !TAG_RE.test(b.routing_tag_hex)) return bad(req, res, 400, 'INVALID_ROUTING_TAG');
+    if (typeof b.sender_nonce !== 'string' || !b.sender_nonce || b.sender_nonce.length > 128) return bad(req, res, 400, 'INVALID_SENDER_NONCE');
+    if (typeof b.transfer_id !== 'string' || !ID_RE.test(b.transfer_id)) return bad(req, res, 400, 'INVALID_TRANSFER_ID');
+    if (!Number.isSafeInteger(b.chunk_index) || b.chunk_index < 0) return bad(req, res, 400, 'INVALID_CHUNK_INDEX');
+    if (!Number.isSafeInteger(b.total_chunks) || b.total_chunks < 1 || b.chunk_index >= b.total_chunks) return bad(req, res, 400, 'INVALID_TOTAL_CHUNKS');
+    if (typeof b.bao_hash_hex !== 'string' || !/^[0-9a-f]{64}$/.test(b.bao_hash_hex)) return bad(req, res, 400, 'INVALID_BAO_HASH');
+    if (typeof b.ciphertext_b64 !== 'string' || !B64_RE.test(b.ciphertext_b64)) return bad(req, res, 400, 'INVALID_CIPHERTEXT_B64');
     let t = state.transfers.get(b.transfer_id);
     if (!t) {
-      if (state.transfers.size >= MAX_TRANSFERS) return bad(res, 429, 'TOO_MANY_TRANSFERS');
+      if (state.transfers.size >= MAX_TRANSFERS) return bad(req, res, 429, 'TOO_MANY_TRANSFERS', {}, { 'retry-after': '1' });
       t = { tag: b.routing_tag_hex, total: b.total_chunks, chunks: new Map(), createdAt: Date.now() };
       state.transfers.set(b.transfer_id, t);
-    } else if (t.tag !== b.routing_tag_hex) return bad(res, 409, 'TRANSFER_TAG_MISMATCH');
+    } else if (t.tag !== b.routing_tag_hex) return bad(req, res, 409, 'TRANSFER_TAG_MISMATCH');
     const ct = Buffer.from(b.ciphertext_b64, 'base64');
     t.chunks.set(b.chunk_index, { bao: b.bao_hash_hex, ct });
     while (t.chunks.size > MAX_P2P_WINDOW) { // bounded sliding window: evict lowest index
@@ -193,30 +272,44 @@ export function createBlindRelayServer(opts = {}) {
     };
     state.counters.routed_envelopes++;
     recordAudit(env, ct.length, ct);
-    json(res, 200, { ok: true, seq: env.seq, delivered_to: fanout(env), chunks_in_ram: t.chunks.size });
+    json(req, res, 200, { ok: true, seq: env.seq, delivered_to: fanout(env), chunks_in_ram: t.chunks.size });
   }
 
   function handleStream(req, res, url) {
     const tagsParam = url.searchParams.get('tags') ?? '';
     const tags = tagsParam.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
-    if (!tags.length || tags.length > 16 || !tags.every((t) => TAG_RE.test(t))) return bad(res, 400, 'INVALID_TAGS');
+    if (!tags.length || tags.length > 16 || !tags.every((t) => TAG_RE.test(t))) return bad(req, res, 400, 'INVALID_TAGS');
     const client = (url.searchParams.get('client') ?? '').slice(0, 128);
     req.socket.setNoDelay(true); req.socket.setTimeout(0);
-    res.writeHead(200, { ...CORS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive', 'x-accel-buffering': 'no' });
+    res.writeHead(200, securityHeaders(req, { 'content-type': 'text/event-stream', connection: 'keep-alive', 'x-accel-buffering': 'no' }));
     const sub = { res, tags: new Set(tags), client };
     state.subscribers.add(sub);
     res.write('event: ready\ndata: {"ok":true}\n\n');
-    const hb = setInterval(() => res.write(': ping\n\n'), 15000); hb.unref(); timers.add(hb);
-    req.on('close', () => { clearInterval(hb); timers.delete(hb); state.subscribers.delete(sub); });
+    const hb = setInterval(() => { if (!res.writableEnded) res.write(': keepalive\n\n'); }, keepaliveMs);
+    hb.unref();
+    timers.add(hb);
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(hb);
+      timers.delete(hb);
+      state.subscribers.delete(sub);
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
   }
 
   function health() {
     const c = state.counters;
     return {
-      ok: true, service: 'nt98-blind-relay', version: RELAY_VERSION, zero_plaintext_storage: true, zero_disk_cache_bytes: 0,
+      ok: true, service: 'nt98-blind-relay', version: RELAY_VERSION,
+      zero_plaintext_storage: true, zero_plaintext_verified: state.ring.every((r) => r.has_plaintext_fields === false),
+      zero_disk_cache_bytes: 0, persistent_db_bytes: 0, disk_bytes_written: 0, usernames_stored: 0, client_ips_logged: 0,
       active_subscribers: state.subscribers.size, routed_envelopes: c.routed_envelopes, routed_datagrams: c.routed_datagrams,
       routed_sframe_packets: c.routed_sframe_packets, routed_p2p_chunks: c.routed_p2p_chunks,
-      cas_epoch_conflicts_rejected: c.cas_epoch_conflicts_rejected, memory_rss_mb: Math.round((process.memoryUsage().rss / 1048576) * 10) / 10,
+      cas_epoch_conflicts_rejected: c.cas_epoch_conflicts_rejected, rate_limited_drops: c.rate_limited_drops,
+      memory_rss_mb: Math.round((process.memoryUsage().rss / 1048576) * 10) / 10,
     };
   }
   function inspect() {
@@ -226,62 +319,78 @@ export function createBlindRelayServer(opts = {}) {
     for (const t of state.transfers.values()) for (const c of t.chunks.values()) { ramBytes += c.ct.length; ramChunks++; }
     return {
       zero_plaintext_verified: state.ring.every((r) => r.has_plaintext_fields === false),
-      persistent_db_bytes: 0, disk_bytes_written: 0, usernames_stored: 0, plaintext_rejections: state.counters.plaintext_rejections,
+      persistent_db_bytes: 0, disk_bytes_written: 0, usernames_stored: 0, client_ips_logged: 0,
+      plaintext_rejections: state.counters.plaintext_rejections, rate_limited_drops: state.counters.rate_limited_drops,
       active_routing_tags: [...active], recent_opaque_envelopes: state.ring.slice(),
       p2p_transfers_in_ram: state.transfers.size, p2p_chunks_in_ram: ramChunks, p2p_bytes_in_ram: ramBytes, p2p_purges: state.counters.p2p_purges,
     };
   }
 
-  async function serveFile(res, file, { cache = 'no-cache', head = false } = {}) {
+  async function serveFile(req, res, file, { cache = 'no-store', head = false } = {}) {
     const data = await readFile(file);
-    res.writeHead(200, { ...CORS, 'content-type': MIME[path.extname(file).toLowerCase()] ?? 'application/octet-stream', 'cache-control': cache, 'content-length': data.length });
+    res.writeHead(200, securityHeaders(req, { 'content-type': MIME[path.extname(file).toLowerCase()] ?? 'application/octet-stream', 'cache-control': cache, 'content-length': data.length }));
     res.end(head ? undefined : data);
   }
   async function serveStatic(req, res, pathname) {
     const head = req.method === 'HEAD';
     const rel = decodeURIComponent(pathname === '/' ? '/index.html' : pathname);
     const target = path.resolve(distDir, '.' + rel);
-    if (target !== distDir && !target.startsWith(distDir + path.sep)) return bad(res, 403, 'FORBIDDEN');
+    if (target !== distDir && !target.startsWith(distDir + path.sep)) return bad(req, res, 403, 'FORBIDDEN');
     try {
       const st = await stat(target);
-      if (st.isFile()) return await serveFile(res, target, { head, cache: rel.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache' });
+      if (st.isFile()) return await serveFile(req, res, target, { head, cache: 'no-store' });
     } catch { /* fall through */ }
-    if (pathname.startsWith('/assets/') || path.extname(pathname)) return bad(res, 404, 'NOT_FOUND');
-    try { return await serveFile(res, path.join(distDir, 'index.html'), { head }); } // SPA fallback
-    catch { res.writeHead(503, { ...CORS, 'content-type': 'text/plain; charset=utf-8' }); res.end('NT98: dist/ not built. Run `npm run build` (or `npm run test:lab`, which builds it).\n'); }
+    if (pathname.startsWith('/assets/') || path.extname(pathname)) return bad(req, res, 404, 'NOT_FOUND');
+    try { return await serveFile(req, res, path.join(distDir, 'index.html'), { head }); } // SPA fallback
+    catch { res.writeHead(503, securityHeaders(req, { 'content-type': 'text/plain; charset=utf-8' })); res.end('NT98: dist/ not built. Run `npm run build` (or `npm run test:lab`, which builds it).\n'); }
+  }
+
+  function rejectRateLimited(req, res) {
+    const cl = Number(req.headers['content-length'] ?? 0);
+    if (cl > 0 && cl <= MAX_BODY) req.resume();
+    bad(req, res, 429, 'RATE_LIMITED', {}, cl > MAX_BODY ? { 'retry-after': '1', connection: 'close' } : { 'retry-after': '1' });
+    if (cl > MAX_BODY) res.once('finish', () => req.destroy());
   }
 
   async function route(req, res) {
     const url = new URL(req.url, 'http://nt98.local');
     const p = url.pathname; const m = req.method;
-    if (m === 'OPTIONS') { res.writeHead(204, CORS); return res.end(); }
-    if (m === 'GET' && p === '/health') return json(res, 200, health());
-    if (m === 'GET' && p === '/v1/blind/inspect') return json(res, 200, inspect());
+    if (m === 'OPTIONS') { res.writeHead(204, securityHeaders(req)); return res.end(); }
+    if (m === 'GET' && p === '/health') return json(req, res, 200, health());
+    if (m === 'GET' && p === '/v1/blind/inspect') return json(req, res, 200, inspect());
     if (m === 'GET' && p === '/v1/blind/stream') return handleStream(req, res, url);
-    if (m === 'POST' && p === '/v1/blind/publish') return handlePublish(req, res);
-    if (m === 'POST' && p === '/v1/blind/p2p-chunk') return handleP2pChunk(req, res);
+    if (m === 'POST' && p === '/v1/blind/publish') {
+      if (!allowRequest(req)) return rejectRateLimited(req, res);
+      return handlePublish(req, res);
+    }
+    if (m === 'POST' && p === '/v1/blind/p2p-chunk') {
+      if (!allowRequest(req)) return rejectRateLimited(req, res);
+      return handleP2pChunk(req, res);
+    }
     let mm;
     if (m === 'GET' && (mm = /^\/v1\/blind\/p2p-chunk\/([^/]+)\/(\d+)$/.exec(p))) {
+      if (!allowRequest(req)) return rejectRateLimited(req, res);
       const t = state.transfers.get(mm[1]); const c = t?.chunks.get(Number(mm[2]));
-      if (!c) return bad(res, 404, 'CHUNK_NOT_FOUND');
-      return json(res, 200, { ok: true, transfer_id: mm[1], chunk_index: Number(mm[2]), total_chunks: t.total, bao_hash_hex: c.bao, ciphertext_b64: c.ct.toString('base64') });
+      if (!c) return bad(req, res, 404, 'CHUNK_NOT_FOUND');
+      return json(req, res, 200, { ok: true, transfer_id: mm[1], chunk_index: Number(mm[2]), total_chunks: t.total, bao_hash_hex: c.bao, ciphertext_b64: c.ct.toString('base64') });
     }
     if (m === 'DELETE' && (mm = /^\/v1\/blind\/p2p-transfer\/([^/]+)$/.exec(p))) {
+      if (!allowRequest(req)) return rejectRateLimited(req, res);
       const purged = purgeTransfer(mm[1]);
-      if (!purged) return bad(res, 404, 'TRANSFER_NOT_FOUND');
+      if (!purged) return bad(req, res, 404, 'TRANSFER_NOT_FOUND');
       const env = { routing_tag_hex: purged.tag, sender_nonce: 'relay', kind: 'p2p_vanish', epoch: 0, payload_b64: '', transfer_id: mm[1], seq: ++state.seq };
       state.counters.routed_envelopes++; recordAudit(env, 0, Buffer.alloc(0));
-      return json(res, 200, { ok: true, purged_chunks: purged.chunks, purged_bytes: purged.bytes, delivered_to: fanout(env) });
+      return json(req, res, 200, { ok: true, purged_chunks: purged.chunks, purged_bytes: purged.bytes, delivered_to: fanout(env) });
     }
     if ((m === 'GET' || m === 'HEAD') && p === '/demo') {
-      try { return await serveFile(res, demoFile, { head: m === 'HEAD' }); } catch { return bad(res, 404, 'DEMO_NOT_FOUND'); }
+      try { return await serveFile(req, res, demoFile, { head: m === 'HEAD' }); } catch { return bad(req, res, 404, 'DEMO_NOT_FOUND'); }
     }
     if (m === 'GET' || m === 'HEAD') return serveStatic(req, res, p);
-    return bad(res, 405, 'METHOD_NOT_ALLOWED');
+    return bad(req, res, 405, 'METHOD_NOT_ALLOWED');
   }
 
   const server = http.createServer((req, res) => {
-    route(req, res).catch(() => { if (!res.headersSent) bad(res, 500, 'INTERNAL'); else res.end(); });
+    route(req, res).catch(() => { if (!res.headersSent) bad(req, res, 500, 'INTERNAL'); else res.end(); });
   });
   server.keepAliveTimeout = 5000;
 
@@ -307,6 +416,7 @@ export function createBlindRelayServer(opts = {}) {
         for (const t of timers) clearInterval(t); timers.clear();
         for (const id of [...state.transfers.keys()]) purgeTransfer(id);
         for (const s of state.subscribers) s.res.end(); state.subscribers.clear();
+        rateBuckets.clear(); bootSalt.fill(0);
         server.close(() => resolve());
         server.closeAllConnections?.();
         if (!server.listening) resolve();

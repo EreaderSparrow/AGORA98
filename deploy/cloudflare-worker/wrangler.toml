@@ -1,0 +1,24 @@
+# AGORA98 / NT98 — Cloudflare Workers Free Plan Blind Relay Configuration
+# Deployed to: https://relay.agora98.workers.dev
+# Note: Cloudflare Free Plan requires `new_sqlite_classes` in Durable Object migrations,
+# while `Agora98BlindRelayDO` NEVER calls `ctx.storage` — keeping 100% of routing state
+# in ephemeral V8 isolate RAM (`persistent_db_bytes: 0`, `zero_plaintext_verified: true`).
+
+name = "relay"
+main = "src/index.mjs"
+compatibility_date = "2026-12-01"
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+[durable_objects]
+bindings = [
+  { name = "BLIND_RELAY_DO", class_name = "Agora98BlindRelayDO" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Agora98BlindRelayDO"]

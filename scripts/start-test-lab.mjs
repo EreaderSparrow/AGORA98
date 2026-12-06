@@ -60,8 +60,8 @@ if (smoke) {
 
 say(`
 Open these in SEPARATE browser windows (each ?handle= is a distinct live E2EE identity):
-  http://127.0.0.1:${addr.port}/?handle=cypher
-  http://127.0.0.1:${addr.port}/?handle=kestrel
+  http://127.0.0.1:${addr.port}/?handle=cypher&secret=nt98-lab
+  http://127.0.0.1:${addr.port}/?handle=kestrel&secret=nt98-lab
   ${base}/demo                (self-contained prototype)
 Audit the blind relay live:
   ${base}/v1/blind/inspect   (0% plaintext · 0 usernames · 0 disk bytes)

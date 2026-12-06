@@ -1,6 +1,6 @@
 {
   "name": "nt98-console",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "NT98 — Zero-Trust E2EE Retro Console (Windows 98 Pitch-Black Edition) built on Tauri v2 + SolidJS + TypeScript",
   "type": "module",

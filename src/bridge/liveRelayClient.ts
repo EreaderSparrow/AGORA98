@@ -27,14 +27,18 @@
    ========================================================================== */
 
 import {
+  type AgoraInviteParsed,
   type BlindWireEnvelope,
   KEYSTROKE_WIRE,
   type KeystrokeWireDissection,
   type LiveRelayStatus,
   MLS_EXPORTER_LABELS,
   type MlsExporterPreviewSet,
+  type PersistedNetworkConfigV2,
   type RelayInspectSnapshot,
+  type RelayProbeResult,
   type ServerRoleLabel,
+  type StoredWorkspaceConfig,
 } from '../types/nt98';
 
 /* --------------------------------------------------------------------------
@@ -109,10 +113,168 @@ export function b64decode(s: string): Uint8Array {
   return out;
 }
 
+export function b64urlEncode(bytes: Uint8Array): string {
+  return b64encode(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export function b64urlDecode(str: string): Uint8Array {
+  const trimmed = String(str ?? '').trim();
+  if (!trimmed || !/^[A-Za-z0-9\-_]+=*$/.test(trimmed)) {
+    throw new Error('Malformed Base64URL string');
+  }
+  const noPad = trimmed.replace(/=+$/, '');
+  if (!noPad || noPad.length % 4 === 1) {
+    throw new Error('Invalid Base64URL length');
+  }
+  const padLen = (4 - (noPad.length % 4)) % 4;
+  const std = noPad.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat(padLen);
+  return b64decode(std);
+}
+
 export function randomBytes(n: number): Uint8Array {
   const b = new Uint8Array(n);
   crypto.getRandomValues(b);
   return b;
+}
+
+/** Generate a 256-bit (32-byte) CSPRNG workspace root secret encoded as 43-char Base64URL. */
+export function generateWorkspaceSecretB64Url(): string {
+  return b64urlEncode(randomBytes(32));
+}
+
+/**
+ * Encode a zero-knowledge Agora98 workspace invite URI (`agora98://join?r=...&w=...&n=...#k=...`).
+ * The 256-bit secret `#k=` lives strictly in the URI fragment so it is NEVER sent over HTTP.
+ */
+export function encodeAgoraInviteUri(params: {
+  relayUrl: string;
+  workspaceId: string;
+  workspaceName: string;
+  secretB64Url: string;
+}): string {
+  const secretBytes = b64urlDecode(params.secretB64Url);
+  if (secretBytes.length < 16) {
+    throw new Error(`Workspace secret too short (${secretBytes.length} bytes; minimum 16 bytes, canonical 32 bytes)`);
+  }
+  const canonicalSecret = b64urlEncode(secretBytes);
+  const relayUrl = String(params.relayUrl ?? '').trim().replace(/\/+$/, '');
+  const workspaceId = String(params.workspaceId ?? '').trim();
+  if (!workspaceId) {
+    throw new Error('workspaceId is required in Agora98 invite URI');
+  }
+  const workspaceName = String(params.workspaceName ?? '').trim() || workspaceId;
+  return `agora98://join?r=${encodeURIComponent(relayUrl)}&w=${encodeURIComponent(workspaceId)}&n=${encodeURIComponent(workspaceName)}#k=${canonicalSecret}`;
+}
+
+/**
+ * Parse and validate an Agora98 invite URI (`agora98://join?...#k=...`, `https://...#agora98-join=...`, or `?k=...`).
+ * Enforces `>= 16` decoded key bytes (canonical `32` bytes / 256 bits) and never leaks `#k=` over network requests.
+ */
+export function parseAgoraInviteUri(input: string): AgoraInviteParsed {
+  const raw = String(input ?? '').trim();
+  if (!raw) {
+    throw new Error('Invite URI cannot be empty');
+  }
+
+  const unwrapNestedJoin = (fragmentBody: string): string | null => {
+    if (!fragmentBody.startsWith('agora98-join=')) return null;
+    const innerRaw = fragmentBody.slice('agora98-join='.length).trim();
+    if (!innerRaw) throw new Error('Empty #agora98-join invite payload');
+    if (/^(?:agora98|https?):\/\//i.test(innerRaw) || innerRaw.startsWith('?') || innerRaw.startsWith('#')) {
+      return innerRaw;
+    }
+    try {
+      const decoded = decodeURIComponent(innerRaw);
+      if (/^(?:agora98|https?):\/\//i.test(decoded) || decoded.startsWith('?') || decoded.startsWith('#')) {
+        return decoded;
+      }
+    } catch {
+      /* fall through to param parsing */
+    }
+    return `?${innerRaw}`;
+  };
+
+  if (raw.startsWith('#agora98-join=') || raw.startsWith('agora98-join=')) {
+    const nested = unwrapNestedJoin(raw.replace(/^#/, ''));
+    if (nested) return parseAgoraInviteUri(nested);
+  }
+
+  let u: URL;
+  try {
+    u = raw.startsWith('?') || raw.startsWith('#') ? new URL(raw, 'agora98://join') : new URL(raw);
+  } catch {
+    throw new Error('Malformed Agora98 invite URI');
+  }
+
+  const rawHash = u.hash.replace(/^#/, '');
+  const nestedFromHash = unwrapNestedJoin(rawHash);
+  if (nestedFromHash) {
+    return parseAgoraInviteUri(nestedFromHash);
+  }
+
+  const q = u.searchParams;
+  const h = new URLSearchParams(rawHash);
+  const nestedInviteParam = h.get('agora98-join') ?? q.get('agora98-join') ?? q.get('invite');
+  if (nestedInviteParam && nestedInviteParam !== raw) {
+    return parseAgoraInviteUri(nestedInviteParam);
+  }
+
+  if (u.protocol !== 'agora98:' && u.protocol !== 'https:' && u.protocol !== 'http:') {
+    throw new Error(`Unsupported invite URI protocol: ${u.protocol}`);
+  }
+  if (u.protocol === 'agora98:') {
+    const action = (u.hostname || u.pathname.replace(/^\/+/, '')).toLowerCase();
+    if (action !== 'join') {
+      throw new Error(`Unsupported agora98:// invite target "${action}" (expected "join")`);
+    }
+  }
+
+  const secretCandidate = h.get('k') ?? h.get('key') ?? q.get('k') ?? q.get('key');
+  if (!secretCandidate) {
+    throw new Error('Invite URI is missing the #k= 256-bit workspace secret');
+  }
+
+  let secretBytes: Uint8Array;
+  try {
+    secretBytes = b64urlDecode(secretCandidate);
+  } catch (err) {
+    throw new Error(`Malformed workspace key in invite URI: ${(err as Error).message}`);
+  }
+  if (secretBytes.length < 16) {
+    throw new Error(`Invite workspace key too short (${secretBytes.length} bytes; minimum 16 bytes, canonical 32 bytes)`);
+  }
+
+  const relayParam = q.get('r') ?? q.get('relay') ?? h.get('r') ?? h.get('relay');
+  const relayUrl = (
+    relayParam !== null ? relayParam : u.protocol === 'https:' || u.protocol === 'http:' ? u.origin : ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  if (relayUrl) {
+    let ru: URL;
+    try {
+      ru = new URL(relayUrl);
+    } catch {
+      throw new Error('Invalid relay endpoint URL in invite URI');
+    }
+    if (ru.protocol !== 'https:' && ru.protocol !== 'http:') {
+      throw new Error('Relay endpoint URL must use https:// or http://');
+    }
+  }
+
+  const workspaceId = (q.get('w') ?? q.get('workspace') ?? h.get('w') ?? 'srv-nt98-core').trim();
+  if (!workspaceId) {
+    throw new Error('Invite URI is missing workspaceId (w=)');
+  }
+  const workspaceName = (q.get('n') ?? q.get('name') ?? h.get('n') ?? workspaceId).trim() || workspaceId;
+
+  return {
+    relayUrl,
+    workspaceId,
+    workspaceName,
+    secretB64Url: b64urlEncode(secretBytes),
+    secretBytes,
+  };
 }
 
 export function formatHmsLocal(ms: number): string {
@@ -187,7 +349,7 @@ export async function aesGcmOpenBytes(
   return new Uint8Array(pt);
 }
 
-const appAad = (epoch: number, kind: string): Uint8Array => concatBytes(utf8(`nt98-${kind}-v1`), be64(epoch));
+export const appAad = (epoch: number, kind: string): Uint8Array => concatBytes(utf8(`nt98-${kind}-v1`), be64(epoch));
 
 async function sealJson(key: CryptoKey, epoch: number, kind: string, obj: unknown): Promise<Uint8Array> {
   return aesGcmSealBytes(key, appAad(epoch, kind), utf8(JSON.stringify(obj)));
@@ -694,36 +856,216 @@ export async function swarmLeafHashHex(sk: SwarmKeys, index: number, plain: Uint
 }
 
 /* --------------------------------------------------------------------------
-   Identity (`?handle=`), relay discovery & shared constants
+   Identity (`?handle=`), 256-Bit Workspace Secrets (`nt98.network.v2`) & Relay Discovery
    -------------------------------------------------------------------------- */
 
+export const NETWORK_STORAGE_KEY = 'nt98.network.v2';
+export const CLOUD_DEFAULT_RELAY_URL = 'https://relay.agora98.workers.dev';
 export const DEFAULT_RELAY_URL = 'http://127.0.0.1:4198';
+export const DEFAULT_PUBLIC_RELAY_URL: string = (
+  (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_DEFAULT_RELAY_URL ||
+  CLOUD_DEFAULT_RELAY_URL
+)
+  .trim()
+  .replace(/\/+$/, '');
 export const KNOWN_HANDLES = ['operator', 'cypher', 'kestrel', 'nullptr'] as const;
 
-export function resolveLocalHandle(): string {
+const DEFAULT_WORKSPACE_META: ReadonlyArray<{ id: string; name: string }> = [
+  { id: 'srv-nt98-core', name: 'NT98 // ZERO-TRUST CORE' },
+  { id: 'srv-quake-lan', name: 'QUAKE-LAN // SCRIM NODE' },
+  { id: 'srv-sealed-dm', name: 'DIRECT // HPKE SEALED DMs' },
+];
+
+const hasWindow = (): boolean => typeof window !== 'undefined' && typeof window.location !== 'undefined';
+
+/**
+ * Explicit `?secret=...` override ONLY when `?secret=` is present in `window.location.search`.
+ * Never defaults silently to `'nt98-lab'` on normal/public sessions!
+ */
+export function explicitQuerySecret(): string | null {
+  if (!hasWindow()) return null;
   try {
-    const q = new URLSearchParams(window.location.search).get('handle');
-    if (q) {
-      const h = sanitizeHandle(q);
-      if (h) {
-        try {
-          sessionStorage.setItem('nt98.handle', h);
-          localStorage.setItem('nt98.lastHandle', h);
-        } catch {
-          /* storage may be blocked */
-        }
-        return h;
-      }
-    }
-    const s = sessionStorage.getItem('nt98.handle');
-    if (s) return sanitizeHandle(s) || 'operator';
+    const params = new URLSearchParams(window.location.search);
+    if (!params.has('secret')) return null;
+    return params.get('secret') || 'nt98-lab';
   } catch {
-    /* ignore */
+    return null;
   }
-  return 'operator';
+}
+
+let inMemoryNetworkFallback: PersistedNetworkConfigV2 | null = null;
+
+function ensureValidSecretB64Url(candidate: unknown): string {
+  if (typeof candidate === 'string' && candidate.trim().length > 0) {
+    try {
+      const decoded = b64urlDecode(candidate);
+      if (decoded.length >= 16) return b64urlEncode(decoded);
+    } catch {
+      /* regenerate below */
+    }
+  }
+  return generateWorkspaceSecretB64Url();
+}
+
+export function savePersistedNetworkConfig(cfg: PersistedNetworkConfigV2): void {
+  if (!hasWindow()) return;
+  inMemoryNetworkFallback = cfg;
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(NETWORK_STORAGE_KEY, JSON.stringify(cfg));
+  } catch {
+    /* storage quota or private mode */
+  }
+}
+
+export function loadPersistedNetworkConfig(): PersistedNetworkConfigV2 {
+  let raw: string | null = null;
+  if (hasWindow() && typeof localStorage !== 'undefined') {
+    try {
+      raw = localStorage.getItem(NETWORK_STORAGE_KEY);
+    } catch {
+      raw = null;
+    }
+  }
+
+  let parsed: Partial<PersistedNetworkConfigV2> | null = null;
+  if (raw) {
+    try {
+      parsed = JSON.parse(raw) as Partial<PersistedNetworkConfigV2>;
+    } catch {
+      parsed = null;
+    }
+  } else if (hasWindow() && inMemoryNetworkFallback) {
+    parsed = inMemoryNetworkFallback;
+  }
+
+  let dirty = !parsed;
+  const handle = sanitizeHandle(typeof parsed?.handle === 'string' ? parsed.handle : '') || 'operator';
+  const relayUrl = typeof parsed?.relayUrl === 'string' ? parsed.relayUrl.trim().replace(/\/+$/, '') : '';
+  const workspaces: Record<string, StoredWorkspaceConfig> = {};
+
+  if (parsed?.workspaces && typeof parsed.workspaces === 'object') {
+    for (const [id, ws] of Object.entries(parsed.workspaces)) {
+      if (!ws || typeof ws !== 'object') continue;
+      const cleanId = id.trim();
+      if (!cleanId) continue;
+      const validSecret = ensureValidSecretB64Url(ws.secretB64Url);
+      if (validSecret !== ws.secretB64Url) dirty = true;
+      workspaces[cleanId] = {
+        id: cleanId,
+        name: typeof ws.name === 'string' && ws.name.trim() ? ws.name.trim() : cleanId,
+        secretB64Url: validSecret,
+        relayUrl: typeof ws.relayUrl === 'string' && ws.relayUrl.trim() ? ws.relayUrl.trim().replace(/\/+$/, '') : undefined,
+      };
+    }
+  }
+
+  for (const def of DEFAULT_WORKSPACE_META) {
+    if (!workspaces[def.id]) {
+      workspaces[def.id] = {
+        id: def.id,
+        name: def.name,
+        secretB64Url: generateWorkspaceSecretB64Url(),
+      };
+      dirty = true;
+    }
+  }
+
+  const normalized: PersistedNetworkConfigV2 = { handle, relayUrl, workspaces };
+  if (dirty) {
+    savePersistedNetworkConfig(normalized);
+  } else if (hasWindow()) {
+    inMemoryNetworkFallback = normalized;
+  }
+  return normalized;
+}
+
+/**
+ * Auto-import `#agora98-join=...` or `?invite=...` on startup if present in `window.location`,
+ * persist into `nt98.network.v2`, and scrub the secret fragment from the address bar.
+ */
+export function consumeStartupInviteFromLocation(): AgoraInviteParsed | null {
+  if (!hasWindow()) return null;
+  try {
+    const hash = window.location.hash || '';
+    const search = new URLSearchParams(window.location.search);
+    const inviteQuery = search.get('invite');
+    const hasHashInvite =
+      hash.startsWith('#agora98-join=') ||
+      hash.startsWith('#agora98://') ||
+      /[#&?]k=[A-Za-z0-9\-_]{22,}/.test(hash);
+
+    if (!inviteQuery && !hasHashInvite) return null;
+
+    const parsed = parseAgoraInviteUri(inviteQuery ?? window.location.href);
+    const cfg = loadPersistedNetworkConfig();
+    cfg.workspaces[parsed.workspaceId] = {
+      id: parsed.workspaceId,
+      name: parsed.workspaceName,
+      secretB64Url: parsed.secretB64Url,
+      relayUrl: parsed.relayUrl || undefined,
+    };
+    if (parsed.relayUrl) {
+      cfg.relayUrl = parsed.relayUrl;
+    }
+    savePersistedNetworkConfig(cfg);
+
+    if (typeof window.history?.replaceState === 'function') {
+      const cleanUrl = new URL(window.location.href);
+      cleanUrl.searchParams.delete('invite');
+      cleanUrl.hash = '';
+      window.history.replaceState(null, '', cleanUrl.toString());
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export async function workspaceSecretFingerprintHex(secretB64Url: string): Promise<string> {
+  const bytes = b64urlDecode(secretB64Url);
+  const digest = await sha256(utf8('nt98-workspace-fp-v2'), bytes);
+  const hex = toHex(digest.subarray(0, 8));
+  return `${hex.slice(0, 4)}:${hex.slice(4, 8)}:${hex.slice(8, 12)}:${hex.slice(12, 16)}`;
+}
+
+export function resolveLocalHandle(): string {
+  const cfg = loadPersistedNetworkConfig();
+  if (hasWindow()) {
+    try {
+      const q = new URLSearchParams(window.location.search).get('handle');
+      if (q) {
+        const h = sanitizeHandle(q);
+        if (h) {
+          try {
+            if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('nt98.handle', h);
+            if (typeof localStorage !== 'undefined') localStorage.setItem('nt98.lastHandle', h);
+          } catch {
+            /* storage may be blocked */
+          }
+          if (cfg.handle !== h) {
+            cfg.handle = h;
+            savePersistedNetworkConfig(cfg);
+          }
+          return h;
+        }
+      }
+      if (typeof sessionStorage !== 'undefined') {
+        const s = sessionStorage.getItem('nt98.handle');
+        if (s) {
+          const clean = sanitizeHandle(s);
+          if (clean) return clean;
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return cfg.handle || 'operator';
 }
 
 function buildHandleUrl(handle: string): string {
+  if (!hasWindow()) return `?handle=${encodeURIComponent(handle)}`;
   const u = new URL(window.location.href);
   u.searchParams.set('handle', handle);
   return u.toString();
@@ -733,43 +1075,40 @@ export function switchHandleAndReload(handle: string): void {
   const h = sanitizeHandle(handle);
   if (!h) return;
   try {
-    sessionStorage.setItem('nt98.handle', h);
+    if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('nt98.handle', h);
+    const cfg = loadPersistedNetworkConfig();
+    cfg.handle = h;
+    savePersistedNetworkConfig(cfg);
   } catch {
     /* ignore */
   }
-  window.location.href = buildHandleUrl(h);
+  if (hasWindow()) {
+    window.location.href = buildHandleUrl(h);
+  }
 }
 
 export function openPeerWindow(handle: string): void {
   const h = sanitizeHandle(handle);
-  if (!h) return;
+  if (!h || !hasWindow()) return;
   window.open(buildHandleUrl(h), '_blank');
-}
-
-function labSecret(): string {
-  try {
-    return new URLSearchParams(window.location.search).get('secret') || 'nt98-lab';
-  } catch {
-    return 'nt98-lab';
-  }
 }
 
 async function fetchJson<T>(url: string, timeoutMs = 1500, init?: RequestInit): Promise<T | null> {
   const ctl = new AbortController();
-  const t = window.setTimeout(() => ctl.abort(), timeoutMs);
+  const t = globalThis.setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { ...init, signal: ctl.signal });
+    const res = await fetch(url, { cache: 'no-store', ...init, signal: ctl.signal });
     if (!res.ok) return null;
     return (await res.json()) as T;
   } catch {
     return null;
   } finally {
-    window.clearTimeout(t);
+    globalThis.clearTimeout(t);
   }
 }
 
 /* --------------------------------------------------------------------------
-   Inbound event payloads
+   Inbound event payloads & Direct WebRTC P2P Mesh Hook
    -------------------------------------------------------------------------- */
 
 export interface InboundKeystroke {
@@ -844,6 +1183,30 @@ export interface InboundRbac {
   from: string;
 }
 
+export interface InboundWebRtcSignal {
+  groupId: string;
+  epoch: number;
+  senderNonce: string;
+  sealedPayload: Uint8Array;
+}
+
+export interface PeerDirectTransport {
+  readonly supported: boolean;
+  connectedPeerCount(): number;
+  allKnownPeersConnected(): boolean;
+  sendKeystrokeDirect(groupId: string, wire: Uint8Array): number;
+  sendSframeDirect(groupId: string, epoch: number, packets: Uint8Array[]): number;
+  sendP2pChunkDirect(
+    groupId: string,
+    p: { transferId: string; index: number; total: number; baoHex: string; sealed: Uint8Array },
+  ): number;
+  onRelayConnected(groupId: string): void;
+  onRelayDisconnected(): void;
+  onPresenceHint(handle: string, wireLeaf: number, groupId: string): void;
+  onSignalEnvelope(groupId: string, epoch: number, senderNonce: string, sealedPayload: Uint8Array): void;
+  resetPeers(): void;
+}
+
 export interface LiveHandlers {
   onStatus: (s: LiveRelayStatus) => void;
   onKeystroke: (k: InboundKeystroke) => void;
@@ -858,6 +1221,7 @@ export interface LiveHandlers {
   onP2pChunkReady: (e: { groupId: string; transferId: string; index: number; total: number; baoHex: string }) => void;
   onP2pVanish: (e: { groupId: string; transferId: string; reason: string }) => void;
   onRbac: (r: InboundRbac) => void;
+  onWebRtcSignal: (s: InboundWebRtcSignal) => void;
   onPublished: (e: { kind: string; bytes: number; ok: boolean }) => void;
 }
 
@@ -865,6 +1229,7 @@ const MAX_SSE_TAGS = 16;
 
 interface GroupState {
   epoch: number;
+  workspaceId: string;
 }
 
 /* --------------------------------------------------------------------------
@@ -872,19 +1237,27 @@ interface GroupState {
    -------------------------------------------------------------------------- */
 
 export class LiveRelayClient {
-  readonly handle: string;
-  readonly rosterLeaf: number;
-  readonly wireLeaf: number;
+  handle: string;
+  rosterLeaf: number;
+  wireLeaf: number;
   readonly nonce: string;
-  readonly secret: string;
+  secret: string;
 
+  private readonly session16: number;
+  private querySecretOverride: string | null;
+  private preferredRelayUrl: string;
+  private offlineForced = false;
+  private workspaceSecrets = new Map<string, Uint8Array>();
+  private workspaceSecretB64 = new Map<string, string>();
   private handlers: Partial<LiveHandlers> = {};
+  private directTransport: PeerDirectTransport | null = null;
+  private directChunkInbox = new Map<string, { sealed: Uint8Array; baoHex: string }>();
   private base: string | null = null;
   private es: EventSource | null = null;
   private subSig = '';
   private refreshing = false;
   private refreshQueued = false;
-  private healthTimer: number | null = null;
+  private healthTimer: ReturnType<typeof setInterval> | null = null;
   private healthFails = 0;
   private groups = new Map<string, GroupState>();
   private roots = new Map<string, Uint8Array>();
@@ -899,20 +1272,43 @@ export class LiveRelayClient {
   status: LiveRelayStatus;
 
   constructor(handle: string) {
-    this.handle = handle;
-    this.rosterLeaf = rosterLeafOf(handle);
-    const session16 = new Uint16Array(1);
-    crypto.getRandomValues(session16);
+    const cleanHandle = sanitizeHandle(handle) || 'operator';
+    this.handle = cleanHandle;
+    this.rosterLeaf = rosterLeafOf(cleanHandle);
+    const sessionBuf = new Uint16Array(1);
+    crypto.getRandomValues(sessionBuf);
+    this.session16 = sessionBuf[0];
     // Wire leaf = roster leaf (hi 16) | per-tab session (lo 16) => unique stateless nonces per tab
-    this.wireLeaf = ((this.rosterLeaf << 16) | session16[0]) >>> 0;
+    this.wireLeaf = ((this.rosterLeaf << 16) | this.session16) >>> 0;
     this.nonce = toHex(randomBytes(12));
-    this.secret = labSecret();
+
+    const persisted = loadPersistedNetworkConfig();
+    this.preferredRelayUrl = persisted.relayUrl;
+    this.offlineForced = persisted.relayUrl === 'offline' || persisted.relayUrl === 'sim';
+    for (const [wsId, ws] of Object.entries(persisted.workspaces)) {
+      try {
+        const bytes = b64urlDecode(ws.secretB64Url);
+        if (bytes.length >= 16) {
+          this.workspaceSecrets.set(wsId, bytes);
+          this.workspaceSecretB64.set(wsId, b64urlEncode(bytes));
+        }
+      } catch {
+        /* ignore malformed entry */
+      }
+    }
+
+    this.querySecretOverride = explicitQuerySecret();
+    this.secret =
+      this.querySecretOverride ??
+      this.workspaceSecretB64.get('srv-nt98-core') ??
+      generateWorkspaceSecretB64Url();
+
     this.status = {
       mode: 'SIM',
       baseUrl: null,
       portLabel: 'SIM',
-      connecting: true,
-      lastError: null,
+      connecting: !this.offlineForced,
+      lastError: this.offlineForced ? 'Offline Simulator selected by operator' : null,
       activeSubscribers: 0,
       routedEnvelopes: 0,
       routedDatagrams: 0,
@@ -921,6 +1317,10 @@ export class LiveRelayClient {
       casConflictsRejected: 0,
       relayRssMb: 0,
       subscribedTagCount: 0,
+      tls: false,
+      rttMs: 0,
+      relayVersion: null,
+      webrtcPeers: 0,
     };
   }
 
@@ -928,18 +1328,291 @@ export class LiveRelayClient {
     this.handlers = h;
   }
 
+  attachDirectTransport(t: PeerDirectTransport | null): void {
+    this.directTransport = t;
+    this.emitStatus({ webrtcPeers: t ? t.connectedPeerCount() : 0 });
+  }
+
+  updateWebRtcPeerCount(count: number): void {
+    if (this.status.webrtcPeers !== count) {
+      this.emitStatus({ webrtcPeers: count });
+    }
+  }
+
   isLive(): boolean {
     return this.status.mode === 'LIVE' && this.base !== null;
+  }
+
+  isUsingQuerySecretOverride(): boolean {
+    return this.querySecretOverride !== null;
+  }
+
+  getConfiguredRelayUrl(): string {
+    if (this.offlineForced) return 'offline';
+    return this.base ?? (this.preferredRelayUrl || DEFAULT_PUBLIC_RELAY_URL || DEFAULT_RELAY_URL);
   }
 
   get stats() {
     return this.receiver.stats;
   }
 
+  /* ----- Runtime Identity, Relay URL & 256-Bit Workspace Secret Management ----- */
+
+  setHandle(newHandle: string): string {
+    const clean = sanitizeHandle(newHandle);
+    if (!clean) return this.handle;
+    this.handle = clean;
+    this.rosterLeaf = rosterLeafOf(clean);
+    this.wireLeaf = ((this.rosterLeaf << 16) | this.session16) >>> 0;
+
+    if (hasWindow()) {
+      try {
+        if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('nt98.handle', clean);
+        if (typeof localStorage !== 'undefined') localStorage.setItem('nt98.lastHandle', clean);
+      } catch {
+        /* ignore */
+      }
+    }
+    const cfg = loadPersistedNetworkConfig();
+    cfg.handle = clean;
+    savePersistedNetworkConfig(cfg);
+
+    if (this.isLive()) {
+      void this.sendHello();
+      this.directTransport?.onRelayConnected(this.focus.active ?? this.focus.general ?? 'general-console');
+    }
+    return this.handle;
+  }
+
+  getWorkspaceSecretB64Url(workspaceId: string): string {
+    const existing = this.workspaceSecretB64.get(workspaceId);
+    if (existing) return existing;
+    const generated = generateWorkspaceSecretB64Url();
+    const bytes = b64urlDecode(generated);
+    this.workspaceSecrets.set(workspaceId, bytes);
+    this.workspaceSecretB64.set(workspaceId, generated);
+    const cfg = loadPersistedNetworkConfig();
+    cfg.workspaces[workspaceId] = {
+      id: workspaceId,
+      name: cfg.workspaces[workspaceId]?.name ?? workspaceId,
+      secretB64Url: generated,
+    };
+    savePersistedNetworkConfig(cfg);
+    return generated;
+  }
+
+  setWorkspaceSecret(
+    workspaceId: string,
+    secretBytesOrB64Url: Uint8Array | string,
+    meta?: { name?: string; relayUrl?: string },
+  ): string {
+    const wsId = workspaceId.trim() || 'srv-nt98-core';
+    const bytes =
+      typeof secretBytesOrB64Url === 'string'
+        ? b64urlDecode(secretBytesOrB64Url)
+        : new Uint8Array(secretBytesOrB64Url);
+    if (bytes.length < 16) {
+      throw new Error(`Workspace secret too short (${bytes.length} bytes; minimum 16 bytes, canonical 32 bytes)`);
+    }
+    const canonicalB64 = b64urlEncode(bytes);
+    this.workspaceSecrets.set(wsId, bytes);
+    this.workspaceSecretB64.set(wsId, canonicalB64);
+    // Explicit runtime room key change overrides any initial `?secret=` lab param
+    this.querySecretOverride = null;
+    if (wsId === 'srv-nt98-core') {
+      this.secret = canonicalB64;
+    }
+
+    // Evict derived roots & epoch keys for channels in this workspace
+    for (const [groupId, g] of this.groups.entries()) {
+      if (g.workspaceId === wsId) {
+        this.roots.delete(groupId);
+        for (const kId of [...this.keyCache.keys()]) {
+          if (kId.startsWith(`${groupId}:`)) this.keyCache.delete(kId);
+        }
+      }
+    }
+
+    const cfg = loadPersistedNetworkConfig();
+    cfg.workspaces[wsId] = {
+      id: wsId,
+      name: meta?.name?.trim() || cfg.workspaces[wsId]?.name || wsId,
+      secretB64Url: canonicalB64,
+      relayUrl: meta?.relayUrl?.trim().replace(/\/+$/, '') || cfg.workspaces[wsId]?.relayUrl,
+    };
+    savePersistedNetworkConfig(cfg);
+
+    this.directTransport?.resetPeers();
+    if (this.isLive()) {
+      void (async () => {
+        await this.discoverEpochs();
+        await this.refreshSubscription(true);
+        await this.sendHello();
+        this.directTransport?.onRelayConnected(this.focus.active ?? this.focus.general ?? 'general-console');
+      })();
+    }
+    return canonicalB64;
+  }
+
+  async probeRelayHealth(url: string): Promise<RelayProbeResult> {
+    const clean = String(url ?? '').trim().replace(/\/+$/, '');
+    if (!clean || clean === 'offline' || clean === 'sim') {
+      return {
+        ok: false,
+        rttMs: 0,
+        tls: false,
+        version: null,
+        activeSubscribers: 0,
+        error: 'Offline simulator mode',
+      };
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(clean);
+    } catch {
+      return {
+        ok: false,
+        rttMs: 0,
+        tls: false,
+        version: null,
+        activeSubscribers: 0,
+        error: 'Invalid URL syntax (expected https://... or http://...)',
+      };
+    }
+
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return {
+        ok: false,
+        rttMs: 0,
+        tls: false,
+        version: null,
+        activeSubscribers: 0,
+        error: `Unsupported protocol ${parsed.protocol}`,
+      };
+    }
+
+    const tls = parsed.protocol === 'https:';
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const ctl = new AbortController();
+    const timer = globalThis.setTimeout(() => ctl.abort(), 3500);
+    try {
+      const res = await fetch(`${clean}/health`, { cache: 'no-store', signal: ctl.signal });
+      const rttMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0));
+      if (!res.ok) {
+        return {
+          ok: false,
+          rttMs,
+          tls,
+          version: null,
+          activeSubscribers: 0,
+          error: `HTTP ${res.status} from /health`,
+        };
+      }
+      const json = (await res.json()) as {
+        ok?: boolean;
+        service?: string;
+        version?: string;
+        active_subscribers?: number;
+      };
+      if (!json?.ok || json.service !== 'nt98-blind-relay') {
+        return {
+          ok: false,
+          rttMs,
+          tls,
+          version: null,
+          activeSubscribers: 0,
+          error: 'Endpoint did not identify as nt98-blind-relay',
+        };
+      }
+      return {
+        ok: true,
+        rttMs,
+        tls,
+        version: typeof json.version === 'string' ? json.version : '0.1.0',
+        activeSubscribers: Number(json.active_subscribers ?? 0),
+        error: null,
+      };
+    } catch (err) {
+      const rttMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0));
+      return {
+        ok: false,
+        rttMs,
+        tls,
+        version: null,
+        activeSubscribers: 0,
+        error: (err as Error)?.name === 'AbortError' ? 'Connection timed out (3.5s)' : `Unreachable: ${(err as Error)?.message ?? 'network error'}`,
+      };
+    } finally {
+      globalThis.clearTimeout(timer);
+    }
+  }
+
+  async setRelayUrl(url: string): Promise<RelayProbeResult> {
+    const trimmed = String(url ?? '').trim().replace(/\/+$/, '');
+    const cfg = loadPersistedNetworkConfig();
+
+    if (trimmed === 'offline' || trimmed === 'sim') {
+      this.offlineForced = true;
+      this.preferredRelayUrl = 'offline';
+      cfg.relayUrl = 'offline';
+      savePersistedNetworkConfig(cfg);
+      this.es?.close();
+      this.es = null;
+      this.subSig = '';
+      this.base = null;
+      this.directTransport?.onRelayDisconnected();
+      this.emitStatus({
+        mode: 'SIM',
+        baseUrl: null,
+        portLabel: 'SIM',
+        connecting: false,
+        tls: false,
+        rttMs: 0,
+        relayVersion: null,
+        webrtcPeers: 0,
+        lastError: 'Offline Simulator selected by operator',
+      });
+      return {
+        ok: false,
+        rttMs: 0,
+        tls: false,
+        version: null,
+        activeSubscribers: 0,
+        error: 'Offline Simulator active',
+      };
+    }
+
+    this.offlineForced = false;
+    this.preferredRelayUrl = trimmed;
+    cfg.relayUrl = trimmed;
+    savePersistedNetworkConfig(cfg);
+
+    const targetProbeUrl = trimmed || DEFAULT_PUBLIC_RELAY_URL || DEFAULT_RELAY_URL;
+    this.es?.close();
+    this.es = null;
+    this.subSig = '';
+    this.base = null;
+    this.directTransport?.onRelayDisconnected();
+    this.emitStatus({ connecting: true, lastError: null });
+
+    const probeRes = await this.probeRelayHealth(targetProbeUrl);
+    if (this.started && webCryptoAvailable()) {
+      await this.connectCycle(trimmed ? [trimmed] : undefined, probeRes);
+    }
+    return probeRes;
+  }
+
   /* ----- group registry / epochs ----- */
 
-  registerGroup(groupId: string, epoch: number): void {
-    if (!this.groups.has(groupId)) this.groups.set(groupId, { epoch });
+  registerGroup(groupId: string, epoch: number, workspaceId = 'srv-nt98-core'): void {
+    const existing = this.groups.get(groupId);
+    if (!existing) {
+      this.groups.set(groupId, { epoch, workspaceId });
+    } else if (existing.workspaceId !== workspaceId) {
+      existing.workspaceId = workspaceId;
+      this.roots.delete(groupId);
+    }
   }
 
   getEpoch(groupId: string): number {
@@ -951,10 +1624,26 @@ export class LiveRelayClient {
     void this.refreshSubscription();
   }
 
+  private workspaceSecretBytesForGroup(groupId: string): Uint8Array {
+    const wsId = this.groups.get(groupId)?.workspaceId ?? 'srv-nt98-core';
+    let secretBytes = this.workspaceSecrets.get(wsId);
+    if (!secretBytes) {
+      const b64 = this.getWorkspaceSecretB64Url(wsId);
+      secretBytes = b64urlDecode(b64);
+      this.workspaceSecrets.set(wsId, secretBytes);
+    }
+    return secretBytes;
+  }
+
   private async rootFor(groupId: string): Promise<Uint8Array> {
     let r = this.roots.get(groupId);
     if (!r) {
-      r = await groupRootFor(groupId, this.secret);
+      if (this.querySecretOverride !== null) {
+        r = await groupRootFor(groupId, this.querySecretOverride);
+      } else {
+        const wsSecret = this.workspaceSecretBytesForGroup(groupId);
+        r = await exporter(wsSecret, 'nt98-workspace-group-root-v2', utf8(groupId), 32);
+      }
       this.roots.set(groupId, r);
     }
     return r;
@@ -1023,80 +1712,121 @@ export class LiveRelayClient {
       });
       return;
     }
-    void this.connectCycle();
-    this.healthTimer = window.setInterval(() => void this.healthTick(), 4000);
+    if (!this.offlineForced) {
+      void this.connectCycle();
+    }
+    this.healthTimer = globalThis.setInterval(() => void this.healthTick(), 4000);
   }
 
   stop(): void {
     this.started = false;
-    if (this.healthTimer !== null) window.clearInterval(this.healthTimer);
+    if (this.healthTimer !== null) globalThis.clearInterval(this.healthTimer);
     this.healthTimer = null;
     this.es?.close();
     this.es = null;
+    this.directTransport?.onRelayDisconnected();
   }
 
   private candidateBases(): string[] {
+    if (this.offlineForced) return [];
     const out: string[] = [];
-    try {
-      const q = new URLSearchParams(window.location.search).get('relay');
-      if (q) out.push(q.replace(/\/+$/, ''));
-    } catch {
-      /* ignore */
+    if (hasWindow()) {
+      try {
+        const q = new URLSearchParams(window.location.search).get('relay');
+        if (q) out.push(q.trim().replace(/\/+$/, ''));
+      } catch {
+        /* ignore */
+      }
     }
-    if (/^https?:$/.test(window.location.protocol)) out.push(window.location.origin);
+    if (this.preferredRelayUrl && this.preferredRelayUrl !== 'offline' && this.preferredRelayUrl !== 'sim') {
+      out.push(this.preferredRelayUrl);
+    }
+    if (DEFAULT_PUBLIC_RELAY_URL) {
+      out.push(DEFAULT_PUBLIC_RELAY_URL);
+    }
+    if (
+      hasWindow() &&
+      /^https?:$/.test(window.location.protocol) &&
+      !/(?:^|\.)tauri\.localhost$|(?:^|\.)ipc\.localhost$/i.test(window.location.hostname)
+    ) {
+      out.push(window.location.origin);
+    }
     out.push(DEFAULT_RELAY_URL);
-    return [...new Set(out)];
+    return [...new Set(out.filter(Boolean))];
   }
 
-  private async probe(): Promise<string | null> {
-    for (const cand of this.candidateBases()) {
-      const h = await fetchJson<{ ok?: boolean; service?: string }>(`${cand}/health`, 1200);
-      if (h?.ok && h.service === 'nt98-blind-relay') return cand;
+  private async probe(candidates = this.candidateBases()): Promise<{ url: string; probe: RelayProbeResult } | null> {
+    for (const cand of candidates) {
+      const p = await this.probeRelayHealth(cand);
+      if (p.ok) return { url: cand, probe: p };
     }
     return null;
   }
 
-  private async connectCycle(): Promise<void> {
-    const found = await this.probe();
-    if (!found) {
+  private async connectCycle(explicitCandidates?: string[], preProbed?: RelayProbeResult): Promise<void> {
+    if (this.offlineForced) return;
+    let foundUrl: string | null = null;
+    let probeMeta: RelayProbeResult | null = null;
+
+    if (explicitCandidates && explicitCandidates.length === 1 && preProbed?.ok) {
+      foundUrl = explicitCandidates[0];
+      probeMeta = preProbed;
+    } else {
+      const discovered = await this.probe(explicitCandidates);
+      if (discovered) {
+        foundUrl = discovered.url;
+        probeMeta = discovered.probe;
+      }
+    }
+
+    if (!foundUrl || typeof EventSource === 'undefined') {
       this.emitStatus({
         mode: 'SIM',
         baseUrl: null,
         portLabel: 'SIM',
         connecting: false,
-        lastError: 'No Blind Relay reachable (:4198) — autonomous peer simulator active',
+        tls: false,
+        lastError: preProbed?.error ?? 'No Blind Relay reachable — autonomous peer simulator active',
       });
       return;
     }
-    this.base = found;
+    this.base = foundUrl;
     await this.discoverEpochs();
     this.subSig = '';
     const ok = await this.refreshSubscription(true);
     if (!ok) {
       this.base = null;
-      this.emitStatus({ mode: 'SIM', connecting: false, lastError: 'SSE subscribe failed' });
+      this.emitStatus({ mode: 'SIM', connecting: false, tls: false, lastError: 'SSE subscribe failed' });
       return;
     }
-    const url = new URL(found);
+    const url = new URL(foundUrl);
+    const isTls = url.protocol === 'https:';
     this.emitStatus({
       mode: 'LIVE',
-      baseUrl: found,
-      portLabel: url.port || (url.protocol === 'https:' ? '443' : '80'),
+      baseUrl: foundUrl,
+      portLabel: url.port || (isTls ? '443' : '80'),
       connecting: false,
       lastError: null,
+      tls: isTls,
+      rttMs: probeMeta?.rttMs ?? this.status.rttMs ?? 0,
+      relayVersion: probeMeta?.version ?? this.status.relayVersion ?? '0.1.0',
+      activeSubscribers: probeMeta?.activeSubscribers ?? this.status.activeSubscribers,
     });
     void this.sendHello();
+    this.directTransport?.onRelayConnected(this.focus.active ?? this.focus.general ?? 'general-console');
     void this.healthTick();
   }
 
   private async healthTick(): Promise<void> {
-    if (!this.started) return;
+    if (!this.started || this.offlineForced) return;
     if (!this.base) {
       await this.connectCycle();
       return;
     }
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const h = await fetchJson<{
       ok: boolean;
+      version?: string;
       active_subscribers: number;
       routed_envelopes: number;
       routed_datagrams: number;
@@ -1113,15 +1843,18 @@ export class LiveRelayClient {
         this.es = null;
         this.subSig = '';
         this.base = null;
+        this.directTransport?.onRelayDisconnected();
         this.emitStatus({
           mode: 'SIM',
           baseUrl: null,
           portLabel: 'SIM',
+          tls: false,
           lastError: 'Relay lost — LOCAL SIM MODE (auto-reconnecting)',
         });
       }
       return;
     }
+    const rttMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0));
     this.healthFails = 0;
     this.emitStatus({
       activeSubscribers: h.active_subscribers,
@@ -1131,6 +1864,9 @@ export class LiveRelayClient {
       routedP2pChunks: h.routed_p2p_chunks,
       casConflictsRejected: h.cas_epoch_conflicts_rejected,
       relayRssMb: h.memory_rss_mb,
+      rttMs,
+      relayVersion: h.version ?? this.status.relayVersion ?? '0.1.0',
+      webrtcPeers: this.directTransport ? this.directTransport.connectedPeerCount() : 0,
     });
     if (this.status.mode !== 'LIVE') this.emitStatus({ mode: 'LIVE' });
   }
@@ -1181,7 +1917,7 @@ export class LiveRelayClient {
   }
 
   private async refreshSubscription(force = false): Promise<boolean> {
-    if (!this.base) return false;
+    if (!this.base || typeof EventSource === 'undefined') return false;
     if (this.refreshing) {
       this.refreshQueued = true;
       return true;
@@ -1194,9 +1930,9 @@ export class LiveRelayClient {
       const url = `${this.base}/v1/blind/stream?tags=${tags.join(',')}&client=${this.nonce}`;
       const next = new EventSource(url);
       const ready = await new Promise<boolean>((resolve) => {
-        const t = window.setTimeout(() => resolve(false), 3000);
+        const t = globalThis.setTimeout(() => resolve(false), 3000);
         next.addEventListener('ready', () => {
-          window.clearTimeout(t);
+          globalThis.clearTimeout(t);
           resolve(true);
         });
         next.onerror = () => {
@@ -1265,6 +2001,56 @@ export class LiveRelayClient {
     }
   }
 
+  async publishWebRtcSignal(groupId: string, epoch: number, sealedPayload: Uint8Array): Promise<boolean> {
+    if (!this.isLive()) return false;
+    const r = await this.publishRaw(groupId, 'webrtc_signal', epoch, epoch, sealedPayload);
+    return r.status === 200;
+  }
+
+  /* ----- Direct WebRTC P2P Mesh Inbound Ingestion ----- */
+
+  ingestDirectKeystroke(groupId: string, wire: Uint8Array): void {
+    void (async () => {
+      let hdr: KsHeader;
+      try {
+        hdr = parseKsHeader(wire);
+      } catch {
+        return;
+      }
+      if (!this.epochAcceptable(groupId, hdr.epoch)) return;
+      const keys = this.keysSync(groupId, hdr.epoch) ?? (await this.keysFor(groupId, hdr.epoch));
+      this.processKeystrokeWire(groupId, hdr.epoch, wire, keys);
+    })();
+  }
+
+  ingestDirectSframe(groupId: string, epoch: number, packets: Uint8Array[]): void {
+    if (!this.epochAcceptable(groupId, epoch) || packets.length === 0) return;
+    this.handlers.onSframe?.({ groupId, epoch, packets });
+  }
+
+  ingestDirectP2pChunk(e: {
+    groupId: string;
+    transferId: string;
+    index: number;
+    total: number;
+    baoHex: string;
+    sealed: Uint8Array;
+  }): void {
+    const key = `${e.transferId}:${e.index}`;
+    this.directChunkInbox.set(key, { sealed: e.sealed, baoHex: e.baoHex });
+    if (this.directChunkInbox.size > 64) {
+      const oldest = this.directChunkInbox.keys().next().value;
+      if (oldest) this.directChunkInbox.delete(oldest);
+    }
+    this.handlers.onP2pChunkReady?.({
+      groupId: e.groupId,
+      transferId: e.transferId,
+      index: e.index,
+      total: e.total,
+      baoHex: e.baoHex,
+    });
+  }
+
   /* ----- outbound API ----- */
 
   nextSeq(): number {
@@ -1279,7 +2065,8 @@ export class LiveRelayClient {
     isBackspace: boolean,
     committed: boolean,
   ): Promise<{ dissection: KeystrokeWireDissection; seq: number } | null> {
-    if (!this.isLive()) return null;
+    const p2pOpen = (this.directTransport?.connectedPeerCount() ?? 0) > 0;
+    if (!this.isLive() && !p2pOpen) return null;
     const epoch = this.getEpoch(groupId);
     const keys = await this.keysFor(groupId, epoch);
     let flags = committed ? KS_FLAGS.COMMIT_CLEAR : KS_FLAGS.ACTIVE;
@@ -1293,7 +2080,11 @@ export class LiveRelayClient {
       cursor,
       text: committed ? '' : text,
     });
-    void this.publishRaw(groupId, 'keystroke_dg', epoch, epoch, wire);
+    const sentDirect = this.directTransport ? this.directTransport.sendKeystrokeDirect(groupId, wire) : 0;
+    // Automatic zero-drop fallback to Blind Relay SSE when WebRTC is unavailable or connecting to any peer
+    if (this.isLive() && (sentDirect === 0 || !this.directTransport?.allKnownPeersConnected())) {
+      void this.publishRaw(groupId, 'keystroke_dg', epoch, epoch, wire);
+    }
     return { dissection: dissectKeystrokeWire(wire), seq };
   }
 
@@ -1314,7 +2105,7 @@ export class LiveRelayClient {
   }
 
   async sendHello(): Promise<void> {
-    const g = this.focus.general ?? 'general-console';
+    const g = this.focus.active ?? this.focus.general ?? 'general-console';
     if (!this.isLive() || !this.groups.has(g)) return;
     const epoch = this.getEpoch(g);
     const keys = await this.keysFor(g, epoch);
@@ -1400,8 +2191,13 @@ export class LiveRelayClient {
   }
 
   async sendSframePackets(groupId: string, packets: Uint8Array[]): Promise<boolean> {
-    if (!this.isLive() || packets.length === 0) return false;
+    if (packets.length === 0) return false;
     const epoch = this.getEpoch(groupId);
+    const sentDirect = this.directTransport ? this.directTransport.sendSframeDirect(groupId, epoch, packets) : 0;
+    if (sentDirect > 0 && this.directTransport?.allKnownPeersConnected()) {
+      return true;
+    }
+    if (!this.isLive()) return sentDirect > 0;
     const parts: Uint8Array[] = [];
     for (const p of packets) {
       const len = new Uint8Array(2);
@@ -1409,7 +2205,7 @@ export class LiveRelayClient {
       parts.push(len, p);
     }
     const r = await this.publishRaw(groupId, 'sframe_media', epoch, epoch, concatBytes(...parts));
-    return r.status === 200;
+    return r.status === 200 || sentDirect > 0;
   }
 
   async sendP2pControl(groupId: string, msg: P2pControlMsg): Promise<boolean> {
@@ -1422,6 +2218,9 @@ export class LiveRelayClient {
   }
 
   async sendP2pVanish(groupId: string, transferId: string, reason: string): Promise<boolean> {
+    for (const k of [...this.directChunkInbox.keys()]) {
+      if (k.startsWith(`${transferId}:`)) this.directChunkInbox.delete(k);
+    }
     if (!this.isLive()) return false;
     const epoch = this.getEpoch(groupId);
     const keys = await this.keysFor(groupId, epoch);
@@ -1439,6 +2238,11 @@ export class LiveRelayClient {
     groupId: string,
     p: { transferId: string; index: number; total: number; baoHex: string; sealed: Uint8Array },
   ): Promise<boolean> {
+    // Prefer direct P2P encrypted DataChannel ("nt98-p2p-swarm") when all peers are connected
+    if (this.directTransport && this.directTransport.allKnownPeersConnected()) {
+      const directDelivered = this.directTransport.sendP2pChunkDirect(groupId, p);
+      if (directDelivered > 0) return true;
+    }
     if (!this.isLive() || !this.base) return false;
     const epoch = this.getEpoch(groupId);
     const keys = await this.keysFor(groupId, epoch);
@@ -1466,6 +2270,12 @@ export class LiveRelayClient {
     transferId: string,
     index: number,
   ): Promise<{ sealed: Uint8Array; baoHex: string } | null> {
+    const directKey = `${transferId}:${index}`;
+    const fromDirect = this.directChunkInbox.get(directKey);
+    if (fromDirect) {
+      this.directChunkInbox.delete(directKey);
+      return fromDirect;
+    }
     if (!this.base) return null;
     const j = await fetchJson<{ ciphertext_b64: string; bao_hash_hex: string }>(
       `${this.base}/v1/blind/p2p-chunk/${encodeURIComponent(transferId)}/${index}`,
@@ -1476,6 +2286,9 @@ export class LiveRelayClient {
   }
 
   async deleteP2pTransfer(transferId: string): Promise<void> {
+    for (const k of [...this.directChunkInbox.keys()]) {
+      if (k.startsWith(`${transferId}:`)) this.directChunkInbox.delete(k);
+    }
     if (!this.base) return;
     try {
       await fetch(`${this.base}/v1/blind/p2p-transfer/${encodeURIComponent(transferId)}`, { method: 'DELETE' });
@@ -1510,6 +2323,39 @@ export class LiveRelayClient {
       rosterHandleOfLeaf(wireLeaf >>> 16) ??
       `leaf#${wireLeaf >>> 16}`
     );
+  }
+
+  notePeerHandle(wireLeaf: number, handle: string): void {
+    const clean = sanitizeHandle(handle);
+    if (clean) this.leafHandles.set(wireLeaf, clean);
+  }
+
+  private processKeystrokeWire(groupId: string, epoch: number, payload: Uint8Array, keys: EpochKeys): void {
+    const h = this.handlers;
+    const res = this.receiver.accept(groupId, payload, (e) => (e === epoch ? keys.keystrokeKey : null));
+    if (!res.ok) {
+      if (res.reason === 'stale' && res.header) {
+        h.onStale?.({ groupId, wireLeaf: res.header.leaf, seq: res.header.seq, watermark: res.watermark ?? 0 });
+      }
+      return;
+    }
+    const m = res.msg;
+    this.noteAuthenticatedEpoch(groupId, m.epoch);
+    h.onKeystroke?.({
+      groupId,
+      wireLeaf: m.leaf,
+      rosterLeaf: m.leaf >>> 16,
+      handle: this.resolveHandle(m.leaf),
+      seq: m.seq,
+      epoch: m.epoch,
+      flags: m.flags,
+      cursor: m.cursor,
+      text: m.text,
+      isBackspace: (m.flags & KS_FLAGS.BACKSPACE) !== 0,
+      isCommitClear: (m.flags & KS_FLAGS.COMMIT_CLEAR) !== 0,
+      wireBytes: payload.length,
+      dissection: dissectKeystrokeWire(payload),
+    });
   }
 
   /* ----- inbound dispatch ----- */
@@ -1550,35 +2396,19 @@ export class LiveRelayClient {
     }
     if (!this.epochAcceptable(groupId, env.epoch)) return;
     const payload = b64decode(env.payload_b64);
+
+    if (env.kind === 'webrtc_signal') {
+      this.directTransport?.onSignalEnvelope(groupId, env.epoch, env.sender_nonce, payload);
+      h.onWebRtcSignal?.({ groupId, epoch: env.epoch, senderNonce: env.sender_nonce, sealedPayload: payload });
+      return;
+    }
+
     const keysCached = this.keysSync(groupId, env.epoch);
     const keys = keysCached ?? (await this.keysFor(groupId, env.epoch));
 
     switch (env.kind) {
       case 'keystroke_dg': {
-        const res = this.receiver.accept(groupId, payload, (e) => (e === env.epoch ? keys.keystrokeKey : null));
-        if (!res.ok) {
-          if (res.reason === 'stale' && res.header) {
-            h.onStale?.({ groupId, wireLeaf: res.header.leaf, seq: res.header.seq, watermark: res.watermark ?? 0 });
-          }
-          return;
-        }
-        const m = res.msg;
-        this.noteAuthenticatedEpoch(groupId, m.epoch);
-        h.onKeystroke?.({
-          groupId,
-          wireLeaf: m.leaf,
-          rosterLeaf: m.leaf >>> 16,
-          handle: this.resolveHandle(m.leaf),
-          seq: m.seq,
-          epoch: m.epoch,
-          flags: m.flags,
-          cursor: m.cursor,
-          text: m.text,
-          isBackspace: (m.flags & KS_FLAGS.BACKSPACE) !== 0,
-          isCommitClear: (m.flags & KS_FLAGS.COMMIT_CLEAR) !== 0,
-          wireBytes: payload.length,
-          dissection: dissectKeystrokeWire(payload),
-        });
+        this.processKeystrokeWire(groupId, env.epoch, payload, keys);
         return;
       }
       case 'mls_app_msg': {
@@ -1595,7 +2425,9 @@ export class LiveRelayClient {
           this.leafHandles.set(m.leaf, sanitizeHandle(m.from));
         }
         if (m.hello) {
-          h.onPresence?.({ handle: sanitizeHandle(m.from), wireLeaf: m.leaf, groupId });
+          const cleanFrom = sanitizeHandle(m.from);
+          h.onPresence?.({ handle: cleanFrom, wireLeaf: m.leaf, groupId });
+          this.directTransport?.onPresenceHint(cleanFrom, m.leaf, groupId);
           return;
         }
         h.onAppMessage?.({

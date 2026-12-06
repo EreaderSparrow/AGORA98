@@ -68,9 +68,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-stage
-          DEB_FILE="$(find target -type f -name '*.deb' -print -quit)"
-          RPM_FILE="$(find target -type f -name '*.rpm' -print -quit)"
-          APPIMAGE_FILE="$(find target -type f -name '*.AppImage' -print -quit)"
+          DEB_FILE="$(find target/release/bundle/deb -maxdepth 1 -type f -name 'NT98_*.deb' -print -quit)"
+          RPM_FILE="$(find target/release/bundle/rpm -maxdepth 1 -type f -name 'NT98-*.rpm' -print -quit)"
+          APPIMAGE_FILE="$(find target/release/bundle/appimage -maxdepth 1 -type f -name 'NT98_*.AppImage' -print -quit)"
 
           test -f "$DEB_FILE"
           test -f "$RPM_FILE"

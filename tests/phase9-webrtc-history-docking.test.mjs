@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { existsSync, readFileSync } from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createBlindRelayServer } from '../server/nt98-blind-relay.mjs';
@@ -46,7 +47,8 @@ class NodeEventSource {
     this._listeners = new Map();
     this.onerror = null;
     this._closed = false;
-    this._req = http.get(url, { headers: { accept: 'text/event-stream' } }, (res) => {
+    const transport = url.startsWith('https:') ? https : http;
+    this._req = transport.get(url, { headers: { accept: 'text/event-stream' } }, (res) => {
       this._res = res;
       if (res.statusCode !== 200) {
         this.readyState = 2;
@@ -259,11 +261,11 @@ describe('Phase-9 Live 2-Client ws-ctrl:<workspaceId> Sync over Blind Relay', ()
       onControlMessage: (groupId, payload) => winReceived.push({ groupId, payload }),
     });
 
-    macbook.start();
-    winpc.start();
     const [p1, p2] = await Promise.all([macbook.setRelayUrl(baseUrl), winpc.setRelayUrl(baseUrl)]);
     assert.equal(p1.ok, true);
     assert.equal(p2.ok, true);
+    macbook.start();
+    winpc.start();
     await until(() => macbook.isLive() && winpc.isLive(), 4000);
 
     // 1) presence_request -> presence_announce -> presence_bye

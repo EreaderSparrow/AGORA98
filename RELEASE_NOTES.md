@@ -105,5 +105,26 @@ chmod +x nt98-relayd-linux-x64 nt98-sfud-linux-x64
 Verify any downloaded `v0.4.0` installer or daemon binary against the attached [`SHA256SUMS.txt`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.4.0/SHA256SUMS.txt) manifest (`shasum -a 256 -c SHA256SUMS.txt` or `sha256sum -c SHA256SUMS.txt`):
 
 ```text
-(Populated from verified v0.4.0 release assets upon CI + local bundle build completion)
+c6408024aaff0e6eec0d732b7adde20e693a737a307140e1d0bf4b957382e108  NT98_0.4.0_android_universal.apk
+2c84408c2bf0ac96c1defe06a40753bff09825dd93cd5fe570e9a4cfc99256a9  NT98_0.4.0_linux_amd64.AppImage
+5909a06148656dad90b0faaf21efd746e09a30f95a593b4d6a10d4f34b3259c8  NT98_0.4.0_linux_amd64.deb
+448686fb34ef0ca4c4b9ea949d4a15ff4617811a349ff0842d6c284065f103a2  NT98_0.4.0_linux_arm64_portable.tar.gz
+a1ea7f35561c135edb37a5015d97fe4cb4133c5cad0a3df2336da68ece3764e6  NT98_0.4.0_linux_x64_portable.tar.gz
+5c4d55b3658c363477d4c35ef9a98d62cea49b32ebbb9c86a697ab6eff3738b1  NT98_0.4.0_linux_x86_64.rpm
+82a6b1dc7a925206f82437cb531a65935d953c20f2bda4338a80b7db55f22708  NT98_0.4.0_macos_aarch64.app.tar.gz
+5abc68440b789a8ec7da68cafbee6f205f935a5f384adba1ae54fc370f4587e4  NT98_0.4.0_macos_aarch64.dmg
+bf75ca174b8b963b79d45f373c339308cd085c764e7d625fac80789374615b9c  NT98_0.4.0_macos_x64.dmg
+7da47181d8f24e94fa2d914aa16682e322ca0d2103269db4790aa43e3f7ce360  NT98_0.4.0_windows_x64-portable.exe
+a1570d4b97d0bbc682e12d472f51c91e01a09758ffbec3ad94ae0dcb01d1fdc8  NT98_0.4.0_windows_x64-setup.exe
+89aad6700c1ec237f932c997ae4a0eba2f3aa792b4bf005e217d1a2d6a89ce0d  NT98_0.4.0_windows_x64.msi
+eb8bf2cd1888e66cf95a81c6bbb7b2d281c71dbf7cc38355f1d81657c410f197  nt98-relayd-linux-arm64
+6fd8d03f6dccb744a649abc087589834c1766e355f0f60f889a2abdbf3f3ec51  nt98-relayd-linux-x64
+7fe39e5aa5b82d60d81663e50b5f48b46a2a0c0d0395d5ecba25b465841ec73d  nt98-relayd-macos-arm64
+ad5de578619d647d6a45cd742389ae2935559e0df9ca348497275f15fb00ef32  nt98-relayd-macos-x64
+c265c596e385d41b1eecec4ed4f5f67d858bedb9b9a0673348ce5e2fd4ac621a  nt98-relayd-windows-x64.exe
+7c798ec68e697cdcd408483307cf680b1fbdfce086e7c4ffa81f6567d98f7055  nt98-sfud-linux-arm64
+7105065dc7089736fba53e114c5d4c06918dbb6b6e8108b469946bf1354dca2e  nt98-sfud-linux-x64
+1f4767d26093d2fe4828b0f6d663e248a0dc09874e22cbda36746d0a54c0bbdf  nt98-sfud-macos-arm64
+5ee90e1a17076f08e2717964be8c3a1fc6dcb383c63f9c553fa93a0e0c95a410  nt98-sfud-macos-x64
+623fe99fa8daf6427c579239360ec61584fcf50574ca061b2a93eb02333204c5  nt98-sfud-windows-x64.exe
 ```

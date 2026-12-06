@@ -23,9 +23,10 @@ use tauri::{Emitter, Manager, WindowEvent};
 
 #[cfg(feature = "tauri-shell")]
 use crate::ipc::commands::tauri_adapters::{
-    abort_ephemeral_p2p_transfer, acknowledge_viewport_render, commit_encrypted_message,
-    configure_uncapped_screenshare, get_platform_media_capabilities, get_runtime_telemetry,
-    list_ephemeral_transfers, rotate_channel_mls_epoch, send_keystroke_datagram,
+    abort_ephemeral_p2p_transfer, acknowledge_viewport_render, check_app_update,
+    commit_encrypted_message, configure_uncapped_screenshare, download_and_install_update,
+    get_platform_media_capabilities, get_runtime_telemetry, list_ephemeral_transfers,
+    one_click_setup_local_relay, rotate_channel_mls_epoch, send_keystroke_datagram,
     set_tray_suspension_mode, start_ephemeral_p2p_offer, stop_uncapped_screenshare,
 };
 #[cfg(feature = "tauri-shell")]
@@ -162,6 +163,9 @@ pub fn run() {
             start_ephemeral_p2p_offer,
             abort_ephemeral_p2p_transfer,
             list_ephemeral_transfers,
+            check_app_update,
+            download_and_install_update,
+            one_click_setup_local_relay,
         ])
         .run(tauri::generate_context!())
         .expect("Fatal error while running NT98 Tauri v2 application");

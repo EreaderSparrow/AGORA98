@@ -207,6 +207,34 @@ export interface VoiceEngineEvents {
   onFrame: (body: Uint8Array) => void;
 }
 
+export interface VoiceStartOptions {
+  deviceId?: string;
+  inputGainPct?: number;
+  speakerDeviceId?: string;
+  rnnoiseEnabled?: boolean;
+  aecEnabled?: boolean;
+  agcEnabled?: boolean;
+  muted?: boolean;
+}
+
+export interface RemoteVoicePlayerOptions {
+  outputVolumePct?: number;
+  speakerDeviceId?: string;
+}
+
+type AudioContextWithSinkId = AudioContext & {
+  setSinkId?: (sinkId: string) => Promise<void>;
+};
+
+type MediaElementWithSinkId = HTMLMediaElement & {
+  setSinkId?: (sinkId: string) => Promise<void>;
+};
+
+function clampPct(val: number): number {
+  if (!Number.isFinite(val)) return 100;
+  return Math.max(0, Math.min(200, val));
+}
+
 const FRAME_SAMPLES = 960; // 20 ms @ 48 kHz
 
 class VoiceDsp {
@@ -215,6 +243,8 @@ class VoiceDsp {
   private gateOpen = false;
   private gateGain = 0;
   private agcGain = 1;
+  private rnnoiseEnabled = true;
+  private agcEnabled = true;
   private readonly sr: number;
   private readonly atk: number;
   private readonly rel: number;
@@ -223,6 +253,14 @@ class VoiceDsp {
     this.sr = sampleRate;
     this.atk = 1 - Math.exp(-1 / (sampleRate * 0.003));
     this.rel = 1 - Math.exp(-1 / (sampleRate * 0.05));
+  }
+
+  setOptions(opts: { rnnoiseEnabled?: boolean; agcEnabled?: boolean }): void {
+    if (typeof opts.rnnoiseEnabled === 'boolean') this.rnnoiseEnabled = opts.rnnoiseEnabled;
+    if (typeof opts.agcEnabled === 'boolean') {
+      this.agcEnabled = opts.agcEnabled;
+      if (!this.agcEnabled) this.agcGain = 1;
+    }
   }
 
   get isGateOpen(): boolean {
@@ -248,23 +286,29 @@ class VoiceDsp {
     for (let i = 0; i < n; i++) {
       const m = 0.5 * (Math.abs(inL[i]) + Math.abs(inR[i]));
       this.env += (m > this.env ? this.atk : this.rel) * (m - this.env);
-      if (this.env > openThr) {
-        this.gateOpen = true;
-        this.holdLeft = Math.round(0.08 * this.sr);
-      } else if (this.env < closeThr) {
-        if (this.holdLeft > 0) this.holdLeft--;
-        else this.gateOpen = false;
+      if (!this.rnnoiseEnabled) {
+        this.gateOpen = m > closeThr || this.env > closeThr;
+        this.gateGain = 1;
+      } else {
+        if (this.env > openThr) {
+          this.gateOpen = true;
+          this.holdLeft = Math.round(0.08 * this.sr);
+        } else if (this.env < closeThr) {
+          if (this.holdLeft > 0) this.holdLeft--;
+          else this.gateOpen = false;
+        }
+        const target = this.gateOpen ? 1 : 0;
+        this.gateGain += (target > this.gateGain ? 0.02 : 0.0007) * (target - this.gateGain);
       }
-      const target = this.gateOpen ? 1 : 0;
-      this.gateGain += (target > this.gateGain ? 0.02 : 0.0007) * (target - this.gateGain);
       const gl = inL[i] * this.gateGain;
       const gr = inR[i] * this.gateGain;
       preSq += 0.5 * (gl * gl + gr * gr);
-      outL[i] = VoiceDsp.softLimit(gl * this.agcGain);
-      outR[i] = VoiceDsp.softLimit(gr * this.agcGain);
+      const gain = this.agcEnabled ? this.agcGain : 1;
+      outL[i] = VoiceDsp.softLimit(gl * gain);
+      outR[i] = VoiceDsp.softLimit(gr * gain);
     }
     const lvl = Math.sqrt(preSq / n);
-    if (this.gateGain > 0.5 && lvl > 1e-4) {
+    if (this.agcEnabled && this.gateGain > 0.5 && lvl > 1e-4) {
       const targetRms = 0.1; // ≈ -20 dBFS
       const desired = Math.max(0.5, Math.min(16, targetRms / lvl));
       this.agcGain += (desired < this.agcGain ? 0.25 : 0.04) * (desired - this.agcGain);
@@ -277,10 +321,19 @@ export class VoiceEngine {
   source: 'MIC' | 'SYNTH' | 'IDLE' = 'IDLE';
   note = '';
   private stream: MediaStream | null = null;
+  private sourceNode: AudioNode | null = null;
+  private inputGainNode: GainNode | null = null;
   private nodes: AudioNode[] = [];
   private oscs: OscillatorNode[] = [];
   private proc: ScriptProcessorNode | null = null;
   private monitorOn = false;
+  private micMuted = false;
+  private inputGainPct = 100;
+  private deviceId = 'default';
+  private speakerDeviceId = 'default';
+  private rnnoiseEnabled = true;
+  private aecEnabled = true;
+  private agcEnabled = true;
   private dsp: VoiceDsp | null = null;
   private accL = new Float32Array(FRAME_SAMPLES);
   private accR = new Float32Array(FRAME_SAMPLES);
@@ -296,6 +349,92 @@ export class VoiceEngine {
     this.monitorOn = on;
   }
 
+  setMuted(muted: boolean): void {
+    this.micMuted = muted;
+    this.syncInputGain();
+  }
+
+  setInputGain(inputGainPct: number): void {
+    this.inputGainPct = clampPct(inputGainPct);
+    this.syncInputGain();
+  }
+
+  setDspOptions(opts: { rnnoiseEnabled?: boolean; aecEnabled?: boolean; agcEnabled?: boolean }): void {
+    if (typeof opts.rnnoiseEnabled === 'boolean') this.rnnoiseEnabled = opts.rnnoiseEnabled;
+    if (typeof opts.aecEnabled === 'boolean') this.aecEnabled = opts.aecEnabled;
+    if (typeof opts.agcEnabled === 'boolean') this.agcEnabled = opts.agcEnabled;
+    this.dsp?.setOptions({ rnnoiseEnabled: this.rnnoiseEnabled, agcEnabled: this.agcEnabled });
+  }
+
+  private syncInputGain(): void {
+    if (this.inputGainNode) {
+      this.inputGainNode.gain.value = this.micMuted ? 0 : this.inputGainPct / 100;
+    }
+  }
+
+  async setSpeakerDevice(speakerDeviceId: string): Promise<boolean> {
+    this.speakerDeviceId = speakerDeviceId || 'default';
+    if (!this.ctx) return true;
+    const sinkCtx = this.ctx as AudioContextWithSinkId;
+    if (typeof sinkCtx.setSinkId !== 'function') {
+      return this.speakerDeviceId === 'default';
+    }
+    try {
+      await sinkCtx.setSinkId(this.speakerDeviceId === 'default' ? '' : this.speakerDeviceId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async setInputDevice(deviceId: string): Promise<boolean> {
+    this.deviceId = deviceId || 'default';
+    if (!this.ctx || !this.inputGainNode) return true;
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) return false;
+
+    const constraints: MediaTrackConstraints = {
+      deviceId: this.deviceId !== 'default' ? { exact: this.deviceId } : undefined,
+      channelCount: 2,
+      echoCancellation: this.aecEnabled,
+      noiseSuppression: false,
+      autoGainControl: false,
+      sampleRate: 48000,
+    };
+
+    try {
+      const nextStream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
+      const prevStream = this.stream;
+      const prevSource = this.sourceNode;
+      for (const o of this.oscs) {
+        try {
+          o.stop();
+        } catch {
+          /* already stopped */
+        }
+      }
+      this.oscs = [];
+      if (prevSource) {
+        try {
+          prevSource.disconnect();
+        } catch {
+          /* ignore */
+        }
+      }
+      prevStream?.getTracks().forEach((t) => t.stop());
+
+      const nextSource = this.ctx.createMediaStreamSource(nextStream);
+      nextSource.connect(this.inputGainNode);
+      this.stream = nextStream;
+      this.sourceNode = nextSource;
+      this.nodes = [nextSource, this.inputGainNode];
+      this.source = 'MIC';
+      this.note = `Mic live @ ${this.ctx.sampleRate} Hz — RNNoise-class gate + AGC`;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   get sampleRate(): number {
     return this.ctx?.sampleRate ?? 0;
   }
@@ -305,28 +444,70 @@ export class VoiceEngine {
   }
 
   /** Must run inside a user gesture (JOIN click). */
-  async start(): Promise<void> {
-    if (this.ctx) return;
+  async start(opts?: VoiceStartOptions): Promise<void> {
+    if (opts) {
+      if (typeof opts.deviceId === 'string') this.deviceId = opts.deviceId || 'default';
+      if (typeof opts.inputGainPct === 'number') this.inputGainPct = clampPct(opts.inputGainPct);
+      if (typeof opts.speakerDeviceId === 'string') this.speakerDeviceId = opts.speakerDeviceId || 'default';
+      if (typeof opts.rnnoiseEnabled === 'boolean') this.rnnoiseEnabled = opts.rnnoiseEnabled;
+      if (typeof opts.aecEnabled === 'boolean') this.aecEnabled = opts.aecEnabled;
+      if (typeof opts.agcEnabled === 'boolean') this.agcEnabled = opts.agcEnabled;
+      if (typeof opts.muted === 'boolean') this.micMuted = opts.muted;
+    }
+    if (this.ctx) {
+      this.syncInputGain();
+      this.dsp?.setOptions({ rnnoiseEnabled: this.rnnoiseEnabled, agcEnabled: this.agcEnabled });
+      if (opts?.deviceId) await this.setInputDevice(opts.deviceId);
+      if (opts?.speakerDeviceId) await this.setSpeakerDevice(opts.speakerDeviceId);
+      return;
+    }
+    if (typeof window === 'undefined') throw new Error('WebAudio unavailable');
     const Ctor =
       window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!Ctor) throw new Error('WebAudio unavailable');
     const ctx = new Ctor({ sampleRate: 48000, latencyHint: 'interactive' });
     this.ctx = ctx;
     await ctx.resume().catch(() => undefined);
+    if (this.speakerDeviceId && this.speakerDeviceId !== 'default') {
+      await this.setSpeakerDevice(this.speakerDeviceId);
+    }
     this.dsp = new VoiceDsp(ctx.sampleRate);
+    this.dsp.setOptions({ rnnoiseEnabled: this.rnnoiseEnabled, agcEnabled: this.agcEnabled });
+
+    const inputGain = ctx.createGain();
+    inputGain.gain.value = this.micMuted ? 0 : this.inputGainPct / 100;
+    this.inputGainNode = inputGain;
 
     let src: AudioNode | null = null;
     try {
-      if (!navigator.mediaDevices?.getUserMedia) throw new Error('getUserMedia unavailable');
-      this.stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 2,
-          echoCancellation: true,
-          noiseSuppression: false,
-          autoGainControl: false,
-          sampleRate: 48000,
-        },
-      });
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+        throw new Error('getUserMedia unavailable');
+      }
+      const primaryAudio: MediaTrackConstraints = {
+        deviceId: this.deviceId && this.deviceId !== 'default' ? { exact: this.deviceId } : undefined,
+        channelCount: 2,
+        echoCancellation: this.aecEnabled,
+        noiseSuppression: false,
+        autoGainControl: false,
+        sampleRate: 48000,
+      };
+      try {
+        this.stream = await navigator.mediaDevices.getUserMedia({ audio: primaryAudio });
+      } catch (exactErr) {
+        if (this.deviceId && this.deviceId !== 'default') {
+          this.stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              channelCount: 2,
+              echoCancellation: this.aecEnabled,
+              noiseSuppression: false,
+              autoGainControl: false,
+              sampleRate: 48000,
+            },
+          });
+        } else {
+          throw exactErr;
+        }
+      }
       src = ctx.createMediaStreamSource(this.stream);
       this.source = 'MIC';
       this.note = `Mic live @ ${ctx.sampleRate} Hz — RNNoise-class gate + AGC`;
@@ -335,7 +516,8 @@ export class VoiceEngine {
       this.source = 'SYNTH';
       this.note = `Mic unavailable (${(e as Error)?.name ?? 'denied'}) — 48 kHz studio synth test voice`;
     }
-    this.nodes.push(src);
+    this.sourceNode = src;
+    this.nodes.push(src, inputGain);
 
     const proc = ctx.createScriptProcessor(1024, 2, 2);
     this.proc = proc;
@@ -360,7 +542,8 @@ export class VoiceEngine {
       }
       this.accumulate(dl, dr);
     };
-    src.connect(proc);
+    src.connect(inputGain);
+    inputGain.connect(proc);
     proc.connect(ctx.destination);
   }
 
@@ -486,6 +669,8 @@ export class VoiceEngine {
     this.ctx = null;
     this.proc = null;
     this.stream = null;
+    this.sourceNode = null;
+    this.inputGainNode = null;
     this.nodes = [];
     this.oscs = [];
     this.source = 'IDLE';
@@ -501,16 +686,101 @@ export class RemoteVoicePlayer {
   private nextAt = new Map<string, number>();
   private readonly out: GainNode;
   private readonly ctx: AudioContext;
+  private muted = false;
+  private outputVolumePct = 100;
+  private speakerDeviceId = 'default';
+  private routedToDirectDest = true;
+  private sinkDest: MediaStreamAudioDestinationNode | null = null;
+  private sinkAudioEl: HTMLAudioElement | null = null;
 
-  constructor(ctx: AudioContext) {
+  constructor(ctx: AudioContext, opts?: RemoteVoicePlayerOptions) {
     this.ctx = ctx;
     this.out = ctx.createGain();
-    this.out.gain.value = 1;
+    if (typeof opts?.outputVolumePct === 'number') {
+      this.outputVolumePct = clampPct(opts.outputVolumePct);
+    }
+    this.out.gain.value = this.outputVolumePct / 100;
     this.out.connect(ctx.destination);
+    if (opts?.speakerDeviceId && opts.speakerDeviceId !== 'default') {
+      void this.setSpeakerDevice(opts.speakerDeviceId);
+    }
+  }
+
+  setOutputVolume(outputVolumePct: number): void {
+    this.outputVolumePct = clampPct(outputVolumePct);
+    this.out.gain.value = this.muted ? 0 : this.outputVolumePct / 100;
   }
 
   setMuted(muted: boolean): void {
-    this.out.gain.value = muted ? 0 : 1;
+    this.muted = muted;
+    this.out.gain.value = this.muted ? 0 : this.outputVolumePct / 100;
+  }
+
+  async setSpeakerDevice(speakerDeviceId: string): Promise<boolean> {
+    this.speakerDeviceId = speakerDeviceId || 'default';
+    const targetId = this.speakerDeviceId === 'default' ? '' : this.speakerDeviceId;
+    const sinkCtx = this.ctx as AudioContextWithSinkId;
+
+    if (typeof sinkCtx.setSinkId === 'function') {
+      try {
+        await sinkCtx.setSinkId(targetId);
+        return true;
+      } catch {
+        // Fall through to HTMLAudioElement sink routing
+      }
+    }
+
+    if (targetId === '') {
+      if (!this.routedToDirectDest) {
+        this.teardownSinkElement();
+        this.out.connect(this.ctx.destination);
+        this.routedToDirectDest = true;
+      }
+      return true;
+    }
+
+    if (typeof Audio !== 'undefined' && typeof this.ctx.createMediaStreamDestination === 'function') {
+      try {
+        if (!this.sinkDest || !this.sinkAudioEl) {
+          this.out.disconnect();
+          this.routedToDirectDest = false;
+          this.sinkDest = this.ctx.createMediaStreamDestination();
+          this.out.connect(this.sinkDest);
+          this.sinkAudioEl = new Audio();
+          this.sinkAudioEl.srcObject = this.sinkDest.stream;
+        }
+        const mediaEl = this.sinkAudioEl as MediaElementWithSinkId;
+        if (typeof mediaEl.setSinkId === 'function') {
+          await mediaEl.setSinkId(targetId);
+          await this.sinkAudioEl.play().catch(() => undefined);
+          return true;
+        }
+      } catch {
+        // Restore direct destination on failure
+        this.teardownSinkElement();
+        if (!this.routedToDirectDest) {
+          this.out.connect(this.ctx.destination);
+          this.routedToDirectDest = true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private teardownSinkElement(): void {
+    if (this.sinkAudioEl) {
+      this.sinkAudioEl.pause();
+      this.sinkAudioEl.srcObject = null;
+      this.sinkAudioEl = null;
+    }
+    if (this.sinkDest) {
+      try {
+        this.out.disconnect(this.sinkDest);
+      } catch {
+        /* ignore */
+      }
+      this.sinkDest = null;
+    }
   }
 
   play(handle: string, mulaw: Uint8Array): void {
@@ -529,6 +799,7 @@ export class RemoteVoicePlayer {
   }
 
   dispose(): void {
+    this.teardownSinkElement();
     this.out.disconnect();
     this.nextAt.clear();
   }

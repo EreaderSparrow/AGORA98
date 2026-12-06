@@ -3,32 +3,46 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NT98 Console — Pitch-Black Edition + Zero-Trust E2EE Terminal Prototype</title>
+  <title>AGORA98 (NT98) v0.3.0 — Zero-Trust E2EE Console Live Demo</title>
   <style>
     /* ==========================================================================
-       NT98 ("Windows 98 Pitch-Black Edition + Terminal Console")
+       AGORA98 / NT98 v0.3.0 ("Win98 Refined Silver & Gunmetal Charcoal")
        Master Design Tokens & Strict Zero-Radius Geometry Contract
        100% Standalone Zero-Server Prototype (file:// ready, zero external deps)
        ========================================================================== */
     :root {
+      /* Canonical Base Tokens (preserved for contract compliance) */
       --nt98-bg-void: #000000;
       --nt98-bg-surface: #0d0d0d;
       --nt98-bg-raised: #141414;
-      --nt98-bevel-light: #3a3a3a;
+      --nt98-accent-green: #00ff66;
+      --nt98-accent-amber: #ffb000;
+      --nt98-text-silver: #c0c0c0;
+
+      /* v0.3.0 Refined Silver & Gunmetal Charcoal Semantic Tokens (~90% neutral chrome, ~10% soft #2bd968 status) */
+      --nt98-ui-bg: #060606;
+      --nt98-ui-panel: #0c0c0c;
+      --nt98-ui-gunmetal: #161616;
+      --nt98-ui-control: #1e1e1e;
+      --nt98-ui-bevel-hi: #383838;
+      --nt98-ui-bevel-lo: #050505;
+      --nt98-ui-text: #dedede;
+      --nt98-ui-muted: #8a8a8a;
+      --nt98-status-accent: #2bd968;
+      --nt98-status-accent-dim: #1c7a3e;
+
+      --nt98-bevel-light: #383838;
       --nt98-bevel-mid: #242424;
       --nt98-bevel-dark: #0a0a0a;
       --nt98-bevel-deep: #000000;
-      --nt98-accent-green: #00ff66;
-      --nt98-accent-green-dim: #00993d;
-      --nt98-accent-amber: #ffb000;
-      --nt98-accent-red: #ff3b30;
-      --nt98-accent-cyan: #00e5ff;
-      --nt98-text-silver: #c0c0c0;
-      --nt98-text-bright: #e4e4e4;
-      --nt98-text-muted: #7a7a7a;
-      --nt98-titlebar-active: linear-gradient(90deg, #002b12 0%, #000000 100%);
-      --nt98-titlebar-inactive: linear-gradient(90deg, #1a1a1a 0%, #080808 100%);
-      --nt98-font-stack: 'Fixedsys Excelsior 3.01', 'Terminus', 'PxPlus IBM VGA8', 'JetBrains Mono', 'Consolas', 'Courier New', monospace;
+      --nt98-accent-green-dim: #1c7a3e;
+      --nt98-accent-red: #e05248;
+      --nt98-accent-cyan: #72c4d4;
+      --nt98-text-bright: #f0f0f0;
+      --nt98-text-muted: #8a8a8a;
+      --nt98-titlebar-active: linear-gradient(90deg, #1d2022 0%, #0d0e10 100%);
+      --nt98-titlebar-inactive: linear-gradient(90deg, #161616 0%, #090909 100%);
+      --nt98-font-stack: 'JetBrains Mono', 'Consolas', 'SF Mono', 'Terminus', 'Courier New', monospace;
     }
 
     *, *::before, *::after {
@@ -1616,14 +1630,528 @@
     }
 
     .live-voice-info .warn { color: var(--nt98-accent-amber); }
-    .live-voice-info .ok { color: var(--nt98-accent-green); }
+    .live-voice-info .ok { color: var(--nt98-status-accent); }
 
     .ephemeral-swarm-widget.real-seed {
-      border-color: var(--nt98-accent-green-dim);
+      border-color: var(--nt98-ui-bevel-hi);
+    }
+
+    /* ==========================================================================
+       v0.3.0 REFINED WIN98 SILVER & GUNMETAL CHARCOAL THEME (~90% neutral / ~10% #2bd968)
+       ========================================================================== */
+    html, body {
+      background-color: var(--nt98-ui-bg);
+      color: var(--nt98-ui-text);
+    }
+
+    .bevel-outset {
+      background-color: var(--nt98-ui-gunmetal);
+      border-top-color: var(--nt98-ui-bevel-hi);
+      border-left-color: var(--nt98-ui-bevel-hi);
+      border-right-color: var(--nt98-ui-bevel-lo);
+      border-bottom-color: var(--nt98-ui-bevel-lo);
+    }
+
+    .bevel-inset {
+      background-color: var(--nt98-ui-bg);
+    }
+
+    .nt98-btn {
+      color: var(--nt98-ui-text);
+      background-color: var(--nt98-ui-control);
+    }
+
+    .nt98-btn:hover {
+      color: #ffffff;
+      background-color: #282828;
+    }
+
+    .nt98-btn:focus-visible {
+      outline: 1px dotted var(--nt98-ui-text);
+    }
+
+    .nt98-btn-green {
+      color: var(--nt98-ui-text);
+      border-top-color: #464646;
+      border-left-color: #464646;
+    }
+
+    .nt98-btn-green:hover {
+      color: #ffffff;
+      background-color: #272d29;
+    }
+
+    .nt98-btn-amber {
+      color: #e6c67c;
+    }
+
+    .nt98-btn-amber:hover {
+      color: #ffdd8f;
+      background-color: #262014;
+    }
+
+    .titlebar-text {
+      color: var(--nt98-ui-text);
+    }
+
+    .pixel-tag {
+      border-color: #363636;
+      background-color: #121212;
+      color: var(--nt98-ui-text);
+    }
+
+    .pixel-tag.version-badge {
+      border-color: #4a4a4a;
+      background-color: #1d1d1d;
+      color: #f0f0f0;
+      font-weight: 700;
+    }
+
+    .pixel-tag.status-live-tag {
+      border-color: var(--nt98-status-accent-dim);
+      background-color: #0b1910;
+      color: var(--nt98-status-accent);
+    }
+
+    .nt98-menubar,
+    .nt98-toolbar,
+    .nt98-statusbar,
+    .nt98-workspace,
+    .nt98-input-bar,
+    .dialog-body,
+    .dialog-footer {
+      background-color: var(--nt98-ui-panel);
+    }
+
+    .nt98-livebar {
+      background-color: #090909;
+    }
+
+    .livebar-label {
+      color: var(--nt98-ui-text);
+    }
+
+    .menu-trigger {
+      color: var(--nt98-ui-text);
+    }
+
+    .menu-trigger:hover,
+    .menu-trigger.open {
+      background-color: #262626;
+      color: #ffffff;
+      border: 1px solid #484848;
+      padding: 1px 6px;
+    }
+
+    .menu-dropdown {
+      background-color: var(--nt98-ui-gunmetal);
+      min-width: 268px;
+    }
+
+    .menu-item {
+      color: var(--nt98-ui-text);
+    }
+
+    .menu-item:hover {
+      background-color: #2b2b2b;
+      color: #ffffff;
+    }
+
+    .menu-item .menu-shortcut {
+      color: var(--nt98-ui-muted);
+      font-size: 11px;
+    }
+
+    .server-tab {
+      color: var(--nt98-ui-muted);
+      background-color: var(--nt98-ui-gunmetal);
+    }
+
+    .server-tab.active {
+      background-color: #242424;
+      color: #ffffff;
+      border-top: 1px solid #525252;
+    }
+
+    .channel-row {
+      color: var(--nt98-ui-text);
+    }
+
+    .channel-row.active {
+      background-color: #202020;
+      color: #ffffff;
+      border: 1px solid #3c3c3c;
+    }
+
+    .channel-title-name {
+      color: var(--nt98-ui-text);
+    }
+
+    .voice-header {
+      color: var(--nt98-ui-text);
+    }
+
+    .sframe-badge {
+      background-color: #161616;
+      color: var(--nt98-ui-muted);
+      border-color: #323232;
+    }
+
+    /* High-signal ~10% soft #2bd968 accents ONLY: status dots, speaking indicator, Live Preview prefix, single ✓ receipt */
+    .led-dot.on-green {
+      background-color: var(--nt98-status-accent);
+      box-shadow: 0 0 3px rgba(43, 217, 104, 0.55);
+    }
+
+    .voice-peer-row.speaking {
+      border-color: var(--nt98-status-accent-dim);
+      color: var(--nt98-ui-text);
+    }
+
+    .voice-peer-row.speaking .vu-bar.lit {
+      background-color: var(--nt98-status-accent);
+    }
+
+    .vu-fill {
+      color: var(--nt98-status-accent);
+    }
+
+    .role-chip.root {
+      color: var(--nt98-ui-text);
+      border-color: #3c3c3c;
+    }
+
+    #historic-console-log,
+    .console-msg-row,
+    .msg-body {
+      color: var(--nt98-ui-text);
+      background-color: var(--nt98-ui-bg);
+    }
+
+    .msg-ts {
+      color: var(--nt98-ui-muted);
+    }
+
+    .msg-handle.self {
+      color: #f0f0f0;
+    }
+
+    .single-check-receipt {
+      color: var(--nt98-status-accent);
+      background-color: #08170d;
+      border: 1px solid #184d2a;
+    }
+
+    .single-check-receipt:hover {
+      background-color: #0f2918;
+      border-color: var(--nt98-status-accent);
+    }
+
+    .live-deck-header {
+      background-color: var(--nt98-ui-gunmetal);
+      color: var(--nt98-ui-text);
+    }
+
+    #live-preview-deck {
+      background-color: var(--nt98-ui-bg);
+    }
+
+    .live-typer-row {
+      color: var(--nt98-ui-text);
+      text-shadow: none;
+    }
+
+    .live-typer-user,
+    .live-typer-row.peer-row .live-typer-user {
+      color: var(--nt98-status-accent);
+    }
+
+    .live-typer-row.is-backspacing {
+      color: #f0f0f0;
+      text-shadow: none;
+    }
+
+    .nt98-retro-dots {
+      color: var(--nt98-status-accent);
+      text-shadow: none;
+    }
+
+    .commit-flight-ghost {
+      color: var(--nt98-ui-text);
+      text-shadow: none;
+    }
+
+    .live-deck-idle {
+      color: var(--nt98-ui-muted);
+    }
+
+    .console-prompt {
+      color: var(--nt98-ui-text);
+    }
+
+    #console-chat-input {
+      color: #f4f4f4;
+    }
+
+    .inspector-box {
+      background-color: var(--nt98-ui-bg);
+      border-color: #242424;
+    }
+
+    .inspector-title {
+      color: var(--nt98-ui-text);
+    }
+
+    .hex-dump-box {
+      color: #b8c4bc;
+      border-color: #262626;
+    }
+
+    .pkt-ok {
+      color: #a8b4ac;
+    }
+
+    .budget-meter-fill {
+      background-color: var(--nt98-status-accent);
+    }
+
+    .win98-fieldset {
+      background-color: var(--nt98-ui-bg);
+      border-color: #343434;
+    }
+
+    .win98-fieldset legend {
+      color: var(--nt98-ui-text);
+    }
+
+    .nt98-select,
+    .nt98-number {
+      background-color: var(--nt98-ui-bg);
+      color: var(--nt98-ui-text);
+    }
+
+    .nt98-check-label {
+      color: var(--nt98-ui-text);
+    }
+
+    .nt98-check-label input[type="checkbox"] {
+      accent-color: var(--nt98-status-accent);
+    }
+
+    .live-chip {
+      border-color: #444444;
+      color: var(--nt98-ui-muted);
+      background-color: #141414;
+    }
+
+    .live-chip.live {
+      border-color: var(--nt98-status-accent-dim);
+      color: var(--nt98-status-accent);
+      background-color: #0b1910;
+    }
+
+    .status-cell {
+      color: var(--nt98-ui-text);
+      background-color: var(--nt98-ui-bg);
+    }
+
+    .swarm-zero-cache-tag {
+      color: var(--nt98-status-accent);
+      background-color: #0b1910;
+      border-color: var(--nt98-status-accent-dim);
+    }
+
+    .swarm-ascii-bar {
+      color: var(--nt98-ui-text);
+      border-color: #2c2c2c;
+    }
+
+    /* ==========================================================================
+       v0.3.0 Bottom-Left Custom User Profile Dock
+       ========================================================================== */
+    .profile-dock {
+      padding: 6px;
+      background-color: var(--nt98-ui-gunmetal);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+
+    .profile-dock-top {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .profile-avatar-box {
+      width: 28px;
+      height: 28px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 12px;
+      color: #060606;
+      background-color: #dedede;
+      border: 1px solid #484848;
+      flex-shrink: 0;
+      position: relative;
+    }
+
+    .profile-avatar-dot {
+      position: absolute;
+      right: -2px;
+      bottom: -2px;
+      width: 8px;
+      height: 8px;
+      background-color: var(--nt98-status-accent);
+      border: 1px solid #000000;
+    }
+
+    .profile-meta {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .profile-display-name {
+      font-size: 12px;
+      font-weight: 700;
+      color: #f0f0f0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .profile-handle-line {
+      font-size: 10px;
+      color: var(--nt98-ui-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .profile-dock-actions {
+      display: flex;
+      gap: 4px;
+    }
+
+    .profile-dock-actions .nt98-btn {
+      flex: 1;
+      font-size: 11px;
+      padding: 2px 5px;
+    }
+
+    /* ==========================================================================
+       v0.3.0 Universal Delegated [data-tip] Win98 Hover Tooltip
+       ========================================================================== */
+    #nt98-hover-tooltip {
+      display: none;
+      position: fixed;
+      z-index: 9800;
+      max-width: 310px;
+      padding: 5px 8px;
+      background-color: #161616;
+      color: var(--nt98-ui-text);
+      font-size: 11px;
+      line-height: 1.38;
+      pointer-events: none;
+    }
+
+    #nt98-hover-tooltip.visible {
+      display: block;
+    }
+
+    .hover-tip-title {
+      font-weight: 700;
+      color: #ffffff;
+      margin-bottom: 2px;
+      border-bottom: 1px solid #2e2e2e;
+      padding-bottom: 2px;
+    }
+
+    .hover-tip-body {
+      color: #cfcfcf;
+    }
+
+    /* ==========================================================================
+       v0.3.0 Modals: Hardware Devices, Profile Editor & Quick Start Guide
+       ========================================================================== */
+    .guide-tabs {
+      display: flex;
+      gap: 3px;
+      border-bottom: 1px solid #2e2e2e;
+      padding-bottom: 5px;
+    }
+
+    .guide-pane {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .guide-pane.active {
+      display: flex;
+    }
+
+    .device-meter-track {
+      height: 12px;
+      background-color: #000000;
+      border: 1px solid #343434;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .device-meter-fill {
+      height: 100%;
+      width: 0%;
+      background-color: var(--nt98-status-accent);
+    }
+
+    .camera-preview-box {
+      width: 100%;
+      height: 168px;
+      background-color: #000000;
+      border: 1px solid #343434;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--nt98-ui-muted);
+      font-size: 11px;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .camera-preview-box video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: none;
+    }
+
+    .swatch-row {
+      display: flex;
+      gap: 6px;
+      margin-top: 4px;
+    }
+
+    .avatar-swatch {
+      width: 22px;
+      height: 22px;
+      border: 1px solid #484848;
+      cursor: pointer;
+    }
+
+    .avatar-swatch.selected {
+      outline: 2px solid #ffffff;
+      outline-offset: 1px;
     }
   </style>
 </head>
-<body class="nt98-crisp-pixel">
+<body>
   <div id="desktop-shell">
 
     <!-- Displayed when WebView is suspended to System Tray during Gaming Mode -->
@@ -1647,79 +2175,93 @@
       <header class="nt98-titlebar">
         <div class="titlebar-left">
           <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" style="flex-shrink:0;">
-            <rect x="0" y="1" width="16" height="14" fill="#000000" stroke="#3a3a3a" stroke-width="1"/>
-            <rect x="1" y="2" width="14" height="3" fill="#004d1f"/>
-            <path d="M3 8 L6 10 L3 12" stroke="#00ff66" stroke-width="1.5" fill="none"/>
-            <rect x="8" y="11" width="4" height="1.5" fill="#00ff66"/>
+            <rect x="0" y="1" width="16" height="14" fill="#060606" stroke="#4a4a4a" stroke-width="1"/>
+            <rect x="1" y="2" width="14" height="3" fill="#242729"/>
+            <path d="M3 8 L6 10 L3 12" stroke="#dedede" stroke-width="1.5" fill="none"/>
+            <rect x="8" y="11" width="4" height="1.5" fill="#2bd968"/>
           </svg>
           <span class="titlebar-text" id="window-title-label">
-            NT98 Console [v0.9.8] — #core-rust @ NT98 Core Dev
+            AGORA98 v0.3.0 — #core-rust @ NT98 CORE DEV
           </span>
         </div>
         <div style="display:flex; align-items:center;">
           <div class="titlebar-badges">
-            <span class="pixel-tag" title="Supported: Windows, macOS, Linux, Android. iOS/iPadOS excluded via Cargo compile_error!">WIN | MAC | LINUX | ANDROID (NO-iOS)</span>
-            <span class="pixel-tag pixel-tag-amber" id="titlebar-epoch-badge">MLS EPOCH #14</span>
+            <span class="pixel-tag version-badge" data-tip-title="AGORA98 Release v0.3.0" data-tip="Refined Win98 Silver & Gunmetal theme, interactive dropdown menus, hardware Mic/Speaker/Camera pickers, custom profile, and 1-click Create/Join Server.">v0.3.0</span>
+            <span class="pixel-tag" data-tip-title="Supported Platforms" data-tip="Native desktop & mobile builds for Windows, macOS, Linux, and Android.">WIN | MAC | LINUX | ANDROID</span>
+            <span class="pixel-tag pixel-tag-amber" id="titlebar-epoch-badge" data-tip-title="OpenMLS Group Epoch" data-tip="Current RFC 9420 MLS cryptographic epoch. Rotate in Tools to ratchet all channel keys.">MLS EPOCH #14</span>
           </div>
           <div class="titlebar-controls">
-            <button class="nt98-btn caption-btn" id="btn-caption-min" title="Minimize & Suspend WebView (Gaming Tray Mode)">_</button>
-            <button class="nt98-btn caption-btn" id="btn-caption-max" title="Toggle Windowed / Maximized">□</button>
-            <button class="nt98-btn caption-btn" id="btn-caption-close" title="Reset Demo Session">×</button>
+            <button class="nt98-btn caption-btn" id="btn-caption-min" data-tip-title="Gaming Tray Suspend" data-tip="Minimize and suspend the WebView to system tray (~17 MB RSS, 0.0% GPU while keeping voice alive).">_</button>
+            <button class="nt98-btn caption-btn" id="btn-caption-max" data-tip-title="Toggle Window Size" data-tip="Switch between full-viewport maximized console and floating Win98 windowed mode.">□</button>
+            <button class="nt98-btn caption-btn" id="btn-caption-close" data-tip-title="Session Info" data-tip="Standalone offline-capable demo window. Use File menu to clear log or suspend.">×</button>
           </div>
         </div>
       </header>
 
-      <!-- 2. Classic Windows 98 Menu Bar -->
+      <!-- 2. Classic Windows 98 Menu Bar (File / Servers / Voice & Video / Tools / Help) -->
       <nav class="nt98-menubar" aria-label="Main Menu">
         <div class="menubar-items" id="menubar-root">
-          <div class="menu-trigger" data-menu="session">
-            <u>S</u>ession
+          <div class="menu-trigger" data-menu="file" data-tip-title="File Menu" data-tip="Manage your custom user profile, export identity backup, clear logs, or suspend to tray.">
+            <u>F</u>ile
             <div class="menu-dropdown bevel-outset">
-              <div class="menu-item" data-action="trigger-peer-typo"><span>Trigger Peer Live Backspace Demo</span><span>F2</span></div>
-              <div class="menu-item" data-action="toggle-auto-peers"><span id="menu-auto-peers-label">Autonomous Peer Typers: ON</span><span>F3</span></div>
+              <div class="menu-item" data-action="open-profile-modal"><span>Edit User Profile &amp; @username...</span><span class="menu-shortcut">Ctrl+U</span></div>
+              <div class="menu-item" data-action="open-devices-modal"><span>Audio &amp; Video Hardware Settings...</span><span class="menu-shortcut">Ctrl+,</span></div>
               <div class="menu-sep"></div>
-              <div class="menu-item" data-action="tray-suspend"><span>Minimize &amp; Suspend WebView (Gaming Mode)</span><span>F9</span></div>
-              <div class="menu-item" data-action="clear-console"><span>Clear Current Historic Console Log</span><span>Ctrl+L</span></div>
+              <div class="menu-item" data-action="clear-console"><span>Clear Current Historic Console Log</span><span class="menu-shortcut">Ctrl+L</span></div>
+              <div class="menu-item" data-action="tray-suspend"><span>Minimize &amp; Suspend to Gaming Tray</span><span class="menu-shortcut">F9</span></div>
             </div>
           </div>
 
-          <div class="menu-trigger" data-menu="crypto">
-            <u>C</u>rypto/MLS
+          <div class="menu-trigger" data-menu="servers" data-tip-title="Servers Menu" data-tip="Create a new encrypted server, join via 256-bit invite URI, or toggle the live E2EE blind relay.">
+            <u>S</u>ervers
             <div class="menu-dropdown bevel-outset">
-              <div class="menu-item" data-action="rotate-epoch"><span>Rotate OpenMLS Group Epoch O(log N)</span><span>Ctrl+E</span></div>
-              <div class="menu-item" data-action="toggle-jitter"><span>Toggle 18% UDP Keystroke Reorder/Jitter</span><span>Ctrl+J</span></div>
-              <div class="menu-item" data-action="inject-stale"><span>Inject Stale Out-of-Order Datagram (seq &lt;= watermark)</span><span>Ctrl+D</span></div>
+              <div class="menu-item" data-action="open-guide-create"><span>Create New Server (1-Click)...</span><span class="menu-shortcut">Ctrl+N</span></div>
+              <div class="menu-item" data-action="open-guide-join"><span>Join Server via 256-bit Invite...</span><span class="menu-shortcut">Ctrl+J</span></div>
               <div class="menu-sep"></div>
-              <div class="menu-item" data-action="toggle-inspector"><span>Toggle Wire &amp; Exporter Inspector Pane</span><span>F12</span></div>
-              <div class="menu-item" data-action="relay-toggle"><span>Toggle Live E2EE Blind Relay (SSE + AEAD-only publish)</span><span></span></div>
+              <div class="menu-item" data-action="relay-toggle"><span>Toggle Live E2EE Blind Relay (SSE + AEAD)</span><span class="menu-shortcut"></span></div>
+              <div class="menu-item" data-action="rotate-epoch"><span>Rotate OpenMLS Group Epoch O(log N)</span><span class="menu-shortcut">Ctrl+E</span></div>
             </div>
           </div>
 
-          <div class="menu-trigger" data-menu="media">
-            <u>U</u>ncapped Media
+          <div class="menu-trigger" data-menu="voice-video" data-tip-title="Voice &amp; Video Menu" data-tip="Pick your Microphone, Speaker, and Camera, test hardware live, or start an uncapped 4K/240 screen share.">
+            <u>V</u>oice &amp; Video
             <div class="menu-dropdown bevel-outset">
-              <div class="menu-item" data-action="open-screenshare"><span>Configure 4K/240fps HW Encoder &amp; 510k Opus...</span><span>Ctrl+M</span></div>
-              <div class="menu-item" data-action="quick-start-4k240"><span>Quick-Start 4K @ 240 FPS AV1 + SFrame Stream</span><span></span></div>
-              <div class="menu-item" data-action="stop-screenshare"><span>Stop Active Uncapped Screen Share</span><span></span></div>
-              <div class="menu-item" data-action="live-voice-toggle"><span>Join / Leave Real 48 kHz WebAudio Voice (Mic or Synth)</span><span></span></div>
+              <div class="menu-item" data-action="open-devices-modal"><span>Hardware Mic / Speaker / Camera Picker...</span><span class="menu-shortcut"></span></div>
+              <div class="menu-item" data-action="live-voice-toggle"><span>Join / Leave Real 48 kHz WebAudio Voice</span><span class="menu-shortcut"></span></div>
+              <div class="menu-sep"></div>
+              <div class="menu-item" data-action="open-screenshare"><span>Configure Uncapped 4K/240fps &amp; 510k Opus...</span><span class="menu-shortcut">Ctrl+M</span></div>
+              <div class="menu-item" data-action="quick-start-4k240"><span>Quick-Start 4K @ 240 FPS AV1 + SFrame Stream</span><span class="menu-shortcut"></span></div>
+              <div class="menu-item" data-action="stop-screenshare"><span>Stop Active Uncapped Screen Share</span><span class="menu-shortcut"></span></div>
             </div>
           </div>
 
-          <div class="menu-trigger" data-menu="p2p">
-            <u>P</u>2P Swarm
+          <div class="menu-trigger" data-menu="tools" data-tip-title="Tools &amp; Diagnostics Menu" data-tip="Protocol diagnostics, P2P file seeding, Demo Bot toggle, Wire Inspector, and display options.">
+            <u>T</u>ools
             <div class="menu-dropdown bevel-outset">
-              <div class="menu-item" data-action="open-p2p-modal"><span>Seed 100GB+ Zero-Cache File (iroh BLAKE3 Bao)...</span><span>Ctrl+P</span></div>
-              <div class="menu-item" data-action="quick-seed-128gb"><span>Instant Offer: 128.4 GB Raw Capture (0 B Cache)</span><span></span></div>
-              <div class="menu-item" data-action="seed-real-file"><span>Seed Real File from Disk (slice / SHA-256 / AES-GCM)...</span><span></span></div>
+              <div class="menu-item" data-action="toggle-auto-peers"><span id="menu-auto-peers-label">Demo Bot (Autonomous Typers): OFF</span><span class="menu-shortcut">F3</span></div>
+              <div class="menu-item" data-action="trigger-peer-typo"><span>Trigger Single Peer Live Backspace Demo</span><span class="menu-shortcut">F2</span></div>
+              <div class="menu-sep"></div>
+              <div class="menu-item" data-action="toggle-jitter"><span id="menu-jitter-label">Simulate 18% UDP Keystroke Jitter: OFF</span><span class="menu-shortcut"></span></div>
+              <div class="menu-item" data-action="inject-stale"><span>Inject Stale Out-of-Order Seq (O(1) Drop Test)</span><span class="menu-shortcut"></span></div>
+              <div class="menu-item" data-action="rotate-epoch"><span>Rotate OpenMLS Group Epoch (FS + PCS Test)</span><span class="menu-shortcut"></span></div>
+              <div class="menu-sep"></div>
+              <div class="menu-item" data-action="open-p2p-modal"><span>Seed 100GB+ Zero-Cache File (Simulated)...</span><span class="menu-shortcut">Ctrl+P</span></div>
+              <div class="menu-item" data-action="seed-real-file"><span>Seed Real File from Disk (SHA-256 + AES-GCM)...</span><span class="menu-shortcut"></span></div>
+              <div class="menu-sep"></div>
+              <div class="menu-item" data-action="toggle-inspector"><span>Toggle Wire &amp; Exporter Inspector Pane</span><span class="menu-shortcut">F12</span></div>
+              <div class="menu-item" data-action="toggle-crisp-font"><span id="menu-crisp-label">Crisp Bitmap Pixel Font: OFF</span><span class="menu-shortcut"></span></div>
+              <div class="menu-item" data-action="toggle-scanlines"><span>Toggle Subtle CRT Scanline Overlay</span><span class="menu-shortcut"></span></div>
+              <div class="menu-item" data-action="toggle-hold-ack"><span>Toggle Hold Recipient Viewport Read Ack</span><span class="menu-shortcut"></span></div>
             </div>
           </div>
 
-          <div class="menu-trigger" data-menu="view">
-            <u>V</u>iew/Perf
+          <div class="menu-trigger" data-menu="help" data-tip-title="Help Menu" data-tip="Open the Quick Start Guide to create or join a server, or check GitHub Releases for AGORA98 updates.">
+            <u>H</u>elp
             <div class="menu-dropdown bevel-outset">
-              <div class="menu-item" data-action="toggle-crisp-font"><span>Toggle Crisp Bitmap Pixel Font Mode</span><span></span></div>
-              <div class="menu-item" data-action="toggle-scanlines"><span>Toggle Subtle CRT Scanline Overlay</span><span></span></div>
-              <div class="menu-item" data-action="toggle-hold-ack"><span>Toggle Hold Recipient Viewport Read Ack</span><span></span></div>
+              <div class="menu-item" data-action="open-guide-create"><span>Quick Start Guide (Create / Join Server)...</span><span class="menu-shortcut">F1</span></div>
+              <div class="menu-item" data-action="open-guide-updates"><span>Check for Updates (GitHub Releases)...</span><span class="menu-shortcut"></span></div>
+              <div class="menu-sep"></div>
+              <div class="menu-item" data-action="open-guide-tour"><span>About AGORA98 v0.3.0 &amp; 5 Mechanics</span><span class="menu-shortcut"></span></div>
             </div>
           </div>
         </div>
@@ -1729,85 +2271,75 @@
         </div>
       </nav>
 
-      <!-- 3. One-Click Interactive Showcase Toolbar -->
+      <!-- 3. Streamlined v0.3.0 Quick-Action Toolbar (Diagnostic tests tucked in Tools menu) -->
       <div class="nt98-toolbar">
-        <button class="nt98-btn nt98-btn-green" id="btn-trigger-backspace" title="Watch a peer type a mistake and backspace character-by-character in the 19px Live Preview Deck">
-          ⚡ Peer Backspace Demo
+        <button class="nt98-btn" id="btn-open-quick-guide" data-tip-title="Quick Start Guide" data-tip="1-click Create Server, Join Server via 256-bit invite URI, or check GitHub for AGORA98 updates.">
+          [? Quick Guide]
         </button>
 
-        <button class="nt98-btn" id="btn-toggle-jitter" title="Simulate 18% UDP reordering & packet loss on unreliable keystroke datagrams (ordered: false, maxRetransmits: 0)">
-          <span class="led-dot" id="led-jitter"></span>
-          UDP Jitter: <span id="lbl-jitter-state">OFF</span>
+        <button class="nt98-btn" id="btn-open-devices" data-tip-title="Audio &amp; Video Hardware" data-tip="Select your Microphone, Speaker, and Camera with live Test Mic, Play Test Sound, and Test Camera preview.">
+          ⚙ Mic / Cam / Audio
         </button>
 
-        <button class="nt98-btn" id="btn-inject-stale" title="Inject a delayed stale KeystrokeDatagramV1 packet with monotonic_seq <= high_watermark to prove O(1) drop & zero HOL blocking">
-          ↯ Inject Stale Seq
+        <button class="nt98-btn" id="btn-open-screenshare" data-tip-title="Uncapped Screen Share &amp; 510k Opus" data-tip="Configure 1080p–4K @ up to 240+ FPS hardware video encoding and 510 kbps fullband stereo Opus audio.">
+          🖥️ 4K/240 Share
         </button>
 
-        <div class="toolbar-divider"></div>
-
-        <button class="nt98-btn nt98-btn-amber" id="btn-open-p2p" title="Launch an ephemeral 100GB+ iroh BLAKE3 Bao zero-cache P2P swarm widget that vanishes at 100% or abort">
-          📦 Seed 100GB+ P2P
-        </button>
-
-        <button class="nt98-btn nt98-btn-green" id="btn-open-screenshare" title="Open Uncapped Hardware Screen Share (1080p/1440p/UWQHD/4K/Native, 30-240+ FPS, AV1/HEVC/VP9) & 510kbps Opus DSP Modal">
-          🖥️ Uncapped 4K/240 + 510k Opus
-        </button>
-
-        <button class="nt98-btn" id="btn-rotate-epoch" title="Advance OpenMLS RFC 9420 Epoch in O(log N) and rotate SFrame + Keystroke + P2P Exporter keys">
-          🔑 Rotate MLS Epoch
+        <button class="nt98-btn nt98-btn-amber" id="btn-open-p2p" data-tip-title="Zero-Cache 100GB+ P2P Swarm" data-tip="Launch an ephemeral BLAKE3 Bao P2P file transfer widget that vanishes automatically at 100% or abort.">
+          📦 100GB+ P2P
         </button>
 
         <div class="toolbar-divider"></div>
 
-        <button class="nt98-btn active" id="btn-toggle-crisp" title="Toggle crisp non-antialiased pixel rendering vs smoothed font">
-          Aa Crisp Pixel: <span id="lbl-crisp-state">ON</span>
+        <button class="nt98-btn" id="btn-toggle-demo-bot" data-tip-title="Autonomous Demo Bot" data-tip="Off by default so chat stays quiet. Click to toggle simulated peers typing live character-by-character with backspaces.">
+          <span class="led-dot" id="led-demo-bot"></span>
+          Demo Bot: <span id="lbl-demo-bot-state">OFF</span>
         </button>
 
-        <button class="nt98-btn" id="btn-tray-suspend" title="Simulate gaming minimize-to-tray WebView suspension (<18 MB Rust daemon RSS, 0.0% GPU)">
-          💤 Gaming Tray Suspend
-        </button>
-
-        <button class="nt98-btn active" id="btn-toggle-inspector" title="Show/hide live Wire Protocol & MLS Exporter Inspector">
+        <button class="nt98-btn active" id="btn-toggle-inspector" data-tip-title="Wire &amp; Crypto Inspector" data-tip="Show or hide the live KeystrokeDatagramV1 wire frame, OpenMLS exporters, and gaming resource telemetry.">
           🔍 Wire Inspector
+        </button>
+
+        <button class="nt98-btn" id="btn-tray-suspend" data-tip-title="Gaming Tray Suspend" data-tip="Simulate minimizing to system tray with WebView teardown (~17.4 MB RSS, 0.0% GPU).">
+          💤 Tray Suspend
         </button>
       </div>
 
       <!-- 3b. LIVE LAB: optional E2EE blind relay + 256-bit invites + real file seeding (offline-ready) -->
       <div class="nt98-livebar" id="live-lab-bar">
-        <span class="livebar-label">LIVE LAB</span>
-        <button type="button" class="nt98-btn" id="btn-relay-toggle" title="Connect to an NT98 blind relay (SSE + AEAD-only publish). Off = fully local simulation.">[RELAY: OFF]</button>
-        <input type="text" id="relay-url-input" class="nt98-number" spellcheck="false" autocomplete="off" aria-label="Relay base URL" />
-        <button type="button" class="nt98-btn nt98-btn-green" id="btn-proto-cloud" title="Preset: Global HTTPS Cloud Blind Relay (https://relay.agora98.workers.dev)">[CLOUD]</button>
-        <button type="button" class="nt98-btn" id="btn-proto-local" title="Preset: Localhost Blind Relay (http://127.0.0.1:4198)">[:4198]</button>
+        <span class="livebar-label">LIVE RELAY</span>
+        <button type="button" class="nt98-btn" id="btn-relay-toggle" data-tip-title="Toggle Live E2EE Blind Relay" data-tip="Connect to an AGORA98 blind relay (SSE + AEAD ciphertext only). Off = 100% local offline mode.">[RELAY: OFF]</button>
+        <input type="text" id="relay-url-input" class="nt98-number" spellcheck="false" autocomplete="off" aria-label="Relay base URL" data-tip-title="Blind Relay Endpoint" data-tip="HTTPS cloud relay or local port 4198 relay URL. Only AEAD ciphertext ever leaves your browser." />
+        <button type="button" class="nt98-btn" id="btn-proto-cloud" data-tip-title="Cloud Relay Preset" data-tip="Select the global HTTPS Cloud Blind Relay endpoint.">[CLOUD]</button>
+        <button type="button" class="nt98-btn" id="btn-proto-local" data-tip-title="Localhost Relay Preset" data-tip="Select a local self-hosted Blind Relay running on localhost port 4198.">[:4198]</button>
         <span class="live-chip" id="relay-status-chip">[LOCAL SIM MODE]</span>
         <span class="livebar-detail" id="relay-detail">no network used</span>
         <div class="toolbar-divider"></div>
-        <span class="pixel-tag" id="proto-key-chip" title="Active 256-bit CSPRNG workspace secret fingerprint (never transmitted over HTTP)">KEY: 256b</span>
-        <button type="button" class="nt98-btn" id="btn-proto-new-key" title="Generate a fresh 256-bit (32-byte) CSPRNG room secret">[NEW 256b]</button>
-        <button type="button" class="nt98-btn nt98-btn-green" id="btn-proto-copy-invite" title="Copy agora98://join?...#k=... 256-bit invite URI (#k= fragment never sent over HTTP)">[COPY INVITE]</button>
-        <input type="text" id="proto-invite-input" class="nt98-number" placeholder="agora98://join?...#k=..." spellcheck="false" autocomplete="off" aria-label="Paste Agora98 256-bit invite URI" style="width:148px;" />
-        <button type="button" class="nt98-btn nt98-btn-amber" id="btn-proto-join-invite" title="Import agora98://join?...#k=... 256-bit invite URI and connect">[JOIN INVITE]</button>
+        <span class="pixel-tag" id="proto-key-chip" data-tip-title="256-bit Room Secret" data-tip="Local CSPRNG 256-bit key fingerprint. Never transmitted to the relay server.">KEY: 256b</span>
+        <button type="button" class="nt98-btn" id="btn-proto-new-key" data-tip-title="Generate New 256-bit Key" data-tip="Create a fresh 32-byte random workspace secret for a brand-new encrypted room.">[NEW 256b]</button>
+        <button type="button" class="nt98-btn" id="btn-proto-copy-invite" data-tip-title="Copy 256-bit Invite URI" data-tip="Copy agora98://join?...#k=... invite link. The #k= key fragment stays local and is never sent over HTTP.">[COPY INVITE]</button>
+        <input type="text" id="proto-invite-input" class="nt98-number" placeholder="agora98://join?...#k=..." spellcheck="false" autocomplete="off" aria-label="Paste Agora98 256-bit invite URI" style="width:148px;" data-tip-title="Paste Invite URI" data-tip="Paste an agora98://join?...#k=... invite URI from another browser tab or friend." />
+        <button type="button" class="nt98-btn nt98-btn-amber" id="btn-proto-join-invite" data-tip-title="Join Invite" data-tip="Import the pasted 256-bit invite URI, derive E2EE keys, and connect to the relay.">[JOIN INVITE]</button>
         <div class="toolbar-divider"></div>
-        <button type="button" class="nt98-btn nt98-btn-amber" id="btn-seed-real-file" title="Pick a real file: file.slice() 64 KiB chunks, SHA-256 + AES-256-GCM per chunk, 0 bytes stored anywhere">[+ Seed Real File]</button>
+        <button type="button" class="nt98-btn nt98-btn-amber" id="btn-seed-real-file" data-tip-title="Seed Real File (Zero-Cache)" data-tip="Pick a real file from disk: slices 64 KiB chunks, SHA-256 + AES-256-GCM per chunk, zero bytes cached.">[+ Seed Real File]</button>
         <input type="file" id="real-file-input" multiple hidden />
       </div>
 
       <!-- 4. Main 3-Column Console Workspace -->
       <main class="nt98-workspace" id="main-workspace">
 
-        <!-- LEFT SIDEBAR: Multi-Tenant Servers, Channels, SFrame Voice Room, Members -->
+        <!-- LEFT SIDEBAR: Multi-Tenant Servers, Channels, SFrame Voice Room, Members & Profile Dock -->
         <aside class="nt98-sidebar">
-          <div class="server-tabs">
-            <div class="server-tab bevel-outset active" data-server="nt98-core" title="NT98 Core Dev Workspace">[NT98]</div>
-            <div class="server-tab bevel-outset" data-server="scrim-4k" title="4K240 Scrimmage Gaming Guild">[4K240]</div>
-            <div class="server-tab bevel-outset" data-server="mls-dms" title="1-on-1 & Small Group MLS DMs">[DMs]</div>
+          <div class="server-tabs" id="server-tabs-container">
+            <div class="server-tab bevel-outset active" data-server="nt98-core" data-tip-title="NT98 Core Dev" data-tip="Switch to the NT98 Core Dev encrypted workspace.">[NT98]</div>
+            <div class="server-tab bevel-outset" data-server="scrim-4k" data-tip-title="4K240 Scrimmage" data-tip="Switch to the 4K240 Scrimmage gaming guild workspace.">[4K240]</div>
+            <div class="server-tab bevel-outset" data-server="mls-dms" data-tip-title="Direct MLS DMs" data-tip="Switch to 1-on-1 end-to-end encrypted Direct Messages.">[DMs]</div>
           </div>
 
           <div class="sidebar-panel bevel-inset">
             <div class="tree-section-header">
               <span id="sidebar-server-name">NT98 CORE DEV</span>
-              <span style="color: var(--nt98-accent-green);">MLS 0x0003</span>
+              <span style="color: var(--nt98-ui-muted);">MLS 0x0003</span>
             </div>
 
             <!-- Text Channels -->
@@ -1825,17 +2357,17 @@
             <div class="voice-room-box">
               <div class="voice-header">
                 <span id="voice-room-name">🔊 Ops Voice [5ms]</span>
-                <span class="sframe-badge" title="RFC 9605 SFrame end-to-end media encryption over DTLS 1.3 — Blind SFU sees zero plaintext">SFrame E2EE</span>
+                <span class="sframe-badge" data-tip-title="SFrame RFC 9605" data-tip="Per-frame end-to-end media encryption over DTLS 1.3 — blind SFU relays see zero plaintext.">SFrame E2EE</span>
               </div>
               <div id="voice-peers-container" style="display:flex; flex-direction:column; gap:3px;"></div>
               <div style="display:flex; gap:4px; margin-top:3px;">
-                <button class="nt98-btn nt98-btn-green" id="btn-voice-toggle" style="flex:1; font-size:11px;">[LEAVE VOICE]</button>
-                <button class="nt98-btn nt98-btn-amber" id="btn-voice-stream" style="font-size:11px;" title="Configure & start uncapped screen share">[4K/240]</button>
+                <button class="nt98-btn" id="btn-voice-toggle" style="flex:1; font-size:11px;" data-tip-title="Voice Room Presence" data-tip="Join or leave the active encrypted voice channel.">[LEAVE VOICE]</button>
+                <button class="nt98-btn nt98-btn-amber" id="btn-voice-stream" style="font-size:11px;" data-tip-title="Uncapped Screen Share" data-tip="Configure and launch an uncapped 4K/240fps SFrame screen share.">[4K/240]</button>
               </div>
               <div class="live-voice-panel" id="live-voice-panel">
                 <div class="live-voice-row">
-                  <button type="button" class="nt98-btn nt98-btn-green" id="btn-live-voice" style="flex:1; font-size:11px;" title="Real WebAudio 48 kHz voice: microphone if permitted, otherwise a synth test voice">[VOICE: JOIN]</button>
-                  <button type="button" class="nt98-btn" id="btn-live-monitor" style="font-size:11px;" disabled title="Monitor the post-DSP tone through your speakers (muted by default to avoid mic feedback)">[MONITOR: MUTED]</button>
+                  <button type="button" class="nt98-btn" id="btn-live-voice" style="flex:1; font-size:11px;" data-tip-title="Real 48 kHz WebAudio Voice" data-tip="Start real 48 kHz WebAudio capture with noise gate, soft-knee AGC, and stereo VU meter (falls back to synth if mic denied).">[VOICE: JOIN]</button>
+                  <button type="button" class="nt98-btn" id="btn-live-monitor" style="font-size:11px;" disabled data-tip-title="Monitor Loopback" data-tip="Listen to your post-DSP audio locally (muted by default to avoid microphone feedback).">[MONITOR: MUTED]</button>
                 </div>
                 <div class="vu-live-row">
                   <span>L</span>
@@ -1847,7 +2379,7 @@
                   <div class="vu-track"><div class="vu-fill" id="vu-fill-r"></div><div class="vu-peak" id="vu-peak-r"></div></div>
                   <span class="vu-db" id="vu-db-r">-inf dB</span>
                 </div>
-                <div class="live-voice-info" id="live-voice-info">WebAudio idle — press [VOICE: JOIN] (needs a user gesture). VU = post gate+AGC RMS, tick = peak hold.</div>
+                <div class="live-voice-info" id="live-voice-info">WebAudio idle — press [VOICE: JOIN] or open ⚙ Devices to test Mic/Speaker/Camera.</div>
               </div>
             </div>
 
@@ -1857,6 +2389,24 @@
               <span id="member-count-lbl">4 PEERS</span>
             </div>
             <div id="member-list-container" style="display:flex; flex-direction:column; gap:2px;"></div>
+          </div>
+
+          <!-- Bottom-Left Custom User Profile Dock (v0.3.0) -->
+          <div class="profile-dock bevel-outset" id="user-profile-dock">
+            <div class="profile-dock-top">
+              <div class="profile-avatar-box" id="profile-avatar-box" data-tip-title="Your Local Identity" data-tip="Custom local Display Name &amp; @username stored in your browser. Click Edit Profile to customize.">
+                <span id="profile-avatar-initials">OP</span>
+                <span class="profile-avatar-dot"></span>
+              </div>
+              <div class="profile-meta">
+                <div class="profile-display-name" id="profile-dock-name">Operator</div>
+                <div class="profile-handle-line" id="profile-dock-handle">@operator • Online</div>
+              </div>
+            </div>
+            <div class="profile-dock-actions">
+              <button type="button" class="nt98-btn" id="btn-dock-edit-profile" data-tip-title="Edit User Profile" data-tip="Change your custom Display Name, @username, status text, avatar color, or back up your identity.">Edit Profile</button>
+              <button type="button" class="nt98-btn" id="btn-dock-devices" data-tip-title="Mic / Speaker / Camera" data-tip="Pick and test your real Microphone, Speaker output, and Camera.">⚙ Devices</button>
+            </div>
           </div>
         </aside>
 
@@ -1870,10 +2420,10 @@
               </span>
             </div>
             <div style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
-              <span class="pixel-tag" id="header-AutoPeers-pill" style="cursor:pointer;" title="Click to pause/resume autonomous peer live typing">
-                PEERS: LIVE
+              <span class="pixel-tag" id="header-AutoPeers-pill" style="cursor:pointer;" data-tip-title="Toggle Autonomous Demo Bot" data-tip="Demo Bot is OFF by default. Click to turn simulated live-typing peers ON or OFF.">
+                DEMO BOT: OFF
               </span>
-              <span class="pixel-tag pixel-tag-amber" id="header-cipher-pill">
+              <span class="pixel-tag pixel-tag-amber" id="header-cipher-pill" data-tip-title="Active AEAD Cipher" data-tip="All keystrokes and committed messages are end-to-end encrypted with ChaCha20Poly1305.">
                 ChaCha20Poly1305
               </span>
             </div>
@@ -2038,21 +2588,21 @@
 
       <!-- 5. Classic Windows 98 Beveled Status Bar -->
       <footer class="nt98-statusbar">
-        <div class="status-cell" id="sb-ram-cpu">
+        <div class="status-cell" id="sb-version-cell" data-tip-title="AGORA98 Version" data-tip="AGORA98 v0.3.0 standalone zero-server demo. Open Help -> Check for Updates to check GitHub Releases.">
+          <strong>AGORA98 v0.3.0</strong>
+        </div>
+        <div class="status-cell" id="sb-ram-cpu" data-tip-title="Gaming Resource Budget" data-tip="Target native footprint: <45 MB RSS, <0.5% CPU, 0.0% compositor GPU.">
           <span class="led-dot on-green"></span>
           <span>28.4 MB RSS | 0.24% CPU | 0.0% GPU</span>
         </div>
-        <div class="status-cell" id="sb-mls-sframe">
+        <div class="status-cell" id="sb-mls-sframe" data-tip-title="MLS &amp; SFrame Status" data-tip="Active RFC 9420 MLS group epoch and RFC 9605 SFrame media cipher.">
           MLS Epoch #14 | SFrame AES-128-GCM
         </div>
-        <div class="status-cell">
-          Keystroke DG: ordered=false, maxRetransmits=0
-        </div>
-        <div class="status-cell">
+        <div class="status-cell" data-tip-title="Zero-Cache P2P" data-tip="Large file transfers read directly from disk handles without copying into app storage.">
           P2P Cache: 0 B
         </div>
-        <div class="status-cell flex-grow" id="sb-transient-notice" style="color: var(--nt98-accent-green);">
-          Ready — Zero-Trust E2EE Console Active (Windows / macOS / Linux / Android)
+        <div class="status-cell flex-grow" id="sb-transient-notice" style="color: var(--nt98-ui-text);">
+          Ready — AGORA98 v0.3.0 Zero-Trust E2EE Console (Hover any control for help)
         </div>
       </footer>
     </div>
@@ -2062,6 +2612,9 @@
 
     <!-- Sharp 0px-Corner Win98 Tooltip for Single-`✓` Group Read Receipts -->
     <div id="receipt-tooltip" class="bevel-outset" role="tooltip"></div>
+
+    <!-- Sharp 0px-Corner Win98 Universal Hover Tooltip for [data-tip] Controls -->
+    <div id="nt98-hover-tooltip" class="bevel-outset" role="tooltip"></div>
 
     <!-- Gaming Tray Suspension Bottom Taskbar Strip -->
     <div id="tray-minimized-dock" class="bevel-outset">
@@ -2266,13 +2819,257 @@
         </div>
 
         <div class="dialog-footer">
-          <span style="font-size:11px; color:var(--nt98-accent-green);">App / IndexedDB / Server Cache: 0 B</span>
+          <span style="font-size:11px; color:var(--nt98-status-accent);">App / IndexedDB / Server Cache: 0 B</span>
           <div style="display:flex; gap:6px;">
             <button type="button" class="nt98-btn" id="btn-cancel-p2p-modal">Cancel</button>
             <button type="button" class="nt98-btn nt98-btn-amber" id="btn-start-p2p-offer">
               [ START ZERO-CACHE SWARM SEED ]
             </button>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ========================================================================
+         MODAL 3: Custom User Profile & Local Identity Editor (v0.3.0)
+         ======================================================================== -->
+    <div class="nt98-modal-backdrop" id="modal-profile" role="dialog" aria-modal="true" aria-labelledby="profile-dialog-title">
+      <div class="nt98-dialog bevel-outset" style="width: 520px;">
+        <div class="nt98-titlebar">
+          <div class="titlebar-left">
+            <span class="titlebar-text" id="profile-dialog-title">User Profile &amp; Local Identity — AGORA98 v0.3.0</span>
+          </div>
+          <div class="titlebar-controls">
+            <button type="button" class="nt98-btn caption-btn" id="btn-close-profile-modal">×</button>
+          </div>
+        </div>
+        <div class="dialog-body">
+          <fieldset class="win98-fieldset">
+            <legend>Custom Identity (Stored Locally in Your Browser)</legend>
+            <div class="form-grid-2">
+              <div class="form-control">
+                <label for="prof-display-name">Display Name:</label>
+                <input type="text" id="prof-display-name" class="nt98-number" maxlength="32" placeholder="Operator" />
+              </div>
+              <div class="form-control">
+                <label for="prof-handle">@username (handle):</label>
+                <input type="text" id="prof-handle" class="nt98-number" maxlength="24" placeholder="operator" />
+              </div>
+            </div>
+            <div class="form-control" style="margin-top:8px;">
+              <label for="prof-status-text">Status Text:</label>
+              <input type="text" id="prof-status-text" class="nt98-number" maxlength="48" placeholder="Online" />
+            </div>
+            <div class="form-control" style="margin-top:8px;">
+              <label>Avatar Badge Color:</label>
+              <div class="swatch-row" id="prof-color-swatches">
+                <button type="button" class="avatar-swatch selected" data-color="#dedede" style="background:#dedede;" aria-label="Silver"></button>
+                <button type="button" class="avatar-swatch" data-color="#2bd968" style="background:#2bd968;" aria-label="Signal Green"></button>
+                <button type="button" class="avatar-swatch" data-color="#72c4d4" style="background:#72c4d4;" aria-label="Cyan"></button>
+                <button type="button" class="avatar-swatch" data-color="#e6c67c" style="background:#e6c67c;" aria-label="Amber"></button>
+                <button type="button" class="avatar-swatch" data-color="#c792ea" style="background:#c792ea;" aria-label="Violet"></button>
+                <button type="button" class="avatar-swatch" data-color="#e07a7a" style="background:#e07a7a;" aria-label="Coral"></button>
+              </div>
+            </div>
+          </fieldset>
+
+          <fieldset class="win98-fieldset">
+            <legend>Identity Backup (JSON)</legend>
+            <div style="font-size:11px; color:var(--nt98-ui-muted); margin-bottom:6px;">
+              Export your local profile &amp; public fingerprint JSON, or restore from a previous backup.
+            </div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="nt98-btn" id="btn-export-profile-json">Copy Backup JSON</button>
+              <button type="button" class="nt98-btn" id="btn-import-profile-json">Import Backup JSON...</button>
+            </div>
+            <div id="prof-backup-feedback" style="font-size:11px; color:var(--nt98-ui-muted); margin-top:4px;"></div>
+          </fieldset>
+        </div>
+        <div class="dialog-footer">
+          <span style="font-size:11px; color:var(--nt98-ui-muted);">No account server required</span>
+          <div style="display:flex; gap:6px;">
+            <button type="button" class="nt98-btn" id="btn-cancel-profile-modal">Cancel</button>
+            <button type="button" class="nt98-btn nt98-btn-green" id="btn-save-profile-modal">[ Save Profile ]</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ========================================================================
+         MODAL 4: Hardware Microphone, Speaker & Camera Device Picker (v0.3.0)
+         ======================================================================== -->
+    <div class="nt98-modal-backdrop" id="modal-devices" role="dialog" aria-modal="true" aria-labelledby="devices-dialog-title">
+      <div class="nt98-dialog bevel-outset" style="width: 620px;">
+        <div class="nt98-titlebar">
+          <div class="titlebar-left">
+            <span class="titlebar-text" id="devices-dialog-title">Audio &amp; Video Hardware Devices — AGORA98 v0.3.0</span>
+          </div>
+          <div class="titlebar-controls">
+            <button type="button" class="nt98-btn caption-btn" id="btn-close-devices-modal">×</button>
+          </div>
+        </div>
+        <div class="dialog-body">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+            <span id="dev-perm-status" style="font-size:11px; color:var(--nt98-ui-muted);">Click Refresh or Test to enumerate browser audio/video hardware.</span>
+            <button type="button" class="nt98-btn" id="btn-dev-refresh">Refresh Devices</button>
+          </div>
+
+          <fieldset class="win98-fieldset">
+            <legend>1. Microphone Input &amp; Live Level Meter</legend>
+            <div class="form-grid-2">
+              <div class="form-control">
+                <label for="dev-mic-select">Microphone Device:</label>
+                <select id="dev-mic-select" class="nt98-select">
+                  <option value="default">Default Microphone</option>
+                </select>
+              </div>
+              <div class="form-control">
+                <label>Input Gain: <strong id="dev-mic-gain-lbl">100%</strong></label>
+                <input type="range" id="dev-mic-gain" class="nt98-slider" min="0" max="200" step="5" value="100" />
+              </div>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; margin-top:8px;">
+              <button type="button" class="nt98-btn" id="btn-dev-test-mic" style="min-width:118px;">Test Mic</button>
+              <div class="device-meter-track" style="flex:1;">
+                <div class="device-meter-fill" id="dev-mic-meter-fill"></div>
+              </div>
+              <span id="dev-mic-level-txt" style="font-size:11px; color:var(--nt98-ui-muted); min-width:52px; text-align:right;">0%</span>
+            </div>
+          </fieldset>
+
+          <fieldset class="win98-fieldset">
+            <legend>2. Speaker / Headphone Output</legend>
+            <div class="form-grid-2">
+              <div class="form-control">
+                <label for="dev-spk-select">Speaker / Output Device:</label>
+                <select id="dev-spk-select" class="nt98-select">
+                  <option value="default">Default System Output</option>
+                </select>
+              </div>
+              <div class="form-control">
+                <label>Output Volume: <strong id="dev-spk-vol-lbl">100%</strong></label>
+                <input type="range" id="dev-spk-vol" class="nt98-slider" min="0" max="200" step="5" value="100" />
+              </div>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; margin-top:8px;">
+              <button type="button" class="nt98-btn" id="btn-dev-test-spk">Play Test Sound</button>
+              <span id="dev-spk-status" style="font-size:11px; color:var(--nt98-ui-muted);">Plays a 440Hz/660Hz stereo chime through the selected output.</span>
+            </div>
+          </fieldset>
+
+          <fieldset class="win98-fieldset">
+            <legend>3. Camera Input &amp; Live Video Preview</legend>
+            <div style="display:flex; align-items:flex-end; gap:8px;">
+              <div class="form-control" style="flex:1;">
+                <label for="dev-cam-select">Camera Device:</label>
+                <select id="dev-cam-select" class="nt98-select">
+                  <option value="default">Default Camera</option>
+                </select>
+              </div>
+              <button type="button" class="nt98-btn" id="btn-dev-test-cam" style="min-width:118px;">Test Camera</button>
+            </div>
+            <div class="camera-preview-box" style="margin-top:8px;">
+              <video id="dev-cam-video" autoplay muted playsinline></video>
+              <span id="dev-cam-placeholder">Camera preview inactive — click [Test Camera] to start live video check.</span>
+            </div>
+          </fieldset>
+        </div>
+        <div class="dialog-footer">
+          <span style="font-size:11px; color:var(--nt98-ui-muted);">Hardware streams stop automatically when you close this dialog.</span>
+          <button type="button" class="nt98-btn nt98-btn-green" id="btn-done-devices-modal">[ Done ]</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ========================================================================
+         MODAL 5: Quick Start Guide — 1-Click Create/Join Server & Updates (v0.3.0)
+         ======================================================================== -->
+    <div class="nt98-modal-backdrop" id="modal-quick-guide" role="dialog" aria-modal="true" aria-labelledby="guide-dialog-title">
+      <div class="nt98-dialog bevel-outset" style="width: 600px;">
+        <div class="nt98-titlebar">
+          <div class="titlebar-left">
+            <span class="titlebar-text" id="guide-dialog-title">Quick Start Guide — AGORA98 v0.3.0</span>
+          </div>
+          <div class="titlebar-controls">
+            <button type="button" class="nt98-btn caption-btn" id="btn-close-guide-modal">×</button>
+          </div>
+        </div>
+        <div class="dialog-body">
+          <div class="guide-tabs">
+            <button type="button" class="nt98-btn active" data-guide-tab="create">1. Create Server</button>
+            <button type="button" class="nt98-btn" data-guide-tab="join">2. Join Server</button>
+            <button type="button" class="nt98-btn" data-guide-tab="tour">3. Mechanics &amp; Updates</button>
+          </div>
+
+          <!-- Pane 1: 1-Click Create Server -->
+          <div class="guide-pane active" id="guide-pane-create">
+            <fieldset class="win98-fieldset">
+              <legend>1-Click Encrypted Server Creation</legend>
+              <div class="form-control">
+                <label for="guide-new-server-name">Server Name:</label>
+                <input type="text" id="guide-new-server-name" class="nt98-number" maxlength="28" value="MY PRIVATE HQ" />
+              </div>
+              <div style="display:flex; gap:6px; margin-top:8px;">
+                <button type="button" class="nt98-btn nt98-btn-green" id="btn-guide-create-server">[ + Create Server &amp; Generate 256-bit Invite ]</button>
+              </div>
+              <div id="guide-create-result" style="display:none; margin-top:8px; padding:6px; background:#090909; border:1px solid #2e2e2e; font-size:11px;">
+                <div style="color:var(--nt98-status-accent); font-weight:700; margin-bottom:4px;">Server Created! Share this 256-bit invite URI:</div>
+                <input type="text" id="guide-created-invite-uri" class="nt98-number" readonly style="width:100%;" />
+                <div style="display:flex; gap:6px; margin-top:6px;">
+                  <button type="button" class="nt98-btn" id="btn-guide-copy-created">Copy Invite URI</button>
+                  <button type="button" class="nt98-btn" id="btn-guide-connect-relay">Connect Cloud Relay Now</button>
+                </div>
+              </div>
+            </fieldset>
+          </div>
+
+          <!-- Pane 2: 1-Click Join Server -->
+          <div class="guide-pane" id="guide-pane-join">
+            <fieldset class="win98-fieldset">
+              <legend>1-Click Join via 256-bit Invite URI</legend>
+              <div class="form-control">
+                <label for="guide-join-uri-input">Paste <code>agora98://join?...#k=...</code> Invite URI:</label>
+                <input type="text" id="guide-join-uri-input" class="nt98-number" placeholder="agora98://join?room=...&amp;relay=...#k=..." />
+              </div>
+              <div style="display:flex; gap:6px; margin-top:8px;">
+                <button type="button" class="nt98-btn nt98-btn-amber" id="btn-guide-join-now">[ Join Server &amp; Connect Relay ]</button>
+              </div>
+              <div id="guide-join-status" style="font-size:11px; color:var(--nt98-ui-muted); margin-top:6px;">
+                The <code>#k=</code> 256-bit key fragment is processed locally in your browser and never sent over HTTP.
+              </div>
+            </fieldset>
+          </div>
+
+          <!-- Pane 3: Tour & Updates -->
+          <div class="guide-pane" id="guide-pane-tour">
+            <fieldset class="win98-fieldset">
+              <legend>5 Signature AGORA98 Mechanics</legend>
+              <div style="font-size:11px; line-height:1.5; color:var(--nt98-ui-text);">
+                1. <strong>Live 19px Keystroke Preview Deck:</strong> Type in the input bar to stream live characters &amp; backspaces over unreliable datagrams.<br />
+                2. <strong>Upward Commit Flight:</strong> Press <code>Enter</code> to animate your 19px preview smoothly upward into the 13px historic log.<br />
+                3. <strong>Single-<code>✓ HH:MM:SS</code> Read Receipt:</strong> Zero checkmarks while unread; strictly one checkmark only after decryption &amp; viewport render.<br />
+                4. <strong>Zero-Cache 100GB+ P2P Swarm:</strong> Drop any real file onto the window to slice 64 KiB chunks with SHA-256 + AES-256-GCM.<br />
+                5. <strong>Uncapped 4K/240fps + 510k Opus:</strong> Zero artificial paywalls, plus optional live E2EE Cloud Blind Relay.
+              </div>
+            </fieldset>
+            <fieldset class="win98-fieldset">
+              <legend>Software Updates (GitHub Releases)</legend>
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                <span style="font-size:11px;">Installed Demo Version: <strong>v0.3.0</strong></span>
+                <div style="display:flex; gap:6px;">
+                  <button type="button" class="nt98-btn" id="btn-guide-check-updates">Check for Updates</button>
+                  <button type="button" class="nt98-btn" id="btn-guide-open-releases">Open Releases Page</button>
+                </div>
+              </div>
+              <div id="guide-update-status" style="font-size:11px; color:var(--nt98-ui-muted); margin-top:6px;">
+                Click [Check for Updates] to query the latest AGORA98 GitHub release.
+              </div>
+            </fieldset>
+          </div>
+        </div>
+        <div class="dialog-footer">
+          <span style="font-size:11px; color:var(--nt98-ui-muted);">AGORA98 v0.3.0 — Zero-Trust Win98 Console</span>
+          <button type="button" class="nt98-btn" id="btn-done-guide-modal">Close</button>
         </div>
       </div>
     </div>
@@ -2534,13 +3331,13 @@
         activeServerId: 'nt98-core',
         activeChannelId: 'core-rust',
         mlsEpoch: 14,
-        crispPixel: true,
+        crispPixel: false,
         scanlines: false,
         inspectorVisible: true,
         traySuspended: false,
         windowedMode: false,
         udpJitterEnabled: false,
-        autoPeersEnabled: true,
+        autoPeersEnabled: false,
         holdPeerReadAck: false,
         inVoiceRoom: true,
         speakingLeaf: 1,
@@ -2916,9 +3713,9 @@
         document.getElementById('active-channel-title').textContent = chObj.name;
         document.getElementById('active-channel-topic').textContent = chObj.topic;
         document.getElementById('window-title-label').textContent =
-          'NT98 Console [v0.9.8] — ' + chObj.name + ' @ ' + srv.name;
+          'AGORA98 v0.3.0 — ' + chObj.name + ' @ ' + srv.name;
         document.getElementById('input-prompt-label').textContent =
-          '[mls#' + state.mlsEpoch + ' @you]>';
+          '[mls#' + state.mlsEpoch + ' @' + PEERS[0].handle + ']>';
       }
 
       function renderVoiceOccupancy() {
@@ -3721,7 +4518,7 @@
         document.getElementById('insp-epoch-tag').textContent = 'EPOCH #' + ep;
         document.getElementById('insp-sframe-ring').textContent =
           '[E#' + ep + ', E#' + (ep - 1) + ', E#' + (ep - 2) + ']';
-        document.getElementById('input-prompt-label').textContent = '[mls#' + ep + ' @you]>';
+        document.getElementById('input-prompt-label').textContent = '[mls#' + ep + ' @' + PEERS[0].handle + ']>';
         document.getElementById('sb-mls-sframe').textContent =
           'MLS Epoch #' + ep + ' | SFrame AES-128-GCM';
 
@@ -3766,10 +4563,14 @@
 
       function toggleUdpJitter() {
         state.udpJitterEnabled = !state.udpJitterEnabled;
-        document.getElementById('lbl-jitter-state').textContent = state.udpJitterEnabled ? '18%' : 'OFF';
-        document.getElementById('led-jitter').className =
-          'led-dot' + (state.udpJitterEnabled ? ' on-amber' : '');
-        document.getElementById('btn-toggle-jitter').classList.toggle('active', state.udpJitterEnabled);
+        const lblJitter = document.getElementById('lbl-jitter-state');
+        if (lblJitter) lblJitter.textContent = state.udpJitterEnabled ? '18%' : 'OFF';
+        const ledJitter = document.getElementById('led-jitter');
+        if (ledJitter) ledJitter.className = 'led-dot' + (state.udpJitterEnabled ? ' on-amber' : '');
+        const btnJitter = document.getElementById('btn-toggle-jitter');
+        if (btnJitter) btnJitter.classList.toggle('active', state.udpJitterEnabled);
+        const menuJitter = document.getElementById('menu-jitter-label');
+        if (menuJitter) menuJitter.textContent = 'Simulate 18% UDP Keystroke Jitter: ' + (state.udpJitterEnabled ? '18%' : 'OFF');
         flashStatusNotice(
           state.udpJitterEnabled
             ? '18% UDP Reorder/Jitter simulation ON — out-of-order stale seq packets drop automatically!'
@@ -3995,12 +4796,43 @@
           case 'trigger-peer-typo':
             runPeerScenario(true);
             break;
-          case 'toggle-auto-peers':
+          case 'toggle-auto-peers': {
             state.autoPeersEnabled = !state.autoPeersEnabled;
-            document.getElementById('menu-auto-peers-label').textContent =
-              'Autonomous Peer Typers: ' + (state.autoPeersEnabled ? 'ON' : 'OFF');
-            document.getElementById('header-AutoPeers-pill').textContent =
-              'PEERS: ' + (state.autoPeersEnabled ? 'LIVE' : 'PAUSED');
+            const on = state.autoPeersEnabled;
+            const menuLbl = document.getElementById('menu-auto-peers-label');
+            if (menuLbl) menuLbl.textContent = 'Demo Bot (Autonomous Typers): ' + (on ? 'ON' : 'OFF');
+            const pill = document.getElementById('header-AutoPeers-pill');
+            if (pill) {
+              pill.textContent = 'DEMO BOT: ' + (on ? 'ON' : 'OFF');
+              pill.classList.toggle('status-live-tag', on);
+            }
+            const btnBot = document.getElementById('btn-toggle-demo-bot');
+            if (btnBot) btnBot.classList.toggle('active', on);
+            const ledBot = document.getElementById('led-demo-bot');
+            if (ledBot) ledBot.className = 'led-dot' + (on ? ' on-green' : '');
+            const lblBot = document.getElementById('lbl-demo-bot-state');
+            if (lblBot) lblBot.textContent = on ? 'ON' : 'OFF';
+            flashStatusNotice(on ? 'Autonomous Demo Bot enabled — simulated peers will type live.' : 'Autonomous Demo Bot paused.');
+            if (on && !activePeerTypingJob) runPeerScenario(true);
+            break;
+          }
+          case 'open-profile-modal':
+            if (HOOKS.v3) HOOKS.v3.openProfileModal();
+            break;
+          case 'open-devices-modal':
+            if (HOOKS.v3) HOOKS.v3.openDevicesModal();
+            break;
+          case 'open-guide-create':
+            if (HOOKS.v3) HOOKS.v3.openGuideModal('create');
+            break;
+          case 'open-guide-join':
+            if (HOOKS.v3) HOOKS.v3.openGuideModal('join');
+            break;
+          case 'open-guide-updates':
+            if (HOOKS.v3) HOOKS.v3.openGuideModal('tour', true);
+            break;
+          case 'open-guide-tour':
+            if (HOOKS.v3) HOOKS.v3.openGuideModal('tour', false);
             break;
           case 'tray-suspend':
             toggleTraySuspension();
@@ -4076,8 +4908,12 @@
       function toggleCrispFont() {
         state.crispPixel = !state.crispPixel;
         document.body.classList.toggle('nt98-crisp-pixel', state.crispPixel);
-        document.getElementById('lbl-crisp-state').textContent = state.crispPixel ? 'ON' : 'SMOOTH';
-        document.getElementById('btn-toggle-crisp').classList.toggle('active', state.crispPixel);
+        const lblCrisp = document.getElementById('lbl-crisp-state');
+        if (lblCrisp) lblCrisp.textContent = state.crispPixel ? 'ON' : 'SMOOTH';
+        const btnCrisp = document.getElementById('btn-toggle-crisp');
+        if (btnCrisp) btnCrisp.classList.toggle('active', state.crispPixel);
+        const menuCrisp = document.getElementById('menu-crisp-label');
+        if (menuCrisp) menuCrisp.textContent = 'Crisp Bitmap Pixel Font: ' + (state.crispPixel ? 'ON' : 'OFF');
       }
 
       function toggleHoldReadAck() {
@@ -4099,24 +4935,21 @@
         }
       }
 
-      // Wire up buttons
-      document.getElementById('btn-trigger-backspace').addEventListener('click', function () {
-        runPeerScenario(true);
-      });
-      document.getElementById('btn-toggle-jitter').addEventListener('click', toggleUdpJitter);
-      document.getElementById('btn-inject-stale').addEventListener('click', injectStaleOutOfOrderDatagram);
-      document.getElementById('btn-open-p2p').addEventListener('click', function () {
-        elModalP2P.classList.add('open');
-      });
-      document.getElementById('btn-open-screenshare').addEventListener('click', openScreenShareModal);
-      document.getElementById('btn-rotate-epoch').addEventListener('click', rotateMlsEpoch);
-      document.getElementById('btn-toggle-crisp').addEventListener('click', toggleCrispFont);
-      document.getElementById('btn-tray-suspend').addEventListener('click', function () {
-        toggleTraySuspension();
-      });
-      document.getElementById('btn-toggle-inspector').addEventListener('click', function () {
-        dispatchMenuAction('toggle-inspector');
-      });
+      // Wire up buttons (diagnostic buttons tucked inside Tools menu; null-checked safely)
+      function bindClickIfPresent(id, fn) {
+        const el = document.getElementById(id);
+        if (el) el.addEventListener('click', fn);
+      }
+      bindClickIfPresent('btn-trigger-backspace', function () { runPeerScenario(true); });
+      bindClickIfPresent('btn-toggle-jitter', toggleUdpJitter);
+      bindClickIfPresent('btn-inject-stale', injectStaleOutOfOrderDatagram);
+      bindClickIfPresent('btn-open-p2p', function () { elModalP2P.classList.add('open'); });
+      bindClickIfPresent('btn-open-screenshare', openScreenShareModal);
+      bindClickIfPresent('btn-rotate-epoch', rotateMlsEpoch);
+      bindClickIfPresent('btn-toggle-crisp', toggleCrispFont);
+      bindClickIfPresent('btn-tray-suspend', function () { toggleTraySuspension(); });
+      bindClickIfPresent('btn-toggle-inspector', function () { dispatchMenuAction('toggle-inspector'); });
+      bindClickIfPresent('btn-toggle-demo-bot', function () { dispatchMenuAction('toggle-auto-peers'); });
 
       document.getElementById('header-AutoPeers-pill').addEventListener('click', function () {
         dispatchMenuAction('toggle-auto-peers');
@@ -4304,6 +5137,7 @@
 
       HOOKS.state = state;
       HOOKS.PEERS = PEERS;
+      HOOKS.SERVERS = SERVERS;
       HOOKS.dgEngine = dgEngine;
       HOOKS.elHistoricLog = elHistoricLog;
       HOOKS.elPacketLog = elPacketLog;
@@ -4311,6 +5145,8 @@
       HOOKS.appendSystemLine = appendSystemLine;
       HOOKS.getChannelLiveTypers = getChannelLiveTypers;
       HOOKS.renderLivePreviewDeck = renderLivePreviewDeck;
+      HOOKS.renderSidebar = renderSidebar;
+      HOOKS.switchServer = switchServer;
       HOOKS.rotateMlsEpoch = rotateMlsEpoch;
       HOOKS.buildAsciiBar = buildAsciiBar;
       HOOKS.injectRemoteChat = injectRemoteChat;
@@ -4322,11 +5158,7 @@
       renderLivePreviewDeck();
       updateResourceTelemetry();
       elChatInput.focus();
-
-      // Kick off an immediate peer live typing + backspacing demonstration 900ms after open!
-      setTimeout(function () {
-        runPeerScenario(false);
-      }, 900);
+      // Autonomous Demo Bot stays OFF by default until the user clicks [Demo Bot: ON] or Tools -> Demo Bot!
     })();
   </script>
   <script>
@@ -5867,6 +6699,640 @@
         toggleVoice: toggleVoice,
         openFilePicker: openFilePicker
       };
+    })();
+  </script>
+  <script>
+    /* ==========================================================================
+       AGORA98 v0.3.0 INTERACTIVE MODULE (third script block)
+       1. Delegated [data-tip] Win98 Hover Tooltip + StatusBar hint sync
+       2. Editable Custom User Profile (Display Name / @username / Backup JSON)
+       3. Hardware Mic / Speaker / Camera Picker (enumerateDevices + Live Tests)
+       4. Quick Start Guide (1-Click Create/Join Server + GitHub Releases Check)
+       ========================================================================== */
+    (function () {
+      'use strict';
+      const H = window.NT98_HOOKS;
+      if (!H) return;
+
+      const APP_VERSION = '0.3.0';
+      const GITHUB_RELEASES_URL = 'https://github.com/EreaderSparrow/AGORA98/releases/latest';
+      const GITHUB_API_LATEST = 'https://api.github.com/repos/EreaderSparrow/AGORA98/releases/latest';
+      const CLOUD_RELAY_URL = 'https://relay.agora98.workers.dev';
+      const LOCAL_RELAY_URL = 'http://127.0.0.1:4198';
+      const PROFILE_STORAGE_KEY = 'agora98_demo_profile_v1';
+
+      function $(id) { return document.getElementById(id); }
+
+      /* ------------------------------------------------------------------------
+         1. UNIVERSAL DELEGATED [data-tip] WIN98 HOVER TOOLTIP
+         ------------------------------------------------------------------------ */
+      const elTip = $('nt98-hover-tooltip');
+      const elStatusNotice = $('sb-transient-notice');
+      let savedStatusText = elStatusNotice ? elStatusNotice.textContent : '';
+      let activeTipTarget = null;
+
+      function positionTooltip(x, y) {
+        if (!elTip || !elTip.classList.contains('visible')) return;
+        const pad = 12;
+        const rect = elTip.getBoundingClientRect();
+        let left = x + 14;
+        let top = y + 16;
+        if (left + rect.width + pad > window.innerWidth) {
+          left = Math.max(pad, x - rect.width - 12);
+        }
+        if (top + rect.height + pad > window.innerHeight) {
+          top = Math.max(pad, y - rect.height - 12);
+        }
+        elTip.style.left = left + 'px';
+        elTip.style.top = top + 'px';
+      }
+
+      function showHoverTip(target, clientX, clientY) {
+        if (!elTip || !target) return;
+        const text = target.getAttribute('data-tip');
+        if (!text) return;
+        const title = target.getAttribute('data-tip-title') || '';
+        activeTipTarget = target;
+        elTip.innerHTML = '';
+        if (title) {
+          const tDiv = document.createElement('div');
+          tDiv.className = 'hover-tip-title';
+          tDiv.textContent = title;
+          elTip.appendChild(tDiv);
+        }
+        const bDiv = document.createElement('div');
+        bDiv.className = 'hover-tip-body';
+        bDiv.textContent = text;
+        elTip.appendChild(bDiv);
+        elTip.classList.add('visible');
+        positionTooltip(clientX, clientY);
+        if (elStatusNotice) {
+          if (!elStatusNotice.dataset.tipSaved) {
+            savedStatusText = elStatusNotice.textContent;
+            elStatusNotice.dataset.tipSaved = '1';
+          }
+          elStatusNotice.textContent = (title ? title + ': ' : '') + text;
+        }
+      }
+
+      function hideHoverTip() {
+        activeTipTarget = null;
+        if (elTip) elTip.classList.remove('visible');
+        if (elStatusNotice && elStatusNotice.dataset.tipSaved) {
+          elStatusNotice.textContent = savedStatusText;
+          delete elStatusNotice.dataset.tipSaved;
+        }
+      }
+
+      document.addEventListener('mouseover', function (ev) {
+        const target = ev.target && ev.target.closest ? ev.target.closest('[data-tip]') : null;
+        if (target && target !== activeTipTarget) {
+          showHoverTip(target, ev.clientX, ev.clientY);
+        } else if (!target && activeTipTarget) {
+          hideHoverTip();
+        }
+      });
+
+      document.addEventListener('mousemove', function (ev) {
+        if (activeTipTarget) positionTooltip(ev.clientX, ev.clientY);
+      });
+
+      document.addEventListener('mouseout', function (ev) {
+        if (!activeTipTarget) return;
+        const related = ev.relatedTarget && ev.relatedTarget.closest ? ev.relatedTarget.closest('[data-tip]') : null;
+        if (!related) hideHoverTip();
+      });
+
+      document.addEventListener('focusin', function (ev) {
+        const target = ev.target && ev.target.closest ? ev.target.closest('[data-tip]') : null;
+        if (target) {
+          const r = target.getBoundingClientRect();
+          showHoverTip(target, r.left + 8, r.bottom + 4);
+        }
+      });
+
+      document.addEventListener('focusout', function () {
+        if (activeTipTarget) hideHoverTip();
+      });
+
+      /* ------------------------------------------------------------------------
+         2. CUSTOM USER PROFILE (Display Name / @username / Avatar / Backup JSON)
+         ------------------------------------------------------------------------ */
+      function sanitizeHandle(raw) {
+        const cleaned = String(raw || '').trim().replace(/^@+/, '').toLowerCase().replace(/[^a-z0-9._-]/g, '');
+        return cleaned.slice(0, 24) || 'operator';
+      }
+
+      function loadProfile() {
+        const fallback = {
+          displayName: 'Operator',
+          handle: 'operator',
+          statusText: 'Online',
+          avatarColor: '#dedede',
+          publicKeyHex: 'e2ee-' + Math.random().toString(16).slice(2, 10)
+        };
+        try {
+          const raw = localStorage.getItem(PROFILE_STORAGE_KEY);
+          if (!raw) return fallback;
+          const parsed = JSON.parse(raw);
+          return {
+            displayName: String(parsed.displayName || fallback.displayName).trim().slice(0, 32) || 'Operator',
+            handle: sanitizeHandle(parsed.handle || fallback.handle),
+            statusText: String(parsed.statusText || 'Online').trim().slice(0, 48) || 'Online',
+            avatarColor: String(parsed.avatarColor || '#dedede'),
+            publicKeyHex: String(parsed.publicKeyHex || fallback.publicKeyHex)
+          };
+        } catch (e) {
+          return fallback;
+        }
+      }
+
+      let userProfile = loadProfile();
+
+      function saveProfile(next) {
+        userProfile = {
+          displayName: String(next.displayName || 'Operator').trim().slice(0, 32) || 'Operator',
+          handle: sanitizeHandle(next.handle),
+          statusText: String(next.statusText || 'Online').trim().slice(0, 48) || 'Online',
+          avatarColor: String(next.avatarColor || '#dedede'),
+          publicKeyHex: userProfile.publicKeyHex
+        };
+        try { localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(userProfile)); } catch (e) { /* ignore */ }
+        applyProfileToUi();
+      }
+
+      function applyProfileToUi() {
+        if (H.PEERS && H.PEERS[0]) {
+          H.PEERS[0].handle = userProfile.handle;
+        }
+        const initials = userProfile.displayName
+          .split(/\s+/)
+          .map(function (w) { return w.charAt(0).toUpperCase(); })
+          .join('')
+          .slice(0, 2) || 'OP';
+        const elInit = $('profile-avatar-initials');
+        if (elInit) elInit.textContent = initials;
+        const elBox = $('profile-avatar-box');
+        if (elBox) elBox.style.backgroundColor = userProfile.avatarColor;
+        const elName = $('profile-dock-name');
+        if (elName) elName.textContent = userProfile.displayName;
+        const elHandle = $('profile-dock-handle');
+        if (elHandle) elHandle.textContent = '@' + userProfile.handle + ' • ' + userProfile.statusText;
+        if (typeof H.renderSidebar === 'function') {
+          H.renderSidebar();
+        }
+      }
+
+      const elModalProfile = $('modal-profile');
+      let selectedAvatarColor = userProfile.avatarColor;
+
+      function openProfileModal() {
+        $('prof-display-name').value = userProfile.displayName;
+        $('prof-handle').value = userProfile.handle;
+        $('prof-status-text').value = userProfile.statusText;
+        selectedAvatarColor = userProfile.avatarColor;
+        document.querySelectorAll('#prof-color-swatches .avatar-swatch').forEach(function (sw) {
+          sw.classList.toggle('selected', sw.getAttribute('data-color') === selectedAvatarColor);
+        });
+        $('prof-backup-feedback').textContent = '';
+        elModalProfile.classList.add('open');
+        $('prof-display-name').focus();
+      }
+
+      function closeProfileModal() {
+        elModalProfile.classList.remove('open');
+      }
+
+      document.querySelectorAll('#prof-color-swatches .avatar-swatch').forEach(function (sw) {
+        sw.addEventListener('click', function () {
+          selectedAvatarColor = sw.getAttribute('data-color') || '#dedede';
+          document.querySelectorAll('#prof-color-swatches .avatar-swatch').forEach(function (b) {
+            b.classList.toggle('selected', b === sw);
+          });
+        });
+      });
+
+      $('btn-dock-edit-profile').addEventListener('click', openProfileModal);
+      $('btn-close-profile-modal').addEventListener('click', closeProfileModal);
+      $('btn-cancel-profile-modal').addEventListener('click', closeProfileModal);
+      $('btn-save-profile-modal').addEventListener('click', function () {
+        saveProfile({
+          displayName: $('prof-display-name').value,
+          handle: $('prof-handle').value,
+          statusText: $('prof-status-text').value,
+          avatarColor: selectedAvatarColor
+        });
+        closeProfileModal();
+        H.flashStatusNotice('Updated profile to ' + userProfile.displayName + ' (@' + userProfile.handle + ')');
+      });
+
+      $('btn-export-profile-json').addEventListener('click', async function () {
+        const json = JSON.stringify({ version: APP_VERSION, profile: userProfile }, null, 2);
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(json);
+            $('prof-backup-feedback').textContent = 'Copied identity backup JSON to clipboard.';
+          } else {
+            window.prompt('Copy your AGORA98 identity backup JSON:', json);
+          }
+        } catch (e) {
+          window.prompt('Copy your AGORA98 identity backup JSON:', json);
+        }
+      });
+
+      $('btn-import-profile-json').addEventListener('click', function () {
+        const raw = window.prompt('Paste your AGORA98 identity backup JSON:');
+        if (!raw) return;
+        try {
+          const parsed = JSON.parse(raw);
+          const p = parsed.profile || parsed;
+          if (!p.handle && !p.displayName) throw new Error('Missing displayName/handle');
+          saveProfile(p);
+          openProfileModal();
+          $('prof-backup-feedback').textContent = 'Imported profile for @' + userProfile.handle + '.';
+        } catch (e) {
+          $('prof-backup-feedback').textContent = 'Invalid JSON backup: ' + (e && e.message ? e.message : String(e));
+        }
+      });
+
+      /* ------------------------------------------------------------------------
+         3. HARDWARE MIC / SPEAKER / CAMERA PICKER MODAL
+         ------------------------------------------------------------------------ */
+      const elModalDevices = $('modal-devices');
+      let testMicStream = null;
+      let testMicCtx = null;
+      let testMicTimer = null;
+      let testCamStream = null;
+
+      async function enumerateHardware(requestPerms) {
+        const statusEl = $('dev-perm-status');
+        if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') {
+          statusEl.textContent = 'Browser mediaDevices API unavailable in this context.';
+          return;
+        }
+        if (requestPerms && typeof navigator.mediaDevices.getUserMedia === 'function') {
+          try {
+            const tmp = await navigator.mediaDevices.getUserMedia({ audio: true });
+            tmp.getTracks().forEach(function (t) { t.stop(); });
+          } catch (e) {
+            statusEl.textContent = 'Permission note: ' + (e && e.name ? e.name : 'denied') + ' (default labels shown).';
+          }
+        }
+        try {
+          const list = await navigator.mediaDevices.enumerateDevices();
+          const mics = list.filter(function (d) { return d.kind === 'audioinput'; });
+          const spks = list.filter(function (d) { return d.kind === 'audiooutput'; });
+          const cams = list.filter(function (d) { return d.kind === 'videoinput'; });
+
+          function fillSelect(sel, items, fallbackLabel) {
+            const prev = sel.value;
+            sel.innerHTML = '';
+            if (items.length === 0) {
+              const opt = document.createElement('option');
+              opt.value = 'default';
+              opt.textContent = fallbackLabel;
+              sel.appendChild(opt);
+              return;
+            }
+            items.forEach(function (item, idx) {
+              const opt = document.createElement('option');
+              opt.value = item.deviceId || ('dev-' + idx);
+              opt.textContent = item.label || (fallbackLabel + ' #' + (idx + 1));
+              sel.appendChild(opt);
+            });
+            if (prev) sel.value = prev;
+          }
+
+          fillSelect($('dev-mic-select'), mics, 'Default Microphone');
+          fillSelect($('dev-spk-select'), spks, 'Default Speaker');
+          fillSelect($('dev-cam-select'), cams, 'Default Camera');
+          statusEl.textContent =
+            'Detected ' + mics.length + ' mic(s), ' + spks.length + ' speaker(s), ' + cams.length + ' camera(s).';
+        } catch (err) {
+          statusEl.textContent = 'Device scan error: ' + (err && err.message ? err.message : String(err));
+        }
+      }
+
+      function stopMicTest() {
+        if (testMicTimer) { clearInterval(testMicTimer); testMicTimer = null; }
+        if (testMicStream) { testMicStream.getTracks().forEach(function (t) { t.stop(); }); testMicStream = null; }
+        if (testMicCtx) { try { testMicCtx.close(); } catch (e) { /* ignore */ } testMicCtx = null; }
+        $('dev-mic-meter-fill').style.width = '0%';
+        $('dev-mic-level-txt').textContent = '0%';
+        $('btn-dev-test-mic').textContent = 'Test Mic';
+        $('btn-dev-test-mic').classList.remove('active');
+      }
+
+      async function toggleMicTest() {
+        if (testMicStream) { stopMicTest(); return; }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          $('dev-perm-status').textContent = 'getUserMedia unavailable in this browser.';
+          return;
+        }
+        try {
+          const micId = $('dev-mic-select').value;
+          const constraints = {
+            audio: micId && micId !== 'default' ? { deviceId: { exact: micId } } : true
+          };
+          testMicStream = await navigator.mediaDevices.getUserMedia(constraints);
+          await enumerateHardware(false);
+          const AC = window.AudioContext || window.webkitAudioContext;
+          testMicCtx = new AC();
+          const src = testMicCtx.createMediaStreamSource(testMicStream);
+          const gainNode = testMicCtx.createGain();
+          const analyser = testMicCtx.createAnalyser();
+          analyser.fftSize = 512;
+          src.connect(gainNode);
+          gainNode.connect(analyser);
+          const buf = new Uint8Array(analyser.fftSize);
+          $('btn-dev-test-mic').textContent = 'Stop Mic Test';
+          $('btn-dev-test-mic').classList.add('active');
+          testMicTimer = setInterval(function () {
+            gainNode.gain.value = Number($('dev-mic-gain').value) / 100;
+            analyser.getByteTimeDomainData(buf);
+            let sum = 0;
+            for (let i = 0; i < buf.length; i++) {
+              const v = (buf[i] - 128) / 128;
+              sum += v * v;
+            }
+            const rms = Math.sqrt(sum / buf.length);
+            const pct = Math.min(100, Math.round(rms * 280));
+            $('dev-mic-meter-fill').style.width = pct + '%';
+            $('dev-mic-level-txt').textContent = pct + '%';
+          }, 50);
+        } catch (err) {
+          stopMicTest();
+          $('dev-perm-status').textContent = 'Mic test failed: ' + (err && err.message ? err.message : String(err));
+        }
+      }
+
+      async function playSpeakerTestSound() {
+        const spkStatus = $('dev-spk-status');
+        try {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          const ctx = new AC();
+          const dest = ctx.createMediaStreamDestination();
+          const gain = ctx.createGain();
+          const vol = Math.max(0.05, Math.min(1.0, (Number($('dev-spk-vol').value) / 100) * 0.25));
+          const now = ctx.currentTime;
+
+          const osc1 = ctx.createOscillator();
+          osc1.type = 'sine';
+          osc1.frequency.setValueAtTime(440, now);
+          osc1.frequency.setValueAtTime(660, now + 0.16);
+          gain.gain.setValueAtTime(0.001, now);
+          gain.gain.linearRampToValueAtTime(vol, now + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.42);
+          osc1.connect(gain);
+
+          const spkId = $('dev-spk-select').value;
+          let sinkApplied = false;
+          if (spkId && spkId !== 'default' && typeof HTMLAudioElement !== 'undefined' && typeof HTMLAudioElement.prototype.setSinkId === 'function') {
+            gain.connect(dest);
+            const audioEl = new Audio();
+            audioEl.srcObject = dest.stream;
+            await audioEl.setSinkId(spkId);
+            await audioEl.play();
+            sinkApplied = true;
+          } else {
+            gain.connect(ctx.destination);
+          }
+          osc1.start(now);
+          osc1.stop(now + 0.45);
+          spkStatus.textContent = sinkApplied
+            ? 'Played 440Hz/660Hz test chime to selected speaker output!'
+            : 'Played 440Hz/660Hz test chime to system default output!';
+          setTimeout(function () { try { ctx.close(); } catch (e) { /* ignore */ } }, 650);
+        } catch (err) {
+          spkStatus.textContent = 'Speaker test failed: ' + (err && err.message ? err.message : String(err));
+        }
+      }
+
+      function stopCameraTest() {
+        if (testCamStream) { testCamStream.getTracks().forEach(function (t) { t.stop(); }); testCamStream = null; }
+        const vid = $('dev-cam-video');
+        vid.srcObject = null;
+        vid.style.display = 'none';
+        $('dev-cam-placeholder').style.display = '';
+        $('btn-dev-test-cam').textContent = 'Test Camera';
+        $('btn-dev-test-cam').classList.remove('active');
+      }
+
+      async function toggleCameraTest() {
+        if (testCamStream) { stopCameraTest(); return; }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          $('dev-cam-placeholder').textContent = 'Camera API unavailable in this browser.';
+          return;
+        }
+        try {
+          const camId = $('dev-cam-select').value;
+          const constraints = {
+            video: camId && camId !== 'default' ? { deviceId: { exact: camId }, width: 640, height: 360 } : { width: 640, height: 360 }
+          };
+          testCamStream = await navigator.mediaDevices.getUserMedia(constraints);
+          await enumerateHardware(false);
+          const vid = $('dev-cam-video');
+          vid.srcObject = testCamStream;
+          vid.style.display = 'block';
+          $('dev-cam-placeholder').style.display = 'none';
+          $('btn-dev-test-cam').textContent = 'Stop Camera';
+          $('btn-dev-test-cam').classList.add('active');
+        } catch (err) {
+          stopCameraTest();
+          $('dev-cam-placeholder').textContent = 'Camera preview failed: ' + (err && err.message ? err.message : String(err));
+        }
+      }
+
+      function openDevicesModal() {
+        elModalDevices.classList.add('open');
+        enumerateHardware(false);
+      }
+
+      function closeDevicesModal() {
+        stopMicTest();
+        stopCameraTest();
+        elModalDevices.classList.remove('open');
+      }
+
+      $('btn-open-devices').addEventListener('click', openDevicesModal);
+      $('btn-dock-devices').addEventListener('click', openDevicesModal);
+      $('btn-close-devices-modal').addEventListener('click', closeDevicesModal);
+      $('btn-done-devices-modal').addEventListener('click', closeDevicesModal);
+      $('btn-dev-refresh').addEventListener('click', function () { enumerateHardware(true); });
+      $('btn-dev-test-mic').addEventListener('click', toggleMicTest);
+      $('btn-dev-test-spk').addEventListener('click', playSpeakerTestSound);
+      $('btn-dev-test-cam').addEventListener('click', toggleCameraTest);
+      $('dev-mic-gain').addEventListener('input', function () {
+        $('dev-mic-gain-lbl').textContent = $('dev-mic-gain').value + '%';
+      });
+      $('dev-spk-vol').addEventListener('input', function () {
+        $('dev-spk-vol-lbl').textContent = $('dev-spk-vol').value + '%';
+      });
+
+      /* ------------------------------------------------------------------------
+         4. QUICK START GUIDE (1-Click Create Server, Join Server & Updates)
+         ------------------------------------------------------------------------ */
+      const elModalGuide = $('modal-quick-guide');
+
+      function setGuideTab(tabId) {
+        document.querySelectorAll('[data-guide-tab]').forEach(function (btn) {
+          btn.classList.toggle('active', btn.getAttribute('data-guide-tab') === tabId);
+        });
+        document.querySelectorAll('.guide-pane').forEach(function (pane) {
+          pane.classList.toggle('active', pane.id === 'guide-pane-' + tabId);
+        });
+      }
+
+      function openGuideModal(tabId, autoCheckUpdates) {
+        setGuideTab(tabId || 'create');
+        elModalGuide.classList.add('open');
+        if (autoCheckUpdates) runUpdateCheck();
+      }
+
+      function closeGuideModal() {
+        elModalGuide.classList.remove('open');
+      }
+
+      document.querySelectorAll('[data-guide-tab]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          setGuideTab(btn.getAttribute('data-guide-tab'));
+        });
+      });
+
+      $('btn-open-quick-guide').addEventListener('click', function () { openGuideModal('create', false); });
+      $('btn-close-guide-modal').addEventListener('click', closeGuideModal);
+      $('btn-done-guide-modal').addEventListener('click', closeGuideModal);
+
+      // 1-Click Create Server
+      $('btn-guide-create-server').addEventListener('click', function () {
+        const rawName = ($('guide-new-server-name').value || '').trim() || 'PRIVATE HQ';
+        const slug = 'srv-' + rawName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 14) + '-' + Math.random().toString(36).slice(2, 5);
+        const shortTag = '[' + rawName.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 5) + ']';
+        if (H.SERVERS) {
+          H.SERVERS[slug] = {
+            name: rawName.toUpperCase(),
+            relay: 'Cloud Blind Relay: ' + CLOUD_RELAY_URL + ' [Sealed-Sender]',
+            voiceRoom: '🔊 General Voice [5ms]',
+            isDm: false,
+            members: [0],
+            channels: [
+              { id: slug + '-general', name: '#general', topic: '1-Click E2EE Server • OpenMLS 0.6 • 256-bit Invite Active', badge: 'E2EE' },
+              { id: slug + '-media', name: '#media-4k', topic: 'Uncapped 4K/240fps Screen Share & 510kbps Opus', badge: '240Hz' }
+            ]
+          };
+          const tabs = $('server-tabs-container');
+          if (tabs) {
+            const tab = document.createElement('div');
+            tab.className = 'server-tab bevel-outset';
+            tab.setAttribute('data-server', slug);
+            tab.setAttribute('data-tip-title', rawName);
+            tab.setAttribute('data-tip', 'Switch to your newly created encrypted server.');
+            tab.textContent = shortTag;
+            tab.addEventListener('click', function () {
+              if (typeof H.switchServer === 'function') H.switchServer(slug);
+            });
+            tabs.appendChild(tab);
+            tabs.style.gridTemplateColumns = 'repeat(' + tabs.children.length + ', 1fr)';
+          }
+          if (typeof H.switchServer === 'function') H.switchServer(slug);
+        }
+        // Generate fresh 256-bit key via Live Lab button & build invite URI
+        const btnNewKey = $('btn-proto-new-key');
+        if (btnNewKey) btnNewKey.click();
+        const bytes = new Uint8Array(32);
+        crypto.getRandomValues(bytes);
+        let b64 = '';
+        for (let i = 0; i < bytes.length; i++) b64 += String.fromCharCode(bytes[i]);
+        const keyUrl = btoa(b64).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        const relayVal = ($('relay-url-input') && $('relay-url-input').value.trim()) || CLOUD_RELAY_URL;
+        const inviteUri = 'agora98://join?room=' + encodeURIComponent(slug) + '&relay=' + encodeURIComponent(relayVal) + '#k=' + keyUrl;
+        $('guide-created-invite-uri').value = inviteUri;
+        $('guide-create-result').style.display = 'block';
+        H.flashStatusNotice('Created encrypted server "' + rawName + '" with fresh 256-bit invite URI!');
+      });
+
+      $('btn-guide-copy-created').addEventListener('click', async function () {
+        const uri = $('guide-created-invite-uri').value;
+        if (!uri) return;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(uri);
+            H.flashStatusNotice('Copied 256-bit invite URI to clipboard!');
+          } else {
+            window.prompt('Copy invite URI:', uri);
+          }
+        } catch (e) {
+          window.prompt('Copy invite URI:', uri);
+        }
+      });
+
+      $('btn-guide-connect-relay').addEventListener('click', function () {
+        const relayInput = $('relay-url-input');
+        if (relayInput && !relayInput.value.trim()) relayInput.value = CLOUD_RELAY_URL;
+        if (H.live && typeof H.live.toggleRelay === 'function') H.live.toggleRelay();
+        closeGuideModal();
+      });
+
+      // 1-Click Join Server
+      $('btn-guide-join-now').addEventListener('click', function () {
+        const uri = ($('guide-join-uri-input').value || '').trim();
+        if (!uri) {
+          $('guide-join-status').textContent = 'Paste an agora98://join?...#k=... invite URI first.';
+          return;
+        }
+        const liveInput = $('proto-invite-input');
+        const liveJoinBtn = $('btn-proto-join-invite');
+        if (liveInput && liveJoinBtn) {
+          liveInput.value = uri;
+          liveJoinBtn.click();
+          $('guide-join-status').textContent = 'Invite imported! Connecting to blind relay (' + LOCAL_RELAY_URL + ' or Cloud)...';
+          setTimeout(closeGuideModal, 450);
+        }
+      });
+
+      // Check for Updates via GitHub Releases API
+      async function runUpdateCheck() {
+        const out = $('guide-update-status');
+        out.textContent = 'Checking GitHub Releases (' + GITHUB_API_LATEST + ')...';
+        try {
+          const resp = await fetch(GITHUB_API_LATEST, { headers: { Accept: 'application/vnd.github+json' } });
+          if (!resp.ok) throw new Error('HTTP ' + resp.status);
+          const data = await resp.json();
+          const tag = String(data.tag_name || '').replace(/^v/i, '') || APP_VERSION;
+          if (tag === APP_VERSION) {
+            out.textContent = 'You are up to date! Latest release is v' + tag + '.';
+          } else {
+            out.textContent = 'Latest GitHub release: v' + tag + ' (installed demo: v' + APP_VERSION + '). Click [Open Releases Page] to download.';
+          }
+        } catch (err) {
+          out.textContent = 'Offline or GitHub API rate-limited (' + (err && err.message ? err.message : 'network error') + '). Open Releases Page to check manually.';
+        }
+      }
+
+      $('btn-guide-check-updates').addEventListener('click', runUpdateCheck);
+      $('btn-guide-open-releases').addEventListener('click', function () {
+        window.open(GITHUB_RELEASES_URL, '_blank', 'noopener,noreferrer');
+      });
+
+      // Global Escape + F1 shortcuts for v0.3.0 modals
+      document.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Escape') {
+          closeProfileModal();
+          closeDevicesModal();
+          closeGuideModal();
+        } else if (ev.key === 'F1') {
+          ev.preventDefault();
+          openGuideModal('create', false);
+        }
+      });
+
+      H.v3 = {
+        openProfileModal: openProfileModal,
+        openDevicesModal: openDevicesModal,
+        openGuideModal: openGuideModal
+      };
+
+      applyProfileToUi();
     })();
   </script>
 </body>

@@ -10,26 +10,29 @@ import {
 import {
   activeChannel,
   activeChannelMessages,
+  activeServer,
   combinedLiveStreams,
   commitFlightGhost,
   commitLocalMessage,
+  connectedVoiceRoomId,
   ephemeralTransfers,
   handleLocalInputUpdate,
-  injectStaleOutOfOrderBurst,
-  keystrokeStats,
   lastStaleDropBanner,
+  liveScreenStats,
   localDraft,
   localHandle,
+  memberListOpen,
   notifyMessageViewportIntersected,
+  rbacMembers,
   relayStatus,
   seedRealLocalFile,
+  setMemberListOpen,
+  setRelayModalOpen,
   setScreenShareModalOpen,
-  startNew100GbSeed,
   toggleTraySuspension,
-  toggleUdpChaosMode,
+  toggleVoiceRoom,
   traySuspended,
-  triggerPeerTypoBackspaceDemo,
-  udpChaosEnabled,
+  userProfile,
 } from '../state/consoleStore';
 import { EphemeralTransferWidget } from './EphemeralTransferWidget';
 import { LiveVoiceScreenDeck } from './LiveVoiceScreenDeck';
@@ -111,6 +114,18 @@ export const ConsoleViewport: Component = () => {
     }
   };
 
+  const handleVoiceButton = () => {
+    const current = connectedVoiceRoomId();
+    if (current) {
+      void toggleVoiceRoom(current);
+      return;
+    }
+    const firstRoom = activeServer().voiceRooms[0];
+    if (firstRoom) {
+      void toggleVoiceRoom(firstRoom.id);
+    }
+  };
+
   return (
     <section
       class={`nt98-console-column ${dragHovering() ? 'is-drag-hover' : ''}`}
@@ -133,9 +148,9 @@ export const ConsoleViewport: Component = () => {
       <Show when={dragHovering()}>
         <div class="nt98-drop-overlay" aria-hidden="true">
           <div class="nt98-drop-box win98-outset">
-            <strong>DROP FILE TO SEED ZERO-CACHE E2EE P2P SWARM</strong>
+            <strong>Drop File to Send Directly (End-to-End Encrypted)</strong>
             <span>
-              file.slice() -&gt; WebCrypto AES-256-GCM (nt98-p2p-swarm-v1) -&gt; 0 B Cache -&gt; 0ms Auto-Vanish
+              Streams directly from your computer with zero cloud storage and vanishes automatically when done.
             </span>
           </div>
         </div>
@@ -145,61 +160,98 @@ export const ConsoleViewport: Component = () => {
       <Show when={traySuspended()}>
         <div class="nt98-suspended-banner">
           <span>
-            [GAMING TRAY MODE ACTIVE] WebView compositor suspended (0.0% GPU | 18.4 MB Rust Daemon RSS).
-            Voice &amp; blind-relay UDP keep running lock-free in Rust.
+            Gaming Tray Mode Active — UI animations paused (0.0% GPU) while voice and messages stay live.
           </span>
           <button
             type="button"
-            class="win98-btn win98-btn-green"
+            class="win98-btn win98-btn-primary"
             onClick={() => void toggleTraySuspension()}
+            data-tip-title="Restore Window"
+            data-tip="Resume full UI rendering and animations."
           >
-            [RESTORE CONSOLE]
+            Restore Window
           </button>
         </div>
       </Show>
 
-      {/* Channel Cryptographic Header Banner */}
+      {/* Clean Channel Header Bar (#channel + topic + 5 self-explanatory buttons) */}
       <div class="nt98-channel-banner win98-outset-thin">
-        <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'flex-wrap': 'wrap' }}>
-          <strong style={{ color: 'var(--nt98-accent-green)', 'font-size': '13px' }}>
+        <div class="nt98-channel-banner-info">
+          <strong style={{ color: 'var(--nt98-ui-text-bright)', 'font-size': '13px' }}>
             #{activeChannel().name}
           </strong>
-          <span style={{ color: 'var(--nt98-text-muted)', 'font-size': '11px' }}>
+          <span style={{ color: 'var(--nt98-ui-muted)', 'font-size': '11px' }}>
             {activeChannel().topic}
           </span>
         </div>
 
-        <div style={{ display: 'flex', 'align-items': 'center', gap: '5px', 'flex-wrap': 'wrap' }}>
-          <span class="nt98-badge nt98-badge-green">
-            MLS E#{activeChannel().mlsEpoch} [FS+PCS]
-          </span>
-          <span class="nt98-badge">
-            {relayStatus().mode === 'LIVE'
-              ? `BLIND TAG ACTIVE (${relayStatus().subscribedTagCount} SSE)`
-              : activeChannel().rolePolicy}
-          </span>
+        <div class="nt98-channel-banner-actions">
+          <button
+            type="button"
+            class="win98-btn win98-btn-primary"
+            onClick={() => setRelayModalOpen(true)}
+            data-tip-title="Invite Friends"
+            data-tip="Copy this server's encrypted invite link so friends can join in 1 click."
+          >
+            Invite Friends
+          </button>
+
+          <button
+            type="button"
+            class={`win98-btn ${connectedVoiceRoomId() ? 'win98-btn-primary is-active' : ''}`}
+            onClick={handleVoiceButton}
+            data-tip-title={connectedVoiceRoomId() ? 'Leave Voice' : 'Join Voice'}
+            data-tip="Connect to encrypted 48 kHz voice chat in this server's Voice Lounge."
+          >
+            {connectedVoiceRoomId() ? 'Leave Voice' : 'Join Voice'}
+          </button>
+
+          <button
+            type="button"
+            class={`win98-btn ${liveScreenStats().active ? 'win98-btn-amber is-active' : ''}`}
+            onClick={() => setScreenShareModalOpen(true)}
+            data-tip-title="Share Screen"
+            data-tip="Broadcast your screen at native resolution & up to 240 FPS with end-to-end encryption."
+          >
+            {liveScreenStats().active ? 'Sharing Screen' : 'Share Screen'}
+          </button>
+
+          <button
+            type="button"
+            class="win98-btn"
+            onClick={() => fileInputRef?.click()}
+            data-tip-title="Send File"
+            data-tip="Send any file directly to people in this channel with zero cloud upload or storage."
+          >
+            Send File
+          </button>
+
+          <button
+            type="button"
+            class={`win98-btn ${memberListOpen() ? 'is-active' : ''}`}
+            onClick={() => setMemberListOpen((v) => !v)}
+            data-tip-title="Members"
+            data-tip="Show or hide the online members list on the right side."
+          >
+            Members ({rbacMembers().length})
+          </button>
         </div>
       </div>
 
       {/* ====================================================================
-          PART 1: UPPER HISTORIC CONSOLE LOG (`13px` crisp `[14:32:09] <@user> msg`)
+          PART 1: UPPER HISTORIC CONSOLE LOG (13px crisp neutral silver text)
           ==================================================================== */}
       <div
         ref={logScrollRef}
         class="nt98-historic-log win98-inset"
         role="log"
         aria-live="polite"
-        aria-label="Historic Encrypted Console Log"
+        aria-label="Encrypted Chat History"
       >
         <div class="nt98-log-motd">
-          <div>
-            *** NT98 ZERO-TRUST CONSOLE // {activeChannel().cipherSuiteLabel}
-          </div>
-          <div>
-            *** Keystroke Transport: KeystrokeDatagramV1 (26B AAD + ChaCha20-Poly1305, ordered: false,
-            maxRetransmits: 0) | Single-Checkmark Receipt: Decrypted + Viewport Observed (&gt;=85%) ONLY
-            | Drag-and-drop any local file onto this console for 0 B cache E2EE P2P streaming.
-          </div>
+          <strong>#{activeChannel().name}</strong> — End-to-end encrypted chat. Everything you type
+          streams live in the preview bar below before you press Enter. Drag and drop any file here
+          for direct zero-cache sharing.
         </div>
 
         <For each={activeChannelMessages()}>
@@ -211,13 +263,7 @@ export const ConsoleViewport: Component = () => {
               <div class="nt98-msg-main">
                 <span class="nt98-msg-ts">[{msg.timestampHms}]</span>
                 <span
-                  class={`nt98-msg-handle ${
-                    msg.isSelf
-                      ? 'is-self'
-                      : msg.senderHandle === 'kestrel'
-                        ? 'is-peer-amber'
-                        : ''
-                  }`}
+                  class={`nt98-msg-handle ${msg.isSelf ? 'is-self' : ''}`}
                 >
                   &lt;@{msg.senderHandle}&gt;
                 </span>
@@ -225,42 +271,36 @@ export const ConsoleViewport: Component = () => {
               </div>
 
               {/* Signature Mechanic #5: Single-Checkmark (`✓ HH:MM:SS`) Read Receipt
-                  Renders NOTHING while unread/sending. Shows strictly ONE `✓` + timestamp once
-                  decrypted & observed on screen, with Win98 multi-member hover tooltip! */}
+                  Renders NOTHING while unread. Shows strictly ONE `✓` + timestamp once
+                  decrypted & observed on screen, with hover tooltip! */}
               <div class="nt98-receipt-slot">
                 <Show when={msg.firstSeenHms}>
                   {(seenHms) => (
-                    <span class="nt98-single-check" tabIndex={0}>
+                    <span
+                      class="nt98-single-check"
+                      tabIndex={0}
+                      data-tip-title="Seen Receipt"
+                      data-tip="Confirmed decrypted and rendered on recipient's screen."
+                    >
                       <span aria-hidden="true">✓</span>
                       <span>{seenHms()}</span>
 
                       <div class="nt98-receipt-tooltip" role="tooltip">
                         <div class="nt98-receipt-tooltip-title">
-                          MLS Verified Viewport Render (E#{msg.mlsEpoch})
+                          Seen On Screen (Encrypted)
                         </div>
                         <For each={msg.seenByMembers}>
                           {(entry) => (
                             <div class="nt98-receipt-member-row">
-                              <span style={{ color: 'var(--nt98-accent-green)' }}>
+                              <span style={{ color: 'var(--nt98-status-accent)' }}>
                                 ✓ @{entry.reader_handle}
                               </span>
-                              <span style={{ color: 'var(--nt98-text-silver)' }}>
+                              <span style={{ color: 'var(--nt98-ui-muted)' }}>
                                 {entry.formatted_hms}
                               </span>
                             </div>
                           )}
                         </For>
-                        <div
-                          style={{
-                            'margin-top': '4px',
-                            'padding-top': '3px',
-                            'border-top': '1px dotted #2a2a2a',
-                            'font-size': '10px',
-                            color: 'var(--nt98-text-muted)',
-                          }}
-                        >
-                          IntersectionObserver &gt;= 0.85 + AEAD Verified
-                        </div>
                       </div>
                     </span>
                   )}
@@ -276,7 +316,7 @@ export const ConsoleViewport: Component = () => {
         </For>
       </div>
 
-      {/* Live 48kHz WebAudio Voice DSP + Uncapped getDisplayMedia SFrame Media Deck */}
+      {/* Live Voice + Camera + Screen Share Deck */}
       <LiveVoiceScreenDeck />
 
       {/* Signature Mechanic #4: Floating GPU Flight Ghost (`translate3d` + `scale`) */}
@@ -289,48 +329,28 @@ export const ConsoleViewport: Component = () => {
       </Show>
 
       {/* ====================================================================
-          PART 2: PROMINENT BOTTOM LIVE PREVIEW DECK (`19px` Bold Glowing `#00ff66`)
-          Unreliable/Unordered Keystroke Stream + 3 Animated Retro Dots (`...`) + Backspace
+          PART 2: PROMINENT BOTTOM LIVE PREVIEW DECK (19px Bold Crisp Text + Soft Accent Prefix)
           ==================================================================== */}
-      <div class="nt98-live-deck win98-inset" aria-label="Live Keystroke Preview Deck">
+      <div
+        class="nt98-live-deck win98-inset"
+        aria-label="Live Typing Preview Deck"
+        data-tip-title="Live Typing Preview"
+        data-tip="Shows messages character-by-character as you and your friends type — including backspaces — before pressing Enter."
+      >
         <div class="nt98-live-deck-header">
           <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'flex-wrap': 'wrap' }}>
-            <strong>LIVE KEYSTROKE PREVIEW DECK [19px PHOSPHOR]</strong>
-            <span style={{ color: 'var(--nt98-text-silver)', 'font-size': '10px' }}>
-              KeystrokeDatagramV1 (ordered: false, maxRetransmits: 0) | Stale Dropped:{' '}
-              <strong style={{ color: 'var(--nt98-accent-amber)' }}>
-                {keystrokeStats().dropped_stale_datagrams}
-              </strong>
+            <strong style={{ color: 'var(--nt98-ui-text)' }}>Live Preview Deck</strong>
+            <span>
+              {relayStatus().mode === 'LIVE'
+                ? 'Encrypted live keystrokes active'
+                : 'Local preview active'}
             </span>
             <Show when={lastStaleDropBanner()}>
               {(banner) => <span class="nt98-badge nt98-badge-amber">{banner()}</span>}
             </Show>
           </div>
 
-          <div style={{ display: 'flex', gap: '4px', 'flex-wrap': 'wrap' }}>
-            <button
-              type="button"
-              class="win98-btn win98-btn-green"
-              onClick={triggerPeerTypoBackspaceDemo}
-            >
-              [+ PEER TYPO/BACKSPACE]
-            </button>
-            <button
-              type="button"
-              class={`win98-btn ${udpChaosEnabled() ? 'win98-btn-amber is-active' : ''}`}
-              onClick={toggleUdpChaosMode}
-            >
-              {udpChaosEnabled() ? '[UDP JITTER: 15%]' : '[UDP JITTER: OFF]'}
-            </button>
-            <button
-              type="button"
-              class="win98-btn"
-              onClick={injectStaleOutOfOrderBurst}
-              title="Inject 3 out-of-order stale datagrams (seq <= high_watermark) to verify O(1) drop"
-            >
-              [INJECT STALE SEQ]
-            </button>
-          </div>
+          <span style={{ color: 'var(--nt98-ui-dim)' }}>Press Enter to send</span>
         </div>
 
         <div class="nt98-live-deck-streams">
@@ -338,9 +358,7 @@ export const ConsoleViewport: Component = () => {
             when={combinedLiveStreams().length > 0}
             fallback={
               <div class="nt98-live-idle-placeholder">
-                {relayStatus().mode === 'LIVE'
-                  ? 'live E2EE relay armed — type below or type in a 2nd browser tab (?handle=kestrel) to stream character-by-character'
-                  : 'awaiting unreliable keystroke datagrams (type below or click [+ PEER TYPO/BACKSPACE])'}
+                Start typing below to see live character-by-character preview
                 <span class="nt98-retro-dots" aria-hidden="true">
                   <span class="nt98-retro-dot">.</span>
                   <span class="nt98-retro-dot">.</span>
@@ -352,20 +370,17 @@ export const ConsoleViewport: Component = () => {
             <For each={combinedLiveStreams()}>
               {(stream) => (
                 <div class={`nt98-live-stream-line ${stream.isSelf ? 'is-self-stream' : ''}`}>
-                  <span class="nt98-live-stream-user">{stream.senderHandle}:</span>
+                  <span class="nt98-live-stream-user">@{stream.senderHandle}:</span>
                   <span>{stream.liveText}</span>
-                  {/* 3 Animated Retro Dots right alongside live character/backspace stream */}
+                  {/* Signature Mechanic #3: 3 Animated Retro Dots */}
                   <span class="nt98-retro-dots" aria-label="typing live">
                     <span class="nt98-retro-dot">.</span>
                     <span class="nt98-retro-dot">.</span>
                     <span class="nt98-retro-dot">.</span>
                   </span>
                   <Show when={stream.isBackspace}>
-                    <span class="nt98-live-backspace-tag">BACKSPACE Δ</span>
+                    <span class="nt98-live-backspace-tag">BACKSPACE</span>
                   </Show>
-                  <span class="nt98-live-seq-meta">
-                    [seq #{stream.monotonicSeq} | E#{stream.mlsEpoch}]
-                  </span>
                 </div>
               )}
             </For>
@@ -373,7 +388,7 @@ export const ConsoleViewport: Component = () => {
         </div>
       </div>
 
-      {/* Console Command Prompt Input Bar */}
+      {/* Clean Console Message Input Bar */}
       <form
         class="nt98-input-bar win98-outset-thin"
         onSubmit={(e) => {
@@ -383,9 +398,7 @@ export const ConsoleViewport: Component = () => {
         }}
       >
         <div class="nt98-input-field-wrap win98-inset">
-          <span class="nt98-prompt-prefix">
-            {localHandle()}@nt98:#{activeChannel().name}$
-          </span>
+          <span class="nt98-prompt-prefix">#{activeChannel().name} &gt;</span>
           <input
             ref={inputRef}
             type="text"
@@ -398,44 +411,96 @@ export const ConsoleViewport: Component = () => {
                 target.selectionStart ?? target.value.length,
               );
             }}
-            placeholder="Type live (streams 26B AAD ChaCha20 keystroke datagrams; Enter slides upward to commit)..."
-            aria-label="Encrypted Console Message Input"
+            placeholder={`Message #${activeChannel().name} as @${localHandle()} (Enter to send)...`}
+            aria-label="Encrypted Chat Input"
             autocomplete="off"
             spellcheck={false}
           />
         </div>
 
-        <button type="submit" class="win98-btn win98-btn-green" style={{ height: '28px' }}>
-          [COMMIT ↵]
-        </button>
         <button
-          type="button"
-          class="win98-btn win98-btn-green"
-          style={{ height: '28px' }}
-          onClick={() => fileInputRef?.click()}
-          title="Select a real local file for zero-cache WebCrypto E2EE P2P chunk streaming"
+          type="submit"
+          class="win98-btn win98-btn-primary"
+          style={{ height: '30px', padding: '0 14px', 'font-weight': '700' }}
+          data-tip-title="Send Message"
+          data-tip="Slide your live message upward into the encrypted chat history (Enter)."
         >
-          [+ Seed Real File (Zero-Cache P2P)]
-        </button>
-        <button
-          type="button"
-          class="win98-btn"
-          style={{ height: '28px' }}
-          onClick={() => void startNew100GbSeed()}
-          title="Seed a 128GB sparse benchmark P2P transfer"
-        >
-          [Seed 128GB Sparse Bench]
-        </button>
-        <button
-          type="button"
-          class="win98-btn win98-btn-amber"
-          style={{ height: '28px' }}
-          onClick={() => setScreenShareModalOpen(true)}
-          title="Open Uncapped 4K/240+ FPS Hardware Screen Share & 510kbps Opus Settings"
-        >
-          [4K/240 AV1]
+          Send ↵
         </button>
       </form>
     </section>
+  );
+};
+
+export const MemberListDrawer: Component = () => {
+  return (
+    <aside class="nt98-member-drawer win98-outset-thin" aria-label="Channel Members">
+      <div
+        style={{
+          display: 'flex',
+          'align-items': 'center',
+          'justify-content': 'space-between',
+          padding: '2px 4px',
+        }}
+      >
+        <span class="nt98-sidebar-section-label">
+          Members — {rbacMembers().length}
+        </span>
+        <button
+          type="button"
+          class="win98-btn"
+          style={{ padding: '1px 5px', 'font-size': '10px' }}
+          onClick={() => setMemberListOpen(false)}
+          data-tip-title="Hide Members"
+          data-tip="Close the right-hand member list panel."
+        >
+          ×
+        </button>
+      </div>
+
+      <div class="nt98-member-list-scroll win98-inset">
+        <For each={rbacMembers()}>
+          {(member) => (
+            <div
+              class="nt98-member-row"
+              data-tip-title={member.isSelf ? userProfile().displayName : `@${member.handle}`}
+              data-tip={
+                member.isSelf
+                  ? `Signed in as @${member.handle} (${member.role})`
+                  : `${member.online ? 'Online' : 'Offline'} · Role: ${member.role}`
+              }
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  'align-items': 'center',
+                  gap: '6px',
+                  'min-width': 0,
+                  overflow: 'hidden',
+                }}
+              >
+                <span
+                  class={`nt98-dot ${member.online ? 'is-online' : ''}`}
+                  aria-hidden="true"
+                />
+                <span
+                  style={{
+                    color: member.isSelf
+                      ? 'var(--nt98-ui-text-bright)'
+                      : 'var(--nt98-ui-text)',
+                    overflow: 'hidden',
+                    'text-overflow': 'ellipsis',
+                    'white-space': 'nowrap',
+                  }}
+                >
+                  {member.isSelf ? `${userProfile().displayName} (you)` : `@${member.handle}`}
+                </span>
+              </div>
+              <span class="nt98-role-badge">{member.role}</span>
+            </div>
+          )}
+        </For>
+      </div>
+    </aside>
   );
 };

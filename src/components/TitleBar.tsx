@@ -1,23 +1,25 @@
-import { type Component, For } from 'solid-js';
-import { KNOWN_HANDLES } from '../bridge/liveRelayClient';
+import { type Component, Show } from 'solid-js';
 import {
   activeChannel,
   activeServer,
-  crispPixelMode,
-  localHandle,
-  localRole,
-  openSecondPeerTab,
-  relayStatus,
-  runtimeTelemetry,
-  selectHandleIdentity,
-  setRelayModalOpen,
-  toggleCrispPixelMode,
+  openGettingStartedModal,
+  openSettingsModal,
   toggleTraySuspension,
   traySuspended,
-  webrtcStats,
+  updateCheckState,
 } from '../state/consoleStore';
+import { APP_VERSION } from '../types/nt98';
 
 export const TitleBar: Component = () => {
+  const toggleMaximize = () => {
+    if (typeof document === 'undefined') return;
+    if (!document.fullscreenElement) {
+      void document.documentElement.requestFullscreen?.().catch(() => undefined);
+    } else {
+      void document.exitFullscreen?.().catch(() => undefined);
+    }
+  };
+
   return (
     <header class="nt98-titlebar" data-tauri-drag-region>
       <div class="nt98-titlebar-left" data-tauri-drag-region>
@@ -25,92 +27,75 @@ export const TitleBar: Component = () => {
           98
         </span>
         <span class="nt98-titlebar-title" data-tauri-drag-region>
-          NT98.EXE — {activeServer().name} // #{activeChannel().name} [@{localHandle()} · {localRole()}]
+          AGORA98
+        </span>
+        <span class="nt98-titlebar-channel" data-tauri-drag-region>
+          — {activeServer().name} / #{activeChannel().name}
         </span>
       </div>
 
       <div class="nt98-titlebar-right">
-        <button
-          type="button"
-          class={`win98-btn ${relayStatus().mode === 'LIVE' ? 'win98-btn-green' : 'win98-btn-amber'}`}
-          onClick={() => setRelayModalOpen(true)}
-          title={
-            relayStatus().mode === 'LIVE'
-              ? `Connected to Blind Relay ${relayStatus().baseUrl} (${relayStatus().activeSubscribers} subs · ${webrtcStats().connectedPeers} WebRTC P2P) — click to configure`
-              : `${relayStatus().lastError ?? 'Local simulator mode'} — click to configure Blind Relay & 256-bit Invites`
-          }
-        >
-          {relayStatus().mode === 'LIVE'
-            ? `${relayStatus().tls ? 'TLS ' : ''}LIVE E2EE :${relayStatus().portLabel} (${relayStatus().activeSubscribers}${webrtcStats().connectedPeers > 0 ? ` · ${webrtcStats().connectedPeers}P2P` : ''})`
-            : 'LOCAL SIM MODE'}
-        </button>
-
-        <select
-          class="nt98-handle-select"
-          aria-label="Switch local identity handle"
-          value={localHandle()}
-          onChange={(e) => selectHandleIdentity(e.currentTarget.value)}
-          title="Switch local E2EE identity (?handle=...)"
-        >
-          <For each={[...new Set([...KNOWN_HANDLES, localHandle()])]}>
-            {(h) => <option value={h}>@{h}</option>}
-          </For>
-        </select>
+        <Show when={updateCheckState()?.updateAvailable}>
+          <button
+            type="button"
+            class="nt98-update-pill"
+            onClick={() => openSettingsModal('updates')}
+            data-tip-title="New Version Available"
+            data-tip={`AGORA98 v${updateCheckState()?.latestVersion} is ready. Click to view release notes and install in 1 click.`}
+          >
+            [Update Available: v{updateCheckState()?.latestVersion}]
+          </button>
+        </Show>
 
         <button
           type="button"
-          class="win98-btn win98-btn-green"
-          onClick={() => openSecondPeerTab()}
-          title="Open a 2nd browser tab with a distinct ?handle= identity for live multi-window E2EE testing"
+          class="nt98-version-pill"
+          onClick={() => openSettingsModal('updates')}
+          data-tip-title={`AGORA98 v${APP_VERSION}`}
+          data-tip="View app version, check for updates on GitHub Releases, or read what is new."
         >
-          [+2ND TAB]
-        </button>
-
-        <span class="nt98-badge nt98-badge-green" title="Gaming Resource Budget (<45 MB RAM / <0.5% CPU)">
-          RSS {runtimeTelemetry().rss_memory_mb.toFixed(1)} MB | CPU{' '}
-          {runtimeTelemetry().background_cpu_pct.toFixed(2)}%
-        </span>
-
-        <button
-          type="button"
-          class={`win98-btn ${crispPixelMode() ? 'win98-btn-green is-active' : ''}`}
-          onClick={toggleCrispPixelMode}
-          title="Toggle Crisp Pixel Bitmap Rendering vs Subpixel Smoothed Font"
-        >
-          {crispPixelMode() ? 'PIXEL: CRISP' : 'PIXEL: SMOOTH'}
+          v{APP_VERSION}
         </button>
 
         <button
           type="button"
-          class={`win98-btn ${traySuspended() ? 'win98-btn-amber is-active' : ''}`}
-          onClick={() => void toggleTraySuspension()}
-          title="Simulate Gaming Minimize-to-Tray WebView Suspension (Drops WebView to 0 MB / 0% GPU)"
+          class="win98-btn"
+          onClick={() => openGettingStartedModal('create')}
+          data-tip-title="Quick Start Guide"
+          data-tip="Create a server, join a friend with an invite code, or run 1-click setup & downloads."
         >
-          {traySuspended() ? 'RESUME WEBVIEW' : 'TRAY SUSPEND'}
+          ? Quick Guide
         </button>
 
         <button
           type="button"
           class="win98-btn nt98-caption-btn"
           onClick={() => void toggleTraySuspension()}
-          title="Minimize to System Tray (Suspend WebView)"
-          aria-label="Minimize"
+          aria-label="Minimize to Gaming Tray"
+          data-tip-title={traySuspended() ? 'Restore Window' : 'Minimize to Gaming Tray'}
+          data-tip="Pauses UI rendering to 0.0% GPU while keeping voice and encrypted messages active."
         >
           _
         </button>
+
         <button
           type="button"
           class="win98-btn nt98-caption-btn"
-          title="Maximize Window"
-          aria-label="Maximize"
+          onClick={toggleMaximize}
+          aria-label="Maximize Window"
+          data-tip-title="Toggle Fullscreen"
+          data-tip="Expand AGORA98 to fill your screen or return to windowed mode."
         >
           □
         </button>
+
         <button
           type="button"
           class="win98-btn nt98-caption-btn win98-btn-danger"
-          title="Close Window to Blind Daemon Tray"
-          aria-label="Close"
+          onClick={() => void toggleTraySuspension()}
+          aria-label="Hide to Tray"
+          data-tip-title="Hide to System Tray"
+          data-tip="Minimizes AGORA98 to background low-memory mode without disconnecting."
         >
           ×
         </button>

@@ -1,6 +1,6 @@
 [package]
 name = "nt98-relayd"
-version = "0.2.0"
+version = "0.3.0"
 description = "NT98 Blind Relay daemon: rotating 16-byte opaque pub/sub router, first-commit-wins epoch CAS sequencer, sealed-sender envelope + capability-MAC verification. Pure Rust, zero cmake, zero disk writes."
 authors = ["NT98 Core Systems Team"]
 license = "MIT OR Apache-2.0"

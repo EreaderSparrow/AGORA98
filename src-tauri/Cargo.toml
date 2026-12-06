@@ -1,6 +1,6 @@
 [package]
 name = "nt98-console"
-version = "0.2.0"
+version = "0.3.0"
 description = "NT98 — Zero-Trust E2EE Console & Voice Client (MLS RFC 9420 + SFrame RFC 9605), hyper-optimized for minimal gaming CPU/RAM/GPU overhead"
 authors = ["NT98 Core Systems Team"]
 license = "MIT OR Apache-2.0"

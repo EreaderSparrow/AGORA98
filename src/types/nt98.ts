@@ -479,3 +479,86 @@ export interface MlsExporterPreviewSet {
   p2pSwarmSecretHex: string;
   blindRoutingTagHex: string;
 }
+
+/* 8. Phase 8 (v0.3.0) — Profile, Preferences, Hardware Devices, Auto-Updater & Local Relay */
+export const APP_VERSION = '0.3.0';
+export const GITHUB_REPO_SLUG = 'EreaderSparrow/AGORA98';
+export const GITHUB_LATEST_RELEASE_URL = 'https://github.com/EreaderSparrow/AGORA98/releases/latest';
+
+export type ThemePresetId = 'balanced' | 'monochrome' | 'amber' | 'cyan';
+export type AccentIntensity = 'subtle' | 'off' | 'classic';
+export type SettingsTabId =
+  | 'profile'
+  | 'audio-video'
+  | 'screenshare'
+  | 'appearance'
+  | 'network'
+  | 'gaming'
+  | 'updates';
+
+export interface UserProfile {
+  displayName: string;
+  handle: string;
+  statusText: string;
+  avatarColor: string;
+  userId: string;
+  publicKeyHex: string;
+  secretSeedHex: string;
+  createdAtMs: number;
+}
+
+export interface UserPreferences {
+  themePreset: ThemePresetId;
+  accentIntensity: AccentIntensity;
+  chatFontSizePx: number;       // default 13 (12..16)
+  previewFontSizePx: number;    // default 19 (17..22)
+  crispPixelMode: boolean;      // default false (smooth crisp monospace by default for easy reading!)
+  showHoverTooltips: boolean;   // default true
+  autoCheckUpdates: boolean;    // default true
+  reduceAnimations: boolean;    // default false
+  demoBotEnabled: boolean;      // default false (no fake bot messages unless user enables!)
+}
+
+export interface MediaDeviceOption {
+  deviceId: string;
+  kind: 'audioinput' | 'audiooutput' | 'videoinput';
+  label: string;
+}
+
+export interface DeviceSelectionState {
+  micDeviceId: string;
+  speakerDeviceId: string;
+  cameraDeviceId: string;
+  inputGainPct: number;         // 0..200, default 100
+  outputVolumePct: number;      // 0..200, default 100
+  cameraResolution: '720p' | '1080p' | '1440p';
+  cameraFps: 30 | 60;
+  rnnoiseEnabled: boolean;
+  aecEnabled: boolean;
+  agcEnabled: boolean;
+  voiceBitrateKbps: number;     // 64..510, default 128 (510 studio max)
+  micMuted: boolean;
+  speakerDeafened: boolean;
+  cameraActive: boolean;
+}
+
+export interface AppUpdateCheckResult {
+  checkedAtMs: number;
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseUrl: string;
+  releaseNotes: string;
+  recommendedAssetName: string | null;
+  recommendedAssetUrl: string | null;
+  sha256Expected: string | null;
+  platformLabel: string;
+  error: string | null;
+}
+
+export interface LocalRelaySetupStatus {
+  supportedInTauri: boolean;
+  running: boolean;
+  localEndpoint: string;
+  detail: string;
+}

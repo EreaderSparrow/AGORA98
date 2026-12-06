@@ -1,23 +1,30 @@
 import type { Component } from 'solid-js';
-import { isTauriRuntime } from '../bridge/tauriIpc';
 import {
-  activeChannel,
-  ephemeralTransfers,
-  keystrokeStats,
-  liveScreenStats,
-  liveVoiceStats,
-  localHandle,
-  localRole,
-  mediaTelemetry,
+  hoverStatusHint,
+  openSettingsModal,
   relayStatus,
   runtimeTelemetry,
   setRelayModalOpen,
+  updateCheckState,
   webrtcStats,
 } from '../state/consoleStore';
+import { APP_VERSION } from '../types/nt98';
 
 export const StatusBar: Component = () => {
+  const relayLabel = () => {
+    const st = relayStatus();
+    if (st.mode === 'LIVE') {
+      const p2p = webrtcStats().connectedPeers;
+      return p2p > 0
+        ? `Cloud Relay Connected · ${p2p} P2P`
+        : 'Cloud Relay Connected';
+    }
+    return 'Offline / Local Mode';
+  };
+
   return (
-    <footer class="nt98-statusbar" aria-label="System and Telemetry Status Bar">
+    <footer class="nt98-statusbar" aria-label="Status Bar">
+      {/* 1. Cloud Relay Status */}
       <div
         class="nt98-status-cell win98-inset-panel nt98-status-clickable"
         role="button"
@@ -29,61 +36,78 @@ export const StatusBar: Component = () => {
             setRelayModalOpen(true);
           }
         }}
-        title="Click to configure Blind Relay Endpoint, WebRTC P2P Mesh & 256-Bit Server Invites"
+        data-tip-title="Relay Connection Status"
+        data-tip={
+          relayStatus().mode === 'LIVE'
+            ? `Connected to zero-plaintext relay (${relayStatus().baseUrl ?? 'Cloud Relay'}). Click to copy invites or change relay.`
+            : 'Not connected to a relay right now. Click to reconnect to the built-in Cloud Relay or self-host.'
+        }
+      >
+        <span
+          class={`nt98-dot ${relayStatus().mode === 'LIVE' ? 'is-online' : 'is-warn'}`}
+          aria-hidden="true"
+        />
+        <span>{relayLabel()}</span>
+      </div>
+
+      {/* 2. Live Hover Hint */}
+      <div
+        class="nt98-status-cell win98-inset-panel"
+        style={{ color: 'var(--nt98-ui-muted)' }}
+      >
+        <span>{hoverStatusHint()}</span>
+      </div>
+
+      {/* 3. Lightweight RAM / CPU Readout */}
+      <div
+        class="nt98-status-cell win98-inset-panel nt98-status-clickable"
+        role="button"
+        tabIndex={0}
+        onClick={() => openSettingsModal('gaming')}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openSettingsModal('gaming');
+          }
+        }}
+        data-tip-title="Performance Footprint"
+        data-tip="AGORA98 stays ultra-lightweight while gaming. Click to open Gaming & Performance settings."
+      >
+        <span>
+          RAM {runtimeTelemetry().rss_memory_mb.toFixed(1)} MB · CPU{' '}
+          {runtimeTelemetry().background_cpu_pct.toFixed(2)}%
+        </span>
+      </div>
+
+      {/* 4. Clickable Version Pill */}
+      <div
+        class="nt98-status-cell win98-inset-panel nt98-status-clickable"
+        role="button"
+        tabIndex={0}
+        onClick={() => openSettingsModal('updates')}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openSettingsModal('updates');
+          }
+        }}
+        data-tip-title={`AGORA98 v${APP_VERSION}`}
+        data-tip={
+          updateCheckState()?.updateAvailable
+            ? `Update v${updateCheckState()?.latestVersion} available! Click to download and install.`
+            : 'Click to check for updates or view release notes.'
+        }
       >
         <span
           style={{
-            color:
-              relayStatus().mode === 'LIVE'
-                ? 'var(--nt98-accent-green)'
-                : 'var(--nt98-accent-amber)',
+            color: updateCheckState()?.updateAvailable
+              ? 'var(--nt98-status-accent)'
+              : 'var(--nt98-ui-text)',
             'font-weight': '700',
           }}
         >
-          {relayStatus().mode === 'LIVE'
-            ? `[${relayStatus().tls ? 'TLS' : 'LIVE'} E2EE RELAY :${relayStatus().portLabel}]`
-            : '[LOCAL SIM MODE]'}
-        </span>
-        <span>
-          @{localHandle()} ({localRole()}) | E#{activeChannel().mlsEpoch} | SFrame [
-          {runtimeTelemetry().sframe_key_ring_epochs.join(',')}]
-        </span>
-      </div>
-
-      <div class="nt98-status-cell win98-inset-panel">
-        <span style={{ color: 'var(--nt98-accent-green)' }}>UDP</span>
-        <span>
-          ordered:{String(keystrokeStats().ordered)} maxRetransmits:
-          {keystrokeStats().max_retransmits} | TX:{keystrokeStats().sent_datagrams} RX:
-          {keystrokeStats().received_datagrams} DROP:{keystrokeStats().dropped_stale_datagrams}
-        </span>
-      </div>
-
-      <div class="nt98-status-cell win98-inset-panel">
-        <span style={{ color: 'var(--nt98-accent-amber)' }}>SFRAME</span>
-        <span>
-          {liveScreenStats().active
-            ? `${liveScreenStats().width}x${liveScreenStats().height}@${liveScreenStats().measuredFps}fps (${liveScreenStats().sframeFrames}f)`
-            : liveVoiceStats().active
-              ? `48kHz ${liveVoiceStats().source} | TX:${liveVoiceStats().txPackets} RX:${liveVoiceStats().rxPackets}`
-              : `${mediaTelemetry().opus_bitrate_kbps}k Opus [5ms] | Ready`}
-        </span>
-      </div>
-
-      <div class="nt98-status-cell win98-inset-panel">
-        <span>
-          P2P: {ephemeralTransfers().length} | WebRTC: {webrtcStats().connectedPeers} | Cache:{' '}
-          {runtimeTelemetry().zero_app_cache_bytes} B
-        </span>
-      </div>
-
-      <div class="nt98-status-cell win98-inset-panel">
-        <span style={{ color: 'var(--nt98-accent-green)' }}>
-          {isTauriRuntime() ? 'TAURI-IPC' : 'WEBCRYPTO'}
-        </span>
-        <span>
-          | {runtimeTelemetry().rss_memory_mb.toFixed(1)}MB (&lt;45MB) |{' '}
-          {runtimeTelemetry().background_cpu_pct.toFixed(2)}% CPU
+          v{APP_VERSION}
+          {updateCheckState()?.updateAvailable ? ' • Update' : ''}
         </span>
       </div>
     </footer>

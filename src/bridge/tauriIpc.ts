@@ -10,6 +10,8 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import {
+  APP_VERSION,
+  type AppUpdateCheckResult,
   type CommittedMessageDto,
   type EphemeralTransferDescriptor,
   KEYSTROKE_DATACHANNEL_INIT,
@@ -17,6 +19,7 @@ import {
   type KeystrokeDeltaEvent,
   type KeystrokeTransportStats,
   type KeystrokeWireDissection,
+  type LocalRelaySetupStatus,
   MLS_EXPORTER_LABELS,
   type MediaTelemetrySnapshot,
   type MlsExporterPreviewSet,
@@ -26,6 +29,7 @@ import {
   type UncappedScreenShareConfig,
   type ViewportRenderReceipt,
 } from '../types/nt98';
+import { checkAppUpdate, setupLocalPrivateRelay } from './autoUpdater';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__);
@@ -799,4 +803,63 @@ function normalizeTelemetry(
       typeof raw.blind_relay_connected === 'boolean' ? raw.blind_relay_connected : true,
     zero_app_cache_bytes: 0,
   };
+}
+
+/* ==========================================================================
+   Phase 8 (v0.3.0) Tauri v2 IPC Commands — Auto-Updater & 1-Click Local Relay
+   ========================================================================== */
+
+export async function ipcCheckAppUpdate(
+  currentVersion: string = APP_VERSION,
+): Promise<AppUpdateCheckResult> {
+  if (isTauriRuntime()) {
+    try {
+      return await invoke<AppUpdateCheckResult>('check_app_update', {
+        currentVersion,
+        current_version: currentVersion,
+      });
+    } catch {
+      // Fallback to browser GitHub Releases API check
+    }
+  }
+  return checkAppUpdate(currentVersion);
+}
+
+export async function ipcDownloadAndInstallUpdate(
+  assetUrl: string,
+  assetName: string,
+  expectedSha256: string | null = null,
+): Promise<{ ok: boolean; pathOrAction: string }> {
+  if (isTauriRuntime()) {
+    try {
+      return await invoke<{ ok: boolean; pathOrAction: string }>('download_and_install_update', {
+        assetUrl,
+        asset_url: assetUrl,
+        assetName,
+        asset_name: assetName,
+        expectedSha256,
+        expected_sha256: expectedSha256,
+      });
+    } catch {
+      // Fallback to browser direct download
+    }
+  }
+  if (typeof window !== 'undefined' && typeof window.open === 'function' && assetUrl) {
+    window.open(assetUrl, '_blank', 'noopener,noreferrer');
+  }
+  return {
+    ok: Boolean(assetUrl),
+    pathOrAction: assetUrl ? `browser-download:${assetName}` : 'No installer asset URL provided',
+  };
+}
+
+export async function ipcOneClickSetupLocalRelay(): Promise<LocalRelaySetupStatus> {
+  if (isTauriRuntime()) {
+    try {
+      return await invoke<LocalRelaySetupStatus>('one_click_setup_local_relay');
+    } catch {
+      // Fallback to local health probe / standalone guidance
+    }
+  }
+  return setupLocalPrivateRelay();
 }

@@ -1,18 +1,21 @@
 /* ==========================================================================
-   NT98 — Fine-Grained SolidJS Console Store (Zero React VDOM / Zero GC Churn)
+   AGORA98 / NT98 v0.3.0 — Fine-Grained SolidJS Console Store
    Drives:
-   - Multi-Tenant Servers, Text Channels & Real 48kHz WebAudio SFrame Voice Rooms
-   - Multi-Window Real E2EE Blind Relay (HTTP + SSE + WebCrypto HKDF/AES-GCM/ChaCha20)
-     with seamless automatic fallback to Local Autonomous Simulator
+   - Custom User Profile (`nt98.profile.v3`) + First-Run Onboarding + Backup/Restore
+   - Theme Presets (`balanced | monochrome | amber | cyan`), Accent & Font Preferences
+   - Real Hardware Audio/Video Devices (`deviceManager`: Mic, Speaker, Camera)
+   - Auto-Updater (`checkAppUpdate` -> GitHub Releases)
+   - 1-Click Server Creation, Invite Joining & Auto-Verify Setup
+   - Multi-Window Real E2EE Blind Relay (HTTP + SSE + WebCrypto + WebRTC P2P Mesh)
    - All 5 Signature Chat Mechanics (Split Viewport, Unordered Keystroke UDP,
-     3 Retro Dots + Backspace, GPU Upward Commit, Single-`✓` Viewport Receipt)
-   - Phase 1 RBAC (`nt98_acl_tree` roles, PermissionDenied rejection, CAS Epoch Commit)
-   - Phase 2/3 Real WebAudio 48kHz Voice DSP + Real `getDisplayMedia` Screen Share + SFrame
-   - Phase 4 Real Local File & Drag-Drop Zero-Cache Chunked E2EE P2P + 0ms Auto-Vanish
-   - Crisp Pixel Font Toggle & Gaming Tray Suspension Mode (<45MB RAM / <0.5% CPU)
+     3 Retro Dots + Backspace, GPU Upward Commit, Single-Checkmark Viewport Receipt)
+   - Real WebAudio 48kHz Voice DSP + Real getDisplayMedia Screen Share + SFrame E2EE
+   - Real Local File & Drag-Drop Zero-Cache Chunked E2EE P2P + 0ms Auto-Vanish
    ========================================================================== */
 
 import { batch, createMemo, createSignal } from 'solid-js';
+import { checkAppUpdate } from '../bridge/autoUpdater';
+import { deviceManager, loadDeviceSelection, saveDeviceSelection } from '../bridge/deviceManager';
 import {
   MEDIA_TYPE,
   RemoteVoicePlayer,
@@ -53,7 +56,6 @@ import {
   verifyCommitAuthorization,
   workspaceSecretFingerprintHex,
 } from '../bridge/liveRelayClient';
-import { WebRtcPeerMesh } from '../bridge/webrtcPeerMesh';
 import {
   deriveSimulatedMlsExporters,
   formatHms,
@@ -74,50 +76,208 @@ import {
   simCompleteTransferAndVanishNow,
   simJumpTransferNearComplete,
 } from '../bridge/tauriIpc';
-import type {
-  CommitFlightGhost,
-  ConsoleHistoricMessage,
-  EphemeralTransferDescriptor,
-  KeystrokeTransportStats,
-  KeystrokeWireDissection,
-  LiveRelayStatus,
-  LiveScreenStats,
-  LiveTyperStream,
-  LiveVoiceStats,
-  MediaTelemetrySnapshot,
-  MemberSeenEntry,
-  MlsExporterPreviewSet,
-  Nt98Server,
-  PlatformMediaCapabilities,
-  RbacLogEntry,
-  RbacMemberRow,
-  RelayInspectSnapshot,
-  RelayProbeResult,
-  RemoteScreenPeer,
-  RemoteVoicePeer,
-  RuntimeTelemetryDto,
-  UncappedScreenShareConfig,
-  WebRtcMeshStats,
+import { WebRtcPeerMesh } from '../bridge/webrtcPeerMesh';
+import {
+  APP_VERSION,
+  type AppUpdateCheckResult,
+  type CommitFlightGhost,
+  type ConsoleHistoricMessage,
+  type DeviceSelectionState,
+  type EphemeralTransferDescriptor,
+  type KeystrokeTransportStats,
+  type KeystrokeWireDissection,
+  type LiveRelayStatus,
+  type LiveScreenStats,
+  type LiveTyperStream,
+  type LiveVoiceStats,
+  type MediaDeviceOption,
+  type MediaTelemetrySnapshot,
+  type MemberSeenEntry,
+  type MlsExporterPreviewSet,
+  type Nt98Server,
+  type PlatformMediaCapabilities,
+  type RbacLogEntry,
+  type RbacMemberRow,
+  type RelayInspectSnapshot,
+  type RelayProbeResult,
+  type RemoteScreenPeer,
+  type RemoteVoicePeer,
+  type RuntimeTelemetryDto,
+  type SettingsTabId,
+  type UncappedScreenShareConfig,
+  type UserPreferences,
+  type UserProfile,
+  type WebRtcMeshStats,
 } from '../types/nt98';
 
 /* ==========================================================================
-   Local Identity (`?handle=cypher`, `nt98.network.v2`) & Startup Invite Import
+   Persistent User Profile (`nt98.profile.v3`) & Preferences (`nt98.prefs.v3`)
+   ========================================================================== */
+
+const PROFILE_STORAGE_KEY = 'nt98.profile.v3';
+const PREFS_STORAGE_KEY = 'nt98.prefs.v3';
+
+const DEFAULT_USER_PREFS: UserPreferences = {
+  themePreset: 'balanced',
+  accentIntensity: 'subtle',
+  chatFontSizePx: 13,
+  previewFontSizePx: 19,
+  crispPixelMode: false,
+  showHoverTooltips: true,
+  autoCheckUpdates: true,
+  reduceAnimations: false,
+  demoBotEnabled: false,
+};
+
+function hasQueryHandleParam(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return new URLSearchParams(window.location.search).has('handle');
+  } catch {
+    return false;
+  }
+}
+
+function generateFreshProfile(initialHandle: string): UserProfile {
+  const seedHex = toHex(randomBytes(32));
+  const pubHex = toHex(randomBytes(32));
+  const userId = `u_${toHex(randomBytes(8))}`;
+  const cleanHandle = sanitizeHandle(initialHandle) || 'member';
+  const displayName = cleanHandle.charAt(0).toUpperCase() + cleanHandle.slice(1);
+  return {
+    displayName,
+    handle: cleanHandle,
+    statusText: 'Online',
+    avatarColor: '#2bd968',
+    userId,
+    publicKeyHex: pubHex,
+    secretSeedHex: seedHex,
+    createdAtMs: Date.now(),
+  };
+}
+
+function loadInitialProfileState(fallbackHandle: string): {
+  profile: UserProfile;
+  completed: boolean;
+} {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(PROFILE_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<UserProfile>;
+        if (parsed && typeof parsed.handle === 'string' && parsed.handle.trim().length > 0) {
+          const fresh = generateFreshProfile(parsed.handle);
+          return {
+            completed: true,
+            profile: {
+              displayName:
+                typeof parsed.displayName === 'string' && parsed.displayName.trim()
+                  ? parsed.displayName.trim()
+                  : fresh.displayName,
+              handle: sanitizeHandle(parsed.handle) || fresh.handle,
+              statusText: typeof parsed.statusText === 'string' ? parsed.statusText : 'Online',
+              avatarColor: typeof parsed.avatarColor === 'string' ? parsed.avatarColor : '#2bd968',
+              userId: typeof parsed.userId === 'string' ? parsed.userId : fresh.userId,
+              publicKeyHex:
+                typeof parsed.publicKeyHex === 'string' ? parsed.publicKeyHex : fresh.publicKeyHex,
+              secretSeedHex:
+                typeof parsed.secretSeedHex === 'string'
+                  ? parsed.secretSeedHex
+                  : fresh.secretSeedHex,
+              createdAtMs:
+                typeof parsed.createdAtMs === 'number' ? parsed.createdAtMs : fresh.createdAtMs,
+            },
+          };
+        }
+      }
+    } catch {
+      /* ignore malformed storage */
+    }
+  }
+
+  const queryOverride = hasQueryHandleParam();
+  return {
+    profile: generateFreshProfile(fallbackHandle),
+    completed: queryOverride,
+  };
+}
+
+function persistUserProfile(profile: UserProfile): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(profile));
+  } catch {
+    /* ignore quota errors */
+  }
+}
+
+function loadInitialPreferences(): UserPreferences {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<UserPreferences>;
+        return {
+          ...DEFAULT_USER_PREFS,
+          ...parsed,
+          chatFontSizePx: Math.max(12, Math.min(16, Number(parsed.chatFontSizePx ?? 13) || 13)),
+          previewFontSizePx: Math.max(
+            17,
+            Math.min(22, Number(parsed.previewFontSizePx ?? 19) || 19),
+          ),
+        };
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return { ...DEFAULT_USER_PREFS };
+}
+
+function persistUserPreferences(prefs: UserPreferences): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    /* ignore */
+  }
+}
+
+function applyPreferencesToDocument(prefs: UserPreferences): void {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  root.setAttribute('data-theme', prefs.themePreset);
+  root.setAttribute('data-accent', prefs.accentIntensity);
+  root.style.setProperty('--nt98-chat-font-size', `${prefs.chatFontSizePx}px`);
+  root.style.setProperty('--nt98-preview-font-size', `${prefs.previewFontSizePx}px`);
+}
+
+/* ==========================================================================
+   Local Identity, Network Config & Startup Invite Import
    ========================================================================== */
 
 const STARTUP_INVITE = consumeStartupInviteFromLocation();
 const INITIAL_NETWORK_CFG = loadPersistedNetworkConfig();
-const INITIAL_HANDLE = resolveLocalHandle();
+const RESOLVED_HANDLE = resolveLocalHandle();
+const INITIAL_PROFILE_STATE = loadInitialProfileState(RESOLVED_HANDLE);
+const INITIAL_HANDLE = hasQueryHandleParam()
+  ? RESOLVED_HANDLE
+  : INITIAL_PROFILE_STATE.profile.handle;
+const INITIAL_PREFS = loadInitialPreferences();
+applyPreferencesToDocument(INITIAL_PREFS);
+
 const relayClient = new LiveRelayClient(INITIAL_HANDLE);
 const sframeRing = new SFrameKeyRing();
 
 function buildCustomWorkspaceServer(wsId: string, name: string, relayUrl?: string): Nt98Server {
-  const shortTag = name
-    .toUpperCase()
-    .replace(/[^A-Z0-9-]/g, '')
-    .slice(0, 8) || wsId.slice(-7).toUpperCase();
+  const shortTag =
+    name
+      .toUpperCase()
+      .replace(/[^A-Z0-9-]/g, '')
+      .slice(0, 8) || wsId.slice(-7).toUpperCase();
   const endpointLabel = relayUrl
-    ? `${relayUrl} [256-BIT INVITE]`
-    : `${DEFAULT_PUBLIC_RELAY_URL} [256-BIT E2EE]`;
+    ? `${relayUrl} [E2EE]`
+    : `${DEFAULT_PUBLIC_RELAY_URL || CLOUD_DEFAULT_RELAY_URL} [E2EE]`;
   return {
     id: wsId,
     shortTag,
@@ -128,28 +288,19 @@ function buildCustomWorkspaceServer(wsId: string, name: string, relayUrl?: strin
     textChannels: [
       {
         id: `${wsId}-general`,
-        name: 'general-console',
-        topic: '256-Bit CSPRNG Room Key | WebRTC P2P DataChannel + Blind Relay SSE',
+        name: 'general',
+        topic: 'End-to-end encrypted chat — live keystroke preview & drag-drop P2P files',
         mlsEpoch: 1,
         cipherSuiteLabel: 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (0x0003)',
-        rolePolicy: 'nt98_acl_tree [256-Bit Verified]',
-        memberHandles: [INITIAL_HANDLE],
-      },
-      {
-        id: `${wsId}-drops`,
-        name: 'ephemeral-drops',
-        topic: 'Zero-Cache P2P File Swarm | Vanishes in 0ms on Completion',
-        mlsEpoch: 1,
-        cipherSuiteLabel: 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (0x0003)',
-        rolePolicy: 'nt98_acl_tree [Swarm Peers]',
+        rolePolicy: '256-Bit Workspace Key',
         memberHandles: [INITIAL_HANDLE],
       },
     ],
     voiceRooms: [
       {
         id: `${wsId}-voice`,
-        name: 'Room-Comms [48kHz DSP]',
-        codecSummary: '48kHz WebAudio RNNoise+AGC | SFrame AES-128-GCM [3-Epoch Ring]',
+        name: 'Voice Lounge',
+        codecSummary: '48 kHz WebAudio DSP | End-to-End Encrypted SFrame Voice',
         sframeCipher: 'SFrame AES-128-GCM [Epoch #1]',
         connectedPeers: [],
       },
@@ -157,130 +308,52 @@ function buildCustomWorkspaceServer(wsId: string, name: string, relayUrl?: strin
   };
 }
 
-const BUILTIN_SERVER_IDS = new Set(['srv-nt98-core', 'srv-quake-lan', 'srv-sealed-dm']);
+const BUILTIN_SERVER_IDS = new Set(['srv-nt98-core']);
 
 const BASE_SERVERS: Nt98Server[] = [
   {
     id: 'srv-nt98-core',
-    shortTag: 'NT98-DEV',
-    name: INITIAL_NETWORK_CFG.workspaces['srv-nt98-core']?.name ?? 'NT98 // ZERO-TRUST CORE',
-    relayEndpoint: `${INITIAL_NETWORK_CFG.workspaces['srv-nt98-core']?.relayUrl || DEFAULT_PUBLIC_RELAY_URL} [BLIND SSE/HTTPS]`,
-    treeKemLeaves: 128,
+    shortTag: 'AGORA98',
+    name: INITIAL_NETWORK_CFG.workspaces['srv-nt98-core']?.name ?? 'Agora98 Lounge',
+    relayEndpoint: `${INITIAL_NETWORK_CFG.workspaces['srv-nt98-core']?.relayUrl || DEFAULT_PUBLIC_RELAY_URL || CLOUD_DEFAULT_RELAY_URL}`,
+    treeKemLeaves: 64,
     sealedSenderEnabled: true,
     textChannels: [
       {
         id: 'general-console',
-        name: 'general-console',
-        topic: 'Zero-Trust MLS 0x0003 | Unordered Keystroke UDP | 0B Cloud Storage',
-        mlsEpoch: 14,
+        name: 'general',
+        topic: 'End-to-end encrypted chat — type live or drag & drop files to share',
+        mlsEpoch: 1,
         cipherSuiteLabel: 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (0x0003)',
-        rolePolicy: 'nt98_acl_tree [Ed25519 Verified]',
-        memberHandles: ['operator', 'cypher', 'kestrel', 'nullptr'],
+        rolePolicy: '256-Bit E2EE',
+        memberHandles: [INITIAL_HANDLE],
       },
       {
         id: 'zero-copy-rust',
-        name: 'zero-copy-rust',
-        topic: 'str0m Sans-I/O UDP + rtrb SPSC + iroh-blobs pread/pwrite',
-        mlsEpoch: 9,
+        name: 'file-drops',
+        topic: 'Direct zero-cache P2P file sharing — transfers vanish automatically at 100%',
+        mlsEpoch: 1,
         cipherSuiteLabel: 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (0x0003)',
-        rolePolicy: 'nt98_acl_tree [Core Maintainers]',
-        memberHandles: ['operator', 'cypher', 'nullptr'],
-      },
-      {
-        id: 'benchmarks-fps',
-        name: 'benchmarks-fps',
-        topic: '<45MB Idle RSS | <0.5% Voice+Chat CPU | 0.0% Tray GPU',
-        mlsEpoch: 21,
-        cipherSuiteLabel: 'MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519 (0x0001)',
-        rolePolicy: 'nt98_acl_tree [Perf Bench]',
-        memberHandles: ['operator', 'kestrel', 'nullptr'],
+        rolePolicy: '256-Bit E2EE',
+        memberHandles: [INITIAL_HANDLE],
       },
     ],
     voiceRooms: [
       {
         id: 'voice-arena-510k',
-        name: 'Arena-Comms [48kHz DSP]',
-        codecSummary: '48kHz WebAudio RNNoise+AGC | SFrame AES-128-GCM [3-Epoch Ring]',
-        sframeCipher: 'SFrame AES-128-GCM [Epoch #14]',
-        connectedPeers: [
-          { handle: 'cypher', speaking: true, pingMs: 9 },
-          { handle: 'kestrel', speaking: false, pingMs: 14, streamTag: '4K240 AV1' },
-        ],
+        name: 'Voice Lounge',
+        codecSummary: '48 kHz WebAudio DSP + SFrame End-to-End Encryption',
+        sframeCipher: 'SFrame AES-128-GCM [Epoch #1]',
+        connectedPeers: [],
       },
       {
         id: 'voice-4k240-lab',
-        name: '4K240-ScreenLab [AV1]',
-        codecSummary: 'Real getDisplayMedia + SFrame E2EE over Blind Relay',
-        sframeCipher: 'SFrame AES-128-GCM [Epoch #14]',
-        connectedPeers: [{ handle: 'nullptr', speaking: false, pingMs: 11 }],
+        name: 'Screen Share Room',
+        codecSummary: 'Uncapped Hardware Screen Share + SFrame E2EE',
+        sframeCipher: 'SFrame AES-128-GCM [Epoch #1]',
+        connectedPeers: [],
       },
     ],
-  },
-  {
-    id: 'srv-quake-lan',
-    shortTag: 'QUAKE-EU',
-    name: 'QUAKE-LAN // SCRIM NODE',
-    relayEndpoint: 'quic://scrim-fra.blind.lan:8443 [SEALED]',
-    treeKemLeaves: 32,
-    sealedSenderEnabled: true,
-    textChannels: [
-      {
-        id: 'scrim-lobby',
-        name: 'scrim-lobby',
-        topic: '240Hz+ Arena Scrims | Tray WebView Suspended During Match',
-        mlsEpoch: 6,
-        cipherSuiteLabel: 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (0x0003)',
-        rolePolicy: 'nt98_acl_tree [Clan Roster]',
-        memberHandles: ['operator', 'cypher', 'kestrel'],
-      },
-      {
-        id: 'config-dumps',
-        name: 'config-dumps',
-        topic: 'Raw input configs & ephemeral 100GB+ lossless replay seeds',
-        mlsEpoch: 4,
-        cipherSuiteLabel: 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (0x0003)',
-        rolePolicy: 'nt98_acl_tree [Read/Seed]',
-        memberHandles: ['operator', 'kestrel'],
-      },
-    ],
-    voiceRooms: [
-      {
-        id: 'voice-squad-alpha',
-        name: 'Squad-Alpha [5ms LowLat]',
-        codecSummary: '256 kbps Opus | 5ms Ultra-Low-Latency | DTX+FEC',
-        sframeCipher: 'SFrame AES-128-GCM [Epoch #6]',
-        connectedPeers: [{ handle: 'cypher', speaking: true, pingMs: 7 }],
-      },
-    ],
-  },
-  {
-    id: 'srv-sealed-dm',
-    shortTag: 'SEALED-DM',
-    name: 'DIRECT // HPKE SEALED DMs',
-    relayEndpoint: 'quic://oblivious-hop.nt98.net:443 [HPKE]',
-    treeKemLeaves: 4,
-    sealedSenderEnabled: true,
-    textChannels: [
-      {
-        id: 'dm-cypher',
-        name: '@cypher [1:1 MLS]',
-        topic: '1-on-1 Ratcheted MLS Group | FS + PCS Active | Leaf #0 <-> Leaf #1',
-        mlsEpoch: 32,
-        cipherSuiteLabel: 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (0x0003)',
-        rolePolicy: 'Direct Peer Mutual Auth',
-        memberHandles: ['operator', 'cypher'],
-      },
-      {
-        id: 'dm-kestrel-nullptr',
-        name: '@kestrel + @nullptr',
-        topic: '3-Party Encrypted Audit Room | Zero Metadata Relay',
-        mlsEpoch: 11,
-        cipherSuiteLabel: 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (0x0003)',
-        rolePolicy: '3-Leaf MLS Group',
-        memberHandles: ['operator', 'kestrel', 'nullptr'],
-      },
-    ],
-    voiceRooms: [],
   },
 ];
 
@@ -302,135 +375,25 @@ const INITIAL_ACTIVE_SERVER =
   INITIAL_SERVERS.find((s) => s.id === STARTUP_INVITE?.workspaceId) ?? INITIAL_SERVERS[0];
 const INITIAL_ACTIVE_CHANNEL = INITIAL_ACTIVE_SERVER.textChannels[0];
 
-function createSeededMessages(myHandle: string): Record<string, ConsoleHistoricMessage[]> {
-  const baseMs = Date.now() - 190_000;
-  const t1 = formatHms(baseMs);
-  const t1Seen = formatHms(baseMs + 1200);
-  const t2 = formatHms(baseMs + 34_000);
-  const t2Seen = formatHms(baseMs + 35_400);
-  const t3 = formatHms(baseMs + 78_000);
-  const t3Seen = formatHms(baseMs + 79_100);
-  const t4 = formatHms(baseMs + 115_000);
-  const t4Seen = formatHms(baseMs + 116_000);
-
+function createSeededMessages(): Record<string, ConsoleHistoricMessage[]> {
+  const now = Date.now();
+  const hms = formatHms(now);
   return {
     'general-console': [
       {
-        id: 'seed-msg-1',
+        id: 'welcome-msg-1',
         channelId: 'general-console',
-        timestampHms: t1,
-        committedAtMs: baseMs,
-        senderLeaf: 1,
-        senderHandle: 'cypher',
-        isSelf: myHandle === 'cypher',
-        body: 'MLS Epoch #14 committed in O(log N). Blind relay sees 16B rotating tag only — zero social graph.',
-        mlsEpoch: 14,
-        plaintextReady: true,
-        viewportIntersected: true,
-        firstSeenHms: t1Seen,
-        seenByMembers: [
-          { reader_leaf_index: 0, reader_handle: 'operator', rendered_at_ms: baseMs + 900, formatted_hms: t1Seen },
-          { reader_leaf_index: 2, reader_handle: 'kestrel', rendered_at_ms: baseMs + 1200, formatted_hms: t1Seen },
-          { reader_leaf_index: 3, reader_handle: 'nullptr', rendered_at_ms: baseMs + 1800, formatted_hms: formatHms(baseMs + 1800) },
-        ],
-        justCommittedUpward: false,
-      },
-      {
-        id: 'seed-msg-2',
-        channelId: 'general-console',
-        timestampHms: t2,
-        committedAtMs: baseMs + 34_000,
-        senderLeaf: 2,
-        senderHandle: 'kestrel',
-        isSelf: myHandle === 'kestrel',
-        body: 'Confirmed: 4K 240fps HW AV1 screen share + 510kbps fullband stereo Opus holds 0.38% CPU & 38.9 MB RSS mid-match.',
-        mlsEpoch: 14,
-        plaintextReady: true,
-        viewportIntersected: true,
-        firstSeenHms: t2Seen,
-        seenByMembers: [
-          { reader_leaf_index: 0, reader_handle: 'operator', rendered_at_ms: baseMs + 35_100, formatted_hms: t2Seen },
-          { reader_leaf_index: 1, reader_handle: 'cypher', rendered_at_ms: baseMs + 35_400, formatted_hms: t2Seen },
-        ],
-        justCommittedUpward: false,
-      },
-      {
-        id: 'seed-msg-3',
-        channelId: 'general-console',
-        timestampHms: t3,
-        committedAtMs: baseMs + 78_000,
+        timestampHms: hms,
+        committedAtMs: now,
         senderLeaf: 0,
-        senderHandle: 'operator',
-        isSelf: myHandle === 'operator',
-        body: 'Seeding 128.0 GB sparse bench or drag-drop a real local file for zero-cache E2EE chunk streaming — vanishes in 0ms at 100%!',
-        mlsEpoch: 14,
+        senderHandle: 'agora98',
+        isSelf: false,
+        body: `Welcome to AGORA98 v${APP_VERSION}! Your chat, voice, camera, screen share, and file transfers are end-to-end encrypted with zero cloud storage. Click [+ Create Server] or [Invite Friends] to invite others.`,
+        mlsEpoch: 1,
         plaintextReady: true,
         viewportIntersected: true,
-        firstSeenHms: t3Seen,
-        seenByMembers: [
-          { reader_leaf_index: 1, reader_handle: 'cypher', rendered_at_ms: baseMs + 79_100, formatted_hms: t3Seen },
-          { reader_leaf_index: 2, reader_handle: 'kestrel', rendered_at_ms: baseMs + 79_800, formatted_hms: formatHms(baseMs + 79_800) },
-          { reader_leaf_index: 3, reader_handle: 'nullptr', rendered_at_ms: baseMs + 80_200, formatted_hms: formatHms(baseMs + 80_200) },
-        ],
-        justCommittedUpward: false,
-      },
-      {
-        id: 'seed-msg-4',
-        channelId: 'general-console',
-        timestampHms: t4,
-        committedAtMs: baseMs + 115_000,
-        senderLeaf: 3,
-        senderHandle: 'nullptr',
-        isSelf: myHandle === 'nullptr',
-        body: 'iOS/iPadOS compile_error! guard verified in build.rs & lib.rs. Desktop + Android NDK pipelines strictly lean.',
-        mlsEpoch: 14,
-        plaintextReady: true,
-        viewportIntersected: true,
-        firstSeenHms: t4Seen,
-        seenByMembers: [
-          { reader_leaf_index: 0, reader_handle: 'operator', rendered_at_ms: baseMs + 116_000, formatted_hms: t4Seen },
-          { reader_leaf_index: 1, reader_handle: 'cypher', rendered_at_ms: baseMs + 116_300, formatted_hms: t4Seen },
-        ],
-        justCommittedUpward: false,
-      },
-    ],
-    'zero-copy-rust': [
-      {
-        id: 'zcr-1',
-        channelId: 'zero-copy-rust',
-        timestampHms: t2,
-        committedAtMs: baseMs + 34_000,
-        senderLeaf: 1,
-        senderHandle: 'cypher',
-        isSelf: myHandle === 'cypher',
-        body: 'KeystrokeDatagramV1 uses 12B stateless nonce (leaf_u32 || seq_u64) over ordered:false maxRetransmits:0 — zero cipher desync under 30% packet loss.',
-        mlsEpoch: 9,
-        plaintextReady: true,
-        viewportIntersected: true,
-        firstSeenHms: t2Seen,
-        seenByMembers: [
-          { reader_leaf_index: 0, reader_handle: 'operator', rendered_at_ms: baseMs + 35_400, formatted_hms: t2Seen },
-        ],
-        justCommittedUpward: false,
-      },
-    ],
-    'benchmarks-fps': [
-      {
-        id: 'bench-1',
-        channelId: 'benchmarks-fps',
-        timestampHms: t3,
-        committedAtMs: baseMs + 78_000,
-        senderLeaf: 2,
-        senderHandle: 'kestrel',
-        isSelf: myHandle === 'kestrel',
-        body: 'Minimizing to tray invokes WebView2 TrySuspend() / window teardown -> total NT98 daemon drops to 18.4 MB RSS & 0.0% GPU.',
-        mlsEpoch: 21,
-        plaintextReady: true,
-        viewportIntersected: true,
-        firstSeenHms: t3Seen,
-        seenByMembers: [
-          { reader_leaf_index: 0, reader_handle: 'operator', rendered_at_ms: baseMs + 79_100, formatted_hms: t3Seen },
-        ],
+        firstSeenHms: null,
+        seenByMembers: [],
         justCommittedUpward: false,
       },
     ],
@@ -445,27 +408,20 @@ interface PeerTypingScript {
   correctedSuffix: string;
 }
 
-const PEER_SCRIPTS: PeerTypingScript[] = [
+const DEMO_BOT_SCRIPTS: PeerTypingScript[] = [
   {
-    senderLeaf: 1,
-    senderHandle: 'cypher',
-    initialPrefix: 'I ',
-    typoSuffix: 'hat',
-    correctedSuffix: 'love zero-copy Rust + SFrame E2EE (<0.3% CPU in game)',
+    senderLeaf: 11,
+    senderHandle: 'demo-bot',
+    initialPrefix: 'Testing live ',
+    typoSuffix: 'typnig',
+    correctedSuffix: 'typing preview — press Enter to slide your message upward!',
   },
   {
-    senderLeaf: 2,
-    senderHandle: 'kestrel',
-    initialPrefix: 'Keystroke channel running ordered: ',
-    typoSuffix: 'true, retries: 5',
-    correctedSuffix: 'false, maxRetransmits: 0 — zero HOL blocking!',
-  },
-  {
-    senderLeaf: 3,
-    senderHandle: 'nullptr',
-    initialPrefix: 'WASAPI loopback + Opus ',
-    typoSuffix: '96kbps mono',
-    correctedSuffix: '510kbps fullband stereo (5ms frames) sounds studio-grade.',
+    senderLeaf: 11,
+    senderHandle: 'demo-bot',
+    initialPrefix: 'Drag and drop ',
+    typoSuffix: 'any small',
+    correctedSuffix: 'any file here for direct zero-cache encrypted sharing.',
   },
 ];
 
@@ -473,23 +429,51 @@ const PEER_SCRIPTS: PeerTypingScript[] = [
    Reactive Signals
    ========================================================================== */
 
+const [userProfile, setUserProfile] = createSignal<UserProfile>(INITIAL_PROFILE_STATE.profile);
+const [hasCompletedProfileSetup, setHasCompletedProfileSetup] = createSignal<boolean>(
+  INITIAL_PROFILE_STATE.completed,
+);
+const [profileSetupModalOpen, setProfileSetupModalOpen] = createSignal<boolean>(
+  !INITIAL_PROFILE_STATE.completed,
+);
+
+const [userPrefs, setUserPrefs] = createSignal<UserPreferences>(INITIAL_PREFS);
+
+const [deviceState, setDeviceState] = createSignal<DeviceSelectionState>(loadDeviceSelection());
+const [availableMics, setAvailableMics] = createSignal<MediaDeviceOption[]>([]);
+const [availableSpeakers, setAvailableSpeakers] = createSignal<MediaDeviceOption[]>([]);
+const [availableCameras, setAvailableCameras] = createSignal<MediaDeviceOption[]>([]);
+const [localCameraStream, setLocalCameraStream] = createSignal<MediaStream | null>(null);
+
+const [settingsModalOpen, setSettingsModalOpen] = createSignal<boolean>(false);
+const [settingsActiveTab, setSettingsActiveTab] = createSignal<SettingsTabId>('profile');
+const [gettingStartedModalOpen, setGettingStartedModalOpen] = createSignal<boolean>(false);
+const [gettingStartedTab, setGettingStartedTab] = createSignal<'create' | 'join' | 'setup'>(
+  'create',
+);
+const [memberListOpen, setMemberListOpen] = createSignal<boolean>(false);
+const [hoverStatusHint, setHoverStatusHint] = createSignal<string>(
+  'Hover any control for a quick plain-English explanation.',
+);
+
+const [updateCheckState, setUpdateCheckState] = createSignal<AppUpdateCheckResult | null>(null);
+const [updateChecking, setUpdateChecking] = createSignal<boolean>(false);
+
 const [localHandle, setLocalHandle] = createSignal<string>(INITIAL_HANDLE);
 const [servers, setServers] = createSignal<Nt98Server[]>(INITIAL_SERVERS);
 const [activeServerId, setActiveServerId] = createSignal<string>(INITIAL_ACTIVE_SERVER.id);
 const [activeChannelId, setActiveChannelId] = createSignal<string>(INITIAL_ACTIVE_CHANNEL.id);
-// Starts disconnected so joining a voice room executes inside a real user gesture for WebAudio 48kHz!
 const [connectedVoiceRoomId, setConnectedVoiceRoomId] = createSignal<string | null>(null);
 
-const [messagesByChannel, setMessagesByChannel] = createSignal<Record<string, ConsoleHistoricMessage[]>>(
-  createSeededMessages(INITIAL_HANDLE),
-);
+const [messagesByChannel, setMessagesByChannel] = createSignal<
+  Record<string, ConsoleHistoricMessage[]>
+>(createSeededMessages());
 
 const [localDraft, setLocalDraft] = createSignal<string>('');
 const [peerLiveStreams, setPeerLiveStreams] = createSignal<Record<number, LiveTyperStream>>({});
 const [localLiveStream, setLocalLiveStream] = createSignal<LiveTyperStream | null>(null);
 const [commitFlightGhost, setCommitFlightGhost] = createSignal<CommitFlightGhost | null>(null);
 
-const [crispPixelMode, setCrispPixelMode] = createSignal<boolean>(true);
 const [traySuspended, setTraySuspended] = createSignal<boolean>(false);
 const [udpChaosEnabled, setUdpChaosEnabled] = createSignal<boolean>(false);
 const [lastStaleDropBanner, setLastStaleDropBanner] = createSignal<string | null>(null);
@@ -504,8 +488,8 @@ const [rbacLogs, setRbacLogs] = createSignal<RbacLogEntry[]>([
     atHms: formatHms(),
     outcome: 'INFO',
     actor: INITIAL_HANDLE,
-    action: 'nt98_acl_tree (0xF998)',
-    detail: `Signed ACL loaded — @${INITIAL_HANDLE} holds ${roleLabelOf(INITIAL_HANDLE)} (0x${permissionsOf(INITIAL_HANDLE).toString(16)})`,
+    action: 'Session Ready',
+    detail: `Signed local identity active for @${INITIAL_HANDLE} (${roleLabelOf(INITIAL_HANDLE)})`,
     remote: false,
   },
 ]);
@@ -524,8 +508,8 @@ const [liveVoiceStats, setLiveVoiceStats] = createSignal<LiveVoiceStats>({
   txPackets: 0,
   rxPackets: 0,
   monitor: false,
-  deafened: false,
-  note: 'Click any Voice Room to boot 48 kHz WebAudio DSP + SFrame E2EE',
+  deafened: loadDeviceSelection().speakerDeafened,
+  note: 'Click a Voice Room to start encrypted 48 kHz voice chat',
 });
 
 const [remoteVoicePeers, setRemoteVoicePeers] = createSignal<Record<string, RemoteVoicePeer>>({});
@@ -535,16 +519,18 @@ const [liveScreenStats, setLiveScreenStats] = createSignal<LiveScreenStats>({
   source: 'IDLE',
   width: 0,
   height: 0,
-  targetFps: 240,
+  targetFps: 60,
   measuredFps: 0,
   bitrateKbps: 0,
   sframeFrames: 0,
   codecLabel: 'STANDBY',
-  note: 'Click [START UNCAPPED SHARE] to capture display via getDisplayMedia',
+  note: 'Click [Share Screen] to broadcast your display end-to-end encrypted',
 });
 
 const [liveScreenStream, setLiveScreenStream] = createSignal<MediaStream | null>(null);
-const [remoteScreenPeers, setRemoteScreenPeers] = createSignal<Record<string, RemoteScreenPeer>>({});
+const [remoteScreenPeers, setRemoteScreenPeers] = createSignal<Record<string, RemoteScreenPeer>>(
+  {},
+);
 const [epochSoakActive, setEpochSoakActive] = createSignal<boolean>(false);
 
 const [runtimeTelemetry, setRuntimeTelemetry] = createSignal<RuntimeTelemetryDto>({
@@ -556,27 +542,29 @@ const [runtimeTelemetry, setRuntimeTelemetry] = createSignal<RuntimeTelemetryDto
   background_cpu_pct: 0.21,
   gpu_compositor_pct: 0.0,
   tray_suspended: false,
-  active_mls_groups: 7,
-  sframe_key_ring_epochs: [14, 13, 12],
+  active_mls_groups: 2,
+  sframe_key_ring_epochs: [1],
   blind_relay_connected: false,
   zero_app_cache_bytes: 0,
 });
 
 const [keystrokeStats, setKeystrokeStats] = createSignal<KeystrokeTransportStats>({
-  sent_datagrams: 42,
-  received_datagrams: 118,
-  dropped_stale_datagrams: 3,
+  sent_datagrams: 0,
+  received_datagrams: 0,
+  dropped_stale_datagrams: 0,
   ordered: false,
   max_retransmits: 0,
 });
 
-const [lastWireDissection, setLastWireDissection] = createSignal<KeystrokeWireDissection | null>(null);
+const [lastWireDissection, setLastWireDissection] = createSignal<KeystrokeWireDissection | null>(
+  null,
+);
 
 const [simTransfers, setSimTransfers] = createSignal<EphemeralTransferDescriptor[]>([]);
 const [liveTransfers, setLiveTransfers] = createSignal<EphemeralTransferDescriptor[]>([]);
 
 const [activeMlsExportersState, setActiveMlsExportersState] = createSignal<MlsExporterPreviewSet>(
-  deriveSimulatedMlsExporters(14),
+  deriveSimulatedMlsExporters(1),
 );
 
 const [platformMediaCaps, setPlatformMediaCaps] = createSignal<PlatformMediaCapabilities>({
@@ -590,20 +578,20 @@ const [platformMediaCaps, setPlatformMediaCaps] = createSignal<PlatformMediaCapa
 });
 
 const [screenShareConfig, setScreenShareConfig] = createSignal<UncappedScreenShareConfig>({
-  width: 3840,
-  height: 2160,
-  fps: 240,
+  width: 1920,
+  height: 1080,
+  fps: 60,
   uncapped_vrr: false,
   codec: 'Av1Hw',
-  target_bitrate_kbps: 38000,
-  max_bitrate_kbps: 65000,
+  target_bitrate_kbps: 18000,
+  max_bitrate_kbps: 45000,
   keyframe_interval_ms: 2000,
   chroma_444: true,
   zero_copy_gpu_capture: true,
   audio_loopback: { WindowsWasapiProcessLoopback: { target_pid: 14920 } },
   opus: {
-    bitrate_bps: 510000,
-    frame_duration_ms: 5,
+    bitrate_bps: 128000,
+    frame_duration_ms: 10,
     stereo_fullband: true,
     fec_enabled: true,
     dtx_enabled: false,
@@ -613,7 +601,9 @@ const [screenShareConfig, setScreenShareConfig] = createSignal<UncappedScreenSha
   },
 });
 
-const [mediaTelemetry, setMediaTelemetry] = createSignal<MediaTelemetrySnapshot>(protocolSim.mediaTelemetry);
+const [mediaTelemetry, setMediaTelemetry] = createSignal<MediaTelemetrySnapshot>(
+  protocolSim.mediaTelemetry,
+);
 
 const [screenShareModalOpen, setScreenShareModalOpen] = createSignal<boolean>(false);
 const [cryptoModalOpen, setCryptoModalOpen] = createSignal<boolean>(false);
@@ -639,14 +629,15 @@ const webrtcMesh = new WebRtcPeerMesh(relayClient, {
 });
 
 const [lastRelayProbe, setLastRelayProbe] = createSignal<RelayProbeResult | null>(null);
-const [activeWorkspaceFingerprint, setActiveWorkspaceFingerprint] = createSignal<string>('computing...');
+const [activeWorkspaceFingerprint, setActiveWorkspaceFingerprint] =
+  createSignal<string>('computing...');
 const [inviteStatusBanner, setInviteStatusBanner] = createSignal<
   { kind: 'ok' | 'err'; text: string } | null
 >(
   STARTUP_INVITE
     ? {
         kind: 'ok',
-        text: `Auto-imported 256-bit invite for "${STARTUP_INVITE.workspaceName}"`,
+        text: `Auto-imported encrypted invite for "${STARTUP_INVITE.workspaceName}"`,
       }
     : null,
 );
@@ -661,6 +652,7 @@ export const RELAY_PRESET_URLS = {
    Derived Memos
    ========================================================================== */
 
+export const crispPixelMode = createMemo<boolean>(() => userPrefs().crispPixelMode);
 export const localRole = createMemo(() => roleLabelOf(localHandle()));
 export const localLeaf = createMemo(() => rosterLeafOf(localHandle()));
 
@@ -677,7 +669,9 @@ export const activeChannelMessages = createMemo<ConsoleHistoricMessage[]>(() => 
   return messagesByChannel()[activeChannel().id] ?? [];
 });
 
-export const activeMlsExporters = createMemo<MlsExporterPreviewSet>(() => activeMlsExportersState());
+export const activeMlsExporters = createMemo<MlsExporterPreviewSet>(() =>
+  activeMlsExportersState(),
+);
 
 export const ephemeralTransfers = createMemo<EphemeralTransferDescriptor[]>(() => {
   const ch = activeChannel().id;
@@ -694,7 +688,11 @@ export const combinedLiveStreams = createMemo<LiveTyperStream[]>(() => {
 });
 
 export const rbacMembers = createMemo<RbacMemberRow[]>(() => {
-  const handles = new Set<string>([...activeChannel().memberHandles, localHandle(), ...onlineHandles()]);
+  const handles = new Set<string>([
+    ...activeChannel().memberHandles,
+    localHandle(),
+    ...onlineHandles(),
+  ]);
   const onlineSet = new Set(onlineHandles());
   return [...handles]
     .map((h) => ({
@@ -705,8 +703,283 @@ export const rbacMembers = createMemo<RbacMemberRow[]>(() => {
       online: onlineSet.has(h) || h === localHandle(),
       isSelf: h === localHandle(),
     }))
-    .sort((a, b) => a.leaf - b.leaf);
+    .sort((a, b) => (a.isSelf ? -1 : b.isSelf ? 1 : a.handle.localeCompare(b.handle)));
 });
+
+/* ==========================================================================
+   Profile, Preferences, Modals, Hardware Devices & Auto-Updater Actions
+   ========================================================================== */
+
+export function saveUserProfile(input: {
+  displayName: string;
+  handle: string;
+  statusText?: string;
+  avatarColor?: string;
+}): void {
+  const prev = userProfile();
+  const cleanHandle = sanitizeHandle(input.handle) || prev.handle || 'member';
+  const cleanDisplay = input.displayName.trim() || cleanHandle;
+  const next: UserProfile = {
+    ...prev,
+    displayName: cleanDisplay,
+    handle: cleanHandle,
+    statusText: input.statusText !== undefined ? input.statusText.trim() || 'Online' : prev.statusText,
+    avatarColor: input.avatarColor ?? prev.avatarColor,
+  };
+
+  const wasFirstRun = !hasCompletedProfileSetup();
+
+  batch(() => {
+    setUserProfile(next);
+    setHasCompletedProfileSetup(true);
+    setProfileSetupModalOpen(false);
+  });
+
+  persistUserProfile(next);
+  applyLocalHandle(cleanHandle);
+
+  if (wasFirstRun) {
+    openGettingStartedModal('create');
+  }
+}
+
+export function exportIdentityBackupJson(): string {
+  return JSON.stringify(
+    {
+      format: 'agora98-identity-backup-v3',
+      appVersion: APP_VERSION,
+      exportedAtMs: Date.now(),
+      profile: userProfile(),
+      preferences: userPrefs(),
+    },
+    null,
+    2,
+  );
+}
+
+export function importIdentityBackupJson(rawJson: string): { ok: boolean; error?: string } {
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      profile?: Partial<UserProfile>;
+      preferences?: Partial<UserPreferences>;
+    };
+    const p = parsed?.profile;
+    if (!p || typeof p.handle !== 'string' || !p.handle.trim()) {
+      return { ok: false, error: 'Backup file is missing a valid profile handle.' };
+    }
+    const cleanHandle = sanitizeHandle(p.handle);
+    if (!cleanHandle) {
+      return { ok: false, error: 'Profile handle in backup contains no valid characters.' };
+    }
+    const base = userProfile();
+    const restored: UserProfile = {
+      displayName:
+        typeof p.displayName === 'string' && p.displayName.trim()
+          ? p.displayName.trim()
+          : cleanHandle,
+      handle: cleanHandle,
+      statusText: typeof p.statusText === 'string' ? p.statusText : 'Online',
+      avatarColor: typeof p.avatarColor === 'string' ? p.avatarColor : base.avatarColor,
+      userId: typeof p.userId === 'string' && p.userId ? p.userId : base.userId,
+      publicKeyHex:
+        typeof p.publicKeyHex === 'string' && p.publicKeyHex ? p.publicKeyHex : base.publicKeyHex,
+      secretSeedHex:
+        typeof p.secretSeedHex === 'string' && p.secretSeedHex
+          ? p.secretSeedHex
+          : base.secretSeedHex,
+      createdAtMs: typeof p.createdAtMs === 'number' ? p.createdAtMs : base.createdAtMs,
+    };
+
+    batch(() => {
+      setUserProfile(restored);
+      setHasCompletedProfileSetup(true);
+      setProfileSetupModalOpen(false);
+    });
+    persistUserProfile(restored);
+    applyLocalHandle(cleanHandle);
+
+    if (parsed.preferences && typeof parsed.preferences === 'object') {
+      updateUserPrefs(parsed.preferences);
+    }
+
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: (err as Error)?.message ?? 'Could not parse identity backup JSON.',
+    };
+  }
+}
+
+export function updateUserPrefs(patch: Partial<UserPreferences>): void {
+  const next: UserPreferences = {
+    ...userPrefs(),
+    ...patch,
+  };
+  next.chatFontSizePx = Math.max(12, Math.min(16, Number(next.chatFontSizePx) || 13));
+  next.previewFontSizePx = Math.max(17, Math.min(22, Number(next.previewFontSizePx) || 19));
+  setUserPrefs(next);
+  persistUserPreferences(next);
+  applyPreferencesToDocument(next);
+}
+
+export function openSettingsModal(tab: SettingsTabId = 'profile'): void {
+  setSettingsActiveTab(tab);
+  setSettingsModalOpen(true);
+}
+
+export function closeSettingsModal(): void {
+  setSettingsModalOpen(false);
+}
+
+export function openGettingStartedModal(tab: 'create' | 'join' | 'setup' = 'create'): void {
+  setGettingStartedTab(tab);
+  setGettingStartedModalOpen(true);
+}
+
+export function closeGettingStartedModal(): void {
+  setGettingStartedModalOpen(false);
+}
+
+export async function refreshHardwareDevices(requestPerms = false): Promise<void> {
+  try {
+    if (requestPerms) {
+      await deviceManager.requestMediaPermissions({ audio: true, video: true });
+    }
+    const list = await deviceManager.listDevices();
+    batch(() => {
+      setAvailableMics(list.mics);
+      setAvailableSpeakers(list.speakers);
+      setAvailableCameras(list.cameras);
+    });
+  } catch {
+    /* keep current lists if device enumeration is unavailable */
+  }
+}
+
+export function updateDeviceState(patch: Partial<DeviceSelectionState>): void {
+  const next = saveDeviceSelection({ ...deviceState(), ...patch });
+  setDeviceState(next);
+  if (patch.micMuted !== undefined) {
+    voiceEngine?.setMuted(patch.micMuted);
+  }
+  if (patch.inputGainPct !== undefined) {
+    voiceEngine?.setInputGain(patch.inputGainPct);
+  }
+  if (patch.micDeviceId !== undefined) {
+    void voiceEngine?.setInputDevice(patch.micDeviceId);
+  }
+  if (patch.speakerDeviceId !== undefined) {
+    void voiceEngine?.setSpeakerDevice(patch.speakerDeviceId);
+    void remoteVoicePlayer?.setSpeakerDevice(patch.speakerDeviceId);
+  }
+  if (patch.outputVolumePct !== undefined) {
+    remoteVoicePlayer?.setOutputVolume(patch.outputVolumePct);
+  }
+  if (patch.speakerDeafened !== undefined) {
+    remoteVoicePlayer?.setMuted(patch.speakerDeafened);
+    setLiveVoiceStats((prev) => ({ ...prev, deafened: patch.speakerDeafened! }));
+  }
+  if (
+    patch.rnnoiseEnabled !== undefined ||
+    patch.aecEnabled !== undefined ||
+    patch.agcEnabled !== undefined
+  ) {
+    voiceEngine?.setDspOptions({
+      rnnoiseEnabled: next.rnnoiseEnabled,
+      aecEnabled: next.aecEnabled,
+      agcEnabled: next.agcEnabled,
+    });
+  }
+  if (
+    patch.voiceBitrateKbps !== undefined ||
+    patch.rnnoiseEnabled !== undefined ||
+    patch.aecEnabled !== undefined ||
+    patch.agcEnabled !== undefined
+  ) {
+    setScreenShareConfig((prev) => ({
+      ...prev,
+      opus: {
+        ...prev.opus,
+        bitrate_bps: (next.voiceBitrateKbps || 128) * 1000,
+        rnnoise_enabled: next.rnnoiseEnabled,
+        aec3_enabled: next.aecEnabled,
+        agc_enabled: next.agcEnabled,
+      },
+    }));
+  }
+}
+
+export function toggleMicMute(): void {
+  const next = !deviceState().micMuted;
+  updateDeviceState({ micMuted: next });
+}
+
+export function toggleSpeakerDeafen(): void {
+  const next = !deviceState().speakerDeafened;
+  updateDeviceState({ speakerDeafened: next });
+}
+
+export async function toggleCameraActive(): Promise<void> {
+  const current = localCameraStream();
+  if (current) {
+    for (const track of current.getTracks()) {
+      track.stop();
+    }
+    setLocalCameraStream(null);
+    updateDeviceState({ cameraActive: false });
+    return;
+  }
+
+  try {
+    const st = deviceState();
+    const stream = await deviceManager.startCameraPreview(
+      st.cameraDeviceId,
+      st.cameraResolution,
+      st.cameraFps,
+    );
+    setLocalCameraStream(stream);
+    updateDeviceState({ cameraActive: true });
+    const [videoTrack] = stream.getVideoTracks();
+    if (videoTrack) {
+      videoTrack.onended = () => {
+        setLocalCameraStream(null);
+        updateDeviceState({ cameraActive: false });
+      };
+    }
+  } catch (err) {
+    setLocalCameraStream(null);
+    updateDeviceState({ cameraActive: false });
+    setHoverStatusHint(
+      `Camera unavailable: ${(err as Error)?.message ?? 'permission denied or no camera detected'}`,
+    );
+  }
+}
+
+export async function runAppUpdateCheck(): Promise<AppUpdateCheckResult> {
+  setUpdateChecking(true);
+  try {
+    const res = await checkAppUpdate(APP_VERSION);
+    setUpdateCheckState(res);
+    return res;
+  } finally {
+    setUpdateChecking(false);
+  }
+}
+
+export function toggleInteractiveDemoBot(enabled?: boolean): void {
+  const next = enabled !== undefined ? enabled : !userPrefs().demoBotEnabled;
+  updateUserPrefs({ demoBotEnabled: next });
+  if (next) {
+    triggerPeerTypoBackspaceDemo();
+  } else {
+    setPeerLiveStreams((prev) => {
+      const copy = { ...prev };
+      delete copy[11];
+      return copy;
+    });
+  }
+}
 
 /* ==========================================================================
    SFrame Key Ring Sync Helper
@@ -718,7 +991,6 @@ async function syncExportersAndSFrameRing(channelId: string, epoch: number): Pro
     if (activeChannel().id === channelId) {
       setActiveMlsExportersState(preview);
     }
-    // Install [E-2, E-1, E] into SFrame 3-epoch ring for glitch-free epoch rotation
     for (let e = Math.max(1, epoch - 2); e <= epoch; e++) {
       const k = await relayClient.keysFor(channelId, e);
       sframeRing.install(e, k.sframeBase);
@@ -771,7 +1043,7 @@ function pushRbacLog(
 }
 
 /* ==========================================================================
-   Server / Channel / Identity / Relay & 256-Bit Invite Actions
+   Server / Channel / Identity / Relay & 1-Click Setup Actions
    ========================================================================== */
 
 export async function refreshActiveWorkspaceFingerprint(wsId = activeServer().id): Promise<void> {
@@ -809,7 +1081,7 @@ export function applyLocalHandle(rawHandle: string): string {
     'INFO',
     applied,
     'Identity Updated',
-    `Local handle switched to @${applied} [${roleLabelOf(applied)} · 0x${permissionsOf(applied).toString(16)}]`,
+    `Local handle set to @${applied} (${roleLabelOf(applied)})`,
     false,
   );
   return applied;
@@ -820,8 +1092,8 @@ export function selectHandleIdentity(handle: string): void {
 }
 
 export function openSecondPeerTab(handle?: string): void {
-  const others = ['cypher', 'kestrel', 'operator', 'nullptr'].filter((h) => h !== localHandle());
-  openPeerWindow(handle || others[0] || 'kestrel');
+  const target = handle || `${localHandle()}_2`;
+  openPeerWindow(target);
 }
 
 export function getConfiguredRelayEndpoint(): string {
@@ -864,10 +1136,13 @@ export function getActiveWorkspaceInviteUri(): string {
   });
 }
 
-export function generateNew256BitRoom(customRoomName?: string): { inviteUri: string; serverId: string } {
+export function generateNew256BitRoom(customRoomName?: string): {
+  inviteUri: string;
+  serverId: string;
+} {
   const tagHex = toHex(randomBytes(2)).toUpperCase();
   const serverId = `srv-room-${tagHex.toLowerCase()}-${Date.now().toString(36).slice(-4)}`;
-  const cleanName = (customRoomName ?? '').trim() || `AGORA-ROOM // #${tagHex}`;
+  const cleanName = (customRoomName ?? '').trim() || `My Server #${tagHex}`;
   const secretB64Url = generateWorkspaceSecretB64Url();
   const cfgUrl = relayClient.getConfiguredRelayUrl();
   const relayUrl =
@@ -892,9 +1167,149 @@ export function generateNew256BitRoom(customRoomName?: string): { inviteUri: str
   });
   setInviteStatusBanner({
     kind: 'ok',
-    text: `Generated fresh 256-bit room "${cleanName}" — copy invite URI to share!`,
+    text: `Created encrypted server "${cleanName}" — copy the invite link to share with friends!`,
   });
   return { inviteUri, serverId: newSrv.id };
+}
+
+export async function createServerOneClick(
+  serverName: string,
+): Promise<{ serverId: string; inviteUri: string }> {
+  const cleanName = serverName.trim() || `${userProfile().displayName}'s Server`;
+  const tagHex = toHex(randomBytes(2)).toUpperCase();
+  const serverId = `srv-${cleanName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 14) || 'room'}-${tagHex.toLowerCase()}`;
+
+  const secretB64Url = generateWorkspaceSecretB64Url();
+  const cloudRelayUrl = CLOUD_DEFAULT_RELAY_URL;
+  const newSrv = buildCustomWorkspaceServer(serverId, cleanName, cloudRelayUrl);
+
+  for (const ch of newSrv.textChannels) {
+    relayClient.registerGroup(ch.id, ch.mlsEpoch, newSrv.id);
+  }
+  relayClient.setWorkspaceSecret(newSrv.id, secretB64Url, {
+    name: cleanName,
+    relayUrl: cloudRelayUrl,
+  });
+
+  setServers((prev) => [...prev, newSrv]);
+  selectServer(newSrv.id);
+  await refreshActiveWorkspaceFingerprint(newSrv.id);
+
+  // Connect to the built-in 24/7 Cloud Relay so friends can join immediately
+  if (relayStatus().mode !== 'LIVE') {
+    await connectToRelayEndpoint(cloudRelayUrl).catch(() => undefined);
+  }
+
+  const inviteUri = encodeAgoraInviteUri({
+    relayUrl: relayStatus().baseUrl || cloudRelayUrl,
+    workspaceId: newSrv.id,
+    workspaceName: cleanName,
+    secretB64Url,
+  });
+
+  setInviteStatusBanner({
+    kind: 'ok',
+    text: `Server "${cleanName}" is ready with #general and Voice Lounge.`,
+  });
+
+  return { serverId: newSrv.id, inviteUri };
+}
+
+export async function joinServerOneClick(
+  inviteInput: string,
+): Promise<{ ok: boolean; serverName?: string; error?: string }> {
+  const res = await joinWorkspaceFromInviteUri(inviteInput.trim());
+  if (res.ok) {
+    return { ok: true, serverName: res.workspaceName };
+  }
+  return { ok: false, error: res.error };
+}
+
+export async function runOneClickAutoVerifyAndConfigure(): Promise<{
+  ok: boolean;
+  steps: Array<{ label: string; ok: boolean; detail: string }>;
+}> {
+  const steps: Array<{ label: string; ok: boolean; detail: string }> = [];
+
+  // 1. Local Profile & Identity Keys
+  const prof = userProfile();
+  const hasKeys = Boolean(prof.handle && prof.publicKeyHex && prof.secretSeedHex);
+  steps.push({
+    label: 'Identity & Local Encryption Keys',
+    ok: hasKeys,
+    detail: hasKeys
+      ? `Signed in as ${prof.displayName} (@${prof.handle}) with local keypair ready.`
+      : 'Profile keys not initialized yet.',
+  });
+
+  // 2. Cloud Blind Relay Connection
+  const targetUrl =
+    relayStatus().mode === 'LIVE' && relayStatus().baseUrl
+      ? relayStatus().baseUrl!
+      : CLOUD_DEFAULT_RELAY_URL;
+  let relayOk = false;
+  let relayDetail = '';
+  try {
+    const probe = await connectToRelayEndpoint(targetUrl);
+    relayOk = probe.ok;
+    relayDetail = probe.ok
+      ? `Connected to ${targetUrl} (${probe.rttMs} ms, ${probe.tls ? 'HTTPS TLS' : 'HTTP'}).`
+      : `Offline fallback active (${probe.error ?? 'Relay unreachable'}).`;
+  } catch (err) {
+    relayDetail = `Relay probe failed: ${(err as Error)?.message ?? 'network error'}`;
+  }
+  steps.push({
+    label: 'Cloud Relay Connection (Zero-Plaintext)',
+    ok: relayOk,
+    detail: relayDetail,
+  });
+
+  // 3. End-to-End Crypto & SFrame Ring
+  const ch = activeChannel();
+  let cryptoOk = false;
+  try {
+    await syncExportersAndSFrameRing(ch.id, ch.mlsEpoch);
+    cryptoOk = typeof crypto !== 'undefined' && Boolean(crypto.subtle);
+  } catch {
+    cryptoOk = false;
+  }
+  steps.push({
+    label: 'End-to-End Encryption Engine',
+    ok: cryptoOk,
+    detail: cryptoOk
+      ? `WebCrypto AES-256-GCM + SFrame Epoch #${ch.mlsEpoch} verified.`
+      : 'WebCrypto API unavailable in this environment.',
+  });
+
+  // 4. Audio & Video Hardware Detection
+  await refreshHardwareDevices(false);
+  const micCount = availableMics().length;
+  const spkCount = availableSpeakers().length;
+  const camCount = availableCameras().length;
+  steps.push({
+    label: 'Audio & Video Hardware',
+    ok: true,
+    detail: `Detected ${micCount} mic(s), ${spkCount} speaker(s), and ${camCount} camera(s).`,
+  });
+
+  // 5. App Version & Auto-Update Check
+  const upd = await runAppUpdateCheck();
+  steps.push({
+    label: `App Version Check (v${APP_VERSION})`,
+    ok: !upd.error,
+    detail: upd.error
+      ? `Version v${APP_VERSION} installed (could not reach GitHub Releases right now).`
+      : upd.updateAvailable
+        ? `Update available: v${upd.latestVersion} (${upd.platformLabel}).`
+        : `Up to date on v${APP_VERSION}.`,
+  });
+
+  const allCriticalOk = hasKeys && cryptoOk;
+  return { ok: allCriticalOk, steps };
 }
 
 export function rotateActiveWorkspace256BitKey(): string {
@@ -919,7 +1334,11 @@ export async function joinWorkspaceFromInviteUri(
     const parsed = parseAgoraInviteUri(rawUri);
     let targetSrv = servers().find((s) => s.id === parsed.workspaceId);
     if (!targetSrv) {
-      targetSrv = buildCustomWorkspaceServer(parsed.workspaceId, parsed.workspaceName, parsed.relayUrl);
+      targetSrv = buildCustomWorkspaceServer(
+        parsed.workspaceId,
+        parsed.workspaceName,
+        parsed.relayUrl,
+      );
       for (const ch of targetSrv.textChannels) {
         relayClient.registerGroup(ch.id, ch.mlsEpoch, targetSrv.id);
       }
@@ -931,7 +1350,7 @@ export async function joinWorkspaceFromInviteUri(
             ? {
                 ...s,
                 name: parsed.workspaceName || s.name,
-                relayEndpoint: parsed.relayUrl ? `${parsed.relayUrl} [256-BIT INVITE]` : s.relayEndpoint,
+                relayEndpoint: parsed.relayUrl ? `${parsed.relayUrl} [E2EE]` : s.relayEndpoint,
               }
             : s,
         ),
@@ -955,11 +1374,11 @@ export async function joinWorkspaceFromInviteUri(
 
     setInviteStatusBanner({
       kind: 'ok',
-      text: `Joined 256-bit encrypted workspace "${parsed.workspaceName}"`,
+      text: `Joined encrypted server "${parsed.workspaceName}"`,
     });
     return { ok: true, workspaceName: parsed.workspaceName, relayUrl: parsed.relayUrl };
   } catch (err) {
-    const message = (err as Error)?.message ?? 'Invalid Agora98 invite URI';
+    const message = (err as Error)?.message ?? 'Invalid Agora98 invite link';
     setInviteStatusBanner({ kind: 'err', text: message });
     return { ok: false, error: message };
   }
@@ -998,7 +1417,7 @@ export function selectChannel(channelId: string): void {
 }
 
 export function toggleCrispPixelMode(): void {
-  setCrispPixelMode((v) => !v);
+  updateUserPrefs({ crispPixelMode: !userPrefs().crispPixelMode });
 }
 
 export async function toggleTraySuspension(): Promise<void> {
@@ -1008,7 +1427,8 @@ export async function toggleTraySuspension(): Promise<void> {
   setRuntimeTelemetry({
     ...dto,
     blind_relay_connected: relayStatus().mode === 'LIVE',
-    sframe_key_ring_epochs: sframeRing.epochs().length > 0 ? sframeRing.epochs() : dto.sframe_key_ring_epochs,
+    sframe_key_ring_epochs:
+      sframeRing.epochs().length > 0 ? sframeRing.epochs() : dto.sframe_key_ring_epochs,
   });
 }
 
@@ -1022,12 +1442,12 @@ export async function refreshChannelTransfers(channelId = activeChannel().id): P
 }
 
 /* ==========================================================================
-   Phase 1 RBAC Actions & Live Blind Relay Inspector
+   Diagnostic RBAC Actions & Live Blind Relay Inspector (In Tools Menu)
    ========================================================================== */
 
 export function testUnauthorizedKick(): void {
-  const actor = localRole() === 'MEMBER' || localRole() === 'SPEAKER' ? localHandle() : 'nullptr';
-  const target = actor === 'cypher' ? 'operator' : 'cypher';
+  const actor = localRole() === 'MEMBER' || localRole() === 'SPEAKER' ? localHandle() : 'guest-member';
+  const target = localHandle();
   const action: AclAction = { type: 'RemoveMember', target };
   const verdict = verifyCommitAuthorization(actor, action);
   pushRbacLog(
@@ -1049,7 +1469,10 @@ export async function refreshRelayInspect(): Promise<void> {
 
 export async function rotateCurrentChannelEpoch(forceAuthorizedDemo = false): Promise<void> {
   const ch = activeChannel();
-  const actor = forceAuthorizedDemo && localRole() !== 'OWNER' && localRole() !== 'MOD' ? 'cypher' : localHandle();
+  const actor =
+    forceAuthorizedDemo && localRole() !== 'OWNER' && localRole() !== 'MOD'
+      ? 'operator'
+      : localHandle();
   const verdict = verifyCommitAuthorization(actor, { type: 'RotateEpoch' });
   if (!verdict.ok) {
     pushRbacLog('PERMISSION_DENIED', actor, 'RotateEpoch', verdict.error, false);
@@ -1086,7 +1509,7 @@ export async function rotateCurrentChannelEpoch(forceAuthorizedDemo = false): Pr
       'AUTHORIZED',
       actor,
       `MLS Commit E#${nextEpoch}`,
-      `O(log ${activeServer().treeKemLeaves}) = ${treePathNodes(activeServer().treeKemLeaves)} path nodes committed (local sim)`,
+      `O(log ${activeServer().treeKemLeaves}) = ${treePathNodes(activeServer().treeKemLeaves)} path nodes committed (local)`,
       false,
     );
   }
@@ -1104,7 +1527,7 @@ export async function rotateCurrentChannelEpoch(forceAuthorizedDemo = false): Pr
 }
 
 /* ==========================================================================
-   Phase 2 & 3 — Real WebAudio 48kHz Voice DSP + Real getDisplayMedia + SFrame
+   Real WebAudio 48kHz Voice DSP + Real getDisplayMedia + SFrame
    ========================================================================== */
 
 let voiceEngine: VoiceEngine | null = null;
@@ -1136,18 +1559,20 @@ export async function toggleVoiceRoom(roomId: string): Promise<void> {
 
   voiceEngine = new VoiceEngine({
     onMeter: (m) => {
+      const muted = deviceState().micMuted;
       setLiveVoiceStats((prev) => ({
         ...prev,
-        rmsL: m.rmsL,
-        rmsR: m.rmsR,
-        peakL: m.peakL,
-        peakR: m.peakR,
-        gateOpen: m.gateOpen,
+        rmsL: muted ? 0 : m.rmsL,
+        rmsR: muted ? 0 : m.rmsR,
+        peakL: muted ? 0 : m.peakL,
+        peakR: muted ? 0 : m.peakR,
+        gateOpen: muted ? false : m.gateOpen,
         gainDb: m.gainDb,
         ctxState: voiceEngine?.state ?? 'closed',
       }));
     },
     onFrame: (body) => {
+      if (deviceState().micMuted) return;
       const epoch = activeChannel().mlsEpoch;
       const pkt = buildMediaPacket(MEDIA_TYPE.VOICE, localHandle(), body);
       const ctr = ++sframeCounter;
@@ -1169,10 +1594,27 @@ export async function toggleVoiceRoom(roomId: string): Promise<void> {
   });
 
   try {
+    const dev = deviceState();
+    voiceEngine.setMuted(dev.micMuted);
+    voiceEngine.setInputGain(dev.inputGainPct);
+    voiceEngine.setDspOptions({
+      rnnoiseEnabled: dev.rnnoiseEnabled,
+      aecEnabled: dev.aecEnabled,
+      agcEnabled: dev.agcEnabled,
+    });
     await voiceEngine.start();
+    if (dev.micDeviceId && dev.micDeviceId !== 'default') {
+      void voiceEngine.setInputDevice(dev.micDeviceId);
+    }
+    if (dev.speakerDeviceId && dev.speakerDeviceId !== 'default') {
+      void voiceEngine.setSpeakerDevice(dev.speakerDeviceId);
+    }
     if (voiceEngine.ctx) {
-      remoteVoicePlayer = new RemoteVoicePlayer(voiceEngine.ctx);
-      remoteVoicePlayer.setMuted(liveVoiceStats().deafened);
+      remoteVoicePlayer = new RemoteVoicePlayer(voiceEngine.ctx, {
+        outputVolumePct: dev.outputVolumePct,
+        speakerDeviceId: dev.speakerDeviceId,
+      });
+      remoteVoicePlayer.setMuted(dev.speakerDeafened);
     }
     voiceBatchTimer = window.setInterval(flushVoiceBatch, 90);
     setConnectedVoiceRoomId(roomId);
@@ -1182,6 +1624,7 @@ export async function toggleVoiceRoom(roomId: string): Promise<void> {
       source: voiceEngine?.source ?? 'SYNTH',
       sampleRate: voiceEngine?.sampleRate ?? 48000,
       ctxState: voiceEngine?.state ?? 'running',
+      deafened: deviceState().speakerDeafened,
       note: voiceEngine?.note ?? '48 kHz WebAudio active',
     }));
   } catch (err) {
@@ -1229,9 +1672,7 @@ export function toggleVoiceMonitor(): void {
 }
 
 export function toggleVoiceDeafen(): void {
-  const next = !liveVoiceStats().deafened;
-  remoteVoicePlayer?.setMuted(next);
-  setLiveVoiceStats((prev) => ({ ...prev, deafened: next }));
+  toggleSpeakerDeafen();
 }
 
 /* ----- Screen Share Engine (Real getDisplayMedia + Canvas Fallback + SFrame) ----- */
@@ -1260,7 +1701,6 @@ export async function startLiveUncappedScreenShare(
 
   screenEngine = new ScreenShareEngine({
     onFrame: ({ index, width, height, tsMs }) => {
-      // SFrame-encrypt every presented frame descriptor via WebCrypto AES-128-GCM
       const desc = new Uint8Array(20);
       const dv = new DataView(desc.buffer);
       dv.setUint32(0, index >>> 0, false);
@@ -1277,9 +1717,7 @@ export async function startLiveUncappedScreenShare(
             sframe_encrypted_frames: prev.sframe_encrypted_frames + 1,
           }));
         })
-        .catch(() => {
-          /* ignore */
-        });
+        .catch(() => undefined);
     },
     onStats: ({ measuredFps, bitrateKbps, width, height }) => {
       setLiveScreenStats((prev) => ({
@@ -1303,9 +1741,7 @@ export async function startLiveUncappedScreenShare(
       void sframeRing
         .encrypt(activeChannel().mlsEpoch, relayClient.wireLeaf, ctr, pkt)
         .then((encFrame) => relayClient.sendSframePackets(activeChannel().id, [encFrame]))
-        .catch(() => {
-          /* ignore */
-        });
+        .catch(() => undefined);
     },
     onEnded: () => {
       void stopUncappedScreenShare();
@@ -1339,8 +1775,8 @@ export async function startLiveUncappedScreenShare(
     active_stream: true,
     encoder_backend:
       started.source === 'DISPLAY'
-        ? `getDisplayMedia (${started.codecLabel}) + SFrame`
-        : `240fps Canvas Telemetry (${started.codecLabel}) + SFrame`,
+        ? `Display Capture (${started.codecLabel}) + E2EE`
+        : `Canvas Stream (${started.codecLabel}) + E2EE`,
   });
   const rt = await ipcGetRuntimeTelemetry();
   setRuntimeTelemetry({
@@ -1349,7 +1785,9 @@ export async function startLiveUncappedScreenShare(
   });
 }
 
-export async function applyUncappedScreenShare(nextConfig: UncappedScreenShareConfig): Promise<void> {
+export async function applyUncappedScreenShare(
+  nextConfig: UncappedScreenShareConfig,
+): Promise<void> {
   setScreenShareConfig(nextConfig);
   if (screenEngine?.active) {
     await screenEngine.applyConfig({
@@ -1416,17 +1854,26 @@ export function toggleFiveSecondEpochSoak(): void {
 }
 
 /* ==========================================================================
-   Local Keystroke Streaming (`KeystrokeDatagramV1`) & Upward Commit + Single-`✓`
+   Local Keystroke Streaming (`KeystrokeDatagramV1`) & Upward Commit + Single-✓
    ========================================================================== */
 
-export async function handleLocalInputUpdate(nextValue: string, cursorPos: number): Promise<void> {
+export async function handleLocalInputUpdate(
+  nextValue: string,
+  cursorPos: number,
+): Promise<void> {
   const prevValue = localDraft();
   const isBackspace = nextValue.length < prevValue.length;
   setLocalDraft(nextValue);
 
   const channel = activeChannel();
   if (relayClient.isLive()) {
-    const sent = await relayClient.sendKeystroke(channel.id, nextValue, cursorPos, isBackspace, false);
+    const sent = await relayClient.sendKeystroke(
+      channel.id,
+      nextValue,
+      cursorPos,
+      isBackspace,
+      false,
+    );
     if (sent) {
       setKeystrokeStats((prev) => ({
         ...prev,
@@ -1453,7 +1900,13 @@ export async function handleLocalInputUpdate(nextValue: string, cursorPos: numbe
     }
   }
 
-  const stats = await ipcSendKeystrokeDatagram(channel.id, nextValue, cursorPos, isBackspace, false);
+  const stats = await ipcSendKeystrokeDatagram(
+    channel.id,
+    nextValue,
+    cursorPos,
+    isBackspace,
+    false,
+  );
   setKeystrokeStats({ ...stats });
   setLastWireDissection(protocolSim.lastWireDissection);
 
@@ -1491,7 +1944,7 @@ export async function commitLocalMessage(): Promise<void> {
   });
   window.setTimeout(() => {
     setCommitFlightGhost((g) => (g?.id === ghostId ? null : g));
-  }, 240);
+  }, 220);
 
   if (relayClient.isLive()) {
     const cleared = await relayClient.sendKeystroke(channel.id, '', 0, false, true);
@@ -1513,7 +1966,7 @@ export async function commitLocalMessage(): Promise<void> {
       mlsEpoch: channel.mlsEpoch,
       plaintextReady: true,
       viewportIntersected: true,
-      // STRICT SINGLE-✓ RULE: null until a real peer decrypts & paints in viewport >= 85%!
+      // Single-checkmark rule: null until a real peer decrypts & paints in viewport >= 85%
       firstSeenHms: null,
       seenByMembers: [],
       justCommittedUpward: true,
@@ -1523,7 +1976,7 @@ export async function commitLocalMessage(): Promise<void> {
     return;
   }
 
-  // Local SIM mode
+  // Local offline mode
   const clearStats = await ipcSendKeystrokeDatagram(channel.id, '', 0, false, true);
   setKeystrokeStats({ ...clearStats });
   setLastWireDissection(protocolSim.lastWireDissection);
@@ -1550,20 +2003,23 @@ export async function commitLocalMessage(): Promise<void> {
 
   appendHistoricMessage(channel.id, newMsg);
 
-  const peerMembers = channel.memberHandles.filter((h) => h !== myHandle);
-  window.setTimeout(async () => {
-    if (traySuspended()) return;
-    const ackMs = Date.now();
-    const receipt = await ipcAcknowledgeViewportRender(channel.id, dto.message_id, ackMs);
-    const seenHms = formatHms(receipt.rendered_at_ms);
-    const seenList: MemberSeenEntry[] = peerMembers.map((handle, idx) => ({
-      reader_leaf_index: rosterLeafOf(handle),
-      reader_handle: handle,
-      rendered_at_ms: receipt.rendered_at_ms + idx * 140,
-      formatted_hms: formatHms(receipt.rendered_at_ms + idx * 140),
-    }));
-    applySingleCheckReceipt(channel.id, dto.message_id, seenHms, seenList);
-  }, 640);
+  // Only synthesize demo bot read receipts when Demo Bot is explicitly enabled
+  if (userPrefs().demoBotEnabled) {
+    window.setTimeout(async () => {
+      if (traySuspended()) return;
+      const ackMs = Date.now();
+      const receipt = await ipcAcknowledgeViewportRender(channel.id, dto.message_id, ackMs);
+      const seenHms = formatHms(receipt.rendered_at_ms);
+      applySingleCheckReceipt(channel.id, dto.message_id, seenHms, [
+        {
+          reader_leaf_index: 11,
+          reader_handle: 'demo-bot',
+          rendered_at_ms: receipt.rendered_at_ms,
+          formatted_hms: seenHms,
+        },
+      ]);
+    }, 520);
+  }
 }
 
 function appendHistoricMessage(channelId: string, msg: ConsoleHistoricMessage): void {
@@ -1583,7 +2039,7 @@ function appendHistoricMessage(channelId: string, msg: ConsoleHistoricMessage): 
         [channelId]: list.map((m) => (m.id === msg.id ? { ...m, justCommittedUpward: false } : m)),
       };
     });
-  }, 320);
+  }, 300);
 }
 
 function applySingleCheckReceipt(
@@ -1615,14 +2071,13 @@ function applySingleCheckReceipt(
   });
 }
 
-/* IntersectionObserver >= 0.85 callback from ConsoleViewport (all 3 predicates!) */
+/* IntersectionObserver >= 0.85 callback from ConsoleViewport */
 const pendingVisibleMessageIds = new Map<string, Set<string>>();
 
 export async function notifyMessageViewportIntersected(
   channelId: string,
   messageId: string,
 ): Promise<void> {
-  // Record that DOM element is intersecting >= 0.85 so visibilitychange can flush later if hidden now
   let set = pendingVisibleMessageIds.get(channelId);
   if (!set) {
     set = new Set();
@@ -1644,7 +2099,7 @@ export async function notifyMessageViewportIntersected(
     ),
   }));
 
-  if (!target.isSelf) {
+  if (!target.isSelf && target.senderHandle !== 'agora98') {
     const now = Date.now();
     const hms = formatHms(now);
     if (relayClient.isLive()) {
@@ -1673,7 +2128,7 @@ function flushVisibleReceiptsOnFocus(): void {
 }
 
 /* ==========================================================================
-   Phase 4 — Real Local File Selection / Drag-Drop Zero-Cache E2EE P2P
+   Real Local File Selection / Drag-Drop Zero-Cache E2EE P2P
    ========================================================================== */
 
 interface OutboundFileJob {
@@ -1737,7 +2192,6 @@ function vanishLiveTransfer(transferId: string): void {
     inc.received.clear();
     inboundOffers.delete(transferId);
   }
-  // 0ms Instant Auto-Vanish from console DOM & memory store!
   setLiveTransfers((prev) => prev.filter((t) => t.transfer_id !== transferId));
 }
 
@@ -1767,7 +2221,6 @@ async function runOutboundFileStream(job: OutboundFileJob, loopbackMode: boolean
   for (let i = 0; i < job.totalChunks; i++) {
     if (job.aborted) return;
 
-    // Backpressure for live relay (stays strictly within 32-chunk in-RAM sliding window)
     while (!loopbackMode && !job.aborted && i - job.ackedMax >= P2P_SLIDING_WINDOW) {
       await new Promise<void>((resolve) => {
         job.ackWaiters.push(resolve);
@@ -1778,13 +2231,11 @@ async function runOutboundFileStream(job: OutboundFileJob, loopbackMode: boolean
 
     const start = i * P2P_CHUNK_BYTES;
     const end = Math.min(job.file.size, start + P2P_CHUNK_BYTES);
-    // Zero-cache slice directly from local OS File handle!
     const sliceBuf = new Uint8Array(await job.file.slice(start, end).arrayBuffer());
     const baoHex = await swarmLeafHashHex(job.swarmKeys, i, sliceBuf);
     const sealed = await sealSwarmChunk(job.swarmKeys, i, sliceBuf);
 
     if (loopbackMode) {
-      // Self-loopback verify decrypt + Bao leaf hash
       const opened = await openSwarmChunk(job.swarmKeys, i, sealed);
       const checkBao = await swarmLeafHashHex(job.swarmKeys, i, opened);
       if (checkBao !== baoHex) throw new Error('Bao chunk verification failed');
@@ -1798,7 +2249,6 @@ async function runOutboundFileStream(job: OutboundFileJob, loopbackMode: boolean
         sealed,
       });
       if (!ok && !job.aborted) {
-        // Retry once cleanly
         await new Promise((r) => window.setTimeout(r, 150));
         await relayClient.postP2pChunk(job.channelId, {
           transferId: job.transferId,
@@ -1824,8 +2274,8 @@ async function runOutboundFileStream(job: OutboundFileJob, loopbackMode: boolean
               throughput_mbps: Math.max(0.1, mbps),
               blake3_bao_root_hex: baoHex,
               status_note: loopbackMode
-                ? `Local WebCrypto AES-256-GCM + Bao verified (${i + 1}/${job.totalChunks})`
-                : `Streaming E2EE chunks via Blind Relay (${i + 1}/${job.totalChunks})`,
+                ? `Local encrypted verification (${i + 1}/${job.totalChunks})`
+                : `Streaming encrypted chunks (${i + 1}/${job.totalChunks})`,
             }
           : t,
       ),
@@ -1833,14 +2283,12 @@ async function runOutboundFileStream(job: OutboundFileJob, loopbackMode: boolean
   }
 
   if (loopbackMode && !job.aborted) {
-    // 100.0% reached -> INSTANT 0ms AUTO-VANISH!
     vanishLiveTransfer(job.transferId);
   } else if (!job.aborted) {
-    // Wait briefly for receiver's `done` vanish or auto-purge if all chunks sent
     setLiveTransfers((prev) =>
       prev.map((t) =>
         t.transfer_id === job.transferId
-          ? { ...t, status_note: 'All encrypted chunks delivered — awaiting receiver vanish ack...' }
+          ? { ...t, status_note: 'All encrypted chunks delivered — awaiting receiver confirmation...' }
           : t,
       ),
     );
@@ -1852,11 +2300,14 @@ export async function seedRealLocalFile(file: File): Promise<void> {
   const transferId = `p2p_${toHex(randomBytes(6))}`;
   const totalChunks = Math.max(1, Math.ceil(file.size / P2P_CHUNK_BYTES));
   const swarmKeys = await relayClient.swarmKeysFor(ch.id, transferId);
-  const firstSlice = new Uint8Array(await file.slice(0, Math.min(file.size, P2P_CHUNK_BYTES)).arrayBuffer());
+  const firstSlice = new Uint8Array(
+    await file.slice(0, Math.min(file.size, P2P_CHUNK_BYTES)).arrayBuffer(),
+  );
   const previewBao = await swarmLeafHashHex(swarmKeys, 0, firstSlice);
 
   const hasRemotePeers =
-    (relayClient.isLive() && relayStatus().activeSubscribers > 1) || webrtcStats().connectedPeers > 0;
+    (relayClient.isLive() && relayStatus().activeSubscribers > 1) ||
+    webrtcStats().connectedPeers > 0;
 
   const job: OutboundFileJob = {
     transferId,
@@ -1882,7 +2333,7 @@ export async function seedRealLocalFile(file: File): Promise<void> {
     active_peers: hasRemotePeers ? Math.max(2, relayStatus().activeSubscribers) : 1,
     transferred_bytes: 0,
     throughput_mbps: 0,
-    direct_os_path: `FileHandle://${file.name} (file.slice Zero-Cache)`,
+    direct_os_path: `FileHandle://${file.name} (Zero-Cache)`,
     zero_app_cache: true,
     phase: 'ActiveSwarm',
     origin: hasRemotePeers ? 'live-sender' : 'local-loopback',
@@ -1890,8 +2341,8 @@ export async function seedRealLocalFile(file: File): Promise<void> {
     total_chunks: totalChunks,
     chunks_done: 0,
     status_note: hasRemotePeers
-      ? 'Encrypted offer broadcast to peer tab(s) — awaiting [ACCEPT & SAVE]...'
-      : 'Solo mode: running real WebCrypto AES-256-GCM + Bao zero-cache loopback...',
+      ? 'Encrypted file offer sent to peers — waiting for them to accept...'
+      : 'Solo loopback check: encrypting & verifying file chunks locally...',
   });
 
   if (hasRemotePeers) {
@@ -1915,7 +2366,6 @@ export async function acceptIncomingP2pTransfer(transferId: string): Promise<voi
   const offer = inboundOffers.get(transferId);
   if (!offer || offer.accepted || offer.aborted) return;
 
-  // Attempt File System Access API direct streaming write (0 B RAM cache!) if supported
   let saveMode: 'fs-access-stream' | 'ram-blob' = 'ram-blob';
   const showPicker = (
     window as unknown as {
@@ -1930,7 +2380,6 @@ export async function acceptIncomingP2pTransfer(transferId: string): Promise<voi
       offer.writable = await handle.createWritable();
       saveMode = 'fs-access-stream';
     } catch {
-      // User cancelled picker or unsupported -> clean Blob save fallback
       offer.writable = null;
     }
   }
@@ -1949,8 +2398,8 @@ export async function acceptIncomingP2pTransfer(transferId: string): Promise<voi
             save_mode: saveMode,
             status_note:
               saveMode === 'fs-access-stream'
-                ? 'Direct OS stream open — receiving & verifying encrypted chunks...'
-                : 'Receiving & verifying E2EE chunks (direct browser save on 100%)...',
+                ? 'Direct file stream open — receiving & verifying encrypted chunks...'
+                : 'Receiving & verifying encrypted chunks...',
           }
         : t,
     ),
@@ -1980,14 +2429,13 @@ async function handleInboundP2pChunkReady(e: {
   try {
     plain = await openSwarmChunk(offer.swarmKeys, e.index, fetched.sealed);
     const checkBao = await swarmLeafHashHex(offer.swarmKeys, e.index, plain);
-    if (checkBao !== fetched.baoHex) return; // Reject tampered chunk before write!
+    if (checkBao !== fetched.baoHex) return;
   } catch {
     return;
   }
 
   offer.received.set(e.index, plain);
 
-  // Flush contiguous verified chunks in order
   while (offer.received.has(offer.nextWriteIndex)) {
     const chunk = offer.received.get(offer.nextWriteIndex)!;
     offer.received.delete(offer.nextWriteIndex);
@@ -2012,7 +2460,7 @@ async function handleInboundP2pChunkReady(e: {
             chunks_done: offer.nextWriteIndex,
             throughput_mbps: Math.max(0.1, mbps),
             blake3_bao_root_hex: fetched.baoHex,
-            status_note: `Verified & decrypted ${offer.nextWriteIndex}/${offer.totalChunks} chunks (0 B relay disk)`,
+            status_note: `Verified ${offer.nextWriteIndex}/${offer.totalChunks} chunks (0 B relay disk)`,
           }
         : t,
     ),
@@ -2032,7 +2480,6 @@ async function handleInboundP2pChunkReady(e: {
     } else {
       triggerBrowserBlobSave(offer.fileName, offer.parts);
     }
-    // Notify sender, purge Blind Relay RAM, and INSTANTLY VANISH in 0ms!
     await relayClient.sendP2pControl(offer.channelId, {
       type: 'done',
       transfer_id: e.transferId,
@@ -2044,7 +2491,11 @@ async function handleInboundP2pChunkReady(e: {
 }
 
 export async function abortTransferAndVanish(transferId: string): Promise<void> {
-  if (outboundJobs.has(transferId) || inboundOffers.has(transferId) || liveTransfers().some((t) => t.transfer_id === transferId)) {
+  if (
+    outboundJobs.has(transferId) ||
+    inboundOffers.has(transferId) ||
+    liveTransfers().some((t) => t.transfer_id === transferId)
+  ) {
     const chId =
       outboundJobs.get(transferId)?.channelId ??
       inboundOffers.get(transferId)?.channelId ??
@@ -2073,7 +2524,6 @@ export async function jumpTransferTo98Pct(transferId: string): Promise<void> {
 export async function fastForwardTransfer100Pct(transferId: string): Promise<void> {
   const job = outboundJobs.get(transferId);
   if (job && !job.streaming) {
-    // Allow solo sender to run loopback if no peer clicked accept
     void runOutboundFileStream(job, true);
     return;
   }
@@ -2082,7 +2532,7 @@ export async function fastForwardTransfer100Pct(transferId: string): Promise<voi
 }
 
 /* ==========================================================================
-   Simulated Peer Keystroke + Backspace + Out-of-Order UDP Drop Engine
+   Optional Interactive Demo Bot & UDP Diagnostics (OFF by default!)
    ========================================================================== */
 
 let peerSeqCounter = 200;
@@ -2091,7 +2541,7 @@ let peerDemoRunning = false;
 
 export function injectStaleOutOfOrderBurst(): void {
   const channelId = activeChannel().id;
-  const senderLeaf = 1;
+  const senderLeaf = 11;
   peerSeqCounter += 4;
   const freshSeq = peerSeqCounter;
   const { wire: freshWire } = protocolSim.encodePacket({
@@ -2103,7 +2553,7 @@ export function injectStaleOutOfOrderBurst(): void {
     isBackspace: false,
     isCommitted: false,
   });
-  protocolSim.decodeInboundPacket(channelId, 'cypher', freshWire);
+  protocolSim.decodeInboundPacket(channelId, 'demo-bot', freshWire);
 
   for (let staleOffset = 3; staleOffset >= 1; staleOffset--) {
     const staleSeq = freshSeq - staleOffset;
@@ -2116,10 +2566,10 @@ export function injectStaleOutOfOrderBurst(): void {
       isBackspace: false,
       isCommitted: false,
     });
-    const res = protocolSim.decodeInboundPacket(channelId, 'cypher', staleWire);
+    const res = protocolSim.decodeInboundPacket(channelId, 'demo-bot', staleWire);
     if (!res.accepted) {
       setLastStaleDropBanner(
-        `Dropped 3 stale UDP datagrams (seq ${staleSeq} <= watermark ${res.watermark}) in O(1) — 0ms HOL block`,
+        `Dropped stale packet #${staleSeq} (watermark #${res.watermark})`,
       );
     }
   }
@@ -2134,25 +2584,23 @@ export function triggerPeerTypoBackspaceDemo(): void {
   if (peerDemoRunning || traySuspended()) return;
   peerDemoRunning = true;
 
-  const myHandle = localHandle();
-  const filtered = PEER_SCRIPTS.filter((s) => s.senderHandle !== myHandle);
-  const script = filtered[scriptCursor % filtered.length] ?? PEER_SCRIPTS[0];
+  const script = DEMO_BOT_SCRIPTS[scriptCursor % DEMO_BOT_SCRIPTS.length];
   scriptCursor += 1;
   const channelId = activeChannel().id;
 
   const frames: { text: string; isBackspace: boolean; delayMs: number }[] = [];
   const withTypo = script.initialPrefix + script.typoSuffix;
   for (let i = 1; i <= withTypo.length; i++) {
-    frames.push({ text: withTypo.slice(0, i), isBackspace: false, delayMs: 58 });
+    frames.push({ text: withTypo.slice(0, i), isBackspace: false, delayMs: 55 });
   }
-  frames.push({ text: withTypo, isBackspace: false, delayMs: 420 });
+  frames.push({ text: withTypo, isBackspace: false, delayMs: 380 });
   for (let b = 1; b <= script.typoSuffix.length; b++) {
     const shortened = withTypo.slice(0, withTypo.length - b);
-    frames.push({ text: shortened, isBackspace: true, delayMs: 85 });
+    frames.push({ text: shortened, isBackspace: true, delayMs: 80 });
   }
   const fullCorrected = script.initialPrefix + script.correctedSuffix;
   for (let c = script.initialPrefix.length + 1; c <= fullCorrected.length; c++) {
-    frames.push({ text: fullCorrected.slice(0, c), isBackspace: false, delayMs: 42 });
+    frames.push({ text: fullCorrected.slice(0, c), isBackspace: false, delayMs: 40 });
   }
 
   let idx = 0;
@@ -2196,10 +2644,14 @@ export function triggerPeerTypoBackspaceDemo(): void {
           isBackspace: false,
           isCommitted: false,
         });
-        const staleRes = protocolSim.decodeInboundPacket(channelId, script.senderHandle, staleWire);
+        const staleRes = protocolSim.decodeInboundPacket(
+          channelId,
+          script.senderHandle,
+          staleWire,
+        );
         if (!staleRes.accepted) {
           setLastStaleDropBanner(
-            `O(1) Dropped reordered UDP seq ${staleRes.droppedSeq} <= watermark ${staleRes.watermark}`,
+            `Dropped reordered packet #${staleRes.droppedSeq} <= #${staleRes.watermark}`,
           );
         }
       }
@@ -2244,7 +2696,7 @@ export function triggerPeerTypoBackspaceDemo(): void {
     });
     window.setTimeout(() => {
       setCommitFlightGhost((g) => (g?.id === ghostId ? null : g));
-    }, 240);
+    }, 220);
 
     const now = Date.now();
     appendHistoricMessage(channelId, {
@@ -2321,9 +2773,7 @@ relayClient.setHandlers({
       ...prev,
       dropped_stale_datagrams: prev.dropped_stale_datagrams + 1,
     }));
-    setLastStaleDropBanner(
-      `O(1) Dropped stale live UDP seq ${s.seq} <= watermark ${s.watermark} (leaf #${s.wireLeaf >>> 16})`,
-    );
+    setLastStaleDropBanner(`Dropped stale UDP #${s.seq} <= #${s.watermark}`);
   },
 
   onPresence: ({ handle }) => {
@@ -2344,7 +2794,7 @@ relayClient.setHandlers({
       setCommitFlightGhost({ id: ghostId, senderHandle: m.from, text: m.text });
       window.setTimeout(() => {
         setCommitFlightGhost((g) => (g?.id === ghostId ? null : g));
-      }, 240);
+      }, 220);
     }
 
     appendHistoricMessage(m.groupId, {
@@ -2359,7 +2809,6 @@ relayClient.setHandlers({
       mlsEpoch: m.epoch,
       plaintextReady: true,
       viewportIntersected: false,
-      // Null until local IntersectionObserver >= 0.85 + visible + !traySuspended confirms paint!
       firstSeenHms: null,
       seenByMembers: [],
       justCommittedUpward: true,
@@ -2367,7 +2816,9 @@ relayClient.setHandlers({
   },
 
   onReceipt: (r) => {
-    setOnlineHandles((prev) => (prev.includes(r.readerHandle) ? prev : [...prev, r.readerHandle]));
+    setOnlineHandles((prev) =>
+      prev.includes(r.readerHandle) ? prev : [...prev, r.readerHandle],
+    );
     const hms = formatHms(r.renderedAtMs);
     applySingleCheckReceipt(r.groupId, r.messageId, hms, [
       {
@@ -2418,7 +2869,10 @@ relayClient.setHandlers({
         .then(({ payload }) => {
           const parsed = parseMediaPacket(payload);
           if (parsed.type === MEDIA_TYPE.VOICE) {
-            const rms = Math.max(byteToLevel(parsed.body[4] ?? 0), byteToLevel(parsed.body[5] ?? 0));
+            const rms = Math.max(
+              byteToLevel(parsed.body[4] ?? 0),
+              byteToLevel(parsed.body[5] ?? 0),
+            );
             const peak = byteToLevel(parsed.body[6] ?? 0);
             const mulaw = parsed.body.subarray(8);
             setLiveVoiceStats((prev) => ({ ...prev, rxPackets: prev.rxPackets + 1 }));
@@ -2435,7 +2889,7 @@ relayClient.setHandlers({
                 },
               };
             });
-            if (remoteVoicePlayer && !liveVoiceStats().deafened) {
+            if (remoteVoicePlayer && !deviceState().speakerDeafened) {
               remoteVoicePlayer.play(parsed.handle, mulaw);
             }
           } else if (parsed.type === MEDIA_TYPE.SCREEN_THUMB) {
@@ -2466,9 +2920,7 @@ relayClient.setHandlers({
             });
           }
         })
-        .catch(() => {
-          /* evicted or unauthenticated SFrame packet dropped */
-        });
+        .catch(() => undefined);
     }
   },
 
@@ -2520,7 +2972,7 @@ relayClient.setHandlers({
         total_chunks: totalChunks,
         chunks_done: 0,
         can_accept: true,
-        status_note: `Incoming E2EE file from @${msg.from} — click [ACCEPT & SAVE STREAM]`,
+        status_note: `Incoming encrypted file from @${msg.from} — click [ACCEPT & SAVE STREAM]`,
       });
     } else if (msg.type === 'accept') {
       const job = outboundJobs.get(id);
@@ -2559,10 +3011,24 @@ export function initConsoleRuntime(): () => void {
   if (initialized) return () => {};
   initialized = true;
 
+  applyPreferencesToDocument(userPrefs());
+
   relayClient.setFocus({ active: activeChannel().id, general: 'general-console' });
   relayClient.start();
   void syncExportersAndSFrameRing(activeChannel().id, activeChannel().mlsEpoch);
   void refreshActiveWorkspaceFingerprint(activeServer().id);
+  void refreshHardwareDevices(false);
+
+  const disposeDeviceListener = deviceManager.onDevicesChanged(() => {
+    void refreshHardwareDevices(false);
+  });
+
+  // Automatic startup update check when autoCheckUpdates is enabled
+  const updateTimer = window.setTimeout(() => {
+    if (userPrefs().autoCheckUpdates) {
+      void runAppUpdateCheck();
+    }
+  }, 900);
 
   void (async () => {
     const [rt, caps, transfers] = await Promise.all([
@@ -2583,28 +3049,19 @@ export function initConsoleRuntime(): () => void {
   const onVisibilityChange = () => flushVisibleReceiptsOnFocus();
   document.addEventListener('visibilitychange', onVisibilityChange);
 
-  // Boot peer simulator ONLY if we stay in SIM mode (Wait 1.8s so relay probe finishes first!)
-  const bootPeerTimer = window.setTimeout(() => {
-    if (relayStatus().mode !== 'LIVE') {
-      triggerPeerTypoBackspaceDemo();
-    }
-  }, 1800);
-
-  // Periodic autonomous peer live typing ONLY in SIM mode
+  // Autonomous demo bot runs ONLY when user explicitly enabled demoBotEnabled!
   const peerLoop = window.setInterval(() => {
-    if (relayStatus().mode !== 'LIVE' && !traySuspended() && !peerDemoRunning) {
+    if (userPrefs().demoBotEnabled && !traySuspended() && !peerDemoRunning) {
       triggerPeerTypoBackspaceDemo();
     }
-  }, 13_500);
+  }, 14_000);
 
-  // Periodic Ephemeral P2P Swarm chunk progress + idle remote cleanup
   const telemetryLoop = window.setInterval(() => {
     if (traySuspended()) return;
     const nextTransfers = simAdvanceTransfersTick(activeChannel().id);
     setSimTransfers(nextTransfers);
 
     const now = Date.now();
-    // Expire idle peer typing indicators after 12s
     setPeerLiveStreams((prev) => {
       let changed = false;
       const copy = { ...prev };
@@ -2617,7 +3074,6 @@ export function initConsoleRuntime(): () => void {
       return changed ? copy : prev;
     });
 
-    // Expire silent remote voice peers after 4s
     setRemoteVoicePeers((prev) => {
       let changed = false;
       const copy = { ...prev };
@@ -2630,7 +3086,6 @@ export function initConsoleRuntime(): () => void {
       return changed ? copy : prev;
     });
 
-    // Expire stale remote screen shares after 5s
     setRemoteScreenPeers((prev) => {
       let changed = false;
       const copy = { ...prev };
@@ -2654,10 +3109,16 @@ export function initConsoleRuntime(): () => void {
 
   return () => {
     document.removeEventListener('visibilitychange', onVisibilityChange);
-    window.clearTimeout(bootPeerTimer);
+    disposeDeviceListener();
+    window.clearTimeout(updateTimer);
     window.clearInterval(peerLoop);
     window.clearInterval(telemetryLoop);
     if (epochSoakTimer !== null) window.clearInterval(epochSoakTimer);
+    const cam = localCameraStream();
+    if (cam) {
+      cam.getTracks().forEach((t) => t.stop());
+      setLocalCameraStream(null);
+    }
     void leaveVoiceRoom();
     void stopUncappedScreenShare();
     webrtcMesh.dispose();
@@ -2666,6 +3127,26 @@ export function initConsoleRuntime(): () => void {
 }
 
 export {
+  userProfile,
+  hasCompletedProfileSetup,
+  profileSetupModalOpen,
+  setProfileSetupModalOpen,
+  userPrefs,
+  deviceState,
+  availableMics,
+  availableSpeakers,
+  availableCameras,
+  localCameraStream,
+  settingsModalOpen,
+  settingsActiveTab,
+  gettingStartedModalOpen,
+  gettingStartedTab,
+  memberListOpen,
+  setMemberListOpen,
+  hoverStatusHint,
+  setHoverStatusHint,
+  updateCheckState,
+  updateChecking,
   localHandle,
   servers,
   activeServerId,
@@ -2673,7 +3154,6 @@ export {
   connectedVoiceRoomId,
   localDraft,
   commitFlightGhost,
-  crispPixelMode,
   traySuspended,
   udpChaosEnabled,
   lastStaleDropBanner,

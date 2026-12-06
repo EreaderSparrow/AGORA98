@@ -8,7 +8,7 @@ On macOS with Homebrew: `export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.ca
 | Verify the live 24/7 Cloudflare Edge Blind Relay over HTTPS | `node scripts/verify-live-cloud-relay.mjs` | ~1.5 s |
 | Try NT98 live in several localhost windows | `npm run test:lab` | until Ctrl+C |
 | CI-check that hosting + relay + E2EE work | `npm run test:lab -- --smoke` | ~1 s |
-| Run every automated test (all 6 suites, 88 tests) | `npm test` | <1 s |
+| Run every automated test (all 7 suites, 101 tests) | `npm test` | <1 s |
 | Only crypto/wire + non-iOS/UI audits | `npm run test:security` | <1 s |
 | Only the live relay E2E | `npm run test:e2e` | <1 s |
 | Gaming benchmarks + 24-gate SLA table | `npm run bench` (`-- --quick`, `-- --json`) | ~10 s |
@@ -102,6 +102,7 @@ Connects 2 real WebCrypto SSE clients over the public internet to **`https://rel
 | `tests/live-e2e-relay.test.mjs` | Real `createBlindRelayServer()` on port `0` with 3 SSE + WebCrypto clients: (a) live keystroke deltas + backspaces, replay/out-of-order drops; (b) CAS `409` concurrent `mls_commit` resolution + routing-tag rotation; (c) `400` for every forbidden plaintext key (`plaintext`, `message`, `username`, `handle`, `live_text`; nested, any case); (d) committed message + single-`✓` receipt; (e) multi-chunk zero-cache P2P (bounded 32-chunk RAM window) + instant auto-vanish purge; (f) `/v1/blind/inspect` = 0 % plaintext / 0 usernames / 0 disk bytes (plus a static proof the relay has no filesystem write calls). Also covers SPA fallback, `/demo`, CORS and path-traversal blocking. |
 | `tests/live-solid-relay-interop.test.mjs` | Cross-stack wire parity between `src/bridge/liveRelayClient.ts`, `src/bridge/liveMediaWebAudio.ts`, `server/nt98-wire-ref.mjs`, `server/nt98-blind-relay.mjs`, and compiled `dist/` assets. |
 | `tests/non-ios-and-spec.test.mjs` | `compile_error!` iOS guards, negative-only iOS `cfg` usage, zero iOS/Xcode files or Tauri/Cargo targets, non-iOS `package.json "os"`, zero npm deps in tooling, CSS `border-radius: 0px !important`, zero `backdrop-filter`/blur, zero `✓✓`. |
+| `tests/phase8-ux-updater-devices.test.mjs` | Verifies `v0.3.0` version parity across TS/JSON/Cargo/Android, `autoUpdater.ts` semver comparison + OS installer detection + `SHA256SUMS.txt` parsing + mocked `checkAppUpdate('0.2.0')`, `deviceManager.ts` headless enumeration + `0..200%` gain clamping + `demoBotEnabled: false` default, and Phase-8 UX guarantees (interactive dropdown `MenuBar`, universal `[data-tip]` `Win98Tooltip`, 7-tab `SettingsModal`, 1-click `GettingStartedModal`, `ProfileSetupModal`, and no `"Quick Roster"` clutter in `TitleBar`). |
 
 Run one file: `node --test tests/live-e2e-relay.test.mjs`. Filter by name: `node --test --test-name-pattern="CAS" tests/*.test.mjs`.
 

@@ -1,59 +1,134 @@
 /* ==========================================================================
-   NT98 ("Windows 98 Pitch-Black Edition + Terminal Console")
-   Canonical Design Tokens — Gaming Zero-Compositor-Overhead Palette
+   AGORA98 / NT98 v0.3.0 — Refined Pitch-Black Win98 Silver & Gunmetal Tokens
+   Zero-Compositor-Overhead Palette (90% Sleek Monochrome + 10% High-Signal)
    ========================================================================== */
 
 :root {
-  /* Pitch-Black Surfaces */
+  /* Canonical Base Tokens (Preserved for INTERFACE_CONTRACTS & Spec Tests) */
   --nt98-bg-void: #000000;
   --nt98-bg-surface: #0d0d0d;
   --nt98-bg-raised: #141414;
-  --nt98-bg-elevated: #1b1b1b;
-  --nt98-bg-selected: #002b12;
-  --nt98-bg-selected-amber: #291c00;
+  --nt98-bg-elevated: #1e1e1e;
+  --nt98-bg-selected: #1c211e;
+  --nt98-bg-selected-amber: #241b0a;
 
-  /* Authentic 1px/2px Win98 Pitch-Black Bevel Edges */
-  --nt98-bevel-light: #3a3a3a;
-  --nt98-bevel-mid: #242424;
+  /* v0.3.0 Refined Pitch-Black Win98 Silver & Gunmetal Charcoal Surfaces */
+  --nt98-ui-bg: #060606;
+  --nt98-ui-panel: #0c0c0c;
+  --nt98-ui-gunmetal: #161616;
+  --nt98-ui-control: #1e1e1e;
+  --nt98-ui-control-hover: #272727;
+  --nt98-ui-control-active: #101010;
+  --nt98-ui-selected: #202422;
+  --nt98-ui-selected-border: #424844;
+
+  /* Neutral Win98 Pitch-Black Bevel Edges */
+  --nt98-ui-bevel-hi: #383838;
+  --nt98-ui-bevel-mid: #222222;
+  --nt98-ui-bevel-lo: #050505;
+  --nt98-bevel-light: #383838;
+  --nt98-bevel-mid: #222222;
   --nt98-bevel-dark: #0a0a0a;
   --nt98-bevel-deep: #000000;
 
-  /* High-Contrast Phosphor & Retro Terminal Accents */
-  --nt98-accent-green: #00ff66;
-  --nt98-accent-green-dim: #00993d;
-  --nt98-accent-green-faint: #003b18;
-  --nt98-accent-green-glow: rgba(0, 255, 102, 0.45);
-  --nt98-accent-amber: #ffb000;
-  --nt98-accent-amber-dim: #996900;
-  --nt98-accent-cyan: #00e5ff;
-  --nt98-accent-danger: #ff3b3b;
-
-  /* Typography & Chrome Foregrounds */
+  /* Crisp Silver-White & Muted Slate Foregrounds (90% of UI) */
+  --nt98-ui-text: #dedede;
+  --nt98-ui-text-bright: #f2f2f2;
+  --nt98-ui-muted: #8a8a8a;
+  --nt98-ui-dim: #5e5e5e;
   --nt98-text-silver: #c0c0c0;
-  --nt98-text-historic: #9e9e9e;
-  --nt98-text-bright: #e6e6e6;
-  --nt98-text-muted: #7a7a7a;
-  --nt98-text-dim: #525252;
+  --nt98-text-historic: #cccccc;
+  --nt98-text-bright: #efefef;
+  --nt98-text-muted: #8a8a8a;
+  --nt98-text-dim: #5a5a5a;
 
-  /* Classic Win98 Titlebar Gradients */
-  --nt98-titlebar-active: linear-gradient(90deg, #002b12 0%, #000000 100%);
-  --nt98-titlebar-inactive: linear-gradient(90deg, #1a1a1a 0%, #0a0a0a 100%);
+  /* Canonical Accents (Preserved) + Refined 10% High-Signal Status Accents */
+  --nt98-accent-green: #00ff66;
+  --nt98-accent-green-dim: #1d7a40;
+  --nt98-accent-green-faint: #0c2114;
+  --nt98-accent-green-glow: rgba(43, 217, 104, 0.22);
+  --nt98-accent-amber: #ffb000;
+  --nt98-accent-amber-dim: #805c14;
+  --nt98-accent-cyan: #38c6d9;
+  --nt98-accent-danger: #e05252;
 
-  /* Typography Stack & Mandatory Font Hierarchy */
-  --nt98-font-stack: 'Fixedsys Excelsior 3.01', 'Terminus', 'PxPlus IBM VGA8', 'JetBrains Mono', 'Consolas', monospace;
-  --nt98-font-historic-size: 13px;
+  /* Active Semantic High-Signal Indicator Tokens (~10% of UI) */
+  --nt98-status-accent: #2bd968;
+  --nt98-status-accent-dim: #1d7a40;
+  --nt98-status-accent-bg: #0c1f13;
+  --nt98-status-warn: #d8a234;
+  --nt98-status-warn-dim: #7a5a18;
+  --nt98-status-warn-bg: #1e1608;
+  --nt98-status-danger: #e05252;
+  --nt98-status-danger-bg: #220b0b;
+  --nt98-live-glow: none;
+
+  /* Refined Gunmetal Charcoal Win98 Titlebar */
+  --nt98-titlebar-active: linear-gradient(90deg, #1c1c1c 0%, #101010 60%, #080808 100%);
+  --nt98-titlebar-inactive: linear-gradient(90deg, #141414 0%, #090909 100%);
+
+  /* Typography Stack & User-Configurable Font Sizes */
+  --nt98-font-stack: 'JetBrains Mono', 'Consolas', 'Terminus', 'Fixedsys Excelsior 3.01', 'PxPlus IBM VGA8', monospace;
+  --nt98-chat-font-size: 13px;
+  --nt98-preview-font-size: 19px;
+  --nt98-font-historic-size: var(--nt98-chat-font-size);
   --nt98-font-chrome-size: 12px;
-  --nt98-font-live-size: 19px;
+  --nt98-font-live-size: var(--nt98-preview-font-size);
 
   /* Geometry & Scrollbar Metrics */
-  --nt98-scrollbar-size: 16px;
-  --nt98-commit-duration: 230ms;
+  --nt98-scrollbar-size: 15px;
+  --nt98-commit-duration: 210ms;
   --nt98-commit-easing: cubic-bezier(0.16, 1, 0.3, 1);
 
   /* Z-Index Stack */
-  --nt98-z-dropdown: 120;
-  --nt98-z-tooltip: 220;
-  --nt98-z-flight: 180;
-  --nt98-z-modal: 400;
+  --nt98-z-dropdown: 160;
+  --nt98-z-popover: 180;
+  --nt98-z-flight: 200;
+  --nt98-z-modal: 420;
+  --nt98-z-tooltip: 800;
   --nt98-z-suspended: 900;
+}
+
+/* Theme Presets */
+[data-theme='balanced'] {
+  --nt98-status-accent: #2bd968;
+  --nt98-status-accent-dim: #1d7a40;
+  --nt98-status-accent-bg: #0c1f13;
+}
+
+[data-theme='monochrome'] {
+  --nt98-status-accent: #e0e0e0;
+  --nt98-status-accent-dim: #666666;
+  --nt98-status-accent-bg: #1c1c1c;
+}
+
+[data-theme='amber'] {
+  --nt98-status-accent: #e0a630;
+  --nt98-status-accent-dim: #7a5818;
+  --nt98-status-accent-bg: #1f1608;
+}
+
+[data-theme='cyan'] {
+  --nt98-status-accent: #38c6d9;
+  --nt98-status-accent-dim: #1c6b78;
+  --nt98-status-accent-bg: #091d21;
+}
+
+/* Accent Intensity Overrides */
+[data-accent='subtle'] {
+  --nt98-live-glow: none;
+}
+
+[data-accent='off'] {
+  --nt98-status-accent: #d0d0d0;
+  --nt98-status-accent-dim: #5c5c5c;
+  --nt98-status-accent-bg: #181818;
+  --nt98-live-glow: none;
+}
+
+[data-accent='classic'] {
+  --nt98-status-accent: #00ff66;
+  --nt98-status-accent-dim: #00993d;
+  --nt98-status-accent-bg: #002b12;
+  --nt98-live-glow: 0 0 6px rgba(0, 255, 102, 0.32);
 }

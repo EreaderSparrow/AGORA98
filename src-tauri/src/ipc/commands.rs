@@ -1,6 +1,7 @@
-//! Canonical 12 IPC command handlers (`src-tauri/src/ipc/commands.rs`).
+//! Canonical 15 IPC command handlers (`src-tauri/src/ipc/commands.rs`).
 //!
-//! Aligned 1-to-1 with `INTERFACE_CONTRACTS.md` Section 6 and `src/bridge/tauriIpc.ts`.
+//! Aligned 1-to-1 with `INTERFACE_CONTRACTS.md` Section 6, `PHASE_8_CONTRACTS.md`,
+//! and `src/bridge/tauriIpc.ts`.
 //!
 //! - [`direct`]: pure-Rust handlers taking `&Nt98AppState` (always compiled; unit-tested
 //!   under plain `cargo test` with zero Tauri/cmake/pkg-config dependency).
@@ -8,11 +9,52 @@
 //!   using the exact same names the frontend invokes.
 //! - Without the feature, `direct::*` is re-exported at this level.
 
-pub mod direct {
-    use std::time::{SystemTime, UNIX_EPOCH};
+/// Result of checking GitHub Releases for a newer AGORA98 (`NT98`) release.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateCheckResult {
+    pub checked_at_ms: u64,
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub release_notes: String,
+    pub recommended_asset_name: Option<String>,
+    pub recommended_asset_url: Option<String>,
+    pub sha256_expected: Option<String>,
+    pub platform_label: String,
+    pub error: Option<String>,
+}
 
+/// Result of downloading, SHA-256 verifying, and launching an installer update.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInstallResult {
+    pub ok: bool,
+    pub path_or_action: String,
+}
+
+/// Status returned by the 1-click local private blind relay launcher.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalRelaySetupStatus {
+    pub supported_in_tauri: bool,
+    pub running: bool,
+    pub local_endpoint: String,
+    pub detail: String,
+}
+
+pub mod direct {
+    use std::collections::HashMap;
+    use std::net::{SocketAddr, TcpStream};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use sha2::{Digest, Sha256};
     use zeroize::Zeroize;
 
+    use super::{AppUpdateCheckResult, LocalRelaySetupStatus, UpdateInstallResult};
     use crate::crypto::mls_engine::{MIN_VIEWPORT_INTERSECTION_BP, ViewportRenderReceipt};
     use crate::error::Nt98Result;
     use crate::media::uncapped_pipeline::{
@@ -23,12 +65,150 @@ pub mod direct {
     use crate::net::keystroke_datagram::KeystrokeTransportStats;
     use crate::state::{CommittedMessageDto, Nt98AppState, RuntimeTelemetryDto};
 
+    pub const APP_VERSION: &str = "0.3.0";
+    pub const GITHUB_LATEST_RELEASE_URL: &str =
+        "https://github.com/EreaderSparrow/AGORA98/releases/latest";
+    pub const GITHUB_RELEASES_API_URL: &str =
+        "https://api.github.com/repos/EreaderSparrow/AGORA98/releases/latest";
+    const LOCAL_RELAY_ENDPOINT: &str = "http://127.0.0.1:8798";
+
     #[inline]
     fn now_unix_ms() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)
+    }
+
+    pub fn normalize_semver(v: &str) -> (u64, u64, u64) {
+        let trimmed = v
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("");
+        let mut parts = trimmed.split('.');
+        let parse_part = |s: Option<&str>| -> u64 {
+            s.and_then(|p| p.trim().parse::<u64>().ok()).unwrap_or(0)
+        };
+        (
+            parse_part(parts.next()),
+            parse_part(parts.next()),
+            parse_part(parts.next()),
+        )
+    }
+
+    pub fn compare_semver(a: &str, b: &str) -> i8 {
+        let va = normalize_semver(a);
+        let vb = normalize_semver(b);
+        match va.cmp(&vb) {
+            std::cmp::Ordering::Greater => 1,
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+        }
+    }
+
+    pub fn parse_sha256_sums(text: &str) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut split = line.split_whitespace();
+            let Some(hash) = split.next() else { continue };
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let rest = line[hash.len()..].trim().trim_start_matches('*').trim_start_matches("./");
+            if rest.is_empty() {
+                continue;
+            }
+            let lower_hash = hash.to_ascii_lowercase();
+            map.insert(rest.to_string(), lower_hash.clone());
+            if let Some(base) = Path::new(rest).file_name().and_then(|n| n.to_str()) {
+                if base != rest {
+                    map.insert(base.to_string(), lower_hash);
+                }
+            }
+        }
+        map
+    }
+
+    fn native_installer_target() -> (&'static str, &'static str) {
+        #[cfg(target_os = "windows")]
+        {
+            ("Windows (x64 Installer)", "_windows_x64-setup.exe")
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            ("macOS (M-Series ARM64)", "_macos_aarch64.dmg")
+        }
+        #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+        {
+            ("macOS (Intel x64)", "_macos_x64.dmg")
+        }
+        #[cfg(target_os = "android")]
+        {
+            ("Android (Universal APK)", "_android_universal.apk")
+        }
+        #[cfg(not(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "android",
+            target_os = "ios"
+        )))]
+        {
+            ("Linux (x86_64 AppImage)", "_linux_amd64.AppImage")
+        }
+    }
+
+    fn is_allowed_release_url(url: &str) -> bool {
+        url.starts_with("https://github.com/EreaderSparrow/AGORA98/")
+            || url.starts_with("https://objects.githubusercontent.com/")
+            || url.starts_with("https://release-assets.githubusercontent.com/")
+    }
+
+    fn sanitize_asset_filename(asset_name: &str) -> Option<String> {
+        let base = Path::new(asset_name.trim()).file_name()?.to_str()?.trim();
+        if base.is_empty() || base == "." || base == ".." || base.contains('/') || base.contains('\\') {
+            return None;
+        }
+        Some(base.to_string())
+    }
+
+    fn bytes_to_hex_lower(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    fn is_local_relay_listening() -> bool {
+        let addr: SocketAddr = "127.0.0.1:8798".parse().expect("valid loopback addr");
+        TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+    }
+
+    fn locate_relay_script() -> Option<PathBuf> {
+        let mut candidates = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("server/nt98-blind-relay.mjs"));
+            if let Some(parent) = cwd.parent() {
+                candidates.push(parent.join("server/nt98-blind-relay.mjs"));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cur = exe.parent();
+            for _ in 0..5 {
+                if let Some(dir) = cur {
+                    candidates.push(dir.join("server/nt98-blind-relay.mjs"));
+                    cur = dir.parent();
+                }
+            }
+        }
+        candidates.into_iter().find(|p| p.is_file())
     }
 
     /// 1. Returns live memory (`<45 MB` target), background CPU (`<0.5%` target),
@@ -229,6 +409,354 @@ pub mod direct {
     ) -> Nt98Result<Vec<EphemeralTransferDescriptor>> {
         Ok(state.p2p.list_active_transfers(&channel_id))
     }
+
+    /// 13. Checks GitHub Releases (`EreaderSparrow/AGORA98`) for a newer release,
+    /// matches the native OS/arch installer asset, and optionally extracts the expected
+    /// SHA-256 digest from `SHA256SUMS.txt`. Never fails hard when offline.
+    pub fn check_app_update(current_version: Option<String>) -> Nt98Result<AppUpdateCheckResult> {
+        let checked_at_ms = now_unix_ms();
+        let current = current_version
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| APP_VERSION.to_string());
+        let (platform_label, asset_suffix) = native_installer_target();
+
+        if std::env::var_os("AGORA98_OFFLINE_UPDATE_CHECK").is_some() {
+            return Ok(AppUpdateCheckResult {
+                checked_at_ms,
+                current_version: current.clone(),
+                latest_version: current,
+                update_available: false,
+                release_url: GITHUB_LATEST_RELEASE_URL.to_string(),
+                release_notes: String::new(),
+                recommended_asset_name: None,
+                recommended_asset_url: None,
+                sha256_expected: None,
+                platform_label: platform_label.to_string(),
+                error: Some("Offline update check mode active".to_string()),
+            });
+        }
+
+        let output = Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "6",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                "User-Agent: AGORA98/0.3.0",
+                GITHUB_RELEASES_API_URL,
+            ])
+            .output();
+
+        let body_bytes = match output {
+            Ok(out) if out.status.success() => out.stdout,
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Ok(AppUpdateCheckResult {
+                    checked_at_ms,
+                    current_version: current.clone(),
+                    latest_version: current,
+                    update_available: false,
+                    release_url: GITHUB_LATEST_RELEASE_URL.to_string(),
+                    release_notes: String::new(),
+                    recommended_asset_name: None,
+                    recommended_asset_url: None,
+                    sha256_expected: None,
+                    platform_label: platform_label.to_string(),
+                    error: Some(if stderr.is_empty() {
+                        format!("GitHub Releases fetch exited with status {}", out.status)
+                    } else {
+                        stderr
+                    }),
+                });
+            }
+            Err(err) => {
+                return Ok(AppUpdateCheckResult {
+                    checked_at_ms,
+                    current_version: current.clone(),
+                    latest_version: current,
+                    update_available: false,
+                    release_url: GITHUB_LATEST_RELEASE_URL.to_string(),
+                    release_notes: String::new(),
+                    recommended_asset_name: None,
+                    recommended_asset_url: None,
+                    sha256_expected: None,
+                    platform_label: platform_label.to_string(),
+                    error: Some(format!("Unable to invoke updater HTTP client: {err}")),
+                });
+            }
+        };
+
+        let json: serde_json::Value = match serde_json::from_slice(&body_bytes) {
+            Ok(v) => v,
+            Err(err) => {
+                return Ok(AppUpdateCheckResult {
+                    checked_at_ms,
+                    current_version: current.clone(),
+                    latest_version: current,
+                    update_available: false,
+                    release_url: GITHUB_LATEST_RELEASE_URL.to_string(),
+                    release_notes: String::new(),
+                    recommended_asset_name: None,
+                    recommended_asset_url: None,
+                    sha256_expected: None,
+                    platform_label: platform_label.to_string(),
+                    error: Some(format!("Invalid GitHub Releases JSON: {err}")),
+                });
+            }
+        };
+
+        let latest_version = json
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().trim_start_matches(['v', 'V']).to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| current.clone());
+        let release_url = json
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(GITHUB_LATEST_RELEASE_URL)
+            .to_string();
+        let release_notes = json
+            .get("body")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let suffix_lower = asset_suffix.to_ascii_lowercase();
+        let mut recommended_asset_name: Option<String> = None;
+        let mut recommended_asset_url: Option<String> = None;
+        let mut sums_url: Option<String> = None;
+
+        if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
+            for asset in assets {
+                let Some(name) = asset.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(url) = asset.get("browser_download_url").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(&suffix_lower) && recommended_asset_name.is_none() {
+                    recommended_asset_name = Some(name.to_string());
+                    recommended_asset_url = Some(url.to_string());
+                } else if (lower == "sha256sums.txt" || lower == "sha256sums") && sums_url.is_none() {
+                    sums_url = Some(url.to_string());
+                }
+            }
+        }
+
+        let mut sha256_expected: Option<String> = None;
+        if let (Some(url), Some(asset_name)) = (sums_url.as_deref(), recommended_asset_name.as_deref()) {
+            if is_allowed_release_url(url) {
+                if let Ok(out) = Command::new("curl")
+                    .args(["-fsSL", "--max-time", "6", url])
+                    .output()
+                {
+                    if out.status.success() {
+                        let sums_text = String::from_utf8_lossy(&out.stdout);
+                        let parsed = parse_sha256_sums(&sums_text);
+                        sha256_expected = parsed.get(asset_name).cloned();
+                    }
+                }
+            }
+        }
+
+        let update_available = compare_semver(&latest_version, &current) > 0;
+
+        Ok(AppUpdateCheckResult {
+            checked_at_ms,
+            current_version: current,
+            latest_version,
+            update_available,
+            release_url,
+            release_notes,
+            recommended_asset_name,
+            recommended_asset_url,
+            sha256_expected,
+            platform_label: platform_label.to_string(),
+            error: None,
+        })
+    }
+
+    /// 14. Downloads a release installer asset from the allowlisted GitHub repository,
+    /// verifies its SHA-256 digest when provided, and hands it off to the OS installer.
+    pub fn download_and_install_update(
+        asset_url: String,
+        asset_name: String,
+        expected_sha256: Option<String>,
+    ) -> Nt98Result<UpdateInstallResult> {
+        let trimmed_url = asset_url.trim();
+        if !is_allowed_release_url(trimmed_url) {
+            return Ok(UpdateInstallResult {
+                ok: false,
+                path_or_action: "Rejected untrusted update URL (must match official AGORA98 GitHub Releases)".to_string(),
+            });
+        }
+
+        let Some(safe_name) = sanitize_asset_filename(&asset_name) else {
+            return Ok(UpdateInstallResult {
+                ok: false,
+                path_or_action: "Rejected invalid installer filename".to_string(),
+            });
+        };
+
+        let update_dir = std::env::temp_dir().join("agora98-updates");
+        std::fs::create_dir_all(&update_dir)?;
+        let dest_path = update_dir.join(&safe_name);
+
+        let dl_status = Command::new("curl")
+            .args(["-fsSL", "--max-time", "120", "-o"])
+            .arg(&dest_path)
+            .arg(trimmed_url)
+            .status();
+
+        match dl_status {
+            Ok(st) if st.success() => {}
+            Ok(st) => {
+                let _ = std::fs::remove_file(&dest_path);
+                return Ok(UpdateInstallResult {
+                    ok: false,
+                    path_or_action: format!("Installer download failed with exit status {st}"),
+                });
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&dest_path);
+                return Ok(UpdateInstallResult {
+                    ok: false,
+                    path_or_action: format!("Unable to invoke download tool: {err}"),
+                });
+            }
+        }
+
+        if let Some(expected) = expected_sha256
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            let bytes = std::fs::read(&dest_path)?;
+            let actual = bytes_to_hex_lower(&Sha256::digest(&bytes));
+            if actual != expected {
+                let _ = std::fs::remove_file(&dest_path);
+                return Ok(UpdateInstallResult {
+                    ok: false,
+                    path_or_action: format!(
+                        "SHA-256 verification failed for {safe_name}; downloaded file removed"
+                    ),
+                });
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("open")
+                .arg(&dest_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = Command::new("cmd")
+                .args(["/C", "start", ""])
+                .arg(&dest_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&dest_path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = std::fs::set_permissions(&dest_path, perms);
+            }
+        }
+
+        Ok(UpdateInstallResult {
+            ok: true,
+            path_or_action: dest_path.display().to_string(),
+        })
+    }
+
+    /// 15. Detects or launches the local zero-trust blind relay on `http://127.0.0.1:8798`
+    /// in a single click so users can self-host an instant private LAN/local server.
+    pub fn one_click_setup_local_relay() -> Nt98Result<LocalRelaySetupStatus> {
+        if is_local_relay_listening() {
+            return Ok(LocalRelaySetupStatus {
+                supported_in_tauri: true,
+                running: true,
+                local_endpoint: LOCAL_RELAY_ENDPOINT.to_string(),
+                detail: "Local zero-trust blind relay is already active on http://127.0.0.1:8798"
+                    .to_string(),
+            });
+        }
+
+        if std::env::var_os("AGORA98_NO_SPAWN_RELAY").is_some() {
+            return Ok(LocalRelaySetupStatus {
+                supported_in_tauri: true,
+                running: false,
+                local_endpoint: LOCAL_RELAY_ENDPOINT.to_string(),
+                detail: "Local relay probe complete (auto-spawn skipped by environment guard)"
+                    .to_string(),
+            });
+        }
+
+        let Some(script_path) = locate_relay_script() else {
+            return Ok(LocalRelaySetupStatus {
+                supported_in_tauri: true,
+                running: false,
+                local_endpoint: LOCAL_RELAY_ENDPOINT.to_string(),
+                detail: "Relay script not bundled alongside binary; run `npm run relay` from your AGORA98 checkout."
+                    .to_string(),
+            });
+        };
+
+        let spawn_res = Command::new("node")
+            .arg(&script_path)
+            .env("HOST", "127.0.0.1")
+            .env("PORT", "8798")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+
+        match spawn_res {
+            Ok(_child) => {
+                for _ in 0..10 {
+                    if is_local_relay_listening() {
+                        return Ok(LocalRelaySetupStatus {
+                            supported_in_tauri: true,
+                            running: true,
+                            local_endpoint: LOCAL_RELAY_ENDPOINT.to_string(),
+                            detail: "Started local zero-trust blind relay on http://127.0.0.1:8798"
+                                .to_string(),
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                Ok(LocalRelaySetupStatus {
+                    supported_in_tauri: true,
+                    running: false,
+                    local_endpoint: LOCAL_RELAY_ENDPOINT.to_string(),
+                    detail: "Launched local relay process, waiting for http://127.0.0.1:8798 to accept connections."
+                        .to_string(),
+                })
+            }
+            Err(err) => Ok(LocalRelaySetupStatus {
+                supported_in_tauri: true,
+                running: false,
+                local_endpoint: LOCAL_RELAY_ENDPOINT.to_string(),
+                detail: format!(
+                    "Could not start Node.js local relay ({err}); install Node.js or run `npm run relay`."
+                ),
+            }),
+        }
+    }
 }
 
 #[cfg(not(feature = "tauri-shell"))]
@@ -238,7 +766,7 @@ pub use direct::*;
 pub mod tauri_adapters {
     use tauri::{AppHandle, Emitter, State};
 
-    use super::direct;
+    use super::{direct, AppUpdateCheckResult, LocalRelaySetupStatus, UpdateInstallResult};
     use crate::crypto::mls_engine::ViewportRenderReceipt;
     use crate::error::Nt98Result;
     use crate::media::uncapped_pipeline::{
@@ -345,6 +873,25 @@ pub mod tauri_adapters {
     ) -> Nt98Result<Vec<EphemeralTransferDescriptor>> {
         direct::list_ephemeral_transfers(&state, channel_id)
     }
+
+    #[tauri::command]
+    pub fn check_app_update(current_version: Option<String>) -> Nt98Result<AppUpdateCheckResult> {
+        direct::check_app_update(current_version)
+    }
+
+    #[tauri::command]
+    pub fn download_and_install_update(
+        asset_url: String,
+        asset_name: String,
+        expected_sha256: Option<String>,
+    ) -> Nt98Result<UpdateInstallResult> {
+        direct::download_and_install_update(asset_url, asset_name, expected_sha256)
+    }
+
+    #[tauri::command]
+    pub fn one_click_setup_local_relay() -> Nt98Result<LocalRelaySetupStatus> {
+        direct::one_click_setup_local_relay()
+    }
 }
 
 #[cfg(feature = "tauri-shell")]
@@ -390,5 +937,67 @@ mod tests {
         assert!(list_ephemeral_transfers(&st, "general-console".into()).unwrap().is_empty());
         let _ = abort_ephemeral_p2p_transfer(&st, "nonexistent".into());
         let _ = start_ephemeral_p2p_offer(&st, "general-console".into(), "/nonexistent/nt98".into());
+    }
+
+    #[test]
+    fn semver_and_sha256_parsing() {
+        assert_eq!(normalize_semver("v0.3.0"), (0, 3, 0));
+        assert_eq!(normalize_semver("1.12.4-beta.1+build"), (1, 12, 4));
+        assert_eq!(compare_semver("0.3.1", "0.3.0"), 1);
+        assert_eq!(compare_semver("v0.3.0", "0.3.0"), 0);
+        assert_eq!(compare_semver("0.2.9", "0.3.0"), -1);
+
+        let hash = "a".repeat(64);
+        let text = format!("# checksums\n{hash}  AGORA98_0.3.0_macos_aarch64.dmg\n{hash} *./dist/AGORA98_0.3.0_windows_x64-setup.exe\n");
+        let parsed = parse_sha256_sums(&text);
+        assert_eq!(parsed.get("AGORA98_0.3.0_macos_aarch64.dmg").map(String::as_str), Some(hash.as_str()));
+        assert_eq!(parsed.get("AGORA98_0.3.0_windows_x64-setup.exe").map(String::as_str), Some(hash.as_str()));
+    }
+
+    #[test]
+    fn updater_ipc_allowlist_and_dto_camel_case() {
+        std::env::set_var("AGORA98_OFFLINE_UPDATE_CHECK", "1");
+        let res = check_app_update(Some("0.3.0".to_string())).unwrap();
+        std::env::remove_var("AGORA98_OFFLINE_UPDATE_CHECK");
+
+        assert_eq!(res.current_version, "0.3.0");
+        assert!(!res.update_available);
+        let json = serde_json::to_value(&res).unwrap();
+        assert!(json.get("checkedAtMs").is_some());
+        assert!(json.get("currentVersion").is_some());
+        assert!(json.get("latestVersion").is_some());
+        assert!(json.get("updateAvailable").is_some());
+        assert!(json.get("platformLabel").is_some());
+
+        let bad_url = download_and_install_update(
+            "https://evil.example.com/payload.exe".into(),
+            "payload.exe".into(),
+            None,
+        )
+        .unwrap();
+        assert!(!bad_url.ok);
+        let bad_json = serde_json::to_value(&bad_url).unwrap();
+        assert!(bad_json.get("pathOrAction").is_some());
+
+        let bad_name = download_and_install_update(
+            "https://github.com/EreaderSparrow/AGORA98/releases/download/v0.3.0/app.dmg".into(),
+            "..".into(),
+            None,
+        )
+        .unwrap();
+        assert!(!bad_name.ok);
+    }
+
+    #[test]
+    fn local_relay_setup_dto_and_guard() {
+        std::env::set_var("AGORA98_NO_SPAWN_RELAY", "1");
+        let status = one_click_setup_local_relay().unwrap();
+        std::env::remove_var("AGORA98_NO_SPAWN_RELAY");
+
+        assert!(status.supported_in_tauri);
+        assert_eq!(status.local_endpoint, "http://127.0.0.1:8798");
+        let json = serde_json::to_value(&status).unwrap();
+        assert!(json.get("supportedInTauri").is_some());
+        assert!(json.get("localEndpoint").is_some());
     }
 }

@@ -1,39 +1,40 @@
 # NT98 / AGORA98 (`nt98-console`)
 
-**GitHub Repository:** [https://github.com/EreaderSparrow/AGORA98](https://github.com/EreaderSparrow/AGORA98) · **Latest Release (`v0.2.0` Installers):** [https://github.com/EreaderSparrow/AGORA98/releases/tag/v0.2.0](https://github.com/EreaderSparrow/AGORA98/releases/tag/v0.2.0) · **Live 24/7 Global Blind Relay:** [`https://relay.agora98.workers.dev`](https://relay.agora98.workers.dev/health)
+**GitHub Repository:** [https://github.com/EreaderSparrow/AGORA98](https://github.com/EreaderSparrow/AGORA98) · **Latest Release (`v0.3.0` Installers):** [https://github.com/EreaderSparrow/AGORA98/releases/tag/v0.3.0](https://github.com/EreaderSparrow/AGORA98/releases/tag/v0.3.0) · **Live 24/7 Global Blind Relay:** [`https://relay.agora98.workers.dev`](https://relay.agora98.workers.dev/health)
 
 > **Windows 98 Pitch-Black Edition + Retro Terminal Console** — A zero-trust, end-to-end encrypted (E2EE) voice, uncapped screen-share, and real-time console chat platform hyper-engineered for competitive gaming (`< 45 MB` idle RAM, `< 0.5%` active voice+chat CPU, `0.0%` minimized GPU, `0 B` internal file cache, `0` client IPs logged).
 
 ---
 
-## What's New in `v0.2.0` (Global Cloud Relay + 256-Bit Invites + WebRTC P2P Mesh)
+## What's New in `v0.3.0` (UX Overhaul, Hardware Audio/Video Testbench & Startup Auto-Updater)
 
-- **Out-of-the-Box 24/7 Global HTTPS Blind Relay (`https://relay.agora98.workers.dev`):** Every desktop and Android build connects out of the box over TLS to a zero-disk Cloudflare Edge Durable Object Blind Relay (`persistent_db_bytes: 0`, `client_ips_logged: 0`, `zero_plaintext_verified: true`) — zero port-forwarding, zero central accounts, and instant switching to self-hosted relays at any time.
-- **256-Bit CSPRNG `agora98://join` Server Invites (`RelaySettingsModal.tsx`):** Workspaces automatically generate isolated 32-byte (`256-bit`) CSPRNG root keys (`crypto.getRandomValues`) and 1-click `agora98://join?r=...&w=...&n=...#k=<43char-b64url>` invite URIs where `#k=` stays strictly inside the URL fragment (never transmitted over HTTP).
-- **Encrypted Cross-Internet WebRTC P2P DataChannel Mesh (`webrtcPeerMesh.ts`):** Peers exchange AES-256-GCM sealed SDP offers/answers and trickle ICE candidates (`kind: 'webrtc_signal'`) over the Blind Relay (`stun.cloudflare.com:3478` / `stun.l.google.com:19302`) to upgrade live `KeystrokeDatagramV1` (`{ ordered: false, maxRetransmits: 0 }`), SFrame media, and P2P file chunks to direct peer-to-peer UDP DataChannels with automatic zero-drop SSE fallback.
-- **Hardened Public Relay Stack + `$0/mo` Self-Hosting (`deploy/`):** Salted-SHA256 zero-IP-logging token-bucket rate limiter (`429 RATE_LIMITED`), `64 KiB` decoded envelope cap (`413 PAYLOAD_TOO_LARGE`), `15s` SSE `: keepalive` heartbeats, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, Tauri CORS preflight headers, and 1-command `$0/month` deployment stacks for **Cloudflare Workers Free Plan** (`deploy/cloudflare-worker/`) and **Oracle Cloud Always Free** (`deploy/oracle-cloud/`).
+- **Refined Pitch-Black Win98 Silver & Gunmetal Charcoal Theme (`tokens.css` / `win98-black.css`):** Retains strict `0px` right-angle Win98 bevel geometry (`* { border-radius: 0px !important; }`) while refining surface contrast (`#000000` void + gunmetal charcoal panels + Win98 silver chrome + phosphor accents) for long-session readability.
+- **Decluttered 3-Zone Discord-Style Layout & Custom Profile Onboarding (`ProfileSetupModal.tsx`, `TitleBar.tsx`, `ServerSidebar.tsx`):** Clean sidebar, console/voice viewport, and collapsible member rail with zero legacy `"Quick Roster"` clutter, interactive demo bot off by default, and first-launch Display Name + `@username` profile setup.
+- **Interactive Dropdown Menus & Universal Hover Tooltips (`MenuBar.tsx`, `Win98Tooltip.tsx`):** Full Win98 dropdown menu bar (`File`, `Servers`, `Voice & Video`, `Tools`, `Help`) paired with universal `[data-tip]` plain-English hover/focus tooltips and live status-bar hints.
+- **Hardware Mic, Speaker & Camera Selectors + Live Testbench (`deviceManager.ts`, `SettingsModal.tsx`):** Enumerate and select physical microphones, speakers/headphones (`setSinkId`), and webcams (`720p`/`1080p`/`1440p` @ `30`/`60` FPS), live-test mic gain (`0–200%`) with 20 Hz VU metering, play stereo speaker chimes, and preview camera feeds inside the new **7-tab Settings window** (`My Profile`, `Voice, Audio & Camera`, `Screen Share`, `Appearance`, `Servers & Network`, `Gaming & Performance`, `Updates & About`).
+- **1-Click Server & App Setup Wizard (`GettingStartedModal.tsx`) + Startup Auto-Updater (`autoUpdater.ts`):** 3-tab Getting Started wizard (`Create a Server`, `Join a Friend's Server`, `Downloads & 1-Click Auto-Setup` including local private relay launch) plus automatic startup checks against `EreaderSparrow/AGORA98/releases/latest` with OS-matched installer detection and SHA-256 verification against `SHA256SUMS.txt`.
 
 ---
 
-## Download & Per-OS Install (`v0.2.0`)
+## Download & Per-OS Install (`v0.3.0`)
 
-Pre-built native installers, portable bundles, and self-hostable zero-knowledge daemons (`nt98-relayd` & `nt98-sfud`) are published on **[GitHub Releases (`v0.2.0`)](https://github.com/EreaderSparrow/AGORA98/releases/tag/v0.2.0)** (verified against `SHA256SUMS.txt`):
+Pre-built native installers, portable bundles, and self-hostable zero-knowledge daemons (`nt98-relayd` & `nt98-sfud`) are published on **[GitHub Releases (`v0.3.0`)](https://github.com/EreaderSparrow/AGORA98/releases/tag/v0.3.0)** (verified against `SHA256SUMS.txt`):
 
 - **Windows 10 / 11 (`x64`):**
-  - **NSIS Setup Wizard (Recommended):** [`NT98_0.2.0_windows_x64-setup.exe`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.2.0/NT98_0.2.0_windows_x64-setup.exe) (includes silent Edge WebView2 bootstrapper)
-  - **MSI Installer:** [`NT98_0.2.0_windows_x64.msi`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.2.0/NT98_0.2.0_windows_x64.msi) (`msiexec /i NT98_0.2.0_windows_x64.msi`)
-  - **Portable GUI Binary:** [`NT98_0.2.0_windows_x64-portable.exe`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.2.0/NT98_0.2.0_windows_x64-portable.exe)
+  - **NSIS Setup Wizard (Recommended):** [`NT98_0.3.0_windows_x64-setup.exe`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.3.0/NT98_0.3.0_windows_x64-setup.exe) (includes silent Edge WebView2 bootstrapper)
+  - **MSI Installer:** [`NT98_0.3.0_windows_x64.msi`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.3.0/NT98_0.3.0_windows_x64.msi) (`msiexec /i NT98_0.3.0_windows_x64.msi`)
+  - **Portable GUI Binary:** [`NT98_0.3.0_windows_x64-portable.exe`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.3.0/NT98_0.3.0_windows_x64-portable.exe)
 - **Linux (`x86_64` & `arm64`):**
-  - **Universal AppImage (`x86_64`):** [`NT98_0.2.0_linux_amd64.AppImage`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.2.0/NT98_0.2.0_linux_amd64.AppImage) -> `chmod +x NT98_0.2.0_linux_amd64.AppImage && ./NT98_0.2.0_linux_amd64.AppImage`
-  - **Debian / Ubuntu (`.deb`):** [`NT98_0.2.0_linux_amd64.deb`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.2.0/NT98_0.2.0_linux_amd64.deb) -> `sudo apt install ./NT98_0.2.0_linux_amd64.deb`
-  - **Fedora / RHEL / openSUSE (`.rpm`):** [`NT98_0.2.0_linux_x86_64.rpm`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.2.0/NT98_0.2.0_linux_x86_64.rpm) -> `sudo dnf install ./NT98_0.2.0_linux_x86_64.rpm`
-  - **Portable Tarballs (`x64` / `arm64`):** [`NT98_0.2.0_linux_x64_portable.tar.gz`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.2.0/NT98_0.2.0_linux_x64_portable.tar.gz) · [`NT98_0.2.0_linux_arm64_portable.tar.gz`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.2.0/NT98_0.2.0_linux_arm64_portable.tar.gz) -> `tar -xzf NT98_0.2.0_linux_x64_portable.tar.gz && cd NT98_0.2.0_linux_x64_portable && ./start-nt98-linux.sh`
+  - **Universal AppImage (`x86_64`):** [`NT98_0.3.0_linux_amd64.AppImage`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.3.0/NT98_0.3.0_linux_amd64.AppImage) -> `chmod +x NT98_0.3.0_linux_amd64.AppImage && ./NT98_0.3.0_linux_amd64.AppImage`
+  - **Debian / Ubuntu (`.deb`):** [`NT98_0.3.0_linux_amd64.deb`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.3.0/NT98_0.3.0_linux_amd64.deb) -> `sudo apt install ./NT98_0.3.0_linux_amd64.deb`
+  - **Fedora / RHEL / openSUSE (`.rpm`):** [`NT98_0.3.0_linux_x86_64.rpm`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.3.0/NT98_0.3.0_linux_x86_64.rpm) -> `sudo dnf install ./NT98_0.3.0_linux_x86_64.rpm`
+  - **Portable Tarballs (`x64` / `arm64`):** [`NT98_0.3.0_linux_x64_portable.tar.gz`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.3.0/NT98_0.3.0_linux_x64_portable.tar.gz) · [`NT98_0.3.0_linux_arm64_portable.tar.gz`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.3.0/NT98_0.3.0_linux_arm64_portable.tar.gz) -> `tar -xzf NT98_0.3.0_linux_x64_portable.tar.gz && cd NT98_0.3.0_linux_x64_portable && ./start-nt98-linux.sh`
 - **macOS 13+ (Apple Silicon `aarch64` & Intel `x64`):**
-  - **Apple Silicon (M1–M4):** [`NT98_0.2.0_macos_aarch64.dmg`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.2.0/NT98_0.2.0_macos_aarch64.dmg) (or [`NT98_0.2.0_macos_aarch64.app.tar.gz`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.2.0/NT98_0.2.0_macos_aarch64.app.tar.gz))
-  - **Intel (`x86_64`):** [`NT98_0.2.0_macos_x64.dmg`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.2.0/NT98_0.2.0_macos_x64.dmg)
+  - **Apple Silicon (M1–M4):** [`NT98_0.3.0_macos_aarch64.dmg`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.3.0/NT98_0.3.0_macos_aarch64.dmg) (or [`NT98_0.3.0_macos_aarch64.app.tar.gz`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.3.0/NT98_0.3.0_macos_aarch64.app.tar.gz))
+  - **Intel (`x86_64`):** [`NT98_0.3.0_macos_x64.dmg`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.3.0/NT98_0.3.0_macos_x64.dmg)
   - Drag **NT98.app** to `/Applications`, then clear ad-hoc Gatekeeper quarantine once: `xattr -cr /Applications/NT98.app`
 - **Android 10+ (API 29+, `arm64-v8a` + `x86_64`):**
-  - **Signed Universal APK:** [`NT98_0.2.0_android_universal.apk`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.2.0/NT98_0.2.0_android_universal.apk) -> sideload directly on device or run `adb install -r NT98_0.2.0_android_universal.apk`
+  - **Signed Universal APK:** [`NT98_0.3.0_android_universal.apk`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.3.0/NT98_0.3.0_android_universal.apk) -> sideload directly on device or run `adb install -r NT98_0.3.0_android_universal.apk`
 - **Self-Hostable Blind Relay (`nt98-relayd-*`) & Blind SFU (`nt98-sfud-*`):** Standalone single-file binaries for Linux (`x64`/`arm64`), macOS (`arm64`/`x64`), and Windows (`x64`).
 
 ---
@@ -119,7 +120,7 @@ nt98-console/
 │   └── release.yml                            # Automated deb/rpm/AppImage, msi/nsis, macOS dmg & signed Android APK publisher
 ├── .env.production                            # Baked default global Blind Relay URL (https://relay.agora98.workers.dev)
 ├── README.md                                  # Executive overview, per-OS install links, architecture summary & quickstart
-├── RELEASE_NOTES.md                           # Canonical v0.2.0 release notes, asset guide & SHA-256 checksum manifest
+├── RELEASE_NOTES.md                           # Canonical v0.3.0 release notes, asset guide & SHA-256 checksum manifest
 ├── deploy/                                    # Turnkey $0/month 24/7 Self-Hostable Cloud Blind Relay Stacks
 │   ├── cloudflare-worker/                     # Cloudflare Workers + Ephemeral RAM Durable Object Free Plan relay
 │   └── oracle-cloud/                          # Oracle Cloud Always Free Ampere ARM64 / AMD VM + Caddy auto-HTTPS + Terraform
@@ -148,15 +149,21 @@ nt98-console/
 │   │   └── nt98.ts                            # Strict TypeScript DTOs mirroring Rust serde structs 1-to-1
 │   ├── bridge/
 │   │   ├── tauriIpc.ts                        # Dual-mode Tauri v2 invoke() bridge + authentic browser protocol simulator
+│   │   ├── autoUpdater.ts                     # Startup GitHub Releases updater, OS matcher & SHA-256 checksum verifier
+│   │   ├── deviceManager.ts                   # Hardware Mic/Speaker/Camera enumeration, gain clamping & live testbench
 │   │   ├── liveRelayClient.ts                 # WebCrypto MLS/ChaCha20/AES-GCM client, 256-bit agora98://join invites & SSE
 │   │   ├── webrtcPeerMesh.ts                  # Encrypted WebRTC SDP/ICE signaling + direct P2P keystroke/swarm DataChannels
 │   │   └── liveMediaWebAudio.ts               # SFrame [E, E-1, E-2] WebAudio voice & screen-thumbnail AEAD ring
 │   ├── state/
 │   │   └── consoleStore.ts                    # Fine-grained SolidJS signals for MLS rooms, keystrokes, ✓ receipts & P2P
 │   └── components/
-│       ├── TitleBar.tsx                       # Classic Win98 gradient caption bar with [ _ ] [ □ ] [ X ] & tray suspend
-│       ├── MenuBar.tsx                        # Win98 menu bar (File, Network, Server, Crypto, Media, View, Help)
-│       ├── ServerSidebar.tsx                  # Multi-tenant MLS servers, [+ INVITE / JOIN], console & SFrame voice rooms
+│       ├── TitleBar.tsx                       # Decluttered Win98 caption bar with version/update pill & tray suspend
+│       ├── MenuBar.tsx                        # Interactive Win98 dropdowns (File, Servers, Voice & Video, Tools, Help)
+│       ├── Win98Tooltip.tsx                   # Universal [data-tip] hover/focus tooltip engine & status-bar hints
+│       ├── ProfileSetupModal.tsx              # First-launch custom Display Name & @username identity onboarding
+│       ├── SettingsModal.tsx                  # 7-tab Settings window (Profile, Audio/Video, Screen Share, Appearance, Network, Gaming, Updates)
+│       ├── GettingStartedModal.tsx            # 1-Click Server Creation, Invite Joining & Auto-Setup/Downloads wizard
+│       ├── ServerSidebar.tsx                  # 3-zone Discord-style server/channel rail & bottom voice/device controls
 │       ├── ConsoleViewport.tsx                # Split 13px Historic Log + 19px Live Preview Deck + single-✓ hover tooltip
 │       ├── EphemeralTransferWidget.tsx        # 100GB+ BLAKE3 Bao ASCII/Win98 swarm block with instant 100%/abort vanish
 │       ├── UncappedScreenShareModal.tsx       # 1080p–4K+, 30–240+ FPS, AV1/HEVC/VP9, 510kbps Opus & OS audio loopback UI
@@ -176,7 +183,7 @@ nt98-console/
 │   └── nt98-wire-ref.mjs                      # Executable protocol reference: KeystrokeDatagramV1, MLS tree math, RBAC, SFrame ring, receipts, Bao, live SSE client
 ├── scripts/
 │   └── start-test-lab.mjs                     # Turnkey live test lab (`npm run test:lab`, `-- --smoke` for CI)
-├── tests/                                     # node:test suites (`npm test`): crypto-and-wire, live-e2e-relay, non-ios-and-spec
+├── tests/                                     # 7 node:test suites (`npm test`): crypto, E2E, interop, worker, security, non-iOS, Phase-8 UX/updater/devices
 ├── benchmarks/
 │   └── nt98-bench.mjs                         # ops/sec + p99 + SLA table (`npm run bench`)
 ├── TESTING.md                                 # Step-by-step live multi-window testing guide
@@ -207,7 +214,7 @@ nt98-console/
         │   └── audio_dsp.rs                   # Lock-free SPSC 510kbps Opus, nnnoiseless RNNoise, AEC3 & AGC processor
         └── ipc/
             ├── mod.rs                         # IPC subsystem exports
-            └── commands.rs                    # 12 canonical #[tauri::command] handlers bridging Rust <-> SolidJS
+            └── commands.rs                    # 15 canonical #[tauri::command] handlers bridging Rust <-> SolidJS (incl. updater & local relay)
 ```
 
 ---

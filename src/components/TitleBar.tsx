@@ -1,7 +1,9 @@
 import { type Component, Show } from 'solid-js';
 import {
   activeChannel,
+  activeDmId,
   activeServer,
+  dmThreads,
   openGettingStartedModal,
   openSettingsModal,
   toggleTraySuspension,
@@ -11,6 +13,11 @@ import {
 import { APP_VERSION } from '../types/nt98';
 
 export const TitleBar: Component = () => {
+  const dmPeer = () => {
+    const id = activeDmId();
+    return id ? dmThreads().find((t) => t.id === id) : undefined;
+  };
+
   const toggleMaximize = () => {
     if (typeof document === 'undefined') return;
     if (!document.fullscreenElement) {
@@ -30,7 +37,17 @@ export const TitleBar: Component = () => {
           AGORA98
         </span>
         <span class="nt98-titlebar-channel" data-tauri-drag-region>
-          — {activeServer().name} / #{activeChannel().name}
+          <Show
+            when={dmPeer()}
+            fallback={
+              <>
+                — {activeServer().name || 'No server'}
+                {activeChannel()?.name ? ` / #${activeChannel().name}` : ''}
+              </>
+            }
+          >
+            {(t) => <>— Direct Message @{t().peerHandle}</>}
+          </Show>
         </span>
       </div>
 

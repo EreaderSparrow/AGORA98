@@ -203,8 +203,15 @@ export interface VoiceMeter {
 
 export interface VoiceEngineEvents {
   onMeter: (m: VoiceMeter) => void;
-  /** 20 ms frame body: [seq u32][rmsL u8][rmsR u8][peak u8][flags u8][320 B µ-law @16 kHz] */
-  onFrame: (body: Uint8Array) => void;
+  /**
+   * HTTP/DataChannel SFrame FALLBACK lane only (WebRTC P2P voice uses `getProcessedAudioStream()`).
+   * Batched body every 120 ms (~8/sec, never 50/sec):
+   *   [seq u32][rmsL u8][rmsR u8][peak u8][flags u8][6 x 320 B = 1920 B µ-law @16 kHz]
+   * (receivers play `body.subarray(8)` of any length, so v0.3 20 ms peers stay compatible).
+   * Return the send Promise to let the engine enforce `inFlight <= 1`: while it is pending,
+   * new batches are DROPPED (never queued). Never called while `setSuppressRelayFallback(true)`.
+   */
+  onFrame: (body: Uint8Array) => void | Promise<unknown>;
 }
 
 export interface VoiceStartOptions {
@@ -236,6 +243,15 @@ function clampPct(val: number): number {
 }
 
 const FRAME_SAMPLES = 960; // 20 ms @ 48 kHz
+const MULAW_FRAME_BYTES = 320; // 20 ms @ 16 kHz
+
+/** Relay-fallback voice batching: 6 x 20 ms = 120 ms per publish (~8/sec max). */
+export const VOICE_FALLBACK_BATCH_MS = 120;
+export const VOICE_FALLBACK_BATCH_FRAMES = VOICE_FALLBACK_BATCH_MS / 20;
+/** Remote fallback playback: hard cap on scheduled lead time (latency can NEVER exceed 220 ms). */
+export const REMOTE_VOICE_MAX_LEAD_S = 0.22;
+export const REMOTE_VOICE_RESYNC_LEAD_S = 0.04;
+export const REMOTE_VOICE_PRIME_LEAD_S = 0.08;
 
 class VoiceDsp {
   private env = 0;
@@ -326,7 +342,17 @@ export class VoiceEngine {
   private nodes: AudioNode[] = [];
   private oscs: OscillatorNode[] = [];
   private proc: ScriptProcessorNode | null = null;
-  private monitorOn = false;
+  private sidetoneEnabled = false;
+  private sidetoneGain: GainNode | null = null;
+  private processedDest: MediaStreamAudioDestinationNode | null = null;
+  private suppressRelayFallback = false;
+  private fallbackBatch = new Uint8Array(MULAW_FRAME_BYTES * VOICE_FALLBACK_BATCH_FRAMES);
+  private fallbackFrames = 0;
+  private fallbackSq = [0, 0];
+  private fallbackPeak = 0;
+  private fallbackGate = false;
+  private fallbackInFlight = 0;
+  private fallbackDropped = 0;
   private micMuted = false;
   private inputGainPct = 100;
   private deviceId = 'default';
@@ -345,8 +371,50 @@ export class VoiceEngine {
     this.ev = ev;
   }
 
+  /** Legacy alias of `setSidetone` (v0.3 "monitor" toggle). */
   setMonitor(on: boolean): void {
-    this.monitorOn = on;
+    this.setSidetone(on);
+  }
+
+  /**
+   * "Hear Myself": `false` (default) = processed mic NEVER reaches the local output (zero
+   * self-echo); `true` = routes the processed 48 kHz mic to the local speaker for testing.
+   */
+  setSidetone(enabled: boolean): void {
+    this.sidetoneEnabled = !!enabled;
+    if (this.sidetoneGain && this.ctx) {
+      this.sidetoneGain.gain.setTargetAtTime(this.sidetoneEnabled ? 1 : 0, this.ctx.currentTime, 0.01);
+    }
+  }
+
+  get sidetone(): boolean {
+    return this.sidetoneEnabled;
+  }
+
+  /**
+   * When WebRTC P2P voice is connected (`webrtcPeerMesh.hasConnectedPeer()`), suppress the
+   * SFrame relay fallback completely: 0 HTTP voice frames are produced.
+   */
+  setSuppressRelayFallback(suppress: boolean): void {
+    this.suppressRelayFallback = !!suppress;
+    if (this.suppressRelayFallback) this.resetFallbackBatch();
+  }
+
+  get relayFallbackSuppressed(): boolean {
+    return this.suppressRelayFallback;
+  }
+
+  /** Fallback batches dropped (not queued) because the previous send was still in flight. */
+  get droppedFallbackBatches(): number {
+    return this.fallbackDropped;
+  }
+
+  /**
+   * Clean, noise-gated 48 kHz processed mic (RNNoise-class gate -> soft-knee AGC -> limiter ->
+   * MediaStreamAudioDestinationNode) for `WebRtcPeerMesh.setLocalMediaStream('voice', ...)`.
+   */
+  getProcessedAudioStream(): MediaStream | null {
+    return this.processedDest?.stream ?? null;
   }
 
   setMuted(muted: boolean): void {
@@ -533,18 +601,70 @@ export class VoiceEngine {
       const dl = n === tmpL.length ? tmpL : new Float32Array(n);
       const dr = n === tmpR.length ? tmpR : new Float32Array(n);
       this.dsp?.process(l, r, dl, dr);
-      if (this.monitorOn) {
-        outL.set(dl);
-        outR.set(dr);
-      } else {
-        outL.fill(0);
-        outR.fill(0);
-      }
+      // Processed audio always feeds the WebRTC destination; the local speaker only hears
+      // it through the sidetone gain (0 by default => zero self-echo).
+      outL.set(dl);
+      outR.set(dr);
       this.accumulate(dl, dr);
     };
     src.connect(inputGain);
     inputGain.connect(proc);
-    proc.connect(ctx.destination);
+
+    const sidetone = ctx.createGain();
+    sidetone.gain.value = this.sidetoneEnabled ? 1 : 0;
+    this.sidetoneGain = sidetone;
+    proc.connect(sidetone);
+    sidetone.connect(ctx.destination); // also keeps the ScriptProcessor clocked
+    if (typeof ctx.createMediaStreamDestination === 'function') {
+      const dest = ctx.createMediaStreamDestination();
+      dest.channelCount = 2;
+      proc.connect(dest);
+      this.processedDest = dest;
+    }
+  }
+
+  private resetFallbackBatch(): void {
+    this.fallbackFrames = 0;
+    this.fallbackSq[0] = 0;
+    this.fallbackSq[1] = 0;
+    this.fallbackPeak = 0;
+    this.fallbackGate = false;
+  }
+
+  private flushFallbackBatch(): void {
+    const frames = this.fallbackFrames;
+    if (frames === 0) return;
+    const n = frames * FRAME_SAMPLES;
+    const rmsL = Math.sqrt(this.fallbackSq[0] / n);
+    const rmsR = Math.sqrt(this.fallbackSq[1] / n);
+    const peak = this.fallbackPeak;
+    const gate = this.fallbackGate;
+    const mulaw = this.fallbackBatch.slice(0, frames * MULAW_FRAME_BYTES);
+    this.resetFallbackBatch();
+    if (this.fallbackInFlight >= 1) {
+      this.fallbackDropped++; // slow link: drop stale audio, never queue it
+      return;
+    }
+    const body = new Uint8Array(8 + mulaw.length);
+    const dv = new DataView(body.buffer);
+    dv.setUint32(0, this.frameSeq++ >>> 0, false);
+    body[4] = levelToByte(rmsL);
+    body[5] = levelToByte(rmsR);
+    body[6] = levelToByte(peak);
+    body[7] = gate ? 1 : 0;
+    body.set(mulaw, 8);
+    const ret = this.ev.onFrame(body);
+    if (ret && typeof (ret as Promise<unknown>).then === 'function') {
+      this.fallbackInFlight++;
+      void (ret as Promise<unknown>).then(
+        () => {
+          this.fallbackInFlight = Math.max(0, this.fallbackInFlight - 1);
+        },
+        () => {
+          this.fallbackInFlight = Math.max(0, this.fallbackInFlight - 1);
+        },
+      );
+    }
   }
 
   private buildSynthVoice(ctx: AudioContext): AudioNode {
@@ -630,21 +750,23 @@ export class VoiceEngine {
     const gateOpen = this.dsp?.isGateOpen ?? false;
     this.ev.onMeter({ rmsL, rmsR, peakL: pkL, peakR: pkR, gateOpen, gainDb: this.dsp?.gainDb ?? 0 });
 
-    // 48 kHz stereo -> 16 kHz mono (3:1 box filter) -> G.711 µ-law, 320 B / 20 ms
-    const body = new Uint8Array(8 + 320);
-    const dv = new DataView(body.buffer);
-    dv.setUint32(0, this.frameSeq++ >>> 0, false);
-    body[4] = levelToByte(rmsL);
-    body[5] = levelToByte(rmsR);
-    body[6] = levelToByte(Math.max(pkL, pkR));
-    body[7] = gateOpen ? 1 : 0;
-    for (let i = 0; i < 320; i++) {
+    // WebRTC P2P voice connected: zero relay-fallback frames.
+    if (this.suppressRelayFallback) return;
+
+    // 48 kHz stereo -> 16 kHz mono (3:1 box filter) -> G.711 µ-law, 320 B / 20 ms, batched x6
+    const off = this.fallbackFrames * MULAW_FRAME_BYTES;
+    for (let i = 0; i < MULAW_FRAME_BYTES; i++) {
       const j = i * 3;
       const m =
         (this.accL[j] + this.accR[j] + this.accL[j + 1] + this.accR[j + 1] + this.accL[j + 2] + this.accR[j + 2]) / 6;
-      body[8 + i] = linearToMuLaw(m * 32767);
+      this.fallbackBatch[off + i] = linearToMuLaw(m * 32767);
     }
-    this.ev.onFrame(body);
+    this.fallbackSq[0] += sqL;
+    this.fallbackSq[1] += sqR;
+    this.fallbackPeak = Math.max(this.fallbackPeak, pkL, pkR);
+    this.fallbackGate = this.fallbackGate || gateOpen;
+    this.fallbackFrames++;
+    if (this.fallbackFrames >= VOICE_FALLBACK_BATCH_FRAMES) this.flushFallbackBatch();
   }
 
   async stop(): Promise<void> {
@@ -661,6 +783,9 @@ export class VoiceEngine {
         }
       }
       for (const n of this.nodes) n.disconnect();
+      this.sidetoneGain?.disconnect();
+      this.processedDest?.disconnect();
+      this.processedDest?.stream.getTracks().forEach((t) => t.stop());
       this.stream?.getTracks().forEach((t) => t.stop());
       await this.ctx?.close();
     } catch {
@@ -675,6 +800,10 @@ export class VoiceEngine {
     this.oscs = [];
     this.source = 'IDLE';
     this.accFill = 0;
+    this.sidetoneGain = null;
+    this.processedDest = null;
+    this.fallbackInFlight = 0;
+    this.resetFallbackBatch();
   }
 }
 
@@ -684,6 +813,9 @@ export class VoiceEngine {
 
 export class RemoteVoicePlayer {
   private nextAt = new Map<string, number>();
+  private scheduled = new Map<string, Set<AudioBufferSourceNode>>();
+  private remoteStreams = new Map<string, { node: MediaStreamAudioSourceNode; el: HTMLAudioElement | null }>();
+  private resyncs = 0;
   private readonly out: GainNode;
   private readonly ctx: AudioContext;
   private muted = false;
@@ -792,13 +924,88 @@ export class RemoteVoicePlayer {
     src.buffer = buf;
     src.connect(this.out);
     const now = this.ctx.currentTime;
-    let at = this.nextAt.get(handle) ?? 0;
-    if (at < now + 0.02) at = now + 0.12; // 120 ms jitter buffer (re)prime
-    src.start(at);
-    this.nextAt.set(handle, at + buf.duration);
+    let nextPlayTime = this.nextAt.get(handle) ?? 0;
+    if (nextPlayTime < now + 0.02) nextPlayTime = now + REMOTE_VOICE_PRIME_LEAD_S; // jitter buffer (re)prime
+    if (nextPlayTime - now > REMOTE_VOICE_MAX_LEAD_S) {
+      // Backlog would exceed 220 ms: flush what is queued and resync close to "now".
+      this.stopScheduled(handle);
+      nextPlayTime = now + REMOTE_VOICE_RESYNC_LEAD_S;
+      this.resyncs++;
+    }
+    let set = this.scheduled.get(handle);
+    if (!set) {
+      set = new Set();
+      this.scheduled.set(handle, set);
+    }
+    const live = set;
+    live.add(src);
+    src.onended = () => {
+      live.delete(src);
+    };
+    src.start(nextPlayTime);
+    this.nextAt.set(handle, nextPlayTime + buf.duration);
+  }
+
+  /** Number of latency-cap resyncs performed (diagnostics). */
+  get latencyResyncs(): number {
+    return this.resyncs;
+  }
+
+  private stopScheduled(handle: string): void {
+    const set = this.scheduled.get(handle);
+    if (!set) return;
+    for (const s of set) {
+      try {
+        s.onended = null;
+        s.stop();
+        s.disconnect();
+      } catch {
+        /* already finished */
+      }
+    }
+    set.clear();
+  }
+
+  /**
+   * Route a remote WebRTC voice `MediaStream` through the same output gain / speaker sink as
+   * the fallback lane (volume, deafen and speaker selection apply uniformly).
+   */
+  attachRemoteStream(handle: string, stream: MediaStream): void {
+    this.detachRemoteStream(handle);
+    if (this.ctx.state === 'closed' || typeof this.ctx.createMediaStreamSource !== 'function') return;
+    if (stream.getAudioTracks().length === 0) return;
+    let el: HTMLAudioElement | null = null;
+    if (typeof Audio !== 'undefined') {
+      // Chromium only pulls remote WebRTC audio into WebAudio while a media element consumes it.
+      el = new Audio();
+      el.muted = true;
+      el.srcObject = stream;
+      void el.play().catch(() => undefined);
+    }
+    const node = this.ctx.createMediaStreamSource(stream);
+    node.connect(this.out);
+    this.remoteStreams.set(handle, { node, el });
+  }
+
+  detachRemoteStream(handle: string): void {
+    const cur = this.remoteStreams.get(handle);
+    if (!cur) return;
+    try {
+      cur.node.disconnect();
+    } catch {
+      /* ignore */
+    }
+    if (cur.el) {
+      cur.el.pause();
+      cur.el.srcObject = null;
+    }
+    this.remoteStreams.delete(handle);
   }
 
   dispose(): void {
+    for (const h of [...this.scheduled.keys()]) this.stopScheduled(h);
+    this.scheduled.clear();
+    for (const h of [...this.remoteStreams.keys()]) this.detachRemoteStream(h);
     this.teardownSinkElement();
     this.out.disconnect();
     this.nextAt.clear();

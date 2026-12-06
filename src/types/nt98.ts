@@ -481,7 +481,7 @@ export interface MlsExporterPreviewSet {
 }
 
 /* 8. Phase 8 (v0.3.0) — Profile, Preferences, Hardware Devices, Auto-Updater & Local Relay */
-export const APP_VERSION = '0.3.0';
+export const APP_VERSION = '0.4.0';
 export const GITHUB_REPO_SLUG = 'EreaderSparrow/AGORA98';
 export const GITHUB_LATEST_RELEASE_URL = 'https://github.com/EreaderSparrow/AGORA98/releases/latest';
 
@@ -540,6 +540,7 @@ export interface DeviceSelectionState {
   micMuted: boolean;
   speakerDeafened: boolean;
   cameraActive: boolean;
+  sidetoneEnabled?: boolean;    // "Hear Myself" local monitor, default false (zero self-echo)
 }
 
 export interface AppUpdateCheckResult {
@@ -561,4 +562,70 @@ export interface LocalRelaySetupStatus {
   running: boolean;
   localEndpoint: string;
   detail: string;
+}
+
+// ─── Phase 9 (v0.4.0): dockable workspace layout, presence, DMs, remote media ───
+export type MediaStageDockMode = 'top' | 'bottom' | 'left' | 'right' | 'floating';
+export type WorkspaceLayoutPresetId = 'discord' | 'streamer' | 'studio' | 'compact' | 'custom';
+export type RightPanelTabId = 'members' | 'files' | 'split';
+export type VideoTilePlacement = 'grid' | 'dock-left' | 'dock-right' | 'pip';
+
+export interface FloatingRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface VideoTileLayout {
+  tileId: string;
+  placement: VideoTilePlacement;
+  heightPx: number;
+  floatingRect: FloatingRect;
+}
+
+export interface WorkspaceLayoutConfig {
+  preset: WorkspaceLayoutPresetId;
+  leftSidebarWidthPx: number;      // 180..420, default 248
+  leftSidebarCollapsed: boolean;
+  rightPanelWidthPx: number;       // 220..520, default 268
+  rightPanelOpen: boolean;
+  rightPanelTab: RightPanelTabId;  // 'members' | 'files' | 'split'
+  mediaStageDock: MediaStageDockMode; // default 'top'
+  mediaStageHeightPx: number;      // 150..640, default 280
+  mediaStageWidthPx: number;       // 280..860, default 460
+  mediaStageFloating: FloatingRect;
+  previewDeckHeightPx: number;     // 72..240, default 96
+  tileLayouts: Record<string, VideoTileLayout>;
+}
+
+export interface PresenceMemberState {
+  handle: string;
+  displayName: string;
+  avatarColor: string;
+  online: boolean;
+  voiceRoomId: string | null;
+  micMuted: boolean;
+  speakerDeafened: boolean;
+  cameraOn: boolean;
+  screenOn: boolean;
+  speaking: boolean;
+  lastSeenMs: number;
+}
+
+export interface DirectMessageThread {
+  id: string;          // deterministic e.g. `dm:${sortedHandles.join(':')}`
+  peerHandle: string;
+  peerDisplayName: string;
+  peerColor: string;
+  unreadCount: number;
+  lastMessageAtMs: number;
+}
+
+export interface RemoteMediaTrackEntry {
+  tileId: string;      // `${peerHandle}:${kind}`
+  peerHandle: string;
+  kind: 'voice' | 'camera' | 'screen';
+  stream: MediaStream;
+  updatedAtMs: number;
 }

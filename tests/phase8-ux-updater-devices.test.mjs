@@ -49,23 +49,23 @@ function createMemoryStorage() {
   };
 }
 
-describe('Phase-8 release version parity (v0.3.0)', () => {
-  test('APP_VERSION === "0.3.0" matches package.json, tauri.conf.json, Cargo.toml & Android build.gradle.kts', () => {
-    assert.equal(types.APP_VERSION, '0.3.0');
+describe('Phase-8 release version parity (v0.4.0)', () => {
+  test('APP_VERSION === "0.4.0" matches package.json, tauri.conf.json, Cargo.toml & Android build.gradle.kts', () => {
+    assert.equal(types.APP_VERSION, '0.4.0');
 
     const pkg = JSON.parse(rd('package.json'));
-    assert.equal(pkg.version, '0.3.0');
+    assert.equal(pkg.version, '0.4.0');
 
     const tauriConf = JSON.parse(rd('src-tauri/tauri.conf.json'));
-    assert.equal(tauriConf.version, '0.3.0');
+    assert.equal(tauriConf.version, '0.4.0');
 
-    assert.match(rd('src-tauri/Cargo.toml'), /^version\s*=\s*"0\.3\.0"/m);
-    assert.match(rd('crates/nt98-relayd/Cargo.toml'), /^version\s*=\s*"0\.3\.0"/m);
-    assert.match(rd('crates/nt98-sfud/Cargo.toml'), /^version\s*=\s*"0\.3\.0"/m);
+    assert.match(rd('src-tauri/Cargo.toml'), /^version\s*=\s*"0\.4\.0"/m);
+    assert.match(rd('crates/nt98-relayd/Cargo.toml'), /^version\s*=\s*"0\.4\.0"/m);
+    assert.match(rd('crates/nt98-sfud/Cargo.toml'), /^version\s*=\s*"0\.4\.0"/m);
 
     const gradle = rd('src-tauri/gen/android/app/build.gradle.kts');
-    assert.match(gradle, /versionCode\s*=.*"3"/);
-    assert.match(gradle, /versionName\s*=.*"0\.3\.0"/);
+    assert.match(gradle, /versionCode\s*=.*"4"/);
+    assert.match(gradle, /versionName\s*=.*"0\.4\.0"/);
   });
 });
 
@@ -278,15 +278,17 @@ describe('Phase-8 Hardware Device Manager (src/bridge/deviceManager.ts)', () => 
 describe('Phase-8 UI Decluttering, Menus, Tooltips, Onboarding & Settings Audit', () => {
   test('MenuBar.tsx implements interactive dropdowns for File, Servers, Voice & Video, Tools, and Help', () => {
     const src = rd('src/components/MenuBar.tsx');
-    assert.match(src, /type MenuKey\s*=\s*'file'\s*\|\s*'servers'\s*\|\s*'media'\s*\|\s*'tools'\s*\|\s*'help'\s*\|\s*null/);
-    for (const label of ['File Menu', 'Servers Menu', 'Voice & Video Menu', 'Tools & Diagnostics', 'Help Menu']) {
+    assert.match(src, /type MenuKey\s*=\s*'file'\s*\|\s*'view'\s*\|\s*'servers'\s*\|\s*'media'\s*\|\s*'tools'\s*\|\s*'help'\s*\|\s*null/);
+    for (const label of ['File Menu', 'View Menu', 'Servers Menu', 'Voice & Video Menu', 'Tools & Diagnostics', 'Help Menu']) {
       assert.ok(src.includes(label), `MenuBar.tsx missing dropdown "${label}"`);
     }
-    assert.match(src, /toggleMenu\('file'\)/);
-    assert.match(src, /toggleMenu\('servers'\)/);
-    assert.match(src, /toggleMenu\('media'\)/);
-    assert.match(src, /toggleMenu\('tools'\)/);
-    assert.match(src, /toggleMenu\('help'\)/);
+    assert.match(src, /toggleMenu\(/);
+    for (const key of ['file', 'view', 'servers', 'media', 'tools', 'help']) {
+      assert.ok(
+        src.includes(`toggleMenu('${key}')`) || src.includes(`k="${key}"`),
+        `MenuBar.tsx missing interactive trigger for "${key}"`,
+      );
+    }
   });
 
   test('Win98Tooltip.tsx handles universal [data-tip] hover/focus explanations', () => {

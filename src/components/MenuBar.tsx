@@ -1,24 +1,39 @@
-import { type Component, Show, createSignal, onCleanup, onMount } from 'solid-js';
 import {
-  activeServer,
+  type Component,
+  type JSX,
+  Show,
+  createSignal,
+  onCleanup,
+  onMount,
+} from 'solid-js';
+import {
+  applyLayoutPreset,
   connectedVoiceRoomId,
   deviceState,
+  hangUpCall,
   injectStaleOutOfOrderBurst,
+  layoutConfig,
   liveScreenStats,
   localCameraStream,
-  memberListOpen,
+  openFileSharePanel,
   openGettingStartedModal,
   openSecondPeerTab,
   openSettingsModal,
   refreshRelayInspect,
+  resetWorkspaceLayout,
   rotateCurrentChannelEpoch,
   runAppUpdateCheck,
+  saveCustomLayoutPreset,
   seedRealLocalFile,
   setCryptoModalOpen,
-  setMemberListOpen,
   setRelayModalOpen,
+  setRightPanelTab,
   setScreenShareModalOpen,
+  setSidetoneEnabled,
+  sidetoneEnabled,
   startNew100GbSeed,
+  startVideoCall,
+  startVoiceOnlyCall,
   testUnauthorizedKick,
   toggleCameraActive,
   toggleInteractiveDemoBot,
@@ -26,14 +41,86 @@ import {
   toggleSpeakerDeafen,
   toggleTraySuspension,
   toggleUdpChaosMode,
-  toggleVoiceRoom,
   traySuspended,
   udpChaosEnabled,
+  updateLayoutConfig,
   userPrefs,
 } from '../state/consoleStore';
-import { APP_VERSION } from '../types/nt98';
+import { APP_VERSION, type MediaStageDockMode, type WorkspaceLayoutPresetId } from '../types/nt98';
 
-type MenuKey = 'file' | 'servers' | 'media' | 'tools' | 'help' | null;
+type MenuKey = 'file' | 'view' | 'servers' | 'media' | 'tools' | 'help' | null;
+
+interface MenuItemProps {
+  title: JSX.Element;
+  sub?: JSX.Element;
+  hint?: JSX.Element;
+  tipTitle: string;
+  tip: string;
+  checked?: boolean;
+  onSelect: () => void;
+}
+
+const MenuItem: Component<MenuItemProps> = (props) => (
+  <button
+    type="button"
+    class={`nt98-menu-option ${props.checked ? 'is-checked' : ''}`}
+    role="menuitem"
+    onClick={() => props.onSelect()}
+    data-tip-title={props.tipTitle}
+    data-tip={props.tip}
+  >
+    <span class="nt98-menu-option-text">
+      <span class="nt98-menu-option-title">
+        {props.checked ? '● ' : ''}
+        {props.title}
+      </span>
+      <Show when={props.sub}>
+        <span class="nt98-menu-option-sub">{props.sub}</span>
+      </Show>
+    </span>
+    <span class="nt98-menu-option-key">{props.hint}</span>
+  </button>
+);
+
+const LAYOUT_PRESETS: Array<{
+  id: WorkspaceLayoutPresetId;
+  title: string;
+  sub: string;
+  tip: string;
+}> = [
+  {
+    id: 'discord',
+    title: 'Preset: Classic Discord',
+    sub: 'Sidebar · stage on top · chat · members',
+    tip: 'Familiar layout: servers sidebar, media stage docked on top, chat in the middle and the member list on the right.',
+  },
+  {
+    id: 'streamer',
+    title: 'Preset: Streamer / Stage Split',
+    sub: 'Wide stage on the left · chat on the right · camera PiP',
+    tip: 'A wide media stage on the left with chat beside it, and your own camera as a floating picture-in-picture tile.',
+  },
+  {
+    id: 'studio',
+    title: 'Preset: Pro Studio All-Panels',
+    sub: 'Sidebar + stage + chat + Members & P2P File Share',
+    tip: 'Everything visible at once: sidebar, media stage, chat, and a split right panel showing Members and the P2P File Share hub.',
+  },
+  {
+    id: 'compact',
+    title: 'Preset: Compact Focus',
+    sub: 'Collapsed sidebars · floating mini stage',
+    tip: 'Minimal chrome: sidebars collapsed and the media stage floating as a small movable window.',
+  },
+];
+
+const DOCK_MODES: Array<{ mode: MediaStageDockMode; label: string }> = [
+  { mode: 'top', label: 'Dock Media Stage: Top' },
+  { mode: 'bottom', label: 'Dock Media Stage: Bottom' },
+  { mode: 'left', label: 'Dock Media Stage: Left' },
+  { mode: 'right', label: 'Dock Media Stage: Right' },
+  { mode: 'floating', label: 'Float Media Stage Window' },
+];
 
 export const MenuBar: Component = () => {
   const [openMenu, setOpenMenu] = createSignal<MenuKey>(null);
@@ -57,16 +144,6 @@ export const MenuBar: Component = () => {
 
   const openRealFilePicker = () => {
     menuFileInputRef?.click();
-  };
-
-  const joinOrLeaveFirstVoice = () => {
-    const current = connectedVoiceRoomId();
-    if (current) {
-      void toggleVoiceRoom(current);
-      return;
-    }
-    const firstRoom = activeServer().voiceRooms[0];
-    if (firstRoom) void toggleVoiceRoom(firstRoom.id);
   };
 
   onMount(() => {
@@ -93,6 +170,24 @@ export const MenuBar: Component = () => {
     });
   });
 
+  const Trigger: Component<{
+    k: Exclude<MenuKey, null>;
+    label: JSX.Element;
+    tipTitle: string;
+    tip: string;
+  }> = (p) => (
+    <button
+      type="button"
+      class={`nt98-menu-trigger ${openMenu() === p.k ? 'is-open' : ''}`}
+      onClick={() => toggleMenu(p.k)}
+      onMouseEnter={() => hoverMenu(p.k)}
+      data-tip-title={p.tipTitle}
+      data-tip={p.tip}
+    >
+      {p.label}
+    </button>
+  );
+
   return (
     <div class="nt98-menubar-wrap">
       <input
@@ -110,466 +205,492 @@ export const MenuBar: Component = () => {
         <div class="nt98-menu-items">
           {/* FILE */}
           <div style={{ position: 'relative' }}>
-            <button
-              type="button"
-              class={`nt98-menu-trigger ${openMenu() === 'file' ? 'is-open' : ''}`}
-              onClick={() => toggleMenu('file')}
-              onMouseEnter={() => hoverMenu('file')}
-              data-tip-title="File Menu"
-              data-tip="Send files, edit your profile, open Settings, or switch to low-power Gaming Tray mode."
-            >
-              <u>F</u>ile
-            </button>
+            <Trigger
+              k="file"
+              label={
+                <>
+                  <u>F</u>ile
+                </>
+              }
+              tipTitle="File Menu"
+              tip="Send files, open the P2P File Share panel, edit your profile, open Settings, or switch to low-power Gaming Tray mode."
+            />
             <Show when={openMenu() === 'file'}>
               <div class="nt98-menu-dropdown" role="menu">
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(openRealFilePicker)}
-                  data-tip-title="Send Encrypted File"
-                  data-tip="Pick a file on your computer to stream directly to peers with zero cloud storage."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">Send Encrypted File...</span>
-                    <span class="nt98-menu-option-sub">Direct zero-cache peer-to-peer transfer</span>
-                  </span>
-                  <span class="nt98-menu-option-key">Ctrl+O</span>
-                </button>
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(() => openSettingsModal('profile'))}
-                  data-tip-title="Edit Profile & Identity"
-                  data-tip="Change your display name, @handle, status, avatar color, or back up your keys."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">Edit Profile &amp; Identity...</span>
-                    <span class="nt98-menu-option-sub">Display name, @handle, and key backup</span>
-                  </span>
-                  <span class="nt98-menu-option-key">Profile</span>
-                </button>
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(() => openSettingsModal('audio-video'))}
-                  data-tip-title="Settings"
-                  data-tip="Configure microphone, speakers, camera, theme, fonts, network, and updates."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">Settings...</span>
-                    <span class="nt98-menu-option-sub">Audio, video, appearance, network &amp; updates</span>
-                  </span>
-                  <span class="nt98-menu-option-key">Ctrl+,</span>
-                </button>
+                <MenuItem
+                  title="Send Encrypted File..."
+                  sub="Direct zero-cache peer-to-peer transfer"
+                  hint="Ctrl+O"
+                  tipTitle="Send Encrypted File"
+                  tip="Pick a file on your computer to stream directly to peers with zero cloud storage."
+                  onSelect={() => closeAndRun(openRealFilePicker)}
+                />
+                <MenuItem
+                  title="📁 P2P File Share Panel..."
+                  sub="Drag & drop hub with live transfer progress"
+                  hint="Files"
+                  tipTitle="P2P File Share Panel"
+                  tip="Open the dedicated P2P File Share panel for this server or private DM. Files go straight to your peer and never stay in history."
+                  onSelect={() => closeAndRun(openFileSharePanel)}
+                />
+                <MenuItem
+                  title="Edit Profile & Identity..."
+                  sub="Display name, @handle, and key backup"
+                  hint="Profile"
+                  tipTitle="Edit Profile & Identity"
+                  tip="Change your display name, @handle, status, avatar color, or back up your keys."
+                  onSelect={() => closeAndRun(() => openSettingsModal('profile'))}
+                />
+                <MenuItem
+                  title="Settings..."
+                  sub="Audio, video, appearance, network & updates"
+                  hint="Ctrl+,"
+                  tipTitle="Settings"
+                  tip="Configure microphone, speakers, camera, theme, fonts, network, and updates."
+                  onSelect={() => closeAndRun(() => openSettingsModal('audio-video'))}
+                />
                 <div class="nt98-menu-sep" />
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(() => void toggleTraySuspension())}
-                  data-tip-title="Gaming Tray Mode"
-                  data-tip="Pauses UI rendering for 0.0% GPU usage while keeping voice and chat connected."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">
-                      {traySuspended() ? 'Resume Window from Tray' : 'Gaming Tray Mode (0% GPU)'}
-                    </span>
-                    <span class="nt98-menu-option-sub">Freeze UI animations while gaming</span>
-                  </span>
-                  <span class="nt98-menu-option-key">{traySuspended() ? 'ON' : 'OFF'}</span>
-                </button>
+                <MenuItem
+                  title={traySuspended() ? 'Resume Window from Tray' : 'Gaming Tray Mode (0% GPU)'}
+                  sub="Freeze UI animations while gaming"
+                  hint={traySuspended() ? 'ON' : 'OFF'}
+                  tipTitle="Gaming Tray Mode"
+                  tip="Pauses UI rendering for 0.0% GPU usage while keeping voice and chat connected."
+                  onSelect={() => closeAndRun(() => void toggleTraySuspension())}
+                />
+              </div>
+            </Show>
+          </div>
+
+          {/* VIEW */}
+          <div style={{ position: 'relative' }}>
+            <Trigger
+              k="view"
+              label={
+                <>
+                  <u>V</u>iew
+                </>
+              }
+              tipTitle="View Menu"
+              tip="Photoshop-style workspace: pick a layout preset, dock the media stage, show or hide panels, and save your custom layout."
+            />
+            <Show when={openMenu() === 'view'}>
+              <div class="nt98-menu-dropdown nt98-menu-dropdown-wide" role="menu">
+                {LAYOUT_PRESETS.map((p) => (
+                  <MenuItem
+                    title={p.title}
+                    sub={p.sub}
+                    hint={layoutConfig().preset === p.id ? 'Active' : 'Apply'}
+                    checked={layoutConfig().preset === p.id}
+                    tipTitle={p.title}
+                    tip={p.tip}
+                    onSelect={() => closeAndRun(() => applyLayoutPreset(p.id))}
+                  />
+                ))}
+                <div class="nt98-menu-sep" />
+                <MenuItem
+                  title="Save Custom Layout"
+                  sub="Remember your current panel sizes & docks"
+                  hint="Save"
+                  checked={layoutConfig().preset === 'custom'}
+                  tipTitle="Save Custom Layout"
+                  tip="Store your current panel sizes, dock positions and tile placements as your Custom layout."
+                  onSelect={() => closeAndRun(saveCustomLayoutPreset)}
+                />
+                <MenuItem
+                  title="Reset Panel Positions"
+                  sub="Return to the Classic Discord layout"
+                  hint="Reset"
+                  tipTitle="Reset Panel Positions"
+                  tip="Restore every panel, splitter, dock and video tile to its default position."
+                  onSelect={() => closeAndRun(resetWorkspaceLayout)}
+                />
+                <div class="nt98-menu-sep" />
+                <MenuItem
+                  title="Left Sidebar (Servers & Channels)"
+                  hint={layoutConfig().leftSidebarCollapsed ? 'Hidden' : 'Shown'}
+                  checked={!layoutConfig().leftSidebarCollapsed}
+                  tipTitle="Toggle Left Sidebar"
+                  tip="Show or hide the servers, channels and voice rooms sidebar."
+                  onSelect={() =>
+                    closeAndRun(() =>
+                      updateLayoutConfig({
+                        leftSidebarCollapsed: !layoutConfig().leftSidebarCollapsed,
+                        preset: 'custom',
+                      }),
+                    )
+                  }
+                />
+                <MenuItem
+                  title="Right Panel"
+                  hint={layoutConfig().rightPanelOpen ? 'Shown' : 'Hidden'}
+                  checked={layoutConfig().rightPanelOpen}
+                  tipTitle="Toggle Right Panel"
+                  tip="Show or hide the right-hand Members and P2P File Share panel."
+                  onSelect={() =>
+                    closeAndRun(() =>
+                      updateLayoutConfig({
+                        rightPanelOpen: !layoutConfig().rightPanelOpen,
+                        preset: 'custom',
+                      }),
+                    )
+                  }
+                />
+                <MenuItem
+                  title="Right Panel: Members"
+                  hint="Tab"
+                  checked={layoutConfig().rightPanelOpen && layoutConfig().rightPanelTab === 'members'}
+                  tipTitle="Members Tab"
+                  tip="Show the online members list on the right."
+                  onSelect={() =>
+                    closeAndRun(() => {
+                      updateLayoutConfig({ rightPanelOpen: true, preset: 'custom' });
+                      setRightPanelTab('members');
+                    })
+                  }
+                />
+                <MenuItem
+                  title="Right Panel: 📁 P2P File Share"
+                  hint="Tab"
+                  checked={layoutConfig().rightPanelOpen && layoutConfig().rightPanelTab === 'files'}
+                  tipTitle="P2P File Share Tab"
+                  tip="Show the dedicated P2P File Share hub on the right."
+                  onSelect={() => closeAndRun(openFileSharePanel)}
+                />
+                <MenuItem
+                  title="Right Panel: Split (Members + Files)"
+                  hint="Tab"
+                  checked={layoutConfig().rightPanelOpen && layoutConfig().rightPanelTab === 'split'}
+                  tipTitle="Split Tab"
+                  tip="Show Members and the P2P File Share hub together, stacked on the right."
+                  onSelect={() =>
+                    closeAndRun(() => {
+                      updateLayoutConfig({ rightPanelOpen: true, preset: 'custom' });
+                      setRightPanelTab('split');
+                    })
+                  }
+                />
+                <div class="nt98-menu-sep" />
+                {DOCK_MODES.map((d) => (
+                  <MenuItem
+                    title={d.label}
+                    hint={layoutConfig().mediaStageDock === d.mode ? 'Active' : ''}
+                    checked={layoutConfig().mediaStageDock === d.mode}
+                    tipTitle={d.label}
+                    tip="Choose where the voice, camera and screen-share media stage is docked."
+                    onSelect={() =>
+                      closeAndRun(() =>
+                        updateLayoutConfig({ mediaStageDock: d.mode, preset: 'custom' }),
+                      )
+                    }
+                  />
+                ))}
               </div>
             </Show>
           </div>
 
           {/* SERVERS */}
           <div style={{ position: 'relative' }}>
-            <button
-              type="button"
-              class={`nt98-menu-trigger ${openMenu() === 'servers' ? 'is-open' : ''}`}
-              onClick={() => toggleMenu('servers')}
-              onMouseEnter={() => hoverMenu('servers')}
-              data-tip-title="Servers Menu"
-              data-tip="Create a new encrypted server, join a friend's invite link, or configure your relay."
-            >
-              <u>S</u>ervers
-            </button>
+            <Trigger
+              k="servers"
+              label={
+                <>
+                  <u>S</u>ervers
+                </>
+              }
+              tipTitle="Servers Menu"
+              tip="Create a new encrypted server, join a friend's invite link, or configure your relay."
+            />
             <Show when={openMenu() === 'servers'}>
               <div class="nt98-menu-dropdown" role="menu">
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(() => openGettingStartedModal('create'))}
-                  data-tip-title="Create New Server"
-                  data-tip="Launch a new private server in 1 click with #general, Voice Lounge, and an invite code."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">Create New Server...</span>
-                    <span class="nt98-menu-option-sub">1-click private server + shareable invite</span>
-                  </span>
-                  <span class="nt98-menu-option-key">+ New</span>
-                </button>
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(() => openGettingStartedModal('join'))}
-                  data-tip-title="Join a Friend's Server"
-                  data-tip="Paste an agora98:// invite code from a friend to join their encrypted room."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">Join a Friend&apos;s Server...</span>
-                    <span class="nt98-menu-option-sub">Paste an agora98:// invite link</span>
-                  </span>
-                  <span class="nt98-menu-option-key">Join</span>
-                </button>
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(() => setRelayModalOpen(true))}
-                  data-tip-title="Invite Friends & Relay Settings"
-                  data-tip="Copy the invite link for this server or switch between Cloud and Self-Hosted relays."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">Invite Friends &amp; Relay...</span>
-                    <span class="nt98-menu-option-sub">Copy invite link or change relay server</span>
-                  </span>
-                  <span class="nt98-menu-option-key">F8</span>
-                </button>
+                <MenuItem
+                  title="Create New Server..."
+                  sub="1-click private server + shareable invite"
+                  hint="+ New"
+                  tipTitle="Create New Server"
+                  tip="Launch a new private server in 1 click with #general, Voice Lounge, and an invite code."
+                  onSelect={() => closeAndRun(() => openGettingStartedModal('create'))}
+                />
+                <MenuItem
+                  title="Join a Friend's Server..."
+                  sub="Paste an agora98:// invite link"
+                  hint="Join"
+                  tipTitle="Join a Friend's Server"
+                  tip="Paste an agora98:// invite code from a friend to join their encrypted room."
+                  onSelect={() => closeAndRun(() => openGettingStartedModal('join'))}
+                />
+                <MenuItem
+                  title="Invite Friends & Relay..."
+                  sub="Copy invite link or change relay server"
+                  hint="F8"
+                  tipTitle="Invite Friends & Relay Settings"
+                  tip="Copy the invite link for this server or switch between Cloud and Self-Hosted relays."
+                  onSelect={() => closeAndRun(() => setRelayModalOpen(true))}
+                />
                 <div class="nt98-menu-sep" />
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(() => setMemberListOpen((v) => !v))}
-                  data-tip-title="Toggle Member List"
-                  data-tip="Show or hide the list of online members on the right side of the chat window."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">Show Member List</span>
-                    <span class="nt98-menu-option-sub">Toggle right-hand participants panel</span>
-                  </span>
-                  <span class="nt98-menu-option-key">{memberListOpen() ? 'Shown' : 'Hidden'}</span>
-                </button>
+                <MenuItem
+                  title="Show Member List"
+                  sub="Toggle right-hand participants panel"
+                  hint={
+                    layoutConfig().rightPanelOpen && layoutConfig().rightPanelTab !== 'files'
+                      ? 'Shown'
+                      : 'Hidden'
+                  }
+                  tipTitle="Toggle Member List"
+                  tip="Show or hide the list of online members on the right side of the chat window."
+                  onSelect={() =>
+                    closeAndRun(() => {
+                      const showing =
+                        layoutConfig().rightPanelOpen && layoutConfig().rightPanelTab !== 'files';
+                      if (showing) {
+                        updateLayoutConfig({ rightPanelOpen: false, preset: 'custom' });
+                      } else {
+                        updateLayoutConfig({ rightPanelOpen: true, preset: 'custom' });
+                        setRightPanelTab('members');
+                      }
+                    })
+                  }
+                />
               </div>
             </Show>
           </div>
 
           {/* VOICE & VIDEO */}
           <div style={{ position: 'relative' }}>
-            <button
-              type="button"
-              class={`nt98-menu-trigger ${openMenu() === 'media' ? 'is-open' : ''}`}
-              onClick={() => toggleMenu('media')}
-              onMouseEnter={() => hoverMenu('media')}
-              data-tip-title="Voice & Video Menu"
-              data-tip="Join voice, mute your mic, deafen speakers, toggle camera, or start screen sharing."
-            >
-              <u>V</u>oice &amp; Video
-            </button>
+            <Trigger
+              k="media"
+              label={
+                <>
+                  <u>V</u>oice &amp; Video
+                </>
+              }
+              tipTitle="Voice & Video Menu"
+              tip="Start a voice or video call, mute your mic, deafen speakers, toggle camera, hear yourself, or start screen sharing."
+            />
             <Show when={openMenu() === 'media'}>
               <div class="nt98-menu-dropdown" role="menu">
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(joinOrLeaveFirstVoice)}
-                  data-tip-title="Join or Leave Voice"
-                  data-tip="Connect to encrypted 48 kHz voice chat in the active server's voice room."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">
-                      {connectedVoiceRoomId() ? 'Leave Voice Lounge' : 'Join Voice Lounge'}
-                    </span>
-                    <span class="nt98-menu-option-sub">48 kHz noise-gated encrypted voice chat</span>
-                  </span>
-                  <span class="nt98-menu-option-key">
-                    {connectedVoiceRoomId() ? 'Live' : 'Off'}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(toggleMicMute)}
-                  data-tip-title="Mute Microphone"
-                  data-tip="Quickly mute or unmute your microphone."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">
-                      {deviceState().micMuted ? 'Unmute Microphone' : 'Mute Microphone'}
-                    </span>
-                    <span class="nt98-menu-option-sub">Pause or resume outgoing mic audio</span>
-                  </span>
-                  <span class="nt98-menu-option-key">
-                    {deviceState().micMuted ? 'Muted' : 'Live'}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(toggleSpeakerDeafen)}
-                  data-tip-title="Deafen Speakers"
-                  data-tip="Silence all incoming voice audio without leaving the voice room."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">
-                      {deviceState().speakerDeafened ? 'Undeafen Audio' : 'Deafen Audio'}
-                    </span>
-                    <span class="nt98-menu-option-sub">Silence all incoming voice playback</span>
-                  </span>
-                  <span class="nt98-menu-option-key">
-                    {deviceState().speakerDeafened ? 'Deaf' : 'On'}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(() => void toggleCameraActive())}
-                  data-tip-title="Toggle Camera"
-                  data-tip="Start or stop your local webcam video preview."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">
-                      {localCameraStream() ? 'Turn Off Camera' : 'Turn On Camera'}
-                    </span>
-                    <span class="nt98-menu-option-sub">Preview webcam in the media deck</span>
-                  </span>
-                  <span class="nt98-menu-option-key">
-                    {localCameraStream() ? 'Live' : 'Off'}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(() => setScreenShareModalOpen(true))}
-                  data-tip-title="Share Screen"
-                  data-tip="Configure and broadcast your screen at native resolution & uncapped FPS."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">Share Screen (Uncapped FPS)...</span>
-                    <span class="nt98-menu-option-sub">Up to 4K 240 FPS hardware-accelerated share</span>
-                  </span>
-                  <span class="nt98-menu-option-key">
-                    {liveScreenStats().active ? 'Live' : 'F10'}
-                  </span>
-                </button>
+                <MenuItem
+                  title="🎤 Voice Call"
+                  sub="Join the voice room with microphone only"
+                  hint={connectedVoiceRoomId() ? 'Live' : 'Start'}
+                  tipTitle="Voice Call"
+                  tip="Join this server's voice room with your microphone only. Camera stays off."
+                  onSelect={() => closeAndRun(() => void startVoiceOnlyCall())}
+                />
+                <MenuItem
+                  title="📹 Video Call"
+                  sub="Join the voice room with microphone + camera"
+                  hint="Start"
+                  tipTitle="Video Call"
+                  tip="Join this server's voice room with your microphone and webcam."
+                  onSelect={() => closeAndRun(() => void startVideoCall())}
+                />
+                <Show when={connectedVoiceRoomId() !== null}>
+                  <MenuItem
+                    title="☎ Hang Up"
+                    sub="Leave the call and stop mic / camera"
+                    hint="End"
+                    tipTitle="Hang Up"
+                    tip="Leave the current voice or video call."
+                    onSelect={() => closeAndRun(() => hangUpCall())}
+                  />
+                </Show>
                 <div class="nt98-menu-sep" />
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(() => openSettingsModal('audio-video'))}
-                  data-tip-title="Audio & Video Devices"
-                  data-tip="Choose your microphone, speakers, camera, input volume, and test audio."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">Audio &amp; Video Hardware Settings...</span>
-                    <span class="nt98-menu-option-sub">Pick mic, speakers, webcam &amp; run tests</span>
-                  </span>
-                  <span class="nt98-menu-option-key">Devices</span>
-                </button>
+                <MenuItem
+                  title={deviceState().micMuted ? 'Unmute Microphone' : 'Mute Microphone'}
+                  sub="Pause or resume outgoing mic audio"
+                  hint={deviceState().micMuted ? 'Muted' : 'Live'}
+                  tipTitle="Mute Microphone"
+                  tip="Quickly mute or unmute your microphone."
+                  onSelect={() => closeAndRun(toggleMicMute)}
+                />
+                <MenuItem
+                  title={deviceState().speakerDeafened ? 'Undeafen Audio' : 'Deafen Audio'}
+                  sub="Silence all incoming voice playback"
+                  hint={deviceState().speakerDeafened ? 'Deaf' : 'On'}
+                  tipTitle="Deafen Speakers"
+                  tip="Silence all incoming voice audio without leaving the voice room."
+                  onSelect={() => closeAndRun(toggleSpeakerDeafen)}
+                />
+                <MenuItem
+                  title="🔊 Hear Myself (Sidetone)"
+                  sub="Listen to your own processed mic"
+                  hint={sidetoneEnabled() ? 'ON' : 'OFF'}
+                  checked={sidetoneEnabled()}
+                  tipTitle="Hear Myself"
+                  tip="Hear your own processed microphone locally to check clarity. Keep OFF during normal calls to avoid echo."
+                  onSelect={() => closeAndRun(() => setSidetoneEnabled(!sidetoneEnabled()))}
+                />
+                <MenuItem
+                  title={localCameraStream() ? 'Turn Off Camera' : 'Turn On Camera'}
+                  sub="Show your webcam in the media stage"
+                  hint={localCameraStream() ? 'Live' : 'Off'}
+                  tipTitle="Toggle Camera"
+                  tip="Start or stop your local webcam video."
+                  onSelect={() => closeAndRun(() => void toggleCameraActive())}
+                />
+                <MenuItem
+                  title="🖥 Share Screen (Uncapped FPS)..."
+                  sub="Up to 4K 240 FPS hardware-accelerated share"
+                  hint={liveScreenStats().active ? 'Live' : 'F10'}
+                  tipTitle="Share Screen"
+                  tip="Configure and broadcast your screen at native resolution & uncapped FPS."
+                  onSelect={() => closeAndRun(() => setScreenShareModalOpen(true))}
+                />
+                <div class="nt98-menu-sep" />
+                <MenuItem
+                  title="Audio & Video Hardware Settings..."
+                  sub="Pick mic, speakers, webcam & run tests"
+                  hint="Devices"
+                  tipTitle="Audio & Video Devices"
+                  tip="Choose your microphone, speakers, camera, input volume, and test audio."
+                  onSelect={() => closeAndRun(() => openSettingsModal('audio-video'))}
+                />
               </div>
             </Show>
           </div>
 
           {/* TOOLS (All Developer & Protocol Diagnostics tucked cleanly here!) */}
           <div style={{ position: 'relative' }}>
-            <button
-              type="button"
-              class={`nt98-menu-trigger ${openMenu() === 'tools' ? 'is-open' : ''}`}
-              onClick={() => toggleMenu('tools')}
-              onMouseEnter={() => hoverMenu('tools')}
-              data-tip-title="Tools & Diagnostics"
-              data-tip="Advanced crypto inspector, MLS epoch rotation, packet tests, and optional solo Demo Bot."
-            >
-              <u>T</u>ools
-            </button>
+            <Trigger
+              k="tools"
+              label={
+                <>
+                  <u>T</u>ools
+                </>
+              }
+              tipTitle="Tools & Diagnostics"
+              tip="Advanced crypto inspector, MLS epoch rotation, packet tests, and optional solo Demo Bot."
+            />
             <Show when={openMenu() === 'tools'}>
               <div class="nt98-menu-dropdown" role="menu">
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() =>
+                <MenuItem
+                  title="Crypto & Relay Wire Inspector..."
+                  sub="Audit MLS keys, RBAC & zero-plaintext relay"
+                  hint="F9"
+                  tipTitle="Crypto & Relay Wire Inspector"
+                  tip="Verify live zero-plaintext relay envelopes, MLS exporter keys, and wire headers."
+                  onSelect={() =>
                     closeAndRun(() => {
                       setCryptoModalOpen(true);
                       void refreshRelayInspect();
                     })
                   }
-                  data-tip-title="Crypto & Relay Wire Inspector"
-                  data-tip="Verify live zero-plaintext relay envelopes, MLS exporter keys, and wire headers."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">Crypto &amp; Relay Wire Inspector...</span>
-                    <span class="nt98-menu-option-sub">Audit MLS keys, RBAC &amp; zero-plaintext relay</span>
-                  </span>
-                  <span class="nt98-menu-option-key">F9</span>
-                </button>
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(() => void rotateCurrentChannelEpoch())}
-                  data-tip-title="Rotate MLS Epoch"
-                  data-tip="Advance forward-secrecy channel encryption keys in O(log N) steps."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">Rotate MLS Epoch</span>
-                    <span class="nt98-menu-option-sub">Ratchet channel forward-secrecy keys now</span>
-                  </span>
-                  <span class="nt98-menu-option-key">MLS</span>
-                </button>
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(testUnauthorizedKick)}
-                  data-tip-title="RBAC Kick Test"
-                  data-tip="Run a cryptographic permission check proving unauthorized kicks are rejected."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">RBAC Kick Test</span>
-                    <span class="nt98-menu-option-sub">Test signed ACL permission rejection</span>
-                  </span>
-                  <span class="nt98-menu-option-key">0xF998</span>
-                </button>
+                />
+                <MenuItem
+                  title="Rotate MLS Epoch"
+                  sub="Ratchet channel forward-secrecy keys now"
+                  hint="MLS"
+                  tipTitle="Rotate MLS Epoch"
+                  tip="Advance forward-secrecy channel encryption keys in O(log N) steps."
+                  onSelect={() => closeAndRun(() => void rotateCurrentChannelEpoch())}
+                />
+                <MenuItem
+                  title="RBAC Kick Test"
+                  sub="Test signed ACL permission rejection"
+                  hint="0xF998"
+                  tipTitle="RBAC Kick Test"
+                  tip="Run a cryptographic permission check proving unauthorized kicks are rejected."
+                  onSelect={() => closeAndRun(testUnauthorizedKick)}
+                />
                 <div class="nt98-menu-sep" />
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(toggleUdpChaosMode)}
-                  data-tip-title="UDP Jitter Test"
-                  data-tip="Simulate 15% packet reordering on live typing datagrams to verify smooth recovery."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">UDP Jitter Test</span>
-                    <span class="nt98-menu-option-sub">Simulate 15% out-of-order keystroke packets</span>
-                  </span>
-                  <span class="nt98-menu-option-key">{udpChaosEnabled() ? '15%' : 'Off'}</span>
-                </button>
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(injectStaleOutOfOrderBurst)}
-                  data-tip-title="Stale Packet Test"
-                  data-tip="Inject 3 delayed keystroke packets to verify instant O(1) stale drops."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">Stale Packet Test</span>
-                    <span class="nt98-menu-option-sub">Inject 3 stale UDP packets to verify O(1) drop</span>
-                  </span>
-                  <span class="nt98-menu-option-key">Burst</span>
-                </button>
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(() => void startNew100GbSeed())}
-                  data-tip-title="128GB Sparse Transfer Bench"
-                  data-tip="Test the zero-cache P2P transfer bar and instant 0ms auto-vanish at 100%."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">128GB Sparse P2P Benchmark</span>
-                    <span class="nt98-menu-option-sub">Test ephemeral transfer auto-vanish</span>
-                  </span>
-                  <span class="nt98-menu-option-key">Bench</span>
-                </button>
+                <MenuItem
+                  title="UDP Jitter Test"
+                  sub="Simulate 15% out-of-order keystroke packets"
+                  hint={udpChaosEnabled() ? '15%' : 'Off'}
+                  tipTitle="UDP Jitter Test"
+                  tip="Simulate 15% packet reordering on live typing datagrams to verify smooth recovery."
+                  onSelect={() => closeAndRun(toggleUdpChaosMode)}
+                />
+                <MenuItem
+                  title="Stale Packet Test"
+                  sub="Inject 3 stale UDP packets to verify O(1) drop"
+                  hint="Burst"
+                  tipTitle="Stale Packet Test"
+                  tip="Inject 3 delayed keystroke packets to verify instant O(1) stale drops."
+                  onSelect={() => closeAndRun(injectStaleOutOfOrderBurst)}
+                />
+                <MenuItem
+                  title="128GB Sparse P2P Benchmark"
+                  sub="Test ephemeral transfer auto-vanish"
+                  hint="Bench"
+                  tipTitle="128GB Sparse Transfer Bench"
+                  tip="Test the zero-cache P2P transfer bar and instant 0ms auto-vanish at 100%."
+                  onSelect={() => closeAndRun(() => void startNew100GbSeed())}
+                />
                 <div class="nt98-menu-sep" />
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(() => toggleInteractiveDemoBot())}
-                  data-tip-title="Interactive Demo Bot"
-                  data-tip="Optional solo typing simulator for testing live keystroke preview without a friend."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">Interactive Demo Bot (Solo Test)</span>
-                    <span class="nt98-menu-option-sub">Simulate a peer typing &amp; backspacing</span>
-                  </span>
-                  <span class="nt98-menu-option-key">
-                    {userPrefs().demoBotEnabled ? 'ON' : 'OFF'}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(() => openSecondPeerTab())}
-                  data-tip-title="Open 2nd Local Peer Tab"
-                  data-tip="Launch a second browser tab with another handle to test real multi-window chat."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">Open 2nd Peer Tab</span>
-                    <span class="nt98-menu-option-sub">Test live encrypted chat between two tabs</span>
-                  </span>
-                  <span class="nt98-menu-option-key">Tab 2</span>
-                </button>
+                <MenuItem
+                  title="Interactive Demo Bot (Solo Test)"
+                  sub="Simulate a peer typing & backspacing"
+                  hint={userPrefs().demoBotEnabled ? 'ON' : 'OFF'}
+                  tipTitle="Interactive Demo Bot"
+                  tip="Optional solo typing simulator for testing live keystroke preview without a friend."
+                  onSelect={() => closeAndRun(() => toggleInteractiveDemoBot())}
+                />
+                <MenuItem
+                  title="Open 2nd Peer Tab"
+                  sub="Test live encrypted chat between two tabs"
+                  hint="Tab 2"
+                  tipTitle="Open 2nd Local Peer Tab"
+                  tip="Launch a second browser tab with another handle to test real multi-window chat."
+                  onSelect={() => closeAndRun(() => openSecondPeerTab())}
+                />
               </div>
             </Show>
           </div>
 
           {/* HELP */}
           <div style={{ position: 'relative' }}>
-            <button
-              type="button"
-              class={`nt98-menu-trigger ${openMenu() === 'help' ? 'is-open' : ''}`}
-              onClick={() => toggleMenu('help')}
-              onMouseEnter={() => hoverMenu('help')}
-              data-tip-title="Help Menu"
-              data-tip="Open the Quick Start Guide, appearance settings, or check for app updates."
-            >
-              <u>H</u>elp
-            </button>
+            <Trigger
+              k="help"
+              label={
+                <>
+                  <u>H</u>elp
+                </>
+              }
+              tipTitle="Help Menu"
+              tip="Open the Quick Start Guide, appearance settings, or check for app updates."
+            />
             <Show when={openMenu() === 'help'}>
               <div class="nt98-menu-dropdown" role="menu">
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(() => openGettingStartedModal('setup'))}
-                  data-tip-title="Quick Start & Auto-Setup"
-                  data-tip="Run 1-click system verification, copy download links, or read how AGORA98 works."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">Quick Start &amp; 1-Click Auto-Setup...</span>
-                    <span class="nt98-menu-option-sub">Verify connection, downloads &amp; FAQ</span>
-                  </span>
-                  <span class="nt98-menu-option-key">F1</span>
-                </button>
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(() => openSettingsModal('appearance'))}
-                  data-tip-title="Appearance & Fonts"
-                  data-tip="Switch between Balanced, Monochrome, Amber, or Cyan themes and adjust text sizes."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">Appearance &amp; Theme...</span>
-                    <span class="nt98-menu-option-sub">Theme presets, accent level &amp; font size</span>
-                  </span>
-                  <span class="nt98-menu-option-key">Theme</span>
-                </button>
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() =>
+                <MenuItem
+                  title="Quick Start & 1-Click Auto-Setup..."
+                  sub="Verify connection, downloads & FAQ"
+                  hint="F1"
+                  tipTitle="Quick Start & Auto-Setup"
+                  tip="Run 1-click system verification, copy download links, or read how AGORA98 works."
+                  onSelect={() => closeAndRun(() => openGettingStartedModal('setup'))}
+                />
+                <MenuItem
+                  title="Appearance & Theme..."
+                  sub="Theme presets, accent level, fonts & workspace layout"
+                  hint="Theme"
+                  tipTitle="Appearance & Fonts"
+                  tip="Switch between Balanced, Monochrome, Amber, or Cyan themes and adjust text sizes."
+                  onSelect={() => closeAndRun(() => openSettingsModal('appearance'))}
+                />
+                <MenuItem
+                  title="Check for Updates..."
+                  sub="Verify latest release on GitHub"
+                  hint={`v${APP_VERSION}`}
+                  tipTitle="Check for Updates"
+                  tip="Check GitHub Releases for a newer version of AGORA98 with SHA-256 verification."
+                  onSelect={() =>
                     closeAndRun(() => {
                       openSettingsModal('updates');
                       void runAppUpdateCheck();
                     })
                   }
-                  data-tip-title="Check for Updates"
-                  data-tip="Check GitHub Releases for a newer version of AGORA98 with SHA-256 verification."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">Check for Updates...</span>
-                    <span class="nt98-menu-option-sub">Verify latest release on GitHub</span>
-                  </span>
-                  <span class="nt98-menu-option-key">v{APP_VERSION}</span>
-                </button>
+                />
                 <div class="nt98-menu-sep" />
-                <button
-                  type="button"
-                  class="nt98-menu-option"
-                  onClick={() => closeAndRun(() => openSettingsModal('updates'))}
-                  data-tip-title={`About AGORA98 v${APP_VERSION}`}
-                  data-tip="End-to-end encrypted chat, voice, screen sharing, and P2P files for Windows, macOS, Linux, and Android."
-                >
-                  <span class="nt98-menu-option-text">
-                    <span class="nt98-menu-option-title">About AGORA98 v{APP_VERSION}</span>
-                    <span class="nt98-menu-option-sub">Zero-storage E2EE desktop &amp; Android app</span>
-                  </span>
-                  <span class="nt98-menu-option-key">Info</span>
-                </button>
+                <MenuItem
+                  title={`About AGORA98 v${APP_VERSION}`}
+                  sub="Zero-storage E2EE desktop & Android app"
+                  hint="Info"
+                  tipTitle={`About AGORA98 v${APP_VERSION}`}
+                  tip="End-to-end encrypted chat, voice, screen sharing, and P2P files for Windows, macOS, Linux, and Android."
+                  onSelect={() => closeAndRun(() => openSettingsModal('updates'))}
+                />
               </div>
             </Show>
           </div>

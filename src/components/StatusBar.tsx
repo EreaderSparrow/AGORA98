@@ -2,6 +2,7 @@ import type { Component } from 'solid-js';
 import {
   hoverStatusHint,
   openSettingsModal,
+  presenceRoster,
   relayStatus,
   runtimeTelemetry,
   setRelayModalOpen,
@@ -21,6 +22,8 @@ export const StatusBar: Component = () => {
     }
     return 'Offline / Local Mode';
   };
+
+  const onlineCount = () => presenceRoster().filter((m) => m.online).length;
 
   return (
     <footer class="nt98-statusbar" aria-label="Status Bar">
@@ -56,6 +59,19 @@ export const StatusBar: Component = () => {
         style={{ color: 'var(--nt98-ui-muted)' }}
       >
         <span>{hoverStatusHint()}</span>
+      </div>
+
+      {/* 2b. Live Presence Count */}
+      <div
+        class="nt98-status-cell win98-inset-panel"
+        data-tip-title="Members Online"
+        data-tip="How many people in this server are currently online (synced live with everyone else's presence heartbeat)."
+      >
+        <span class={`nt98-dot ${onlineCount() > 0 ? 'is-online' : ''}`} aria-hidden="true" />
+        <span>
+          {onlineCount()} online
+          {webrtcStats().connectedPeers > 0 ? ` · ${webrtcStats().connectedPeers} P2P` : ''}
+        </span>
       </div>
 
       {/* 3. Lightweight RAM / CPU Readout */}

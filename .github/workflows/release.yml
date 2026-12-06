@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.3.0)'
+        description: 'Release tag (e.g. v0.4.0)'
         required: false
-        default: 'v0.3.0'
+        default: 'v0.4.0'
 
 permissions:
   contents: write
@@ -75,10 +75,10 @@ jobs:
           test -f "$DEB_FILE"
           test -f "$RPM_FILE"
           test -f "$APPIMAGE_FILE"
-          cp "$DEB_FILE" release-stage/NT98_0.3.0_linux_amd64.deb
-          cp "$RPM_FILE" release-stage/NT98_0.3.0_linux_x86_64.rpm
-          cp "$APPIMAGE_FILE" release-stage/NT98_0.3.0_linux_amd64.AppImage
-          chmod +x release-stage/NT98_0.3.0_linux_amd64.AppImage
+          cp "$DEB_FILE" release-stage/NT98_0.4.0_linux_amd64.deb
+          cp "$RPM_FILE" release-stage/NT98_0.4.0_linux_x86_64.rpm
+          cp "$APPIMAGE_FILE" release-stage/NT98_0.4.0_linux_amd64.AppImage
+          chmod +x release-stage/NT98_0.4.0_linux_amd64.AppImage
 
           cp target/release/nt98-relayd release-stage/nt98-relayd-linux-x64
           cp target/release/nt98-sfud release-stage/nt98-sfud-linux-x64
@@ -91,9 +91,9 @@ jobs:
           tag_name: ${{ github.ref_name == 'main' && inputs.tag || github.ref_name }}
           fail_on_unmatched_files: true
           files: |
-            release-stage/NT98_0.3.0_linux_amd64.deb
-            release-stage/NT98_0.3.0_linux_x86_64.rpm
-            release-stage/NT98_0.3.0_linux_amd64.AppImage
+            release-stage/NT98_0.4.0_linux_amd64.deb
+            release-stage/NT98_0.4.0_linux_x86_64.rpm
+            release-stage/NT98_0.4.0_linux_amd64.AppImage
             release-stage/nt98-relayd-linux-x64
             release-stage/nt98-sfud-linux-x64
 
@@ -134,8 +134,8 @@ jobs:
           $nsis = Get-ChildItem -Path target -Recurse -Filter "*-setup.exe" | Select-Object -First 1
           if (-not $msi) { throw "MSI installer not found" }
           if (-not $nsis) { throw "NSIS setup.exe not found" }
-          Copy-Item -Path $msi.FullName -Destination "release-stage/NT98_0.3.0_windows_x64.msi" -Force
-          Copy-Item -Path $nsis.FullName -Destination "release-stage/NT98_0.3.0_windows_x64-setup.exe" -Force
+          Copy-Item -Path $msi.FullName -Destination "release-stage/NT98_0.4.0_windows_x64.msi" -Force
+          Copy-Item -Path $nsis.FullName -Destination "release-stage/NT98_0.4.0_windows_x64-setup.exe" -Force
           Copy-Item -Path "target/release/nt98-relayd.exe" -Destination "release-stage/nt98-relayd-windows-x64.exe" -Force
           Copy-Item -Path "target/release/nt98-sfud.exe" -Destination "release-stage/nt98-sfud-windows-x64.exe" -Force
           Get-ChildItem release-stage
@@ -146,8 +146,8 @@ jobs:
           tag_name: ${{ github.ref_name == 'main' && inputs.tag || github.ref_name }}
           fail_on_unmatched_files: true
           files: |
-            release-stage/NT98_0.3.0_windows_x64.msi
-            release-stage/NT98_0.3.0_windows_x64-setup.exe
+            release-stage/NT98_0.4.0_windows_x64.msi
+            release-stage/NT98_0.4.0_windows_x64-setup.exe
             release-stage/nt98-relayd-windows-x64.exe
             release-stage/nt98-sfud-windows-x64.exe
 
@@ -194,7 +194,7 @@ jobs:
           mkdir -p release-stage
           DMG_FILE="$(find "target/${{ matrix.target }}/release/bundle/dmg" -maxdepth 1 -type f -name '*.dmg' -print -quit)"
           test -f "$DMG_FILE"
-          cp "$DMG_FILE" "release-stage/NT98_0.3.0_macos_${{ matrix.arch_label }}.dmg"
+          cp "$DMG_FILE" "release-stage/NT98_0.4.0_macos_${{ matrix.arch_label }}.dmg"
           ls -lh release-stage
 
       - name: Upload macOS DMG to GitHub Release
@@ -203,7 +203,7 @@ jobs:
           tag_name: ${{ github.ref_name == 'main' && inputs.tag || github.ref_name }}
           fail_on_unmatched_files: true
           files: |
-            release-stage/NT98_0.3.0_macos_${{ matrix.arch_label }}.dmg
+            release-stage/NT98_0.4.0_macos_${{ matrix.arch_label }}.dmg
 
   package-android:
     name: Package Android (Universal APK)
@@ -297,7 +297,7 @@ jobs:
           fi
           test -f "$UNSIGNED_APK"
 
-          ALIGNED_APK="${RUNNER_TEMP:-/tmp}/NT98_0.3.0_android_universal-aligned.apk"
+          ALIGNED_APK="${RUNNER_TEMP:-/tmp}/NT98_0.4.0_android_universal-aligned.apk"
           KEYSTORE_PATH="${RUNNER_TEMP:-/tmp}/nt98-release.keystore"
 
           "${BUILD_TOOLS}/zipalign" -f -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
@@ -329,10 +329,10 @@ jobs:
             --ks-pass "pass:${KS_PASS}" \
             --ks-key-alias "${KEY_ALIAS}" \
             --key-pass "pass:${KEY_PASS}" \
-            --out release-stage/NT98_0.3.0_android_universal.apk \
+            --out release-stage/NT98_0.4.0_android_universal.apk \
             "${ALIGNED_APK}"
 
-          "${BUILD_TOOLS}/apksigner" verify --min-sdk-version 24 release-stage/NT98_0.3.0_android_universal.apk
+          "${BUILD_TOOLS}/apksigner" verify --min-sdk-version 24 release-stage/NT98_0.4.0_android_universal.apk
           rm -f "${ALIGNED_APK}" "${KEYSTORE_PATH}"
           ls -lh release-stage
 
@@ -342,4 +342,4 @@ jobs:
           tag_name: ${{ github.ref_name == 'main' && inputs.tag || github.ref_name }}
           fail_on_unmatched_files: true
           files: |
-            release-stage/NT98_0.3.0_android_universal.apk
+            release-stage/NT98_0.4.0_android_universal.apk

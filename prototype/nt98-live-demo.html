@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AGORA98 (NT98) v0.3.0 — Zero-Trust E2EE Console Live Demo</title>
+  <title>AGORA98 (NT98) v0.4.0 — Zero-Trust E2EE Console Live Demo</title>
   <style>
     /* ==========================================================================
-       AGORA98 / NT98 v0.3.0 ("Win98 Refined Silver & Gunmetal Charcoal")
+       AGORA98 / NT98 v0.4.0 ("Win98 Refined Silver & Gunmetal Charcoal")
        Master Design Tokens & Strict Zero-Radius Geometry Contract
        100% Standalone Zero-Server Prototype (file:// ready, zero external deps)
        ========================================================================== */
@@ -19,7 +19,7 @@
       --nt98-accent-amber: #ffb000;
       --nt98-text-silver: #c0c0c0;
 
-      /* v0.3.0 Refined Silver & Gunmetal Charcoal Semantic Tokens (~90% neutral chrome, ~10% soft #2bd968 status) */
+      /* v0.4.0 Refined Silver & Gunmetal Charcoal Semantic Tokens (~90% neutral chrome, ~10% soft #2bd968 status) */
       --nt98-ui-bg: #060606;
       --nt98-ui-panel: #0c0c0c;
       --nt98-ui-gunmetal: #161616;
@@ -1637,7 +1637,7 @@
     }
 
     /* ==========================================================================
-       v0.3.0 REFINED WIN98 SILVER & GUNMETAL CHARCOAL THEME (~90% neutral / ~10% #2bd968)
+       v0.4.0 REFINED WIN98 SILVER & GUNMETAL CHARCOAL THEME (~90% neutral / ~10% #2bd968)
        ========================================================================== */
     html, body {
       background-color: var(--nt98-ui-bg);
@@ -1967,7 +1967,7 @@
     }
 
     /* ==========================================================================
-       v0.3.0 Bottom-Left Custom User Profile Dock
+       v0.4.0 Bottom-Left Custom User Profile Dock
        ========================================================================== */
     .profile-dock {
       padding: 6px;
@@ -2046,7 +2046,7 @@
     }
 
     /* ==========================================================================
-       v0.3.0 Universal Delegated [data-tip] Win98 Hover Tooltip
+       v0.4.0 Universal Delegated [data-tip] Win98 Hover Tooltip
        ========================================================================== */
     #nt98-hover-tooltip {
       display: none;
@@ -2078,7 +2078,7 @@
     }
 
     /* ==========================================================================
-       v0.3.0 Modals: Hardware Devices, Profile Editor & Quick Start Guide
+       v0.4.0 Modals: Hardware Devices, Profile Editor & Quick Start Guide
        ========================================================================== */
     .guide-tabs {
       display: flex;
@@ -2150,6 +2150,18 @@
       outline-offset: 1px;
     }
   </style>
+  <style>
+    .nt98-workspace { position: relative; grid-template-columns: var(--nt98-left-w, 256px) minmax(0, 1fr) var(--nt98-right-w, 328px); }
+    .nt98-workspace.inspector-hidden { grid-template-columns: var(--nt98-left-w, 256px) minmax(0, 1fr); }
+    .nt98-workspace.inspector-hidden #split-right { display: none; }
+    .nt98-splitter { position: absolute; top: 4px; bottom: 4px; width: 6px; cursor: col-resize; z-index: 50; background: transparent; }
+    .nt98-splitter:hover, .nt98-splitter.dragging { background: var(--nt98-status-accent, #2bd968); opacity: 0.5; }
+    #p2p-drawer { position: fixed; top: 0; right: 0; bottom: 0; width: 360px; max-width: 100vw; z-index: 9400; display: none; flex-direction: column; gap: 8px; padding: 10px; background: #c0c0c0; color: #000; border-left: 2px solid #404040; }
+    #p2p-drawer.open { display: flex; }
+    #p2p-drawer h3 { margin: 0; font-size: 13px; }
+    #p2p-drawer .drawer-row { font-size: 11px; }
+    .layout-compact .nt98-inspector { display: none; }
+  </style>
 </head>
 <body>
   <div id="desktop-shell">
@@ -2181,12 +2193,12 @@
             <rect x="8" y="11" width="4" height="1.5" fill="#2bd968"/>
           </svg>
           <span class="titlebar-text" id="window-title-label">
-            AGORA98 v0.3.0 — #core-rust @ NT98 CORE DEV
+            AGORA98 v0.4.0 — #core-rust @ NT98 CORE DEV
           </span>
         </div>
         <div style="display:flex; align-items:center;">
           <div class="titlebar-badges">
-            <span class="pixel-tag version-badge" data-tip-title="AGORA98 Release v0.3.0" data-tip="Refined Win98 Silver & Gunmetal theme, interactive dropdown menus, hardware Mic/Speaker/Camera pickers, custom profile, and 1-click Create/Join Server.">v0.3.0</span>
+            <span class="pixel-tag version-badge" data-tip-title="AGORA98 Release v0.4.0" data-tip="Refined Win98 Silver & Gunmetal theme, interactive dropdown menus, hardware Mic/Speaker/Camera pickers, custom profile, and 1-click Create/Join Server.">v0.4.0</span>
             <span class="pixel-tag" data-tip-title="Supported Platforms" data-tip="Native desktop & mobile builds for Windows, macOS, Linux, and Android.">WIN | MAC | LINUX | ANDROID</span>
             <span class="pixel-tag pixel-tag-amber" id="titlebar-epoch-badge" data-tip-title="OpenMLS Group Epoch" data-tip="Current RFC 9420 MLS cryptographic epoch. Rotate in Tools to ratchet all channel keys.">MLS EPOCH #14</span>
           </div>
@@ -2235,6 +2247,18 @@
             </div>
           </div>
 
+          <div class="menu-trigger" data-menu="view" data-tip-title="View Menu" data-tip="Switch workspace docking layout presets or reset panel positions.">
+            <u>V</u>iew
+            <div class="menu-dropdown bevel-outset">
+              <div class="menu-item" data-view-action="classic"><span>Preset: Classic Discord</span><span class="menu-shortcut"></span></div>
+              <div class="menu-item" data-view-action="streamer"><span>Preset: Streamer Split</span><span class="menu-shortcut"></span></div>
+              <div class="menu-item" data-view-action="pro"><span>Preset: Pro Studio</span><span class="menu-shortcut"></span></div>
+              <div class="menu-item" data-view-action="compact"><span>Preset: Compact Focus</span><span class="menu-shortcut"></span></div>
+              <div class="menu-sep"></div>
+              <div class="menu-item" data-view-action="reset"><span>Reset Layout</span><span class="menu-shortcut"></span></div>
+            </div>
+          </div>
+
           <div class="menu-trigger" data-menu="tools" data-tip-title="Tools &amp; Diagnostics Menu" data-tip="Protocol diagnostics, P2P file seeding, Demo Bot toggle, Wire Inspector, and display options.">
             <u>T</u>ools
             <div class="menu-dropdown bevel-outset">
@@ -2261,7 +2285,7 @@
               <div class="menu-item" data-action="open-guide-create"><span>Quick Start Guide (Create / Join Server)...</span><span class="menu-shortcut">F1</span></div>
               <div class="menu-item" data-action="open-guide-updates"><span>Check for Updates (GitHub Releases)...</span><span class="menu-shortcut"></span></div>
               <div class="menu-sep"></div>
-              <div class="menu-item" data-action="open-guide-tour"><span>About AGORA98 v0.3.0 &amp; 5 Mechanics</span><span class="menu-shortcut"></span></div>
+              <div class="menu-item" data-action="open-guide-tour"><span>About AGORA98 v0.4.0 &amp; 5 Mechanics</span><span class="menu-shortcut"></span></div>
             </div>
           </div>
         </div>
@@ -2271,7 +2295,14 @@
         </div>
       </nav>
 
-      <!-- 3. Streamlined v0.3.0 Quick-Action Toolbar (Diagnostic tests tucked in Tools menu) -->
+      <!-- 3. Streamlined v0.4.0 Quick-Action Toolbar (Diagnostic tests tucked in Tools menu) -->
+      <div class="nt98-toolbar">
+        <button class="nt98-btn" id="btn-call-voice" data-tip-title="Voice Call" data-tip="Join or leave the encrypted voice room.">[🎤 Voice Call]</button>
+        <button class="nt98-btn" id="btn-call-video" data-tip-title="Video Call" data-tip="Pick your camera and start a video call.">[📹 Video Call]</button>
+        <button class="nt98-btn" id="btn-call-share" data-tip-title="Share Screen" data-tip="Configure and start a screen share.">[🖥 Share Screen]</button>
+        <button class="nt98-btn nt98-btn-amber" id="btn-call-files" data-tip-title="File Share" data-tip="Open the P2P File Share drawer.">[📁 File Share]</button>
+        <button class="nt98-btn" id="btn-sidetone" aria-pressed="false" data-tip-title="Hear Myself" data-tip="Hear your own processed microphone locally to check clarity. Keep OFF during normal calls to avoid echo.">[🔊 Hear Myself]: <span id="lbl-sidetone">OFF</span></button>
+      </div>
       <div class="nt98-toolbar">
         <button class="nt98-btn" id="btn-open-quick-guide" data-tip-title="Quick Start Guide" data-tip="1-click Create Server, Join Server via 256-bit invite URI, or check GitHub for AGORA98 updates.">
           [? Quick Guide]
@@ -2326,7 +2357,7 @@
       </div>
 
       <!-- 4. Main 3-Column Console Workspace -->
-      <main class="nt98-workspace" id="main-workspace">
+      <main class="nt98-workspace" id="main-workspace"><div class="nt98-splitter" id="split-left" role="separator" aria-orientation="vertical" title="Drag to resize"></div><div class="nt98-splitter" id="split-right" role="separator" aria-orientation="vertical" title="Drag to resize"></div>
 
         <!-- LEFT SIDEBAR: Multi-Tenant Servers, Channels, SFrame Voice Room, Members & Profile Dock -->
         <aside class="nt98-sidebar">
@@ -2344,7 +2375,7 @@
 
             <!-- Text Channels -->
             <div class="tree-section-header" style="margin-top:2px;">
-              <span>CONSOLE CHANNELS</span>
+              <span>CONSOLE CHANNELS</span><button type="button" class="nt98-btn" id="btn-create-channel" title="Create Channel" style="padding:0 6px;min-height:0;">[+]</button>
               <span>E2EE</span>
             </div>
             <div class="channel-list" id="channel-list-container"></div>
@@ -2391,7 +2422,7 @@
             <div id="member-list-container" style="display:flex; flex-direction:column; gap:2px;"></div>
           </div>
 
-          <!-- Bottom-Left Custom User Profile Dock (v0.3.0) -->
+          <!-- Bottom-Left Custom User Profile Dock (v0.4.0) -->
           <div class="profile-dock bevel-outset" id="user-profile-dock">
             <div class="profile-dock-top">
               <div class="profile-avatar-box" id="profile-avatar-box" data-tip-title="Your Local Identity" data-tip="Custom local Display Name &amp; @username stored in your browser. Click Edit Profile to customize.">
@@ -2588,8 +2619,8 @@
 
       <!-- 5. Classic Windows 98 Beveled Status Bar -->
       <footer class="nt98-statusbar">
-        <div class="status-cell" id="sb-version-cell" data-tip-title="AGORA98 Version" data-tip="AGORA98 v0.3.0 standalone zero-server demo. Open Help -> Check for Updates to check GitHub Releases.">
-          <strong>AGORA98 v0.3.0</strong>
+        <div class="status-cell" id="sb-version-cell" data-tip-title="AGORA98 Version" data-tip="AGORA98 v0.4.0 standalone zero-server demo. Open Help -> Check for Updates to check GitHub Releases.">
+          <strong>AGORA98 v0.4.0</strong>
         </div>
         <div class="status-cell" id="sb-ram-cpu" data-tip-title="Gaming Resource Budget" data-tip="Target native footprint: <45 MB RSS, <0.5% CPU, 0.0% compositor GPU.">
           <span class="led-dot on-green"></span>
@@ -2602,7 +2633,7 @@
           P2P Cache: 0 B
         </div>
         <div class="status-cell flex-grow" id="sb-transient-notice" style="color: var(--nt98-ui-text);">
-          Ready — AGORA98 v0.3.0 Zero-Trust E2EE Console (Hover any control for help)
+          Ready — AGORA98 v0.4.0 Zero-Trust E2EE Console (Hover any control for help)
         </div>
       </footer>
     </div>
@@ -2831,13 +2862,13 @@
     </div>
 
     <!-- ========================================================================
-         MODAL 3: Custom User Profile & Local Identity Editor (v0.3.0)
+         MODAL 3: Custom User Profile & Local Identity Editor (v0.4.0)
          ======================================================================== -->
     <div class="nt98-modal-backdrop" id="modal-profile" role="dialog" aria-modal="true" aria-labelledby="profile-dialog-title">
       <div class="nt98-dialog bevel-outset" style="width: 520px;">
         <div class="nt98-titlebar">
           <div class="titlebar-left">
-            <span class="titlebar-text" id="profile-dialog-title">User Profile &amp; Local Identity — AGORA98 v0.3.0</span>
+            <span class="titlebar-text" id="profile-dialog-title">User Profile &amp; Local Identity — AGORA98 v0.4.0</span>
           </div>
           <div class="titlebar-controls">
             <button type="button" class="nt98-btn caption-btn" id="btn-close-profile-modal">×</button>
@@ -2896,13 +2927,13 @@
     </div>
 
     <!-- ========================================================================
-         MODAL 4: Hardware Microphone, Speaker & Camera Device Picker (v0.3.0)
+         MODAL 4: Hardware Microphone, Speaker & Camera Device Picker (v0.4.0)
          ======================================================================== -->
     <div class="nt98-modal-backdrop" id="modal-devices" role="dialog" aria-modal="true" aria-labelledby="devices-dialog-title">
       <div class="nt98-dialog bevel-outset" style="width: 620px;">
         <div class="nt98-titlebar">
           <div class="titlebar-left">
-            <span class="titlebar-text" id="devices-dialog-title">Audio &amp; Video Hardware Devices — AGORA98 v0.3.0</span>
+            <span class="titlebar-text" id="devices-dialog-title">Audio &amp; Video Hardware Devices — AGORA98 v0.4.0</span>
           </div>
           <div class="titlebar-controls">
             <button type="button" class="nt98-btn caption-btn" id="btn-close-devices-modal">×</button>
@@ -2982,13 +3013,13 @@
     </div>
 
     <!-- ========================================================================
-         MODAL 5: Quick Start Guide — 1-Click Create/Join Server & Updates (v0.3.0)
+         MODAL 5: Quick Start Guide — 1-Click Create/Join Server & Updates (v0.4.0)
          ======================================================================== -->
     <div class="nt98-modal-backdrop" id="modal-quick-guide" role="dialog" aria-modal="true" aria-labelledby="guide-dialog-title">
       <div class="nt98-dialog bevel-outset" style="width: 600px;">
         <div class="nt98-titlebar">
           <div class="titlebar-left">
-            <span class="titlebar-text" id="guide-dialog-title">Quick Start Guide — AGORA98 v0.3.0</span>
+            <span class="titlebar-text" id="guide-dialog-title">Quick Start Guide — AGORA98 v0.4.0</span>
           </div>
           <div class="titlebar-controls">
             <button type="button" class="nt98-btn caption-btn" id="btn-close-guide-modal">×</button>
@@ -3055,7 +3086,7 @@
             <fieldset class="win98-fieldset">
               <legend>Software Updates (GitHub Releases)</legend>
               <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
-                <span style="font-size:11px;">Installed Demo Version: <strong>v0.3.0</strong></span>
+                <span style="font-size:11px;">Installed Demo Version: <strong>v0.4.0</strong></span>
                 <div style="display:flex; gap:6px;">
                   <button type="button" class="nt98-btn" id="btn-guide-check-updates">Check for Updates</button>
                   <button type="button" class="nt98-btn" id="btn-guide-open-releases">Open Releases Page</button>
@@ -3068,7 +3099,7 @@
           </div>
         </div>
         <div class="dialog-footer">
-          <span style="font-size:11px; color:var(--nt98-ui-muted);">AGORA98 v0.3.0 — Zero-Trust Win98 Console</span>
+          <span style="font-size:11px; color:var(--nt98-ui-muted);">AGORA98 v0.4.0 — Zero-Trust Win98 Console</span>
           <button type="button" class="nt98-btn" id="btn-done-guide-modal">Close</button>
         </div>
       </div>
@@ -3713,7 +3744,7 @@
         document.getElementById('active-channel-title').textContent = chObj.name;
         document.getElementById('active-channel-topic').textContent = chObj.topic;
         document.getElementById('window-title-label').textContent =
-          'AGORA98 v0.3.0 — ' + chObj.name + ' @ ' + srv.name;
+          'AGORA98 v0.4.0 — ' + chObj.name + ' @ ' + srv.name;
         document.getElementById('input-prompt-label').textContent =
           '[mls#' + state.mlsEpoch + ' @' + PEERS[0].handle + ']>';
       }
@@ -6703,7 +6734,7 @@
   </script>
   <script>
     /* ==========================================================================
-       AGORA98 v0.3.0 INTERACTIVE MODULE (third script block)
+       AGORA98 v0.4.0 INTERACTIVE MODULE (third script block)
        1. Delegated [data-tip] Win98 Hover Tooltip + StatusBar hint sync
        2. Editable Custom User Profile (Display Name / @username / Backup JSON)
        3. Hardware Mic / Speaker / Camera Picker (enumerateDevices + Live Tests)
@@ -7314,7 +7345,7 @@
         window.open(GITHUB_RELEASES_URL, '_blank', 'noopener,noreferrer');
       });
 
-      // Global Escape + F1 shortcuts for v0.3.0 modals
+      // Global Escape + F1 shortcuts for v0.4.0 modals
       document.addEventListener('keydown', function (ev) {
         if (ev.key === 'Escape') {
           closeProfileModal();
@@ -7333,6 +7364,121 @@
       };
 
       applyProfileToUi();
+    })();
+  </script>
+  <aside id="p2p-drawer" aria-label="P2P File Share">
+    <h3>📁 P2P File Share</h3>
+    <div class="drawer-row">Files are chunked, hashed (SHA-256) and sent end-to-end encrypted peer-to-peer. Nothing is stored in the cloud.</div>
+    <button type="button" class="nt98-btn nt98-btn-amber" id="drawer-pick-file">[📁 Pick Real File to Share]</button>
+    <button type="button" class="nt98-btn" id="drawer-sim-file">[📦 Simulate 128 GB Transfer]</button>
+    <button type="button" class="nt98-btn" id="drawer-close">[Close]</button>
+  </aside>
+  <script>
+    (function () {
+      var ws = document.getElementById('main-workspace');
+      if (!ws) return;
+      var PRESETS = {
+        classic: { l: 256, r: 328, inspector: true, compact: false },
+        streamer: { l: 200, r: 480, inspector: true, compact: false },
+        pro: { l: 300, r: 420, inspector: true, compact: false },
+        compact: { l: 180, r: 0, inspector: false, compact: true }
+      };
+      var cur = { l: 256, r: 328 };
+      function place() {
+        ws.style.setProperty('--nt98-left-w', cur.l + 'px');
+        ws.style.setProperty('--nt98-right-w', cur.r + 'px');
+        var L = document.getElementById('split-left');
+        var R = document.getElementById('split-right');
+        L.style.left = (cur.l + 1) + 'px';
+        R.style.right = (cur.r + 1) + 'px';
+      }
+      function apply(name) {
+        var p = PRESETS[name] || PRESETS.classic;
+        cur.l = p.l; cur.r = p.r || 328;
+        var hidden = !p.inspector;
+        var isHidden = ws.classList.contains('inspector-hidden');
+        if (hidden !== isHidden) {
+          var b = document.getElementById('btn-toggle-inspector');
+          if (b) b.click(); else ws.classList.toggle('inspector-hidden', hidden);
+        }
+        document.body.classList.toggle('layout-compact', p.compact);
+        place();
+        try { localStorage.setItem('nt98-layout-preset', name); } catch (e) {}
+      }
+      document.querySelectorAll('[data-view-action]').forEach(function (it) {
+        it.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          var a = it.getAttribute('data-view-action');
+          apply(a === 'reset' ? 'classic' : a);
+        });
+      });
+      function drag(id, side) {
+        var el = document.getElementById(id);
+        el.addEventListener('mousedown', function (ev) {
+          ev.preventDefault();
+          el.classList.add('dragging');
+          function mv(e) {
+            var r = ws.getBoundingClientRect();
+            if (side === 'l') cur.l = Math.max(140, Math.min(520, e.clientX - r.left));
+            else cur.r = Math.max(200, Math.min(640, r.right - e.clientX));
+            place();
+          }
+          function up() {
+            el.classList.remove('dragging');
+            document.removeEventListener('mousemove', mv);
+            document.removeEventListener('mouseup', up);
+          }
+          document.addEventListener('mousemove', mv);
+          document.addEventListener('mouseup', up);
+        });
+      }
+      drag('split-left', 'l');
+      drag('split-right', 'r');
+      place();
+
+      function click(sel) { var e = document.querySelector(sel); if (e) e.click(); }
+      document.getElementById('btn-call-voice').addEventListener('click', function () { click('.menu-item[data-action="live-voice-toggle"]'); });
+      document.getElementById('btn-call-video').addEventListener('click', function () { click('#btn-open-devices'); });
+      document.getElementById('btn-call-share').addEventListener('click', function () { click('#btn-open-screenshare'); });
+      var drawer = document.getElementById('p2p-drawer');
+      document.getElementById('btn-call-files').addEventListener('click', function () { drawer.classList.toggle('open'); });
+      document.getElementById('drawer-close').addEventListener('click', function () { drawer.classList.remove('open'); });
+      document.getElementById('drawer-pick-file').addEventListener('click', function () { click('.menu-item[data-action="seed-real-file"]'); });
+      document.getElementById('drawer-sim-file').addEventListener('click', function () { click('#btn-open-p2p'); });
+
+      var side = false;
+      var sb = document.getElementById('btn-sidetone');
+      sb.addEventListener('click', function () {
+        side = !side;
+        window.__nt98Sidetone = side;
+        document.getElementById('lbl-sidetone').textContent = side ? 'ON' : 'OFF';
+        sb.setAttribute('aria-pressed', side ? 'true' : 'false');
+        sb.classList.toggle('active', side);
+      });
+
+      var custom = [];
+      var chBox = document.getElementById('channel-list-container');
+      function paintCustom() {
+        custom.forEach(function (name) {
+          if (chBox.querySelector('[data-custom="' + name + '"]')) return;
+          var row = document.createElement('div');
+          row.className = 'channel-row';
+          row.setAttribute('data-custom', name);
+          var n = document.createElement('span');
+          n.textContent = name;
+          row.appendChild(n);
+          chBox.appendChild(row);
+        });
+      }
+      new MutationObserver(function () { paintCustom(); }).observe(chBox, { childList: true });
+      document.getElementById('btn-create-channel').addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        var v = window.prompt('New channel name', 'new-channel');
+        if (!v) return;
+        v = '# ' + v.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
+        custom.push(v);
+        paintCustom();
+      });
     })();
   </script>
 </body>

@@ -16,6 +16,7 @@ import {
   applyUncappedScreenShare,
   availableCameras,
   availableMics,
+  applyLayoutPreset,
   availableSpeakers,
   closeSettingsModal,
   connectToRelayEndpoint,
@@ -24,6 +25,10 @@ import {
   getConfiguredRelayEndpoint,
   importIdentityBackupJson,
   lastRelayProbe,
+  layoutConfig,
+  resetWorkspaceLayout,
+  setSidetoneEnabled,
+  sidetoneEnabled,
   openSettingsModal,
   refreshHardwareDevices,
   relayStatus,
@@ -55,6 +60,7 @@ import {
   type SettingsTabId,
   type ThemePresetId,
   type VideoCodecHw,
+  type WorkspaceLayoutPresetId,
 } from '../types/nt98';
 
 const SETTINGS_TABS: ReadonlyArray<{
@@ -318,7 +324,10 @@ export const SettingsModal: Component = () => {
       cameraVideoRef.muted = true;
       cameraVideoRef.srcObject = stream;
       if (stream) {
-        void cameraVideoRef.play().catch(() => undefined);
+        cameraVideoRef.onloadedmetadata = () => {
+          void cameraVideoRef?.play().catch(() => {});
+        };
+        void cameraVideoRef.play().catch(() => {});
       }
     }
   });
@@ -1010,6 +1019,29 @@ export const SettingsModal: Component = () => {
                     TAB 2: VOICE, AUDIO & CAMERA
                    ====================================================== */}
                 <Match when={settingsActiveTab() === 'audio-video'}>
+                  <div
+                    class="nt98-fieldset"
+                    style={{
+                      'background-color': 'var(--nt98-ui-panel, #0c0c0c)',
+                      border: '2px solid var(--nt98-status-accent, #2bd968)',
+                      padding: '8px 10px',
+                      display: 'flex',
+                      'flex-direction': 'column',
+                      gap: '6px',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      class={`win98-btn ${sidetoneEnabled() ? 'win98-btn-green is-active' : ''}`}
+                      aria-pressed={sidetoneEnabled()}
+                      onClick={() => setSidetoneEnabled(!sidetoneEnabled())}
+                    >
+                      [🔊 Hear Myself (Live Mic Sidetone)] — {sidetoneEnabled() ? 'ON' : 'OFF'}
+                    </button>
+                    <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
+                      Hear your own processed microphone locally to check clarity. Keep OFF during normal calls to avoid echo.
+                    </div>
+                  </div>
                   {/* Hardware Unlock / Refresh Header */}
                   <div
                     style={{
@@ -1681,6 +1713,46 @@ export const SettingsModal: Component = () => {
                     TAB 4: APPEARANCE
                    ====================================================== */}
                 <Match when={settingsActiveTab() === 'appearance'}>
+                  <div
+                    class="nt98-fieldset"
+                    style={{
+                      'background-color': 'var(--nt98-ui-panel, #0c0c0c)',
+                      'border-color': 'var(--nt98-ui-bevel-hi, #383838)',
+                      display: 'flex',
+                      'flex-direction': 'column',
+                      gap: '8px',
+                    }}
+                  >
+                    <div class="nt98-fieldset-title" style={{ color: 'var(--nt98-ui-text, #dedede)', margin: 0 }}>
+                      Workspace Docking Layout Preset
+                    </div>
+                    <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
+                      Current preset: {String(layoutConfig().preset)}
+                    </div>
+                    <div style={{ display: 'flex', gap: '6px', 'flex-wrap': 'wrap' }}>
+                      <For
+                        each={[
+                          ['discord', 'Classic Discord'],
+                          ['streamer', 'Streamer / Stage Split'],
+                          ['studio', 'Pro Studio All-Panels'],
+                          ['compact', 'Compact Focus'],
+                        ] as ReadonlyArray<readonly [string, string]>}
+                      >
+                        {([id, label]) => (
+                          <button
+                            type="button"
+                            class={`win98-btn ${String(layoutConfig().preset) === id ? 'is-active' : ''}`}
+                            onClick={() => applyLayoutPreset(id as WorkspaceLayoutPresetId)}
+                          >
+                            {label}
+                          </button>
+                        )}
+                      </For>
+                      <button type="button" class="win98-btn win98-btn-danger" onClick={() => resetWorkspaceLayout()}>
+                        Reset Panel Positions
+                      </button>
+                    </div>
+                  </div>
                   {/* Theme Preset Cards */}
                   <div
                     class="nt98-fieldset"
@@ -2254,7 +2326,7 @@ export const SettingsModal: Component = () => {
                       gap: '10px',
                     }}
                   >
-                    {/* Prominent AGORA98 v0.3.0 Header */}
+                    {/* Prominent AGORA98 version Header */}
                     <div
                       style={{
                         display: 'flex',

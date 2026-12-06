@@ -15,9 +15,16 @@
           -> Direct P2P encrypted file chunks (`nt98-p2p-swarm-v1`) & SFrame media
    - Automatic zero-drop fallback to Blind Relay SSE whenever WebRTC is
      unavailable, connecting, or blocked by symmetric corporate NAT.
+   - Phase 9: real MediaStreamTracks (voice / camera / screen) on every peer
+     connection via `setLocalMediaStream(kind, stream)`, glare-free Perfect
+     Negotiation renegotiation (`onnegotiationneeded`), HD Opus SDP tuning
+     (`mungeOpusSdp`: stereo, 256 kbps, in-band FEC, 10 ms minptime) and
+     ENCRYPTED track-role metadata (`track_meta`, carried inside the same
+     AES-256-GCM `webrtc_signal` envelopes and piggy-backed on every offer /
+     answer) so remote `ontrack` knows instantly which tile a stream feeds.
    ========================================================================== */
 
-import { KEYSTROKE_DATACHANNEL_INIT, type WebRtcMeshStats } from '../types/nt98';
+import { KEYSTROKE_DATACHANNEL_INIT, type RemoteMediaTrackEntry, type WebRtcMeshStats } from '../types/nt98';
 import {
   type LiveRelayClient,
   type PeerDirectTransport,
@@ -49,7 +56,21 @@ export type WebRtcSignalType =
   | 'sdp-offer'
   | 'sdp-answer'
   | 'ice-candidate'
-  | 'peer-bye';
+  | 'peer-bye'
+  | 'track-meta';
+
+export type MediaTrackKind = 'voice' | 'camera' | 'screen';
+export const MEDIA_TRACK_KINDS: ReadonlyArray<MediaTrackKind> = ['voice', 'camera', 'screen'] as const;
+
+/** Encrypted track-role binding (never visible to the relay: sealed inside `webrtc_signal`). */
+export interface TrackMetaEntry {
+  type: 'track_meta';
+  streamId: string;
+  trackId: string;
+  kind: MediaTrackKind;
+  handle: string;
+  ended?: boolean;
+}
 
 export interface WebRtcSignalPayload {
   v: 1;
@@ -62,7 +83,74 @@ export interface WebRtcSignalPayload {
   candidate?: string;
   sdpMid?: string | null;
   sdpMLineIndex?: number | null;
+  /** Full current track-role map of the sender (on offers/answers/track-meta). */
+  tracks?: TrackMetaEntry[];
   ts: number;
+}
+
+export function isMediaTrackKind(k: unknown): k is MediaTrackKind {
+  return k === 'voice' || k === 'camera' || k === 'screen';
+}
+
+/* --------------------------------------------------------------------------
+   HD Opus SDP tuning (pure — unit-testable in Node 25)
+   -------------------------------------------------------------------------- */
+
+export const OPUS_HD_BITRATE_BPS = 256000;
+
+/**
+ * Rewrites every Opus `a=fmtp:` line (inserting one if absent) with
+ * `stereo=1;sprop-stereo=1;maxaveragebitrate=<bps>;useinbandfec=1;minptime=10`,
+ * preserving any other existing parameters and the SDP's line endings.
+ */
+export function mungeOpusSdp(sdp: string, bitrateBps: number = OPUS_HD_BITRATE_BPS): string {
+  if (typeof sdp !== 'string' || sdp.length === 0) return sdp;
+  const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
+  const lines = sdp.split(/\r?\n/);
+  const opusPts = new Set<string>();
+  for (const l of lines) {
+    const m = /^a=rtpmap:(\d+) opus\/48000/i.exec(l);
+    if (m) opusPts.add(m[1]);
+  }
+  if (opusPts.size === 0) return sdp;
+  const bps = Math.max(6000, Math.min(510000, Math.round(Number(bitrateBps) || OPUS_HD_BITRATE_BPS)));
+  const forced: Array<[string, string]> = [
+    ['stereo', '1'],
+    ['sprop-stereo', '1'],
+    ['maxaveragebitrate', String(bps)],
+    ['useinbandfec', '1'],
+    ['minptime', '10'],
+  ];
+  const tune = (existing: string): string => {
+    const params = new Map<string, string>();
+    for (const part of existing.split(';')) {
+      const t = part.trim();
+      if (!t) continue;
+      const eq = t.indexOf('=');
+      if (eq < 0) params.set(t, '');
+      else params.set(t.slice(0, eq).trim(), t.slice(eq + 1).trim());
+    }
+    for (const [k, v] of forced) params.set(k, v);
+    return [...params.entries()].map(([k, v]) => (v === '' ? k : `${k}=${v}`)).join(';');
+  };
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const l of lines) {
+    const f = /^a=fmtp:(\d+) (.*)$/.exec(l);
+    if (f && opusPts.has(f[1])) {
+      seen.add(f[1]);
+      out.push(`a=fmtp:${f[1]} ${tune(f[2])}`);
+      continue;
+    }
+    out.push(l);
+  }
+  // Opus payload types that had no fmtp line: insert one right after their rtpmap.
+  for (const pt of opusPts) {
+    if (seen.has(pt)) continue;
+    const idx = out.findIndex((l) => l.toLowerCase().startsWith(`a=rtpmap:${pt} opus/48000`));
+    if (idx >= 0) out.splice(idx + 1, 0, `a=fmtp:${pt} ${tune('')}`);
+  }
+  return out.join(eol);
 }
 
 export function isWebRtcSupported(): boolean {
@@ -225,13 +313,32 @@ interface PeerSession {
   pendingIce: RTCIceCandidateInit[];
   repliedAnnounce: boolean;
   disconnectTimer: ReturnType<typeof setTimeout> | null;
+  /** Local senders per media role; `streamId` is the msid advertised to this peer. */
+  localSenders: Map<MediaTrackKind, { streamId: string; senders: RTCRtpSender[] }>;
+  /** Remote streamId -> role, learned from encrypted track_meta. */
+  remoteKinds: Map<string, MediaTrackKind>;
+  /** Remote streams seen via ontrack (streamId -> stream). */
+  remoteStreams: Map<string, MediaStream>;
+  /** Role -> remote streamId currently rendered in that tile. */
+  remoteTiles: Map<MediaTrackKind, string>;
+  /** Streams whose role is not known yet (meta lagging) -> guess timer. */
+  pendingRemote: Map<string, ReturnType<typeof setTimeout>>;
 }
 
 export interface WebRtcPeerMeshOptions {
   iceServers?: ReadonlyArray<{ urls: string | string[] }>;
   signalGroupId?: string;
   onStatsChange?: (stats: WebRtcMeshStats) => void;
+  /** Phase 9: remote voice/camera/screen stream (re)bound to tile `${peerHandle}:${kind}`. */
+  onRemoteTrack?: (entry: RemoteMediaTrackEntry) => void;
+  /** Phase 9: remote tile's media ended (track removed, peer left or connection closed). */
+  onRemoteTrackEnded?: (tileId: string, peerHandle: string, kind: MediaTrackKind) => void;
+  /** Opus target for outbound voice (default 256 kbps HD stereo). */
+  opusBitrateBps?: number;
 }
+
+/** Wait this long for encrypted track_meta before guessing a remote stream's role. */
+const TRACK_META_GRACE_MS = 1500;
 
 const MAX_SWARM_BUFFER_BYTES = 2 * 1024 * 1024;
 
@@ -247,6 +354,10 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
   private readonly client: LiveRelayClient;
   private readonly iceServers: Array<{ urls: string | string[] }>;
   private readonly onStatsChange?: (stats: WebRtcMeshStats) => void;
+  private readonly onRemoteTrack?: (entry: RemoteMediaTrackEntry) => void;
+  private readonly onRemoteTrackEnded?: (tileId: string, peerHandle: string, kind: MediaTrackKind) => void;
+  private readonly opusBitrateBps: number;
+  private localStreams = new Map<MediaTrackKind, MediaStream>();
   private signalGroupId: string;
   private peers = new Map<string, PeerSession>();
   private knownPeerNonces = new Set<string>();
@@ -268,6 +379,9 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     }));
     this.signalGroupId = opts.signalGroupId ?? 'general-console';
     this.onStatsChange = opts.onStatsChange;
+    this.onRemoteTrack = opts.onRemoteTrack;
+    this.onRemoteTrackEnded = opts.onRemoteTrackEnded;
+    this.opusBitrateBps = opts.opusBitrateBps ?? OPUS_HD_BITRATE_BPS;
     this.client.attachDirectTransport(this);
     this.emitStats();
   }
@@ -312,6 +426,305 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
       }
     }
     return n;
+  }
+
+  private static sessionConnected(p: PeerSession): boolean {
+    return (
+      p.pc.connectionState === 'connected' ||
+      p.ksChannel?.readyState === 'open' ||
+      p.swarmChannel?.readyState === 'open'
+    );
+  }
+
+  /** True when at least one peer has a live WebRTC P2P path (media / DataChannels). */
+  hasConnectedPeer(): boolean {
+    if (!this.supported) return false;
+    for (const p of this.peers.values()) {
+      if (WebRtcPeerMesh.sessionConnected(p)) return true;
+    }
+    return false;
+  }
+
+  connectedPeerHandles(): string[] {
+    const out = new Set<string>();
+    for (const p of this.peers.values()) {
+      if (WebRtcPeerMesh.sessionConnected(p) && p.remoteHandle) out.add(p.remoteHandle);
+    }
+    return [...out];
+  }
+
+  /* ----- Phase 9: real MediaStreamTrack attachment + renegotiation ----- */
+
+  /**
+   * Attach / replace / remove the local `kind` stream on EVERY peer connection.
+   * Same track layout => `replaceTrack` (no renegotiation); otherwise add/remove senders,
+   * which fires `negotiationneeded` -> glare-free Perfect Negotiation offer. Track-role
+   * metadata is always re-sent encrypted so peers bind the stream to the right tile.
+   */
+  setLocalMediaStream(kind: MediaTrackKind, stream: MediaStream | null): void {
+    if (!isMediaTrackKind(kind)) return;
+    const live = stream && stream.getTracks().some((t) => t.readyState !== 'ended') ? stream : null;
+    if (live) this.localStreams.set(kind, live);
+    else this.localStreams.delete(kind);
+    if (!this.supported) return;
+    for (const session of this.peers.values()) {
+      this.applyLocalStream(session, kind, live);
+      void this.sendTrackMeta(session, live ? undefined : kind);
+    }
+  }
+
+  getLocalMediaStream(kind: MediaTrackKind): MediaStream | null {
+    return this.localStreams.get(kind) ?? null;
+  }
+
+  private applyLocalStream(session: PeerSession, kind: MediaTrackKind, stream: MediaStream | null): void {
+    const pc = session.pc;
+    if (pc.signalingState === 'closed') return;
+    const entry = session.localSenders.get(kind);
+    const tracks = stream ? stream.getTracks().filter((t) => t.readyState !== 'ended') : [];
+
+    if (entry && tracks.length > 0) {
+      const curKinds = entry.senders.map((s) => s.track?.kind ?? '').sort().join(',');
+      const nextKinds = tracks.map((t) => t.kind).sort().join(',');
+      if (curKinds === nextKinds && entry.senders.every((s) => s.track)) {
+        // Same layout: hot-swap tracks with zero renegotiation (msid/streamId unchanged).
+        const pool = [...entry.senders];
+        for (const t of tracks) {
+          const i = pool.findIndex((s) => s.track?.kind === t.kind);
+          if (i < 0) continue;
+          const sender = pool.splice(i, 1)[0];
+          if (sender.track !== t) void sender.replaceTrack(t).catch(() => undefined);
+        }
+        return;
+      }
+    }
+
+    if (entry) {
+      for (const sender of entry.senders) {
+        try {
+          pc.removeTrack(sender);
+        } catch {
+          /* already removed / pc closing */
+        }
+      }
+      session.localSenders.delete(kind);
+    }
+    if (!stream || tracks.length === 0) return;
+
+    const senders: RTCRtpSender[] = [];
+    for (const t of tracks) {
+      try {
+        if (kind === 'screen' && t.kind === 'video' && 'contentHint' in t) {
+          (t as MediaStreamTrack & { contentHint: string }).contentHint = 'detail';
+        }
+        const sender = pc.addTrack(t, stream);
+        senders.push(sender);
+        void this.tuneSender(sender, kind, t.kind);
+      } catch {
+        /* track already attached on this pc */
+      }
+    }
+    if (senders.length > 0) session.localSenders.set(kind, { streamId: stream.id, senders });
+  }
+
+  private async tuneSender(sender: RTCRtpSender, kind: MediaTrackKind, mediaKind: string): Promise<void> {
+    if (typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') return;
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) return; // not negotiated yet
+      const enc = params.encodings[0] as RTCRtpEncodingParameters & {
+        networkPriority?: RTCPriorityType;
+        priority?: RTCPriorityType;
+      };
+      if (mediaKind === 'audio') {
+        enc.maxBitrate = this.opusBitrateBps;
+        enc.networkPriority = 'high';
+        enc.priority = 'high';
+      } else if (kind === 'screen') {
+        enc.maxBitrate = 8_000_000;
+        enc.networkPriority = 'medium';
+      } else {
+        enc.maxBitrate = 2_500_000;
+        enc.networkPriority = 'low';
+      }
+      await sender.setParameters(params);
+    } catch {
+      /* parameters not settable on this engine / state */
+    }
+  }
+
+  /** Encodings only exist after negotiation: re-apply bitrate/priority once SDP settles. */
+  private retuneSenders(session: PeerSession): void {
+    for (const [kind, entry] of session.localSenders) {
+      for (const sender of entry.senders) {
+        if (sender.track) void this.tuneSender(sender, kind, sender.track.kind);
+      }
+    }
+  }
+
+  private trackMetaFor(session: PeerSession): TrackMetaEntry[] {
+    const out: TrackMetaEntry[] = [];
+    for (const [kind, entry] of session.localSenders) {
+      for (const sender of entry.senders) {
+        out.push({
+          type: 'track_meta',
+          streamId: entry.streamId,
+          trackId: sender.track?.id ?? '',
+          kind,
+          handle: this.client.handle,
+        });
+      }
+    }
+    return out;
+  }
+
+  private async sendTrackMeta(session: PeerSession, endedKind?: MediaTrackKind): Promise<void> {
+    const tracks = this.trackMetaFor(session);
+    if (endedKind) {
+      tracks.push({ type: 'track_meta', streamId: '', trackId: '', kind: endedKind, handle: this.client.handle, ended: true });
+    }
+    await this.sendSignal(session.groupId, {
+      v: 1,
+      type: 'track-meta',
+      fromNonce: this.client.nonce,
+      fromHandle: this.client.handle,
+      fromWireLeaf: this.client.wireLeaf,
+      toNonce: session.remoteNonce,
+      tracks,
+      ts: Date.now(),
+    });
+  }
+
+  /** Apply a peer's (full, authoritative) encrypted track-role map. */
+  private applyRemoteTrackMeta(session: PeerSession, tracks: unknown): void {
+    if (!Array.isArray(tracks)) return;
+    const activeKinds = new Set<MediaTrackKind>();
+    for (const raw of tracks.slice(0, 16)) {
+      const t = raw as Partial<TrackMetaEntry> | null;
+      if (!t || t.type !== 'track_meta' || !isMediaTrackKind(t.kind)) continue;
+      if (t.ended) continue;
+      if (typeof t.streamId !== 'string' || !t.streamId) continue;
+      activeKinds.add(t.kind);
+      const prevKind = session.remoteKinds.get(t.streamId);
+      session.remoteKinds.set(t.streamId, t.kind);
+      const pending = session.pendingRemote.get(t.streamId);
+      if (pending !== undefined) {
+        globalThis.clearTimeout(pending);
+        session.pendingRemote.delete(t.streamId);
+      }
+      const stream = session.remoteStreams.get(t.streamId);
+      if (stream && (prevKind !== t.kind || session.remoteTiles.get(t.kind) !== t.streamId)) {
+        if (prevKind && prevKind !== t.kind && session.remoteTiles.get(prevKind) === t.streamId) {
+          this.endRemoteTile(session, prevKind);
+        }
+        this.bindRemoteTile(session, t.kind, stream);
+      }
+    }
+    // Any tile whose role is no longer advertised (or explicitly `ended`) has ended.
+    for (const kind of [...session.remoteTiles.keys()]) {
+      if (!activeKinds.has(kind)) this.endRemoteTile(session, kind);
+    }
+  }
+
+  private bindRemoteTile(session: PeerSession, kind: MediaTrackKind, stream: MediaStream): void {
+    session.remoteTiles.set(kind, stream.id);
+    const peerHandle = session.remoteHandle;
+    try {
+      this.onRemoteTrack?.({
+        tileId: `${peerHandle}:${kind}`,
+        peerHandle,
+        kind,
+        stream,
+        updatedAtMs: Date.now(),
+      });
+    } catch {
+      /* UI handler errors must never break signaling */
+    }
+  }
+
+  private endRemoteTile(session: PeerSession, kind: MediaTrackKind): void {
+    if (!session.remoteTiles.has(kind)) return;
+    session.remoteTiles.delete(kind);
+    const peerHandle = session.remoteHandle;
+    try {
+      this.onRemoteTrackEnded?.(`${peerHandle}:${kind}`, peerHandle, kind);
+    } catch {
+      /* ignore UI handler errors */
+    }
+  }
+
+  private guessRemoteKind(session: PeerSession, stream: MediaStream): MediaTrackKind {
+    if (stream.getVideoTracks().length === 0) return 'voice';
+    const camTaken = session.remoteTiles.has('camera') && session.remoteTiles.get('camera') !== stream.id;
+    return camTaken ? 'screen' : 'camera';
+  }
+
+  private dropRemoteStream(session: PeerSession, stream: MediaStream): void {
+    const kind = session.remoteKinds.get(stream.id);
+    if (kind && session.remoteTiles.get(kind) === stream.id) this.endRemoteTile(session, kind);
+    session.remoteStreams.delete(stream.id);
+  }
+
+  private handleRemoteTrack(session: PeerSession, ev: RTCTrackEvent): void {
+    let stream: MediaStream | null = ev.streams && ev.streams[0] ? ev.streams[0] : null;
+    if (!stream) {
+      if (typeof MediaStream === 'undefined') return;
+      stream = new MediaStream([ev.track]);
+    }
+    const s = stream;
+    const firstSight = !session.remoteStreams.has(s.id);
+    session.remoteStreams.set(s.id, s);
+    ev.track.addEventListener('ended', () => {
+      if (!s.getTracks().some((t) => t.readyState !== 'ended')) this.dropRemoteStream(session, s);
+    });
+    if (firstSight) {
+      s.addEventListener('removetrack', () => {
+        if (s.getTracks().length === 0) this.dropRemoteStream(session, s);
+      });
+    }
+
+    const known = session.remoteKinds.get(s.id);
+    if (known) {
+      this.bindRemoteTile(session, known, s);
+      return;
+    }
+    if (session.pendingRemote.has(s.id)) return;
+    session.pendingRemote.set(
+      s.id,
+      globalThis.setTimeout(() => {
+        session.pendingRemote.delete(s.id);
+        if (session.remoteKinds.has(s.id) || !session.remoteStreams.has(s.id)) return;
+        const guess = this.guessRemoteKind(session, s);
+        session.remoteKinds.set(s.id, guess);
+        this.bindRemoteTile(session, guess, s);
+      }, TRACK_META_GRACE_MS),
+    );
+  }
+
+  private async setLocalDescriptionTuned(session: PeerSession, desc: RTCSessionDescriptionInit): Promise<void> {
+    const tuned: RTCSessionDescriptionInit = desc.sdp
+      ? { type: desc.type, sdp: mungeOpusSdp(desc.sdp, this.opusBitrateBps) }
+      : desc;
+    try {
+      await session.pc.setLocalDescription(tuned);
+    } catch {
+      await session.pc.setLocalDescription(desc);
+    }
+  }
+
+  private async negotiate(session: PeerSession): Promise<void> {
+    if (!this.supported || !this.client.isLive()) return;
+    if (session.makingOffer || session.pc.signalingState !== 'stable') return; // re-fires when stable
+    const isInitiator = this.client.nonce < session.remoteNonce;
+    // The polite peer waits for the initiator's first offer (negotiationneeded re-fires after it).
+    if (!isInitiator && !session.remoteDescSet) return;
+    try {
+      await this.initiateOffer(session, isInitiator);
+    } catch {
+      /* relay fallback stays active */
+    } finally {
+      this.emitStats();
+    }
   }
 
   allKnownPeersConnected(): boolean {
@@ -512,6 +925,11 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     const isPolite = !isInitiator;
 
     try {
+      if (msg.type === 'track-meta') {
+        this.applyRemoteTrackMeta(session, msg.tracks);
+        return;
+      }
+
       if (msg.type === 'peer-announce') {
         if (!session.repliedAnnounce && !msg.toNonce) {
           session.repliedAnnounce = true;
@@ -544,12 +962,15 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
         if (offerCollision) {
           await session.pc.setLocalDescription({ type: 'rollback' });
         }
-        await session.pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
+        // Role map BEFORE setRemoteDescription so `ontrack` binds the right tile instantly.
+        if (msg.tracks) this.applyRemoteTrackMeta(session, msg.tracks);
+        await session.pc.setRemoteDescription({ type: 'offer', sdp: mungeOpusSdp(msg.sdp, this.opusBitrateBps) });
         session.remoteDescSet = true;
         await this.flushPendingCandidates(session);
 
         const answer = await session.pc.createAnswer();
-        await session.pc.setLocalDescription(answer);
+        await this.setLocalDescriptionTuned(session, answer);
+        this.retuneSenders(session);
         if (session.pc.localDescription?.sdp) {
           await this.sendSignal(groupId, {
             v: 1,
@@ -559,6 +980,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
             fromWireLeaf: this.client.wireLeaf,
             toNonce: msg.fromNonce,
             sdp: session.pc.localDescription.sdp,
+            tracks: this.trackMetaFor(session),
             ts: Date.now(),
           });
         }
@@ -567,8 +989,10 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
 
       if (msg.type === 'sdp-answer' && typeof msg.sdp === 'string') {
         if (session.pc.signalingState !== 'have-local-offer') return;
-        await session.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+        if (msg.tracks) this.applyRemoteTrackMeta(session, msg.tracks);
+        await session.pc.setRemoteDescription({ type: 'answer', sdp: mungeOpusSdp(msg.sdp, this.opusBitrateBps) });
         session.remoteDescSet = true;
+        this.retuneSenders(session);
         await this.flushPendingCandidates(session);
         return;
       }
@@ -629,6 +1053,19 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
       pendingIce: [],
       repliedAnnounce: false,
       disconnectTimer: null,
+      localSenders: new Map(),
+      remoteKinds: new Map(),
+      remoteStreams: new Map(),
+      remoteTiles: new Map(),
+      pendingRemote: new Map(),
+    };
+
+    pc.ontrack = (ev) => {
+      this.handleRemoteTrack(session, ev);
+    };
+
+    pc.onnegotiationneeded = () => {
+      void this.negotiate(session);
     };
 
     pc.onicecandidate = (ev) => {
@@ -677,20 +1114,22 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     };
 
     this.peers.set(remoteNonce, session);
+    // Attach any already-live local media (late joiner / reconnect).
+    for (const [kind, stream] of this.localStreams) this.applyLocalStream(session, kind, stream);
     return session;
   }
 
-  private async initiateOffer(session: PeerSession): Promise<void> {
+  private async initiateOffer(session: PeerSession, createDataChannels = true): Promise<void> {
     session.makingOffer = true;
     try {
-      if (!session.ksChannel) {
+      if (createDataChannels && !session.ksChannel) {
         const ksDc = session.pc.createDataChannel(WEBRTC_KS_CHANNEL_LABEL, {
           ordered: KEYSTROKE_DATACHANNEL_INIT.ordered,
           maxRetransmits: KEYSTROKE_DATACHANNEL_INIT.maxRetransmits,
         });
         this.bindDataChannel(session, ksDc);
       }
-      if (!session.swarmChannel) {
+      if (createDataChannels && !session.swarmChannel) {
         const swDc = session.pc.createDataChannel(WEBRTC_SWARM_CHANNEL_LABEL, {
           ordered: true,
         });
@@ -699,7 +1138,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
 
       const offer = await session.pc.createOffer();
       if (session.pc.signalingState !== 'stable') return;
-      await session.pc.setLocalDescription(offer);
+      await this.setLocalDescriptionTuned(session, offer);
       if (session.pc.localDescription?.sdp) {
         await this.sendSignal(session.groupId, {
           v: 1,
@@ -709,6 +1148,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
           fromWireLeaf: this.client.wireLeaf,
           toNonce: session.remoteNonce,
           sdp: session.pc.localDescription.sdp,
+          tracks: this.trackMetaFor(session),
           ts: Date.now(),
         });
       }
@@ -776,6 +1216,12 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
       globalThis.clearTimeout(session.disconnectTimer);
       session.disconnectTimer = null;
     }
+    for (const t of session.pendingRemote.values()) globalThis.clearTimeout(t);
+    session.pendingRemote.clear();
+    for (const kind of [...session.remoteTiles.keys()]) this.endRemoteTile(session, kind);
+    session.remoteStreams.clear();
+    session.remoteKinds.clear();
+    session.localSenders.clear();
     try {
       session.ksChannel?.close();
     } catch {
@@ -790,6 +1236,8 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
       session.pc.onicecandidate = null;
       session.pc.ondatachannel = null;
       session.pc.onconnectionstatechange = null;
+      session.pc.ontrack = null;
+      session.pc.onnegotiationneeded = null;
       session.pc.close();
     } catch {
       /* ignore */

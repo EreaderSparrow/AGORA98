@@ -35,6 +35,7 @@ import {
   MLS_EXPORTER_LABELS,
   type MlsExporterPreviewSet,
   type PersistedNetworkConfigV2,
+  type PresenceMemberState,
   type RelayInspectSnapshot,
   type RelayProbeResult,
   type ServerRoleLabel,
@@ -1190,6 +1191,187 @@ export interface InboundWebRtcSignal {
   sealedPayload: Uint8Array;
 }
 
+/* --------------------------------------------------------------------------
+   Phase 9: Encrypted workspace-wide control plane (`ws-ctrl:<workspaceId>`)
+   --------------------------------------------------------------------------
+   Every joined workspace is ALSO subscribed to a deterministic control group
+   `ws-ctrl:${workspaceId}` (fixed epoch 1, keyed from the workspace secret like
+   any channel) so presence + channel CRUD reach every online member no matter
+   which channel they are viewing. Control payloads ride INSIDE ordinary
+   `mls_app_msg` AES-256-GCM ciphertexts (`_ctrl` field), so the public blind
+   relay routes them natively with zero server changes and sees only opaque
+   bytes. Legacy (v0.3) clients that only ever see a channel-scoped control
+   message treat it as a harmless `hello` presence ping (`hello: true`).
+   -------------------------------------------------------------------------- */
+
+export const WS_CTRL_PREFIX = 'ws-ctrl:';
+export const WS_CTRL_EPOCH = 1;
+/** Relay caps decoded payloads at 64 KiB; keep sealed control JSON well below it. */
+export const WS_CTRL_MAX_JSON_BYTES = 48 * 1024;
+
+export function workspaceControlGroupId(workspaceId: string): string {
+  return `${WS_CTRL_PREFIX}${workspaceId.trim() || 'srv-nt98-core'}`;
+}
+
+export function isWorkspaceControlGroup(groupId: string): boolean {
+  return typeof groupId === 'string' && groupId.startsWith(WS_CTRL_PREFIX);
+}
+
+export interface WorkspaceHistoryEntry {
+  id: string;
+  from: string;
+  leaf: number;
+  text: string;
+  ts: number;
+  epoch: number;
+}
+
+export type WorkspaceControlPayload =
+  | { _ctrl: 'presence_announce'; workspaceId: string; member: PresenceMemberState }
+  | { _ctrl: 'presence_request'; workspaceId: string; requester: string }
+  | { _ctrl: 'presence_bye'; workspaceId: string; handle: string }
+  | {
+      _ctrl: 'channel_crud';
+      workspaceId: string;
+      op: 'add_text' | 'del_text' | 'add_voice' | 'del_voice';
+      channelId: string;
+      name: string;
+      topic?: string;
+      actor: string;
+      ts: number;
+    }
+  | { _ctrl: 'history_request'; channelId: string; requester: string; sinceTs: number }
+  | { _ctrl: 'history_sync'; channelId: string; messages: WorkspaceHistoryEntry[] };
+
+const WS_CTRL_KINDS = new Set([
+  'presence_announce',
+  'presence_request',
+  'presence_bye',
+  'channel_crud',
+  'history_request',
+  'history_sync',
+]);
+const WS_CRUD_OPS = new Set(['add_text', 'del_text', 'add_voice', 'del_voice']);
+
+/** Structural validation of a decrypted control payload (relay/peers are untrusted input). */
+export function isWorkspaceControlPayload(x: unknown): x is WorkspaceControlPayload {
+  if (!x || typeof x !== 'object') return false;
+  const o = x as Record<string, unknown>;
+  if (typeof o._ctrl !== 'string' || !WS_CTRL_KINDS.has(o._ctrl)) return false;
+  const str = (v: unknown) => typeof v === 'string';
+  switch (o._ctrl) {
+    case 'presence_announce': {
+      const m = o.member as Record<string, unknown> | null | undefined;
+      return str(o.workspaceId) && !!m && typeof m === 'object' && str(m.handle);
+    }
+    case 'presence_request':
+      return str(o.workspaceId) && str(o.requester);
+    case 'presence_bye':
+      return str(o.workspaceId) && str(o.handle);
+    case 'channel_crud':
+      return (
+        str(o.workspaceId) &&
+        str(o.op) &&
+        WS_CRUD_OPS.has(o.op as string) &&
+        str(o.channelId) &&
+        str(o.name) &&
+        str(o.actor) &&
+        typeof o.ts === 'number'
+      );
+    case 'history_request':
+      return str(o.channelId) && str(o.requester) && typeof o.sinceTs === 'number';
+    case 'history_sync':
+      return str(o.channelId) && Array.isArray(o.messages);
+    default:
+      return false;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Phase 9: Encrypted local chat-history persistence (pure; Node-testable)
+   AES-256-GCM key = HKDF(workspaceSecret, "", "nt98-local-history-v1" || 0x00 || channelId)
+   blob = base64( 0x01 || iv(12) || ct || tag(16) ),  AAD = label || 0x00 || channelId
+   -------------------------------------------------------------------------- */
+
+export const LOCAL_HISTORY_HKDF_LABEL = 'nt98-local-history-v1';
+const LOCAL_HISTORY_VERSION = 0x01;
+const EPHEMERAL_HISTORY_KINDS = new Set([
+  'file',
+  'p2p_file',
+  'p2p-file',
+  'p2p_offer',
+  'p2p_transfer',
+  'file_widget',
+  'file-widget',
+  'p2p_widget',
+]);
+
+function historySecretBytes(secret: Uint8Array | string): Uint8Array {
+  if (secret instanceof Uint8Array) {
+    if (secret.length < 16) throw new Error('Workspace secret too short for history encryption');
+    return secret;
+  }
+  const s = String(secret ?? '');
+  try {
+    const b = b64urlDecode(s);
+    if (b.length >= 16) return b;
+  } catch {
+    /* not Base64URL: treat as passphrase bytes */
+  }
+  const raw = utf8(s);
+  if (raw.length < 16) throw new Error('Workspace secret too short for history encryption');
+  return raw;
+}
+
+function historyAad(channelId: string): Uint8Array {
+  return concatBytes(utf8(LOCAL_HISTORY_HKDF_LABEL), new Uint8Array([0]), utf8(channelId));
+}
+
+async function historyKey(secret: Uint8Array | string, channelId: string): Promise<CryptoKey> {
+  const raw = await exporter(historySecretBytes(secret), LOCAL_HISTORY_HKDF_LABEL, utf8(channelId), 32);
+  return importAesKey(raw);
+}
+
+/** Ephemeral P2P file widgets / transfer cards are never persisted (zero-cache file policy). */
+export function isEphemeralHistoryEntry(m: unknown): boolean {
+  if (!m || typeof m !== 'object') return false;
+  const o = m as Record<string, unknown>;
+  if (o.ephemeral === true) return true;
+  if ('transferId' in o || 'transfer_id' in o || 'p2pTransfer' in o || 'fileWidget' in o) return true;
+  const k = typeof o.kind === 'string' ? o.kind : typeof o.type === 'string' ? o.type : '';
+  return EPHEMERAL_HISTORY_KINDS.has(k.toLowerCase());
+}
+
+export async function encryptHistorySnapshot(
+  workspaceSecret: Uint8Array | string,
+  channelId: string,
+  messages: unknown[],
+): Promise<string> {
+  const kept = (Array.isArray(messages) ? messages : []).filter((m) => !isEphemeralHistoryEntry(m));
+  const key = await historyKey(workspaceSecret, channelId);
+  const plain = utf8(JSON.stringify({ v: 1, ch: channelId, savedAtMs: Date.now(), messages: kept }));
+  const sealed = await aesGcmSealBytes(key, historyAad(channelId), plain);
+  return b64encode(concatBytes(new Uint8Array([LOCAL_HISTORY_VERSION]), sealed));
+}
+
+export async function decryptHistorySnapshot<T>(
+  workspaceSecret: Uint8Array | string,
+  channelId: string,
+  blobB64: string,
+): Promise<T[]> {
+  const bytes = b64decode(String(blobB64 ?? '').trim());
+  if (bytes.length < 1 + 12 + 16 || bytes[0] !== LOCAL_HISTORY_VERSION) {
+    throw new Error('Malformed or unsupported local history snapshot');
+  }
+  const key = await historyKey(workspaceSecret, channelId);
+  const plain = await aesGcmOpenBytes(key, historyAad(channelId), bytes.subarray(1));
+  const parsed = JSON.parse(fromUtf8(plain)) as { v?: number; ch?: string; messages?: unknown };
+  if (!parsed || parsed.v !== 1 || parsed.ch !== channelId || !Array.isArray(parsed.messages)) {
+    throw new Error('Local history snapshot channel mismatch');
+  }
+  return parsed.messages as T[];
+}
+
 export interface PeerDirectTransport {
   readonly supported: boolean;
   connectedPeerCount(): number;
@@ -1223,6 +1405,8 @@ export interface LiveHandlers {
   onRbac: (r: InboundRbac) => void;
   onWebRtcSignal: (s: InboundWebRtcSignal) => void;
   onPublished: (e: { kind: string; bytes: number; ok: boolean }) => void;
+  /** Phase 9: decrypted `_ctrl` payload from a `ws-ctrl:<id>` (or channel) group. Own echoes are dropped. */
+  onControlMessage?: (groupId: string, payload: WorkspaceControlPayload) => void;
 }
 
 const MAX_SSE_TAGS = 16;
@@ -1269,6 +1453,8 @@ export class LiveRelayClient {
   private leafHandles = new Map<number, string>();
   private edKey: CryptoKeyPair | null = null;
   private started = false;
+  private sframeRelayInFlight = 0;
+  private sframeRelayDropped = 0;
   status: LiveRelayStatus;
 
   constructor(handle: string) {
@@ -1422,6 +1608,7 @@ export class LiveRelayClient {
     if (wsId === 'srv-nt98-core') {
       this.secret = canonicalB64;
     }
+    this.ensureControlGroup(wsId);
 
     // Evict derived roots & epoch keys for channels in this workspace
     for (const [groupId, g] of this.groups.entries()) {
@@ -1613,6 +1800,41 @@ export class LiveRelayClient {
       existing.workspaceId = workspaceId;
       this.roots.delete(groupId);
     }
+    if (!isWorkspaceControlGroup(groupId)) this.ensureControlGroup(workspaceId);
+  }
+
+  /** Phase 9: join (idempotently) the workspace-wide encrypted control group `ws-ctrl:<workspaceId>`. */
+  ensureControlGroup(workspaceId: string): string {
+    const wsId = workspaceId.trim() || 'srv-nt98-core';
+    const ctrl = workspaceControlGroupId(wsId);
+    if (!this.groups.has(ctrl)) {
+      this.groups.set(ctrl, { epoch: WS_CTRL_EPOCH, workspaceId: wsId });
+      if (this.isLive()) void this.refreshSubscription();
+    }
+    return ctrl;
+  }
+
+  controlGroupFor(workspaceId: string): string {
+    return this.ensureControlGroup(workspaceId);
+  }
+
+  workspaceIdOfGroup(groupId: string): string | null {
+    return this.groups.get(groupId)?.workspaceId ?? null;
+  }
+
+  /** Phase 9: forget every channel + control group of a deleted/left workspace and resubscribe. */
+  unregisterWorkspace(workspaceId: string): void {
+    let changed = false;
+    for (const [groupId, g] of [...this.groups.entries()]) {
+      if (g.workspaceId !== workspaceId) continue;
+      this.groups.delete(groupId);
+      this.roots.delete(groupId);
+      for (const kId of [...this.keyCache.keys()]) {
+        if (kId.startsWith(`${groupId}:`)) this.keyCache.delete(kId);
+      }
+      changed = true;
+    }
+    if (changed && this.isLive()) void this.refreshSubscription();
   }
 
   getEpoch(groupId: string): number {
@@ -1681,6 +1903,7 @@ export class LiveRelayClient {
 
   /** Adopt a strictly higher, authenticated epoch (late join / peer rotation). */
   noteAuthenticatedEpoch(groupId: string, epoch: number): void {
+    if (isWorkspaceControlGroup(groupId)) return; // control plane is pinned to WS_CTRL_EPOCH
     const g = this.groups.get(groupId);
     if (!g || epoch <= g.epoch) return;
     g.epoch = epoch;
@@ -1878,6 +2101,7 @@ export class LiveRelayClient {
     if (!insp || insp.active_routing_tags.length === 0) return;
     const live = new Set(insp.active_routing_tags);
     for (const [groupId, g] of this.groups) {
+      if (isWorkspaceControlGroup(groupId)) continue;
       let best = g.epoch;
       for (let e = g.epoch; e <= g.epoch + 48; e++) {
         const k = await this.keysFor(groupId, e);
@@ -1902,6 +2126,11 @@ export class LiveRelayClient {
       want.push({ g, e }, { g, e: e + 1 });
       if (g === f.voice && e > 1) want.push({ g, e: e - 1 });
     }
+    // Workspace control groups next (active workspace first) so presence/CRUD survive the cap
+    const activeWs = f.active ? this.groups.get(f.active)?.workspaceId : undefined;
+    const ctrlGroups = [...this.groups.keys()].filter(isWorkspaceControlGroup);
+    ctrlGroups.sort((a, b) => Number(this.groups.get(b)?.workspaceId === activeWs) - Number(this.groups.get(a)?.workspaceId === activeWs));
+    for (const g of ctrlGroups) want.push({ g, e: this.getEpoch(g) });
     for (const g of this.groups.keys()) want.push({ g, e: this.getEpoch(g) });
     const tags: string[] = [];
     const map = new Map<string, string>();
@@ -2198,14 +2427,67 @@ export class LiveRelayClient {
       return true;
     }
     if (!this.isLive()) return sentDirect > 0;
+    // Real-time media over HTTP: at most ONE publish in flight. On a slow link we DROP the
+    // stale batch instead of queueing it, so relay-fallback latency can never snowball.
+    if (this.sframeRelayInFlight >= 1) {
+      this.sframeRelayDropped += packets.length;
+      return sentDirect > 0;
+    }
     const parts: Uint8Array[] = [];
     for (const p of packets) {
       const len = new Uint8Array(2);
       new DataView(len.buffer).setUint16(0, p.length, false);
       parts.push(len, p);
     }
-    const r = await this.publishRaw(groupId, 'sframe_media', epoch, epoch, concatBytes(...parts));
-    return r.status === 200 || sentDirect > 0;
+    this.sframeRelayInFlight++;
+    try {
+      const r = await this.publishRaw(groupId, 'sframe_media', epoch, epoch, concatBytes(...parts));
+      return r.status === 200 || sentDirect > 0;
+    } finally {
+      this.sframeRelayInFlight--;
+    }
+  }
+
+  /** Count of real-time SFrame packets dropped (not queued) because an HTTP publish was still in flight. */
+  get droppedRelaySframePackets(): number {
+    return this.sframeRelayDropped;
+  }
+
+  /**
+   * Phase 9: publish an encrypted workspace control payload. Carried inside a normal
+   * `mls_app_msg` AES-256-GCM ciphertext (`_ctrl` field) so the blind relay routes it natively.
+   */
+  async sendControlMessage(groupId: string, payload: WorkspaceControlPayload): Promise<boolean> {
+    if (!this.isLive() || !isWorkspaceControlPayload(payload)) return false;
+    if (isWorkspaceControlGroup(groupId) && !this.groups.has(groupId)) {
+      this.ensureControlGroup(groupId.slice(WS_CTRL_PREFIX.length));
+    }
+    if (!this.groups.has(groupId)) return false;
+    let body: WorkspaceControlPayload = payload;
+    if (payload._ctrl === 'history_sync') {
+      // Keep the newest messages that fit under the relay's 64 KiB payload cap.
+      const msgs = payload.messages.slice();
+      while (msgs.length > 0 && utf8(JSON.stringify(msgs)).length > WS_CTRL_MAX_JSON_BYTES) msgs.shift();
+      body = { ...payload, messages: msgs };
+    }
+    try {
+      const epoch = this.getEpoch(groupId);
+      const keys = await this.keysFor(groupId, epoch);
+      const sealed = await sealJson(keys.appKey, epoch, 'app', {
+        id: `ctrl-${toHex(randomBytes(6))}`,
+        ch: groupId,
+        from: this.handle,
+        leaf: this.wireLeaf,
+        text: '',
+        ts: Date.now(),
+        hello: true, // legacy clients: harmless presence ping, never a rendered message
+        _ctrl: body,
+      });
+      const r = await this.publishRaw(groupId, 'mls_app_msg', epoch, epoch, sealed);
+      return r.status === 200;
+    } catch {
+      return false;
+    }
   }
 
   async sendP2pControl(groupId: string, msg: P2pControlMsg): Promise<boolean> {
@@ -2419,10 +2701,16 @@ export class LiveRelayClient {
           text: string;
           ts: number;
           hello?: boolean;
+          _ctrl?: unknown;
         }>(keys.appKey, env.epoch, 'app', payload);
         this.noteAuthenticatedEpoch(groupId, env.epoch);
         if (typeof m.leaf === 'number' && typeof m.from === 'string') {
           this.leafHandles.set(m.leaf, sanitizeHandle(m.from));
+        }
+        if (m._ctrl !== undefined || isWorkspaceControlGroup(groupId)) {
+          if (env.sender_nonce === this.nonce) return; // own control echo
+          if (isWorkspaceControlPayload(m._ctrl)) h.onControlMessage?.(groupId, m._ctrl);
+          return;
         }
         if (m.hello) {
           const cleanFrom = sanitizeHandle(m.from);

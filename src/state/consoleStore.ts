@@ -1,5 +1,5 @@
 /* ==========================================================================
-   AGORA98 / NT98 v0.3.0 — Fine-Grained SolidJS Console Store
+   AGORA98 / NT98 v0.4.0 — Fine-Grained SolidJS Console Store
    Drives:
    - Custom User Profile (`nt98.profile.v3`) + First-Run Onboarding + Backup/Restore
    - Theme Presets (`balanced | monochrome | amber | cyan`), Accent & Font Preferences
@@ -13,7 +13,7 @@
    - Real Local File & Drag-Drop Zero-Cache Chunked E2EE P2P + 0ms Auto-Vanish
    ========================================================================== */
 
-import { batch, createMemo, createSignal } from 'solid-js';
+import { batch, createEffect, createMemo, createRoot, createSignal, on } from 'solid-js';
 import { checkAppUpdate } from '../bridge/autoUpdater';
 import { deviceManager, loadDeviceSelection, saveDeviceSelection } from '../bridge/deviceManager';
 import {
@@ -36,8 +36,11 @@ import {
   P2P_SLIDING_WINDOW,
   type P2pControlMsg,
   type SwarmKeys,
+  type WorkspaceControlPayload,
   consumeStartupInviteFromLocation,
+  decryptHistorySnapshot,
   encodeAgoraInviteUri,
+  encryptHistorySnapshot,
   generateWorkspaceSecretB64Url,
   loadPersistedNetworkConfig,
   openPeerWindow,
@@ -49,6 +52,7 @@ import {
   roleLabelOf,
   rosterLeafOf,
   sanitizeHandle,
+  savePersistedNetworkConfig,
   sealSwarmChunk,
   swarmLeafHashHex,
   toHex,
@@ -83,6 +87,8 @@ import {
   type CommitFlightGhost,
   type ConsoleHistoricMessage,
   type DeviceSelectionState,
+  type DirectMessageThread,
+  type FloatingRect,
   type EphemeralTransferDescriptor,
   type KeystrokeTransportStats,
   type KeystrokeWireDissection,
@@ -91,23 +97,31 @@ import {
   type LiveTyperStream,
   type LiveVoiceStats,
   type MediaDeviceOption,
+  type MediaStageDockMode,
   type MediaTelemetrySnapshot,
   type MemberSeenEntry,
   type MlsExporterPreviewSet,
   type Nt98Server,
+  type Nt98TextChannel,
   type PlatformMediaCapabilities,
+  type PresenceMemberState,
   type RbacLogEntry,
   type RbacMemberRow,
   type RelayInspectSnapshot,
   type RelayProbeResult,
+  type RemoteMediaTrackEntry,
   type RemoteScreenPeer,
   type RemoteVoicePeer,
+  type RightPanelTabId,
   type RuntimeTelemetryDto,
   type SettingsTabId,
   type UncappedScreenShareConfig,
   type UserPreferences,
   type UserProfile,
+  type VideoTileLayout,
   type WebRtcMeshStats,
+  type WorkspaceLayoutConfig,
+  type WorkspaceLayoutPresetId,
 } from '../types/nt98';
 
 /* ==========================================================================
@@ -308,14 +322,62 @@ function buildCustomWorkspaceServer(wsId: string, name: string, relayUrl?: strin
   };
 }
 
-const BUILTIN_SERVER_IDS = new Set(['srv-nt98-core']);
+/* ==========================================================================
+   Phase 9: ZERO fake default servers. Fresh profiles start with NO servers.
+   Only an explicit `?handle=` / `?secret=` URL test param keeps the multi-tab lab server.
+   User-created & joined servers (+ custom channel lists) persist in `nt98.servers.v4`.
+   ========================================================================== */
 
-const BASE_SERVERS: Nt98Server[] = [
-  {
-    id: 'srv-nt98-core',
-    shortTag: 'AGORA98',
-    name: INITIAL_NETWORK_CFG.workspaces['srv-nt98-core']?.name ?? 'Agora98 Lounge',
-    relayEndpoint: `${INITIAL_NETWORK_CFG.workspaces['srv-nt98-core']?.relayUrl || DEFAULT_PUBLIC_RELAY_URL || CLOUD_DEFAULT_RELAY_URL}`,
+const SERVERS_STORAGE_KEY = 'nt98.servers.v4';
+const LAYOUT_STORAGE_KEY = 'nt98.layout.v4';
+const DMS_STORAGE_KEY = 'nt98.dms.v4';
+const TOMBSTONES_STORAGE_KEY = 'nt98.chan_tombstones.v4';
+const HISTORY_KEY_PREFIX = 'nt98.enc_hist.v4:';
+const LAB_SERVER_ID = 'srv-nt98-core';
+const FAKE_DEFAULT_WORKSPACE_IDS = new Set<string>([LAB_SERVER_ID, 'srv-quake-lan', 'srv-sealed-dm']);
+
+function hasQuerySecretParam(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return new URLSearchParams(window.location.search).has('secret');
+  } catch {
+    return false;
+  }
+}
+
+const LAB_SESSION = hasQueryHandleParam() || hasQuerySecretParam();
+/** Multi-tab `?handle=` lab sessions share one localStorage origin: never persist from them. */
+const PERSIST_ENABLED = !hasQueryHandleParam();
+
+const ctrlGroupOf = (wsId: string): string => `ws-ctrl:${wsId}`;
+
+const EMPTY_CHANNEL: Nt98TextChannel = {
+  id: '',
+  name: 'welcome',
+  topic: 'Create a server or join a friend with an invite link to start chatting.',
+  mlsEpoch: 1,
+  cipherSuiteLabel: 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (0x0003)',
+  rolePolicy: '256-Bit E2EE',
+  memberHandles: [],
+};
+
+const EMPTY_SERVER: Nt98Server = {
+  id: '',
+  shortTag: '--',
+  name: 'No Servers Yet',
+  relayEndpoint: 'offline',
+  treeKemLeaves: 64,
+  sealedSenderEnabled: true,
+  textChannels: [EMPTY_CHANNEL],
+  voiceRooms: [],
+};
+
+function buildLabServer(): Nt98Server {
+  return {
+    id: LAB_SERVER_ID,
+    shortTag: 'LAB',
+    name: INITIAL_NETWORK_CFG.workspaces[LAB_SERVER_ID]?.name ?? 'Test Lab',
+    relayEndpoint: `${INITIAL_NETWORK_CFG.workspaces[LAB_SERVER_ID]?.relayUrl || DEFAULT_PUBLIC_RELAY_URL || CLOUD_DEFAULT_RELAY_URL}`,
     treeKemLeaves: 64,
     sealedSenderEnabled: true,
     textChannels: [
@@ -323,15 +385,6 @@ const BASE_SERVERS: Nt98Server[] = [
         id: 'general-console',
         name: 'general',
         topic: 'End-to-end encrypted chat — type live or drag & drop files to share',
-        mlsEpoch: 1,
-        cipherSuiteLabel: 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (0x0003)',
-        rolePolicy: '256-Bit E2EE',
-        memberHandles: [INITIAL_HANDLE],
-      },
-      {
-        id: 'zero-copy-rust',
-        name: 'file-drops',
-        topic: 'Direct zero-cache P2P file sharing — transfers vanish automatically at 100%',
         mlsEpoch: 1,
         cipherSuiteLabel: 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (0x0003)',
         rolePolicy: '256-Bit E2EE',
@@ -346,36 +399,113 @@ const BASE_SERVERS: Nt98Server[] = [
         sframeCipher: 'SFrame AES-128-GCM [Epoch #1]',
         connectedPeers: [],
       },
-      {
-        id: 'voice-4k240-lab',
-        name: 'Screen Share Room',
-        codecSummary: 'Uncapped Hardware Screen Share + SFrame E2EE',
-        sframeCipher: 'SFrame AES-128-GCM [Epoch #1]',
-        connectedPeers: [],
-      },
     ],
-  },
-];
+  };
+}
 
-const INITIAL_SERVERS: Nt98Server[] = [
-  ...BASE_SERVERS,
-  ...Object.values(INITIAL_NETWORK_CFG.workspaces)
-    .filter((ws) => !BUILTIN_SERVER_IDS.has(ws.id))
-    .map((ws) => buildCustomWorkspaceServer(ws.id, ws.name, ws.relayUrl)),
-];
+function loadPersistedServers(): Nt98Server[] {
+  if (typeof localStorage === 'undefined' || !PERSIST_ENABLED) return [];
+  try {
+    const raw = localStorage.getItem(SERVERS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: Nt98Server[] = [];
+    for (const item of parsed) {
+      const srv = item as Partial<Nt98Server>;
+      if (
+        !srv ||
+        typeof srv.id !== 'string' ||
+        !srv.id ||
+        typeof srv.name !== 'string' ||
+        !Array.isArray(srv.textChannels) ||
+        srv.textChannels.length === 0
+      ) {
+        continue;
+      }
+      out.push({
+        id: srv.id,
+        shortTag: typeof srv.shortTag === 'string' && srv.shortTag ? srv.shortTag : srv.id.slice(-7).toUpperCase(),
+        name: srv.name,
+        relayEndpoint: typeof srv.relayEndpoint === 'string' ? srv.relayEndpoint : 'offline',
+        treeKemLeaves: typeof srv.treeKemLeaves === 'number' ? srv.treeKemLeaves : 64,
+        sealedSenderEnabled: srv.sealedSenderEnabled !== false,
+        textChannels: srv.textChannels.map((c) => ({
+          id: String(c.id),
+          name: String(c.name),
+          topic: typeof c.topic === 'string' ? c.topic : '',
+          mlsEpoch: typeof c.mlsEpoch === 'number' && c.mlsEpoch >= 1 ? c.mlsEpoch : 1,
+          cipherSuiteLabel:
+            typeof c.cipherSuiteLabel === 'string'
+              ? c.cipherSuiteLabel
+              : 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (0x0003)',
+          rolePolicy: typeof c.rolePolicy === 'string' ? c.rolePolicy : '256-Bit Workspace Key',
+          memberHandles: Array.isArray(c.memberHandles) ? c.memberHandles.map(String) : [INITIAL_HANDLE],
+        })),
+        voiceRooms: Array.isArray(srv.voiceRooms)
+          ? srv.voiceRooms.map((v) => ({
+              id: String(v.id),
+              name: String(v.name),
+              codecSummary:
+                typeof v.codecSummary === 'string'
+                  ? v.codecSummary
+                  : '48 kHz WebAudio DSP | End-to-End Encrypted SFrame Voice',
+              sframeCipher:
+                typeof v.sframeCipher === 'string' ? v.sframeCipher : 'SFrame AES-128-GCM [Epoch #1]',
+              connectedPeers: [],
+            }))
+          : [],
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
 
-// Register every text channel with the Blind Relay client under its isolated workspaceId
+function persistServersNow(list: Nt98Server[]): void {
+  if (typeof localStorage === 'undefined' || !PERSIST_ENABLED) return;
+  try {
+    const durable = list.filter((s) => s.id !== '' && !(LAB_SESSION && s.id === LAB_SERVER_ID));
+    localStorage.setItem(SERVERS_STORAGE_KEY, JSON.stringify(durable));
+  } catch {
+    /* ignore quota */
+  }
+}
+
+function buildInitialServers(): Nt98Server[] {
+  const persisted = loadPersistedServers();
+  const byId = new Map<string, Nt98Server>(persisted.map((s) => [s.id, s]));
+  const list: Nt98Server[] = [];
+  for (const ws of Object.values(INITIAL_NETWORK_CFG.workspaces)) {
+    const saved = byId.get(ws.id);
+    if (!saved && FAKE_DEFAULT_WORKSPACE_IDS.has(ws.id)) continue;
+    list.push(saved ?? buildCustomWorkspaceServer(ws.id, ws.name, ws.relayUrl));
+  }
+  if (LAB_SESSION && !list.some((s) => s.id === LAB_SERVER_ID)) {
+    list.unshift(buildLabServer());
+  }
+  return list;
+}
+
+const INITIAL_SERVERS: Nt98Server[] = buildInitialServers();
+
+// Register every text channel + the workspace-wide control group with the Blind Relay client
 for (const srv of INITIAL_SERVERS) {
+  relayClient.registerGroup(ctrlGroupOf(srv.id), 1, srv.id);
   for (const ch of srv.textChannels) {
     relayClient.registerGroup(ch.id, ch.mlsEpoch, srv.id);
   }
 }
 
-const INITIAL_ACTIVE_SERVER =
-  INITIAL_SERVERS.find((s) => s.id === STARTUP_INVITE?.workspaceId) ?? INITIAL_SERVERS[0];
-const INITIAL_ACTIVE_CHANNEL = INITIAL_ACTIVE_SERVER.textChannels[0];
+const INITIAL_ACTIVE_SERVER: Nt98Server =
+  INITIAL_SERVERS.find((s) => s.id === STARTUP_INVITE?.workspaceId) ??
+  INITIAL_SERVERS[0] ??
+  EMPTY_SERVER;
+const INITIAL_ACTIVE_CHANNEL: Nt98TextChannel = INITIAL_ACTIVE_SERVER.textChannels[0] ?? EMPTY_CHANNEL;
 
 function createSeededMessages(): Record<string, ConsoleHistoricMessage[]> {
+  if (!LAB_SESSION) return {};
   const now = Date.now();
   const hms = formatHms(now);
   return {
@@ -388,7 +518,7 @@ function createSeededMessages(): Record<string, ConsoleHistoricMessage[]> {
         senderLeaf: 0,
         senderHandle: 'agora98',
         isSelf: false,
-        body: `Welcome to AGORA98 v${APP_VERSION}! Your chat, voice, camera, screen share, and file transfers are end-to-end encrypted with zero cloud storage. Click [+ Create Server] or [Invite Friends] to invite others.`,
+        body: `Welcome to the AGORA98 v${APP_VERSION} test lab. Chat, voice, camera, screen share and files are end-to-end encrypted.`,
         mlsEpoch: 1,
         plaintextReady: true,
         viewportIntersected: true,
@@ -451,7 +581,6 @@ const [gettingStartedModalOpen, setGettingStartedModalOpen] = createSignal<boole
 const [gettingStartedTab, setGettingStartedTab] = createSignal<'create' | 'join' | 'setup'>(
   'create',
 );
-const [memberListOpen, setMemberListOpen] = createSignal<boolean>(false);
 const [hoverStatusHint, setHoverStatusHint] = createSignal<string>(
   'Hover any control for a quick plain-English explanation.',
 );
@@ -460,7 +589,19 @@ const [updateCheckState, setUpdateCheckState] = createSignal<AppUpdateCheckResul
 const [updateChecking, setUpdateChecking] = createSignal<boolean>(false);
 
 const [localHandle, setLocalHandle] = createSignal<string>(INITIAL_HANDLE);
-const [servers, setServers] = createSignal<Nt98Server[]>(INITIAL_SERVERS);
+const [servers, setServersRaw] = createSignal<Nt98Server[]>(INITIAL_SERVERS);
+let persistServersTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Updates the server list and persists user-created/joined servers (`nt98.servers.v4`). */
+function setServers(next: Nt98Server[] | ((prev: Nt98Server[]) => Nt98Server[])): void {
+  const resolved = typeof next === 'function' ? next(servers()) : next;
+  setServersRaw(resolved);
+  if (persistServersTimer !== null) clearTimeout(persistServersTimer);
+  persistServersTimer = setTimeout(() => {
+    persistServersTimer = null;
+    persistServersNow(servers());
+  }, 60);
+}
 const [activeServerId, setActiveServerId] = createSignal<string>(INITIAL_ACTIVE_SERVER.id);
 const [activeChannelId, setActiveChannelId] = createSignal<string>(INITIAL_ACTIVE_CHANNEL.id);
 const [connectedVoiceRoomId, setConnectedVoiceRoomId] = createSignal<string | null>(null);
@@ -481,6 +622,18 @@ const [lastStaleDropBanner, setLastStaleDropBanner] = createSignal<string | null
 const [relayStatus, setRelayStatus] = createSignal<LiveRelayStatus>(relayClient.status);
 const [relayInspect, setRelayInspect] = createSignal<RelayInspectSnapshot | null>(null);
 const [onlineHandles, setOnlineHandles] = createSignal<string[]>([INITIAL_HANDLE]);
+
+/* ----- Phase 9 signals: layout docking, presence, DMs, remote WebRTC media ----- */
+const [activeDmId, setActiveDmId] = createSignal<string | null>(null);
+const [dmThreadsAll, setDmThreadsAll] = createSignal<DirectMessageThread[]>([]);
+const [dmEpochs, setDmEpochs] = createSignal<Record<string, number>>({});
+const [presenceByServer, setPresenceByServer] = createSignal<
+  Record<string, Record<string, PresenceMemberState>>
+>({});
+const [presenceClock, setPresenceClock] = createSignal<number>(Date.now());
+const [sidetoneEnabled, setSidetoneEnabledSignal] = createSignal<boolean>(
+  Boolean(loadDeviceSelection().sidetoneEnabled),
+);
 
 const [rbacLogs, setRbacLogs] = createSignal<RbacLogEntry[]>([
   {
@@ -624,9 +777,33 @@ const [webrtcStats, setWebrtcStats] = createSignal<WebRtcMeshStats>({
 });
 
 const webrtcMesh = new WebRtcPeerMesh(relayClient, {
-  signalGroupId: INITIAL_ACTIVE_CHANNEL.id,
-  onStatsChange: (st) => setWebrtcStats(st),
+  // Workspace-wide control group: every online member is subscribed regardless of open channel
+  signalGroupId: INITIAL_ACTIVE_SERVER.id ? ctrlGroupOf(INITIAL_ACTIVE_SERVER.id) : INITIAL_ACTIVE_CHANNEL.id,
+  onStatsChange: (st) => {
+    setWebrtcStats(st);
+    refreshRelayFallbackSuppression();
+  },
+  onRemoteTrack: (entry) => {
+    setRemoteMediaStreamsRaw((prev) => [...prev.filter((e) => e.tileId !== entry.tileId), entry]);
+  },
+  onRemoteTrackEnded: (tileId) => {
+    setRemoteMediaStreamsRaw((prev) => prev.filter((e) => e.tileId !== tileId));
+  },
 });
+
+// The relay client re-announces the *active channel* on every (re)connect. WebRTC signaling must ride
+// the workspace-wide control group instead, so peers viewing different channels/DMs still negotiate.
+{
+  const originalOnRelayConnected = webrtcMesh.onRelayConnected.bind(webrtcMesh);
+  webrtcMesh.onRelayConnected = (groupId: string): void => {
+    if (groupId.startsWith('ws-ctrl:')) {
+      originalOnRelayConnected(groupId);
+      return;
+    }
+    const owner = serverIdOfChannel(groupId) ?? (activeServer().id || null);
+    originalOnRelayConnected(owner ? ctrlGroupOf(owner) : groupId);
+  };
+}
 
 const [lastRelayProbe, setLastRelayProbe] = createSignal<RelayProbeResult | null>(null);
 const [activeWorkspaceFingerprint, setActiveWorkspaceFingerprint] =
@@ -656,13 +833,31 @@ export const crispPixelMode = createMemo<boolean>(() => userPrefs().crispPixelMo
 export const localRole = createMemo(() => roleLabelOf(localHandle()));
 export const localLeaf = createMemo(() => rosterLeafOf(localHandle()));
 
+export const hasAnyServer = createMemo<boolean>(() => servers().length > 0);
+
 export const activeServer = createMemo<Nt98Server>(() => {
-  return servers().find((s) => s.id === activeServerId()) ?? servers()[0];
+  return servers().find((s) => s.id === activeServerId()) ?? servers()[0] ?? EMPTY_SERVER;
 });
 
-export const activeChannel = createMemo(() => {
+/** Active text channel — or, while a private DM is open, a synthetic DM channel (`dm:a:b`). */
+export const activeChannel = createMemo<Nt98TextChannel>(() => {
+  const dmId = activeDmId();
+  if (dmId) {
+    const thread = dmThreadsAll().find((t) => t.id === dmId);
+    if (thread) {
+      return {
+        id: thread.id,
+        name: `@${thread.peerHandle}`,
+        topic: `Private end-to-end encrypted direct message with ${thread.peerDisplayName} (@${thread.peerHandle})`,
+        mlsEpoch: dmEpochs()[thread.id] ?? 1,
+        cipherSuiteLabel: 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (0x0003)',
+        rolePolicy: '256-Bit E2EE Direct Message',
+        memberHandles: [localHandle(), thread.peerHandle],
+      };
+    }
+  }
   const srv = activeServer();
-  return srv.textChannels.find((c) => c.id === activeChannelId()) ?? srv.textChannels[0];
+  return srv.textChannels.find((c) => c.id === activeChannelId()) ?? srv.textChannels[0] ?? EMPTY_CHANNEL;
 });
 
 export const activeChannelMessages = createMemo<ConsoleHistoricMessage[]>(() => {
@@ -705,6 +900,1170 @@ export const rbacMembers = createMemo<RbacMemberRow[]>(() => {
     }))
     .sort((a, b) => (a.isSelf ? -1 : b.isSelf ? 1 : a.handle.localeCompare(b.handle)));
 });
+
+/* ==========================================================================
+   PHASE 9 — Photoshop-Style Modular Docking Layout (`nt98.layout.v4`)
+   ========================================================================== */
+
+const DEFAULT_STAGE_FLOATING: FloatingRect = { x: 140, y: 110, width: 440, height: 320 };
+const DEFAULT_TILE_RECT: FloatingRect = { x: 12, y: 12, width: 220, height: 150 };
+
+function clampNum(v: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function defaultLayoutConfig(): WorkspaceLayoutConfig {
+  return {
+    preset: 'discord',
+    leftSidebarWidthPx: 248,
+    leftSidebarCollapsed: false,
+    rightPanelWidthPx: 268,
+    rightPanelOpen: true,
+    rightPanelTab: 'members',
+    mediaStageDock: 'top',
+    mediaStageHeightPx: 280,
+    mediaStageWidthPx: 460,
+    mediaStageFloating: { ...DEFAULT_STAGE_FLOATING },
+    previewDeckHeightPx: 96,
+    tileLayouts: {},
+  };
+}
+
+function normalizeRect(raw: Partial<FloatingRect> | undefined, fb: FloatingRect): FloatingRect {
+  return {
+    x: clampNum(raw?.x, -2000, 8000, fb.x),
+    y: clampNum(raw?.y, -2000, 8000, fb.y),
+    width: clampNum(raw?.width, 120, 4000, fb.width),
+    height: clampNum(raw?.height, 80, 4000, fb.height),
+  };
+}
+
+function normalizeLayout(raw: Partial<WorkspaceLayoutConfig> | undefined): WorkspaceLayoutConfig {
+  const d = defaultLayoutConfig();
+  const r = raw ?? {};
+  const docks: MediaStageDockMode[] = ['top', 'bottom', 'left', 'right', 'floating'];
+  const tabs: RightPanelTabId[] = ['members', 'files', 'split'];
+  const presets: WorkspaceLayoutPresetId[] = ['discord', 'streamer', 'studio', 'compact', 'custom'];
+  const tiles: Record<string, VideoTileLayout> = {};
+  if (r.tileLayouts && typeof r.tileLayouts === 'object') {
+    for (const [id, t] of Object.entries(r.tileLayouts)) {
+      if (!t || typeof t !== 'object') continue;
+      const placements = ['grid', 'dock-left', 'dock-right', 'pip'];
+      tiles[id] = {
+        tileId: id,
+        placement: placements.includes(t.placement) ? t.placement : 'grid',
+        heightPx: clampNum(t.heightPx, 90, 520, 180),
+        floatingRect: normalizeRect(t.floatingRect, DEFAULT_TILE_RECT),
+      };
+    }
+  }
+  return {
+    preset: presets.includes(r.preset as WorkspaceLayoutPresetId)
+      ? (r.preset as WorkspaceLayoutPresetId)
+      : d.preset,
+    leftSidebarWidthPx: clampNum(r.leftSidebarWidthPx, 180, 420, d.leftSidebarWidthPx),
+    leftSidebarCollapsed: Boolean(r.leftSidebarCollapsed),
+    rightPanelWidthPx: clampNum(r.rightPanelWidthPx, 220, 520, d.rightPanelWidthPx),
+    rightPanelOpen: r.rightPanelOpen === undefined ? d.rightPanelOpen : Boolean(r.rightPanelOpen),
+    rightPanelTab: tabs.includes(r.rightPanelTab as RightPanelTabId)
+      ? (r.rightPanelTab as RightPanelTabId)
+      : d.rightPanelTab,
+    mediaStageDock: docks.includes(r.mediaStageDock as MediaStageDockMode)
+      ? (r.mediaStageDock as MediaStageDockMode)
+      : d.mediaStageDock,
+    mediaStageHeightPx: clampNum(r.mediaStageHeightPx, 150, 640, d.mediaStageHeightPx),
+    mediaStageWidthPx: clampNum(r.mediaStageWidthPx, 280, 860, d.mediaStageWidthPx),
+    mediaStageFloating: normalizeRect(r.mediaStageFloating, d.mediaStageFloating),
+    previewDeckHeightPx: clampNum(r.previewDeckHeightPx, 72, 240, d.previewDeckHeightPx),
+    tileLayouts: tiles,
+  };
+}
+
+interface StoredLayoutBundle {
+  current?: Partial<WorkspaceLayoutConfig>;
+  custom?: Partial<WorkspaceLayoutConfig> | null;
+}
+
+function loadStoredLayoutBundle(): StoredLayoutBundle {
+  if (typeof localStorage === 'undefined' || !PERSIST_ENABLED) return {};
+  try {
+    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as StoredLayoutBundle) : {};
+  } catch {
+    return {};
+  }
+}
+
+const INITIAL_LAYOUT_BUNDLE = loadStoredLayoutBundle();
+const [layoutConfig, setLayoutConfigSignal] = createSignal<WorkspaceLayoutConfig>(
+  normalizeLayout(INITIAL_LAYOUT_BUNDLE.current),
+);
+let customLayoutSaved: WorkspaceLayoutConfig | null = INITIAL_LAYOUT_BUNDLE.custom
+  ? normalizeLayout(INITIAL_LAYOUT_BUNDLE.custom)
+  : null;
+let persistLayoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+function persistLayoutSoon(): void {
+  if (typeof localStorage === 'undefined' || !PERSIST_ENABLED) return;
+  if (persistLayoutTimer !== null) clearTimeout(persistLayoutTimer);
+  persistLayoutTimer = setTimeout(() => {
+    persistLayoutTimer = null;
+    try {
+      localStorage.setItem(
+        LAYOUT_STORAGE_KEY,
+        JSON.stringify({ current: layoutConfig(), custom: customLayoutSaved }),
+      );
+    } catch {
+      /* ignore quota */
+    }
+  }, 160);
+}
+
+function setLayoutAndPersist(next: WorkspaceLayoutConfig): void {
+  setLayoutConfigSignal(next);
+  persistLayoutSoon();
+}
+
+const PRESET_ALIASES: Record<string, WorkspaceLayoutPresetId> = {
+  discord: 'discord',
+  'classic-discord': 'discord',
+  streamer: 'streamer',
+  'streamer-split': 'streamer',
+  studio: 'studio',
+  'pro-studio': 'studio',
+  compact: 'compact',
+  'compact-focus': 'compact',
+  custom: 'custom',
+};
+
+function layoutForPreset(id: WorkspaceLayoutPresetId): WorkspaceLayoutConfig {
+  const base = defaultLayoutConfig();
+  switch (id) {
+    case 'streamer':
+      return normalizeLayout({
+        ...base,
+        preset: 'streamer',
+        leftSidebarWidthPx: 220,
+        mediaStageDock: 'left',
+        mediaStageWidthPx: 600,
+        rightPanelOpen: false,
+        rightPanelTab: 'members',
+        tileLayouts: {
+          'self:camera': {
+            tileId: 'self:camera',
+            placement: 'pip',
+            heightPx: 150,
+            floatingRect: { x: 12, y: 12, width: 210, height: 140 },
+          },
+        },
+      });
+    case 'studio':
+      return normalizeLayout({
+        ...base,
+        preset: 'studio',
+        mediaStageDock: 'top',
+        mediaStageHeightPx: 320,
+        rightPanelOpen: true,
+        rightPanelTab: 'split',
+        rightPanelWidthPx: 360,
+        previewDeckHeightPx: 110,
+      });
+    case 'compact':
+      return normalizeLayout({
+        ...base,
+        preset: 'compact',
+        leftSidebarCollapsed: true,
+        rightPanelOpen: false,
+        mediaStageDock: 'floating',
+        mediaStageFloating: { x: 90, y: 90, width: 360, height: 270 },
+        previewDeckHeightPx: 80,
+      });
+    case 'custom':
+      return customLayoutSaved ? normalizeLayout({ ...customLayoutSaved, preset: 'custom' }) : layoutConfig();
+    default:
+      return base;
+  }
+}
+
+export function applyLayoutPreset(preset: WorkspaceLayoutPresetId): void {
+  const id = PRESET_ALIASES[String(preset)] ?? 'discord';
+  setLayoutAndPersist(layoutForPreset(id));
+}
+
+export function updateLayoutConfig(patch: Partial<WorkspaceLayoutConfig>): void {
+  const merged: Partial<WorkspaceLayoutConfig> = {
+    ...layoutConfig(),
+    ...patch,
+    preset: patch.preset ?? 'custom',
+  };
+  setLayoutAndPersist(normalizeLayout(merged));
+}
+
+export function saveCustomLayoutPreset(): void {
+  customLayoutSaved = normalizeLayout({ ...layoutConfig(), preset: 'custom' });
+  setLayoutAndPersist({ ...layoutConfig(), preset: 'custom' });
+}
+
+export function resetWorkspaceLayout(): void {
+  setLayoutAndPersist(defaultLayoutConfig());
+}
+
+export function updateVideoTileLayout(tileId: string, patch: Partial<VideoTileLayout>): void {
+  const cur = layoutConfig();
+  const prev: VideoTileLayout = cur.tileLayouts[tileId] ?? {
+    tileId,
+    placement: 'grid',
+    heightPx: 180,
+    floatingRect: { ...DEFAULT_TILE_RECT },
+  };
+  const next: VideoTileLayout = {
+    ...prev,
+    ...patch,
+    tileId,
+    floatingRect: patch.floatingRect ? { ...patch.floatingRect } : prev.floatingRect,
+  };
+  setLayoutAndPersist(
+    normalizeLayout({ ...cur, tileLayouts: { ...cur.tileLayouts, [tileId]: next } }),
+  );
+}
+
+export function setRightPanelTab(tab: RightPanelTabId): void {
+  setLayoutAndPersist(normalizeLayout({ ...layoutConfig(), rightPanelTab: tab, rightPanelOpen: true }));
+}
+
+export function openFileSharePanel(): void {
+  const cur = layoutConfig();
+  // `split` already shows Members + 📁 P2P File Share together
+  const tab: RightPanelTabId = cur.rightPanelTab === 'split' ? 'split' : 'files';
+  setLayoutAndPersist(normalizeLayout({ ...cur, rightPanelTab: tab, rightPanelOpen: true }));
+}
+
+const memberListOpen = (): boolean => layoutConfig().rightPanelOpen;
+
+function setMemberListOpen(next: boolean | ((prev: boolean) => boolean)): void {
+  const value = typeof next === 'function' ? next(memberListOpen()) : next;
+  const cur = layoutConfig();
+  setLayoutAndPersist(
+    normalizeLayout({
+      ...cur,
+      rightPanelOpen: value,
+      rightPanelTab: value && cur.rightPanelTab === 'files' ? 'members' : cur.rightPanelTab,
+    }),
+  );
+}
+
+export function setSidetoneEnabled(on: boolean): void {
+  setSidetoneEnabledSignal(on);
+  updateDeviceState({ sidetoneEnabled: on });
+  try {
+    voiceEngine?.setSidetone(on);
+  } catch {
+    /* engine not started yet */
+  }
+}
+
+/* ==========================================================================
+   PHASE 9 — Bidirectional Presence, Voice Room Occupancy & Heartbeat
+   (`presence_announce` / `presence_request` / `presence_bye` on `ws-ctrl:${serverId}`)
+   ========================================================================== */
+
+const PRESENCE_HEARTBEAT_MS = 8_000;
+const PRESENCE_STALE_MS = 25_000;
+
+function serverIdOfCtrlGroup(groupId: string): string {
+  return groupId.startsWith('ws-ctrl:') ? groupId.slice('ws-ctrl:'.length) : groupId;
+}
+
+function selfPresenceFor(serverId: string): PresenceMemberState {
+  const roomId = connectedVoiceRoomId();
+  const srv = servers().find((s) => s.id === serverId);
+  const inThisServer = Boolean(roomId && srv?.voiceRooms.some((v) => v.id === roomId));
+  const prof = userProfile();
+  const dev = deviceState();
+  return {
+    handle: localHandle(),
+    displayName: prof.displayName,
+    avatarColor: prof.avatarColor || '#2bd968',
+    online: true,
+    voiceRoomId: inThisServer ? roomId : null,
+    micMuted: dev.micMuted,
+    speakerDeafened: dev.speakerDeafened,
+    cameraOn: localCameraStream() !== null,
+    screenOn: liveScreenStats().active,
+    speaking: Boolean(inThisServer && liveVoiceStats().gateOpen && !dev.micMuted),
+    lastSeenMs: Date.now(),
+  };
+}
+
+function broadcastPresence(serverId?: string, alsoRequest = false): void {
+  if (!relayClient.isLive()) return;
+  const ids = serverId
+    ? [serverId]
+    : servers()
+        .map((s) => s.id)
+        .filter(Boolean);
+  for (const id of ids) {
+    void relayClient.sendControlMessage(ctrlGroupOf(id), {
+      _ctrl: 'presence_announce',
+      workspaceId: id,
+      member: selfPresenceFor(id),
+    });
+    if (alsoRequest) {
+      void relayClient.sendControlMessage(ctrlGroupOf(id), {
+        _ctrl: 'presence_request',
+        workspaceId: id,
+        requester: localHandle(),
+      });
+    }
+  }
+}
+
+const lastPresenceReplyAt = new Map<string, number>();
+
+function replyPresenceSoon(serverId: string): void {
+  const now = Date.now();
+  if (now - (lastPresenceReplyAt.get(serverId) ?? 0) < 1_200) return;
+  lastPresenceReplyAt.set(serverId, now);
+  window.setTimeout(() => broadcastPresence(serverId), 40 + Math.floor(Math.random() * 220));
+}
+
+function handlePresenceAnnounce(serverId: string, member: PresenceMemberState): void {
+  if (!member || typeof member.handle !== 'string' || !member.handle) return;
+  if (member.handle === localHandle()) return;
+  const known = presenceByServer()[serverId]?.[member.handle];
+  const wasOnline = Boolean(known && known.online && Date.now() - known.lastSeenMs < PRESENCE_STALE_MS);
+  const entry: PresenceMemberState = {
+    handle: member.handle,
+    displayName: member.displayName || member.handle,
+    avatarColor: member.avatarColor || '#2bd968',
+    online: true,
+    voiceRoomId: member.voiceRoomId ?? null,
+    micMuted: Boolean(member.micMuted),
+    speakerDeafened: Boolean(member.speakerDeafened),
+    cameraOn: Boolean(member.cameraOn),
+    screenOn: Boolean(member.screenOn),
+    speaking: Boolean(member.speaking),
+    lastSeenMs: Date.now(),
+  };
+  batch(() => {
+    setPresenceByServer((prev) => ({
+      ...prev,
+      [serverId]: { ...(prev[serverId] ?? {}), [member.handle]: entry },
+    }));
+    setOnlineHandles((prev) => (prev.includes(member.handle) ? prev : [...prev, member.handle]));
+  });
+  if (!wasOnline) replyPresenceSoon(serverId);
+}
+
+function handlePresenceBye(serverId: string, handle: string): void {
+  if (!handle || handle === localHandle()) return;
+  setPresenceByServer((prev) => {
+    const cur = prev[serverId]?.[handle];
+    if (!cur) return prev;
+    return {
+      ...prev,
+      [serverId]: { ...prev[serverId], [handle]: { ...cur, online: false, voiceRoomId: null, lastSeenMs: 0 } },
+    };
+  });
+  setOnlineHandles((prev) => prev.filter((h) => h !== handle));
+  setRemoteMediaStreamsRaw((prev) => prev.filter((e) => e.peerHandle !== handle));
+}
+
+export const presenceRoster = createMemo<PresenceMemberState[]>(() => {
+  const srvId = activeServer().id;
+  const now = presenceClock();
+  const self = selfPresenceFor(srvId);
+  const remote = Object.values(presenceByServer()[srvId] ?? {})
+    .filter((m) => m.handle !== self.handle)
+    .map((m) => {
+      const fresh = m.online && now - m.lastSeenMs < PRESENCE_STALE_MS;
+      return fresh ? m : { ...m, online: false, voiceRoomId: null, speaking: false };
+    })
+    .sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return a.displayName.localeCompare(b.displayName);
+    });
+  return [self, ...remote];
+});
+
+export function voiceRoomOccupants(voiceRoomId: string): PresenceMemberState[] {
+  return presenceRoster().filter((m) => m.online && m.voiceRoomId === voiceRoomId);
+}
+
+/* ==========================================================================
+   PHASE 9 — Persistent Encrypted Chat History (`nt98.enc_hist.v4:${serverId}:${channelId}`)
+   + Peer Catch-Up (`history_request` -> `history_sync`, last 50 messages dedup by id)
+   ========================================================================== */
+
+const HISTORY_CAP = 200;
+const HISTORY_SYNC_COUNT = 50;
+const HISTORY_SYNC_CHUNK = 12;
+
+let dmServerOf: Record<string, string> = {};
+
+function serverIdOfChannel(channelId: string): string | null {
+  if (!channelId) return null;
+  for (const s of servers()) {
+    if (s.textChannels.some((c) => c.id === channelId)) return s.id;
+  }
+  if (channelId.startsWith('dm:')) return dmServerOf[channelId] ?? null;
+  return null;
+}
+
+function historyStorageKey(serverId: string, channelId: string): string {
+  return `${HISTORY_KEY_PREFIX}${serverId}:${channelId}`;
+}
+
+function workspaceSecretForHistory(serverId: string): string | null {
+  try {
+    return relayClient.getWorkspaceSecretB64Url(serverId);
+  } catch {
+    return null;
+  }
+}
+
+const historySaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function scheduleHistorySave(channelId: string): void {
+  if (!PERSIST_ENABLED || typeof localStorage === 'undefined') return;
+  const srvId = serverIdOfChannel(channelId);
+  if (!srvId) return;
+  const prev = historySaveTimers.get(channelId);
+  if (prev) clearTimeout(prev);
+  historySaveTimers.set(
+    channelId,
+    setTimeout(() => {
+      historySaveTimers.delete(channelId);
+      void persistChannelHistory(srvId, channelId);
+    }, 350),
+  );
+}
+
+async function persistChannelHistory(serverId: string, channelId: string): Promise<void> {
+  const secret = workspaceSecretForHistory(serverId);
+  if (!secret) return;
+  const list = (messagesByChannel()[channelId] ?? [])
+    .filter(
+      (m) =>
+        m.senderHandle !== 'agora98' && !m.id.startsWith('welcome') && !m.id.startsWith('peer-msg-'),
+    )
+    .slice(-HISTORY_CAP)
+    .map((m) => ({ ...m, justCommittedUpward: false }));
+  try {
+    if (list.length === 0) {
+      localStorage.removeItem(historyStorageKey(serverId, channelId));
+      return;
+    }
+    const blob = await encryptHistorySnapshot(secret, channelId, list);
+    localStorage.setItem(historyStorageKey(serverId, channelId), blob);
+  } catch {
+    /* quota / crypto unavailable: history stays in memory only */
+  }
+}
+
+function mergeChannelMessages(channelId: string, incoming: ConsoleHistoricMessage[]): number {
+  if (incoming.length === 0) return 0;
+  const existing = messagesByChannel()[channelId] ?? [];
+  const ids = new Set(existing.map((m) => m.id));
+  const fresh: ConsoleHistoricMessage[] = [];
+  for (const m of incoming) {
+    if (!m.id || ids.has(m.id)) continue;
+    ids.add(m.id);
+    fresh.push(m);
+  }
+  if (fresh.length === 0) return 0;
+  setMessagesByChannel((prev) => {
+    const cur = prev[channelId] ?? [];
+    const merged = [...cur, ...fresh]
+      .sort((a, b) => a.committedAtMs - b.committedAtMs)
+      .slice(-HISTORY_CAP);
+    return { ...prev, [channelId]: merged };
+  });
+  scheduleHistorySave(channelId);
+  return fresh.length;
+}
+
+function normalizeLoadedMessage(channelId: string, raw: Partial<ConsoleHistoricMessage>): ConsoleHistoricMessage | null {
+  if (!raw || typeof raw.id !== 'string' || typeof raw.body !== 'string') return null;
+  const ts = typeof raw.committedAtMs === 'number' ? raw.committedAtMs : Date.now();
+  const handle = typeof raw.senderHandle === 'string' ? raw.senderHandle : 'member';
+  return {
+    id: raw.id,
+    channelId,
+    timestampHms: typeof raw.timestampHms === 'string' ? raw.timestampHms : formatHms(ts),
+    committedAtMs: ts,
+    senderLeaf: typeof raw.senderLeaf === 'number' ? raw.senderLeaf : 0,
+    senderHandle: handle,
+    isSelf: handle === localHandle(),
+    body: raw.body,
+    mlsEpoch: typeof raw.mlsEpoch === 'number' ? raw.mlsEpoch : 1,
+    plaintextReady: true,
+    viewportIntersected: true,
+    firstSeenHms: typeof raw.firstSeenHms === 'string' ? raw.firstSeenHms : null,
+    seenByMembers: Array.isArray(raw.seenByMembers) ? raw.seenByMembers : [],
+    justCommittedUpward: false,
+  };
+}
+
+async function loadChannelHistory(serverId: string, channelId: string): Promise<void> {
+  if (!PERSIST_ENABLED || typeof localStorage === 'undefined') return;
+  const secret = workspaceSecretForHistory(serverId);
+  if (!secret) return;
+  try {
+    const raw = localStorage.getItem(historyStorageKey(serverId, channelId));
+    if (!raw) return;
+    const arr = await decryptHistorySnapshot<Partial<ConsoleHistoricMessage>>(secret, channelId, raw);
+    const msgs = (Array.isArray(arr) ? arr : [])
+      .map((m) => normalizeLoadedMessage(channelId, m))
+      .filter((m): m is ConsoleHistoricMessage => m !== null);
+    mergeChannelMessages(channelId, msgs);
+  } catch {
+    /* corrupt or foreign-key blob: ignore */
+  }
+}
+
+function loadAllPersistedHistories(): void {
+  for (const srv of servers()) {
+    for (const ch of srv.textChannels) void loadChannelHistory(srv.id, ch.id);
+  }
+  for (const t of dmThreadsAll()) {
+    const srvId = dmServerOf[t.id];
+    if (srvId) void loadChannelHistory(srvId, t.id);
+  }
+}
+
+const lastHistoryRequestAt = new Map<string, number>();
+
+function requestChannelHistory(serverId: string | null, channelId: string, force = false): void {
+  if (!serverId || !channelId || !relayClient.isLive()) return;
+  const now = Date.now();
+  if (!force && now - (lastHistoryRequestAt.get(channelId) ?? 0) < 12_000) return;
+  lastHistoryRequestAt.set(channelId, now);
+  const list = messagesByChannel()[channelId] ?? [];
+  const sinceTs = list.length > 0 ? list[list.length - 1].committedAtMs : 0;
+  void relayClient.sendControlMessage(ctrlGroupOf(serverId), {
+    _ctrl: 'history_request',
+    channelId,
+    requester: localHandle(),
+    sinceTs,
+  });
+}
+
+function requestAllHistories(serverId: string): void {
+  const srv = servers().find((s) => s.id === serverId);
+  if (!srv) return;
+  for (const ch of srv.textChannels) requestChannelHistory(serverId, ch.id);
+  for (const t of dmThreadsAll()) {
+    if (dmServerOf[t.id] === serverId) requestChannelHistory(serverId, t.id);
+  }
+}
+
+type HistorySyncMessage = { id: string; from: string; leaf: number; text: string; ts: number; epoch: number };
+
+function toWireHistory(m: ConsoleHistoricMessage): HistorySyncMessage {
+  return {
+    id: m.id,
+    from: m.senderHandle,
+    leaf: m.senderLeaf,
+    text: m.body,
+    ts: m.committedAtMs,
+    epoch: m.mlsEpoch,
+  };
+}
+
+function sendHistorySync(serverId: string, channelId: string, msgs: ConsoleHistoricMessage[]): void {
+  if (!relayClient.isLive()) return;
+  const wire = msgs.map(toWireHistory);
+  for (let i = 0; i < Math.max(1, wire.length); i += HISTORY_SYNC_CHUNK) {
+    void relayClient.sendControlMessage(ctrlGroupOf(serverId), {
+      _ctrl: 'history_sync',
+      channelId,
+      messages: wire.slice(i, i + HISTORY_SYNC_CHUNK),
+    });
+    if (wire.length === 0) break;
+  }
+}
+
+const lastHistoryReplyAt = new Map<string, number>();
+
+function dmPeerOf(channelId: string): string | null {
+  if (!channelId.startsWith('dm:')) return null;
+  const parts = channelId.slice(3).split(':');
+  const me = localHandle();
+  if (!parts.includes(me)) return null;
+  return parts.find((p) => p !== me) ?? me;
+}
+
+function handleHistoryRequest(serverId: string, channelId: string, requester: string): void {
+  if (!requester || requester === localHandle()) return;
+  if (channelId.startsWith('dm:') && !dmPeerOf(channelId)) return;
+  const list = messagesByChannel()[channelId];
+  if (!list || list.length === 0) return;
+  const key = `${channelId}|${requester}`;
+  const now = Date.now();
+  if (now - (lastHistoryReplyAt.get(key) ?? 0) < 2_000) return;
+  lastHistoryReplyAt.set(key, now);
+  const last = list
+    .filter((m) => m.senderHandle !== 'agora98' && !m.id.startsWith('peer-msg-'))
+    .slice(-HISTORY_SYNC_COUNT);
+  if (last.length === 0) return;
+  window.setTimeout(() => sendHistorySync(serverId, channelId, last), 60 + Math.floor(Math.random() * 360));
+}
+
+function handleHistorySync(serverId: string, channelId: string, messages: HistorySyncMessage[]): void {
+  if (!channelId) return;
+  const isDm = channelId.startsWith('dm:');
+  if (isDm) {
+    const peer = dmPeerOf(channelId);
+    if (!peer || peer === localHandle()) return;
+    ensureDmThread(channelId, peer, serverId);
+  } else {
+    const srv = servers().find((s) => s.id === serverId);
+    if (!srv?.textChannels.some((c) => c.id === channelId)) return;
+  }
+  const mapped: ConsoleHistoricMessage[] = [];
+  for (const m of Array.isArray(messages) ? messages : []) {
+    if (!m || typeof m.id !== 'string' || typeof m.text !== 'string' || typeof m.from !== 'string') continue;
+    const ts = typeof m.ts === 'number' ? m.ts : Date.now();
+    mapped.push({
+      id: m.id,
+      channelId,
+      timestampHms: formatHms(ts),
+      committedAtMs: ts,
+      senderLeaf: typeof m.leaf === 'number' ? (m.leaf > 0xffff ? m.leaf >>> 16 : m.leaf) : 0,
+      senderHandle: m.from,
+      isSelf: m.from === localHandle(),
+      body: m.text,
+      mlsEpoch: typeof m.epoch === 'number' ? m.epoch : 1,
+      plaintextReady: true,
+      viewportIntersected: true,
+      firstSeenHms: null,
+      seenByMembers: [],
+      justCommittedUpward: false,
+    });
+  }
+  const added = mergeChannelMessages(channelId, mapped);
+  if (isDm && added > 0) {
+    const newest = mapped.reduce((a, m) => Math.max(a, m.committedAtMs), 0);
+    const incomingNotMine = mapped.filter((m) => !m.isSelf).length;
+    touchDmThread(channelId, {
+      lastMessageAtMs: newest,
+      unreadDelta: activeDmId() === channelId ? 0 : Math.min(added, incomingNotMine),
+    });
+  }
+}
+
+/* ==========================================================================
+   PHASE 9 — Channel / Voice Room / Server CRUD (`channel_crud`) + tombstones
+   ========================================================================== */
+
+function loadTombstones(): Set<string> {
+  if (typeof localStorage === 'undefined' || !PERSIST_ENABLED) return new Set();
+  try {
+    const raw = localStorage.getItem(TOMBSTONES_STORAGE_KEY);
+    const arr = raw ? (JSON.parse(raw) as unknown) : [];
+    return new Set(Array.isArray(arr) ? arr.map(String) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+const channelTombstones = loadTombstones();
+
+function addTombstone(id: string): void {
+  channelTombstones.add(id);
+  if (typeof localStorage === 'undefined' || !PERSIST_ENABLED) return;
+  try {
+    localStorage.setItem(TOMBSTONES_STORAGE_KEY, JSON.stringify([...channelTombstones].slice(-400)));
+  } catch {
+    /* ignore */
+  }
+}
+
+function slugifyName(raw: string, fallback: string): string {
+  const slug = raw
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 24);
+  return slug || fallback;
+}
+
+function buildTextChannel(id: string, name: string, topic: string, epoch = 1): Nt98TextChannel {
+  return {
+    id,
+    name,
+    topic: topic || 'End-to-end encrypted chat',
+    mlsEpoch: epoch,
+    cipherSuiteLabel: 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (0x0003)',
+    rolePolicy: '256-Bit Workspace Key',
+    memberHandles: [localHandle()],
+  };
+}
+
+function applyChannelAdd(serverId: string, channel: Nt98TextChannel): boolean {
+  const srv = servers().find((s) => s.id === serverId);
+  if (!srv || srv.textChannels.some((c) => c.id === channel.id) || channelTombstones.has(channel.id)) {
+    return false;
+  }
+  relayClient.registerGroup(channel.id, channel.mlsEpoch, serverId);
+  setServers((prev) =>
+    prev.map((s) => (s.id === serverId ? { ...s, textChannels: [...s.textChannels, channel] } : s)),
+  );
+  void loadChannelHistory(serverId, channel.id);
+  requestChannelHistory(serverId, channel.id, true);
+  return true;
+}
+
+function applyVoiceAdd(serverId: string, id: string, name: string): boolean {
+  const srv = servers().find((s) => s.id === serverId);
+  if (!srv || srv.voiceRooms.some((v) => v.id === id) || channelTombstones.has(id)) return false;
+  setServers((prev) =>
+    prev.map((s) =>
+      s.id === serverId
+        ? {
+            ...s,
+            voiceRooms: [
+              ...s.voiceRooms,
+              {
+                id,
+                name,
+                codecSummary: '48 kHz WebAudio DSP | End-to-End Encrypted SFrame Voice',
+                sframeCipher: 'SFrame AES-128-GCM [Epoch #1]',
+                connectedPeers: [],
+              },
+            ],
+          }
+        : s,
+    ),
+  );
+  return true;
+}
+
+function removeChannelHistory(serverId: string, channelId: string): void {
+  try {
+    localStorage.removeItem(historyStorageKey(serverId, channelId));
+  } catch {
+    /* ignore */
+  }
+  setMessagesByChannel((prev) => {
+    if (!(channelId in prev)) return prev;
+    const copy = { ...prev };
+    delete copy[channelId];
+    return copy;
+  });
+}
+
+function applyChannelDelete(serverId: string, channelId: string, isVoice: boolean): void {
+  const srv = servers().find((s) => s.id === serverId);
+  if (!srv) return;
+  addTombstone(channelId);
+  if (isVoice) {
+    if (!srv.voiceRooms.some((v) => v.id === channelId)) return;
+    if (connectedVoiceRoomId() === channelId) void leaveVoiceRoom();
+    setServers((prev) =>
+      prev.map((s) =>
+        s.id === serverId ? { ...s, voiceRooms: s.voiceRooms.filter((v) => v.id !== channelId) } : s,
+      ),
+    );
+    return;
+  }
+  // The primary (first) text channel carries SFrame media keys and can never be deleted
+  if (srv.textChannels[0]?.id === channelId) return;
+  if (!srv.textChannels.some((c) => c.id === channelId)) return;
+  const wasActive = activeServerId() === serverId && activeChannelId() === channelId && !activeDmId();
+  setServers((prev) =>
+    prev.map((s) =>
+      s.id === serverId ? { ...s, textChannels: s.textChannels.filter((c) => c.id !== channelId) } : s,
+    ),
+  );
+  removeChannelHistory(serverId, channelId);
+  if (wasActive) {
+    const first = servers().find((s) => s.id === serverId)?.textChannels[0];
+    if (first) selectChannel(first.id);
+  }
+}
+
+function broadcastChannelCrud(
+  serverId: string,
+  op: 'add_text' | 'del_text' | 'add_voice' | 'del_voice',
+  channelId: string,
+  name: string,
+  topic?: string,
+): void {
+  if (!relayClient.isLive()) return;
+  void relayClient.sendControlMessage(ctrlGroupOf(serverId), {
+    _ctrl: 'channel_crud',
+    workspaceId: serverId,
+    op,
+    channelId,
+    name,
+    topic,
+    actor: localHandle(),
+    ts: Date.now(),
+  });
+}
+
+function handleChannelCrud(p: Extract<WorkspaceControlPayload, { _ctrl: 'channel_crud' }>): void {
+  if (!p.workspaceId || !p.channelId) return;
+  if (p.actor === localHandle()) return;
+  if (p.op === 'add_text') {
+    applyChannelAdd(p.workspaceId, buildTextChannel(p.channelId, p.name, p.topic ?? ''));
+  } else if (p.op === 'add_voice') {
+    applyVoiceAdd(p.workspaceId, p.channelId, p.name);
+  } else if (p.op === 'del_text') {
+    applyChannelDelete(p.workspaceId, p.channelId, false);
+  } else if (p.op === 'del_voice') {
+    applyChannelDelete(p.workspaceId, p.channelId, true);
+  }
+}
+
+const lastChannelResyncAt = new Map<string, number>();
+
+/** Re-broadcast our custom channels/rooms so a newly joined member converges (idempotent adds). */
+function resyncCustomChannelsToPeers(serverId: string): void {
+  const now = Date.now();
+  if (now - (lastChannelResyncAt.get(serverId) ?? 0) < 6_000) return;
+  lastChannelResyncAt.set(serverId, now);
+  const srv = servers().find((s) => s.id === serverId);
+  if (!srv) return;
+  window.setTimeout(() => {
+    srv.textChannels.slice(1).forEach((c) => broadcastChannelCrud(serverId, 'add_text', c.id, c.name, c.topic));
+    srv.voiceRooms.slice(1).forEach((v) => broadcastChannelCrud(serverId, 'add_voice', v.id, v.name));
+  }, 200 + Math.floor(Math.random() * 500));
+}
+
+export async function createTextChannel(name: string, topic = ''): Promise<void> {
+  const srv = activeServer();
+  if (!srv.id) return;
+  const slug = slugifyName(name, 'new-channel');
+  const id = `${srv.id}-ch-${slug}-${toHex(randomBytes(2))}`;
+  const channel = buildTextChannel(id, slug, topic.trim());
+  if (!applyChannelAdd(srv.id, channel)) return;
+  broadcastChannelCrud(srv.id, 'add_text', id, slug, channel.topic);
+  selectChannel(id);
+}
+
+export async function deleteTextChannel(channelId: string): Promise<void> {
+  const srv = activeServer();
+  const owner = servers().find((s) => s.textChannels.some((c) => c.id === channelId)) ?? srv;
+  if (!owner.id || owner.textChannels[0]?.id === channelId) return;
+  const ch = owner.textChannels.find((c) => c.id === channelId);
+  if (!ch) return;
+  applyChannelDelete(owner.id, channelId, false);
+  broadcastChannelCrud(owner.id, 'del_text', channelId, ch.name);
+}
+
+export async function createVoiceRoom(name: string): Promise<void> {
+  const srv = activeServer();
+  if (!srv.id) return;
+  const clean = name.trim().replace(/\s+/g, ' ').slice(0, 28) || 'Voice Room';
+  const id = `${srv.id}-vr-${slugifyName(clean, 'room')}-${toHex(randomBytes(2))}`;
+  if (!applyVoiceAdd(srv.id, id, clean)) return;
+  broadcastChannelCrud(srv.id, 'add_voice', id, clean);
+}
+
+export async function deleteVoiceRoom(roomId: string): Promise<void> {
+  const owner = servers().find((s) => s.voiceRooms.some((v) => v.id === roomId));
+  if (!owner) return;
+  const room = owner.voiceRooms.find((v) => v.id === roomId);
+  if (!room) return;
+  applyChannelDelete(owner.id, roomId, true);
+  broadcastChannelCrud(owner.id, 'del_voice', roomId, room.name);
+}
+
+export function deleteOrLeaveServer(serverId: string): void {
+  const srv = servers().find((s) => s.id === serverId);
+  if (!srv) return;
+  if (relayClient.isLive()) {
+    void relayClient.sendControlMessage(ctrlGroupOf(serverId), {
+      _ctrl: 'presence_bye',
+      workspaceId: serverId,
+      handle: localHandle(),
+    });
+  }
+  if (srv.voiceRooms.some((v) => v.id === connectedVoiceRoomId())) void hangUpCallInternal();
+  for (const ch of srv.textChannels) removeChannelHistory(serverId, ch.id);
+  // Private DMs carried by this server go with it
+  const droppedDms = dmThreadsAll().filter((t) => dmServerOf[t.id] === serverId);
+  for (const t of droppedDms) {
+    removeChannelHistory(serverId, t.id);
+    delete dmServerOf[t.id];
+  }
+  if (droppedDms.length > 0) {
+    setDmThreadsAll((prev) => prev.filter((t) => !droppedDms.some((d) => d.id === t.id)));
+    persistDmsNow();
+  }
+  try {
+    const cfg = loadPersistedNetworkConfig();
+    if (cfg.workspaces[serverId]) {
+      delete cfg.workspaces[serverId];
+      savePersistedNetworkConfig(cfg);
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    relayClient.unregisterWorkspace(serverId);
+  } catch {
+    /* ignore */
+  }
+  setPresenceByServer((prev) => {
+    const copy = { ...prev };
+    delete copy[serverId];
+    return copy;
+  });
+  const remaining = servers().filter((s) => s.id !== serverId);
+  const wasActive = activeServerId() === serverId;
+  setServers(remaining);
+  if (wasActive) {
+    if (remaining[0]) {
+      selectServer(remaining[0].id);
+    } else {
+      batch(() => {
+        setActiveServerId('');
+        setActiveChannelId('');
+        setActiveDmId(null);
+        setPeerLiveStreams({});
+      });
+    }
+  }
+  setInviteStatusBanner({
+    kind: 'ok',
+    text: `Left server "${srv.name}" and erased its local keys & history from this device.`,
+  });
+}
+
+/* ==========================================================================
+   PHASE 9 — 1-on-1 Direct Messages (`dm:<sortedHandles>`)
+   ========================================================================== */
+
+function persistDmsNow(): void {
+  if (typeof localStorage === 'undefined' || !PERSIST_ENABLED) return;
+  try {
+    localStorage.setItem(
+      DMS_STORAGE_KEY,
+      JSON.stringify({ threads: dmThreadsAll(), serverOf: dmServerOf, epochs: dmEpochs() }),
+    );
+  } catch {
+    /* ignore */
+  }
+}
+
+function loadPersistedDms(): void {
+  if (typeof localStorage === 'undefined' || !PERSIST_ENABLED) return;
+  try {
+    const raw = localStorage.getItem(DMS_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as {
+      threads?: DirectMessageThread[];
+      serverOf?: Record<string, string>;
+      epochs?: Record<string, number>;
+    };
+    const me = INITIAL_HANDLE;
+    const threads = (parsed.threads ?? []).filter(
+      (t) =>
+        t &&
+        typeof t.id === 'string' &&
+        t.id.startsWith('dm:') &&
+        t.id.slice(3).split(':').includes(me) &&
+        parsed.serverOf?.[t.id] &&
+        INITIAL_SERVERS.some((s) => s.id === parsed.serverOf?.[t.id]),
+    );
+    dmServerOf = { ...(parsed.serverOf ?? {}) };
+    setDmEpochs(parsed.epochs ?? {});
+    setDmThreadsAll(threads);
+    for (const t of threads) {
+      relayClient.registerGroup(t.id, dmEpochs()[t.id] ?? 1, dmServerOf[t.id]);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+loadPersistedDms();
+
+export const dmThreads = createMemo<DirectMessageThread[]>(() => {
+  const srvId = activeServer().id;
+  return dmThreadsAll()
+    .filter((t) => dmServerOf[t.id] === srvId)
+    .slice()
+    .sort((a, b) => b.lastMessageAtMs - a.lastMessageAtMs);
+});
+
+function ensureDmThread(
+  dmId: string,
+  peerHandle: string,
+  serverId: string,
+  peerDisplayName?: string,
+): DirectMessageThread {
+  dmServerOf[dmId] = dmServerOf[dmId] ?? serverId;
+  relayClient.registerGroup(dmId, dmEpochs()[dmId] ?? 1, dmServerOf[dmId]);
+  const existing = dmThreadsAll().find((t) => t.id === dmId);
+  if (existing) return existing;
+  const known = presenceByServer()[serverId]?.[peerHandle];
+  const thread: DirectMessageThread = {
+    id: dmId,
+    peerHandle,
+    peerDisplayName: peerDisplayName || known?.displayName || peerHandle,
+    peerColor: known?.avatarColor || '#2bd968',
+    unreadCount: 0,
+    lastMessageAtMs: Date.now(),
+  };
+  setDmThreadsAll((prev) => [...prev, thread]);
+  persistDmsNow();
+  void loadChannelHistory(dmServerOf[dmId], dmId);
+  return thread;
+}
+
+function touchDmThread(dmId: string, patch: { lastMessageAtMs?: number; unreadDelta?: number; resetUnread?: boolean }): void {
+  setDmThreadsAll((prev) =>
+    prev.map((t) =>
+      t.id !== dmId
+        ? t
+        : {
+            ...t,
+            lastMessageAtMs: Math.max(t.lastMessageAtMs, patch.lastMessageAtMs ?? 0),
+            unreadCount: patch.resetUnread ? 0 : t.unreadCount + (patch.unreadDelta ?? 0),
+          },
+    ),
+  );
+  persistDmsNow();
+}
+
+export function openOrCreateDm(peerHandle: string, peerDisplayName?: string): void {
+  const me = localHandle();
+  const peer = sanitizeHandle(peerHandle);
+  const srvId = activeServer().id;
+  if (!peer || peer === me || !srvId) return;
+  const id = `dm:${[me, peer].sort().join(':')}`;
+  ensureDmThread(id, peer, srvId, peerDisplayName);
+  const carrier = dmServerOf[id] ?? srvId;
+  touchDmThread(id, { resetUnread: true });
+  batch(() => {
+    setActiveServerId(carrier);
+    setActiveDmId(id);
+    setPeerLiveStreams({});
+  });
+  relayClient.setFocus({ active: id });
+  void syncExportersAndSFrameRing(id, dmEpochs()[id] ?? 1);
+  void refreshChannelTransfers(id);
+  void loadChannelHistory(carrier, id);
+  requestChannelHistory(carrier, id, true);
+  // Let the peer's client auto-create the DM thread (+ unread badge) via the workspace control group
+  sendHistorySync(carrier, id, (messagesByChannel()[id] ?? []).slice(-HISTORY_SYNC_COUNT));
+}
+
+export function closeDm(): void {
+  if (!activeDmId()) return;
+  setActiveDmId(null);
+  const ch = activeChannel();
+  relayClient.setFocus({ active: ch.id || undefined });
+}
+
+/* ==========================================================================
+   PHASE 9 — WebRTC media wiring (voice / camera / screen) + call buttons
+   ========================================================================== */
+
+const [remoteMediaStreamsRaw, setRemoteMediaStreamsRaw] = createSignal<RemoteMediaTrackEntry[]>([]);
+
+export const callActive = createMemo<boolean>(() => connectedVoiceRoomId() !== null);
+
+export const remoteMediaStreams = createMemo<RemoteMediaTrackEntry[]>(() => {
+  const raw = remoteMediaStreamsRaw();
+  return callActive() ? raw : raw.filter((e) => e.kind === 'screen');
+});
+
+/** Server that owns live voice/screen media: the call's server, else the active server. */
+function mediaServer(): Nt98Server {
+  const room = connectedVoiceRoomId();
+  if (room) {
+    const owner = servers().find((s) => s.voiceRooms.some((v) => v.id === room));
+    if (owner) return owner;
+  }
+  return activeServer();
+}
+
+/** SFrame media packets always ride the media server's primary text-channel group. */
+function mediaGroup(): { id: string; epoch: number } {
+  const ch = mediaServer().textChannels[0] ?? EMPTY_CHANNEL;
+  return { id: ch.id, epoch: ch.mlsEpoch };
+}
+
+const attachedLocalMedia: Record<'voice' | 'camera' | 'screen', MediaStream | null> = {
+  voice: null,
+  camera: null,
+  screen: null,
+};
+
+function attachLocalMedia(kind: 'voice' | 'camera' | 'screen', stream: MediaStream | null): void {
+  if (attachedLocalMedia[kind] === stream) return;
+  attachedLocalMedia[kind] = stream;
+  try {
+    webrtcMesh.setLocalMediaStream(kind, stream);
+  } catch {
+    /* mesh not ready: relay fallback keeps media flowing */
+  }
+}
+
+/** Pushes processed mic audio, camera and screen `MediaStream`s into the WebRTC mesh. */
+function syncLocalMediaToMesh(): void {
+  const inCall = connectedVoiceRoomId() !== null;
+  attachLocalMedia('voice', inCall ? (voiceEngine?.getProcessedAudioStream() ?? null) : null);
+  attachLocalMedia('camera', inCall ? localCameraStream() : null);
+  attachLocalMedia('screen', screenEngine?.active ? liveScreenStream() : null);
+  refreshRelayFallbackSuppression();
+}
+
+function refreshRelayFallbackSuppression(): void {
+  try {
+    // Only silence the HTTP fallback once EVERY known peer is reachable over WebRTC (3+ peer safe)
+    voiceEngine?.setSuppressRelayFallback(
+      webrtcMesh.hasConnectedPeer() && webrtcMesh.allKnownPeersConnected(),
+    );
+  } catch {
+    /* ignore */
+  }
+}
+
+function primaryRoomIdOfActiveServer(): string | null {
+  return activeServer().voiceRooms[0]?.id ?? null;
+}
+
+export async function startVoiceOnlyCall(roomId?: string): Promise<void> {
+  const id = roomId ?? connectedVoiceRoomId() ?? primaryRoomIdOfActiveServer();
+  if (!id) {
+    setHoverStatusHint('Create a server (or a voice room) first to start a call.');
+    return;
+  }
+  if (localCameraStream()) await toggleCameraActive();
+  if (connectedVoiceRoomId() !== id) await toggleVoiceRoom(id);
+  syncLocalMediaToMesh();
+}
+
+export async function startVideoCall(roomId?: string): Promise<void> {
+  const id = roomId ?? connectedVoiceRoomId() ?? primaryRoomIdOfActiveServer();
+  if (!id) {
+    setHoverStatusHint('Create a server (or a voice room) first to start a call.');
+    return;
+  }
+  if (connectedVoiceRoomId() !== id) await toggleVoiceRoom(id);
+  if (!localCameraStream()) await toggleCameraActive();
+  syncLocalMediaToMesh();
+}
+
+async function hangUpCallInternal(): Promise<void> {
+  if (screenEngine?.active) await stopUncappedScreenShare();
+  if (localCameraStream()) await toggleCameraActive();
+  await leaveVoiceRoom();
+}
+
+export function hangUpCall(): void {
+  void hangUpCallInternal();
+}
 
 /* ==========================================================================
    Profile, Preferences, Modals, Hardware Devices & Auto-Updater Actions
@@ -862,6 +2221,7 @@ export function updateDeviceState(patch: Partial<DeviceSelectionState>): void {
   setDeviceState(next);
   if (patch.micMuted !== undefined) {
     voiceEngine?.setMuted(patch.micMuted);
+    applyMicMuteToProcessedStream(patch.micMuted);
   }
   if (patch.inputGainPct !== undefined) {
     voiceEngine?.setInputGain(patch.inputGainPct);
@@ -910,6 +2270,20 @@ export function updateDeviceState(patch: Partial<DeviceSelectionState>): void {
   }
 }
 
+/** Ensures WebRTC-sent processed mic audio honours the mute button even if the DSP graph stays open. */
+function applyMicMuteToProcessedStream(muted: boolean): void {
+  try {
+    voiceEngine
+      ?.getProcessedAudioStream()
+      ?.getAudioTracks()
+      .forEach((t) => {
+        t.enabled = !muted;
+      });
+  } catch {
+    /* ignore */
+  }
+}
+
 export function toggleMicMute(): void {
   const next = !deviceState().micMuted;
   updateDeviceState({ micMuted: next });
@@ -928,6 +2302,7 @@ export async function toggleCameraActive(): Promise<void> {
     }
     setLocalCameraStream(null);
     updateDeviceState({ cameraActive: false });
+    syncLocalMediaToMesh();
     return;
   }
 
@@ -945,8 +2320,10 @@ export async function toggleCameraActive(): Promise<void> {
       videoTrack.onended = () => {
         setLocalCameraStream(null);
         updateDeviceState({ cameraActive: false });
+        syncLocalMediaToMesh();
       };
     }
+    syncLocalMediaToMesh();
   } catch (err) {
     setLocalCameraStream(null);
     updateDeviceState({ cameraActive: false });
@@ -985,12 +2362,26 @@ export function toggleInteractiveDemoBot(enabled?: boolean): void {
    SFrame Key Ring Sync Helper
    ========================================================================== */
 
-async function syncExportersAndSFrameRing(channelId: string, epoch: number): Promise<void> {
+/** True when `channelId` is the primary (first) text channel of the server that owns live media. */
+function isMediaPrimaryGroup(channelId: string): boolean {
+  const media = mediaServer();
+  return Boolean(media.id) && media.textChannels[0]?.id === channelId;
+}
+
+async function syncExportersAndSFrameRing(
+  channelId: string,
+  epoch: number,
+  forceRing = false,
+): Promise<void> {
+  if (!channelId) return;
   try {
     const preview = await relayClient.exportersPreview(channelId, epoch);
     if (activeChannel().id === channelId) {
       setActiveMlsExportersState(preview);
     }
+    // SFrame keys come ONLY from the media server's primary group so voice/screen packets stay
+    // decryptable no matter which channel (or DM) each member is currently viewing.
+    if (!forceRing && !isMediaPrimaryGroup(channelId)) return;
     for (let e = Math.max(1, epoch - 2); e <= epoch; e++) {
       const k = await relayClient.keysFor(channelId, e);
       sframeRing.install(e, k.sframeBase);
@@ -1008,6 +2399,12 @@ async function syncExportersAndSFrameRing(channelId: string, epoch: number): Pro
 }
 
 function setChannelEpochInState(channelId: string, nextEpoch: number): void {
+  if (channelId.startsWith('dm:')) {
+    setDmEpochs((prev) => ({ ...prev, [channelId]: Math.max(prev[channelId] ?? 1, nextEpoch) }));
+    persistDmsNow();
+    void syncExportersAndSFrameRing(channelId, nextEpoch);
+    return;
+  }
   setServers((prev) =>
     prev.map((srv) => ({
       ...srv,
@@ -1150,6 +2547,7 @@ export function generateNew256BitRoom(customRoomName?: string): {
     (cfgUrl && cfgUrl !== 'offline' ? cfgUrl : DEFAULT_PUBLIC_RELAY_URL || CLOUD_DEFAULT_RELAY_URL);
 
   const newSrv = buildCustomWorkspaceServer(serverId, cleanName, relayUrl);
+  relayClient.registerGroup(ctrlGroupOf(newSrv.id), 1, newSrv.id);
   for (const ch of newSrv.textChannels) {
     relayClient.registerGroup(ch.id, ch.mlsEpoch, newSrv.id);
   }
@@ -1187,6 +2585,7 @@ export async function createServerOneClick(
   const cloudRelayUrl = CLOUD_DEFAULT_RELAY_URL;
   const newSrv = buildCustomWorkspaceServer(serverId, cleanName, cloudRelayUrl);
 
+  relayClient.registerGroup(ctrlGroupOf(newSrv.id), 1, newSrv.id);
   for (const ch of newSrv.textChannels) {
     relayClient.registerGroup(ch.id, ch.mlsEpoch, newSrv.id);
   }
@@ -1339,6 +2738,7 @@ export async function joinWorkspaceFromInviteUri(
         parsed.workspaceName,
         parsed.relayUrl,
       );
+      relayClient.registerGroup(ctrlGroupOf(targetSrv.id), 1, targetSrv.id);
       for (const ch of targetSrv.textChannels) {
         relayClient.registerGroup(ch.id, ch.mlsEpoch, targetSrv.id);
       }
@@ -1390,6 +2790,7 @@ export function selectServer(serverId: string): void {
   const firstCh = target.textChannels[0];
   batch(() => {
     setActiveServerId(serverId);
+    setActiveDmId(null);
     if (firstCh) setActiveChannelId(firstCh.id);
     setPeerLiveStreams({});
   });
@@ -1398,22 +2799,34 @@ export function selectServer(serverId: string): void {
     relayClient.setFocus({ active: firstCh.id });
     if (relayClient.isLive()) {
       void relayClient.sendHello();
-      webrtcMesh.onRelayConnected(firstCh.id);
+      webrtcMesh.onRelayConnected(ctrlGroupOf(serverId));
     }
-    void syncExportersAndSFrameRing(firstCh.id, firstCh.mlsEpoch);
+    void syncExportersAndSFrameRing(firstCh.id, firstCh.mlsEpoch, !connectedVoiceRoomId());
     void refreshChannelTransfers(firstCh.id);
   }
+  // Presence + catch-up for the server we just opened (second pass covers SSE re-subscription lag)
+  broadcastPresence(serverId, true);
+  requestAllHistories(serverId);
+  window.setTimeout(() => {
+    broadcastPresence(serverId, true);
+    requestAllHistories(serverId);
+  }, 1800);
 }
 
 export function selectChannel(channelId: string): void {
-  const ch = activeServer().textChannels.find((c) => c.id === channelId);
+  const srv = servers().find((s) => s.textChannels.some((c) => c.id === channelId));
+  const ch = srv?.textChannels.find((c) => c.id === channelId);
   batch(() => {
+    if (srv && srv.id !== activeServerId()) setActiveServerId(srv.id);
+    setActiveDmId(null);
     setActiveChannelId(channelId);
     setPeerLiveStreams({});
   });
   relayClient.setFocus({ active: channelId });
   if (ch) void syncExportersAndSFrameRing(ch.id, ch.mlsEpoch);
   void refreshChannelTransfers(channelId);
+  // Messages must never "disappear" when switching channels: pull anything we missed from peers
+  if (srv) requestChannelHistory(srv.id, channelId);
 }
 
 export function toggleCrispPixelMode(): void {
@@ -1541,7 +2954,7 @@ function flushVoiceBatch(): void {
   const batchToSend = voiceOutboundBatch;
   voiceOutboundBatch = [];
   if (relayClient.isLive()) {
-    void relayClient.sendSframePackets(activeChannel().id, batchToSend);
+    void relayClient.sendSframePackets(mediaGroup().id, batchToSend);
   }
 }
 
@@ -1554,8 +2967,10 @@ export async function toggleVoiceRoom(roomId: string): Promise<void> {
     await leaveVoiceRoom();
   }
 
-  const ch = activeChannel();
-  await syncExportersAndSFrameRing(ch.id, ch.mlsEpoch);
+  const roomOwner = servers().find((s) => s.voiceRooms.some((v) => v.id === roomId));
+  const voiceGroup = roomOwner?.textChannels[0] ?? activeChannel();
+  relayClient.setFocus({ voice: voiceGroup.id });
+  await syncExportersAndSFrameRing(voiceGroup.id, voiceGroup.mlsEpoch, true);
 
   voiceEngine = new VoiceEngine({
     onMeter: (m) => {
@@ -1573,7 +2988,7 @@ export async function toggleVoiceRoom(roomId: string): Promise<void> {
     },
     onFrame: (body) => {
       if (deviceState().micMuted) return;
-      const epoch = activeChannel().mlsEpoch;
+      const epoch = mediaGroup().epoch;
       const pkt = buildMediaPacket(MEDIA_TYPE.VOICE, localHandle(), body);
       const ctr = ++sframeCounter;
       void sframeRing
@@ -1618,6 +3033,13 @@ export async function toggleVoiceRoom(roomId: string): Promise<void> {
     }
     voiceBatchTimer = window.setInterval(flushVoiceBatch, 90);
     setConnectedVoiceRoomId(roomId);
+    try {
+      voiceEngine.setSidetone(sidetoneEnabled());
+    } catch {
+      /* sidetone optional */
+    }
+    applyMicMuteToProcessedStream(dev.micMuted);
+    syncLocalMediaToMesh();
     setLiveVoiceStats((prev) => ({
       ...prev,
       active: true,
@@ -1651,6 +3073,7 @@ export async function leaveVoiceRoom(): Promise<void> {
     voiceEngine = null;
   }
   setConnectedVoiceRoomId(null);
+  syncLocalMediaToMesh();
   setLiveVoiceStats((prev) => ({
     ...prev,
     active: false,
@@ -1684,8 +3107,8 @@ export async function startLiveUncappedScreenShare(
   nextConfig: UncappedScreenShareConfig = screenShareConfig(),
 ): Promise<void> {
   setScreenShareConfig(nextConfig);
-  const ch = activeChannel();
-  await syncExportersAndSFrameRing(ch.id, ch.mlsEpoch);
+  const mediaGrp = mediaGroup();
+  await syncExportersAndSFrameRing(mediaGrp.id, mediaGrp.epoch, true);
 
   if (screenEngine?.active) {
     await screenEngine.applyConfig({
@@ -1709,7 +3132,7 @@ export async function startLiveUncappedScreenShare(
       dv.setFloat64(8, tsMs, false);
       const ctr = ++sframeCounter;
       void sframeRing
-        .encrypt(activeChannel().mlsEpoch, relayClient.wireLeaf, ctr, desc)
+        .encrypt(mediaGroup().epoch, relayClient.wireLeaf, ctr, desc)
         .then(() => {
           setLiveScreenStats((prev) => ({ ...prev, sframeFrames: prev.sframeFrames + 1 }));
           setMediaTelemetry((prev) => ({
@@ -1739,8 +3162,8 @@ export async function startLiveUncappedScreenShare(
       const pkt = buildMediaPacket(MEDIA_TYPE.SCREEN_THUMB, localHandle(), jpeg);
       const ctr = ++sframeCounter;
       void sframeRing
-        .encrypt(activeChannel().mlsEpoch, relayClient.wireLeaf, ctr, pkt)
-        .then((encFrame) => relayClient.sendSframePackets(activeChannel().id, [encFrame]))
+        .encrypt(mediaGroup().epoch, relayClient.wireLeaf, ctr, pkt)
+        .then((encFrame) => relayClient.sendSframePackets(mediaGroup().id, [encFrame]))
         .catch(() => undefined);
     },
     onEnded: () => {
@@ -1756,6 +3179,7 @@ export async function startLiveUncappedScreenShare(
   });
 
   setLiveScreenStream(started.stream);
+  syncLocalMediaToMesh();
   setLiveScreenStats({
     active: true,
     source: started.source,
@@ -1812,6 +3236,7 @@ export async function stopUncappedScreenShare(): Promise<void> {
     screenEngine = null;
   }
   setLiveScreenStream(null);
+  syncLocalMediaToMesh();
   setLiveScreenStats((prev) => ({
     ...prev,
     active: false,
@@ -1822,8 +3247,8 @@ export async function stopUncappedScreenShare(): Promise<void> {
   if (relayClient.isLive()) {
     const pkt = buildMediaPacket(MEDIA_TYPE.SCREEN_STOP, localHandle(), new Uint8Array(0));
     void sframeRing
-      .encrypt(activeChannel().mlsEpoch, relayClient.wireLeaf, ++sframeCounter, pkt)
-      .then((enc) => relayClient.sendSframePackets(activeChannel().id, [enc]))
+      .encrypt(mediaGroup().epoch, relayClient.wireLeaf, ++sframeCounter, pkt)
+      .then((enc) => relayClient.sendSframePackets(mediaGroup().id, [enc]))
       .catch(() => undefined);
   }
   const snap = await ipcStopUncappedScreenshare();
@@ -1866,6 +3291,7 @@ export async function handleLocalInputUpdate(
   setLocalDraft(nextValue);
 
   const channel = activeChannel();
+  if (!channel.id) return;
   if (relayClient.isLive()) {
     const sent = await relayClient.sendKeystroke(
       channel.id,
@@ -1933,6 +3359,10 @@ export async function commitLocalMessage(): Promise<void> {
   const raw = localDraft().trim();
   if (!raw) return;
   const channel = activeChannel();
+  if (!channel.id) {
+    setHoverStatusHint('Create or join a server first to send messages.');
+    return;
+  }
   const myHandle = localHandle();
   const myLeaf = localLeaf();
 
@@ -1973,6 +3403,12 @@ export async function commitLocalMessage(): Promise<void> {
     };
     appendHistoricMessage(channel.id, newMsg);
     await relayClient.sendAppMessage(channel.id, msgId, raw, now);
+    if (channel.id.startsWith('dm:')) {
+      touchDmThread(channel.id, { lastMessageAtMs: now });
+      // Also mirror over the workspace control group so the peer's client auto-opens this DM
+      const carrier = dmServerOf[channel.id] ?? activeServer().id;
+      if (carrier) sendHistorySync(carrier, channel.id, [newMsg]);
+    }
     return;
   }
 
@@ -2022,13 +3458,15 @@ export async function commitLocalMessage(): Promise<void> {
   }
 }
 
-function appendHistoricMessage(channelId: string, msg: ConsoleHistoricMessage): void {
+function appendHistoricMessage(channelId: string, msg: ConsoleHistoricMessage): boolean {
+  if ((messagesByChannel()[channelId] ?? []).some((m) => m.id === msg.id)) return false;
   setMessagesByChannel((prev) => {
     const existing = prev[channelId] ?? [];
     if (existing.some((m) => m.id === msg.id)) return prev;
-    const nextList = [...existing.slice(-199), msg];
+    const nextList = [...existing.slice(-(HISTORY_CAP - 1)), msg];
     return { ...prev, [channelId]: nextList };
   });
+  scheduleHistorySave(channelId);
 
   window.setTimeout(() => {
     setMessagesByChannel((prev) => {
@@ -2040,6 +3478,7 @@ function appendHistoricMessage(channelId: string, msg: ConsoleHistoricMessage): 
       };
     });
   }, 300);
+  return true;
 }
 
 function applySingleCheckReceipt(
@@ -2069,6 +3508,7 @@ function applySingleCheckReceipt(
       }),
     };
   });
+  scheduleHistorySave(channelId);
 }
 
 /* IntersectionObserver >= 0.85 callback from ConsoleViewport */
@@ -2297,6 +3737,10 @@ async function runOutboundFileStream(job: OutboundFileJob, loopbackMode: boolean
 
 export async function seedRealLocalFile(file: File): Promise<void> {
   const ch = activeChannel();
+  if (!ch.id) {
+    setHoverStatusHint('Create or join a server (or open a DM) first to share files.');
+    return;
+  }
   const transferId = `p2p_${toHex(randomBytes(6))}`;
   const totalChunks = Math.max(1, Math.ceil(file.size / P2P_CHUNK_BYTES));
   const swarmKeys = await relayClient.swarmKeysFor(ch.id, transferId);
@@ -2346,7 +3790,7 @@ export async function seedRealLocalFile(file: File): Promise<void> {
   });
 
   if (hasRemotePeers) {
-    await relayClient.sendP2pControl(ch.id, {
+    const offerMsg: P2pControlMsg = {
       type: 'offer',
       transfer_id: transferId,
       from: localHandle(),
@@ -2356,7 +3800,23 @@ export async function seedRealLocalFile(file: File): Promise<void> {
       total_chunks: totalChunks,
       bao_preview: previewBao,
       mls_epoch: ch.mlsEpoch,
-    });
+    };
+    if (ch.id.startsWith('dm:')) {
+      const carrier = dmServerOf[ch.id] ?? activeServer().id;
+      if (carrier) sendHistorySync(carrier, ch.id, []);
+    }
+    await relayClient.sendP2pControl(ch.id, offerMsg);
+    // Re-announce while nobody has accepted yet so members who open this channel/DM late still see it
+    let attempts = 0;
+    const resendTimer = window.setInterval(() => {
+      attempts += 1;
+      const j = outboundJobs.get(transferId);
+      if (!j || j.aborted || j.streaming || attempts > 12) {
+        window.clearInterval(resendTimer);
+        return;
+      }
+      void relayClient.sendP2pControl(ch.id, offerMsg);
+    }, 5_000);
   } else {
     void runOutboundFileStream(job, true);
   }
@@ -2726,13 +4186,32 @@ export function triggerPeerTypoBackspaceDemo(): void {
    Wire LiveRelayClient Event Handlers
    ========================================================================== */
 
+let lastRelayWasLive = false;
+
+/** Fired whenever the Blind Relay transitions to LIVE: announce presence + pull missed history. */
+function onRelayBecameLive(): void {
+  const run = () => {
+    const srvId = activeServer().id;
+    if (srvId) webrtcMesh.onRelayConnected(ctrlGroupOf(srvId));
+    broadcastPresence(undefined, true);
+    for (const srv of servers()) requestAllHistories(srv.id);
+  };
+  // SSE re-subscription (incl. `ws-ctrl:*`) settles a moment after the status flips
+  window.setTimeout(run, 400);
+  window.setTimeout(run, 2_500);
+  window.setTimeout(() => broadcastPresence(undefined, true), 6_000);
+}
+
 relayClient.setHandlers({
   onStatus: (s) => {
+    const wasLive = lastRelayWasLive;
+    lastRelayWasLive = s.mode === 'LIVE';
     setRelayStatus(s);
     setRuntimeTelemetry((prev) => ({
       ...prev,
       blind_relay_connected: s.mode === 'LIVE',
     }));
+    if (lastRelayWasLive && !wasLive) onRelayBecameLive();
   },
 
   onKeystroke: (k) => {
@@ -2797,7 +4276,14 @@ relayClient.setHandlers({
       }, 220);
     }
 
-    appendHistoricMessage(m.groupId, {
+    let dmPeer: string | null = null;
+    if (m.groupId.startsWith('dm:')) {
+      dmPeer = dmPeerOf(m.groupId);
+      if (!dmPeer) return;
+      ensureDmThread(m.groupId, dmPeer, dmServerOf[m.groupId] ?? activeServer().id);
+    }
+
+    const isNew = appendHistoricMessage(m.groupId, {
       id: m.id,
       channelId: m.groupId,
       timestampHms: formatHms(m.ts),
@@ -2813,6 +4299,41 @@ relayClient.setHandlers({
       seenByMembers: [],
       justCommittedUpward: true,
     });
+    if (isNew && dmPeer) {
+      touchDmThread(m.groupId, {
+        lastMessageAtMs: m.ts,
+        unreadDelta: activeDmId() === m.groupId ? 0 : 1,
+      });
+    }
+  },
+
+  onControlMessage: (groupId, payload) => {
+    const srvId = serverIdOfCtrlGroup(groupId);
+    switch (payload?._ctrl) {
+      case 'presence_announce':
+        handlePresenceAnnounce(payload.workspaceId || srvId, payload.member);
+        break;
+      case 'presence_request':
+        if (payload.requester !== localHandle()) {
+          replyPresenceSoon(payload.workspaceId || srvId);
+          resyncCustomChannelsToPeers(payload.workspaceId || srvId);
+        }
+        break;
+      case 'presence_bye':
+        handlePresenceBye(payload.workspaceId || srvId, payload.handle);
+        break;
+      case 'channel_crud':
+        handleChannelCrud(payload);
+        break;
+      case 'history_request':
+        handleHistoryRequest(srvId, payload.channelId, payload.requester);
+        break;
+      case 'history_sync':
+        handleHistorySync(srvId, payload.channelId, payload.messages);
+        break;
+      default:
+        break;
+    }
   },
 
   onReceipt: (r) => {
@@ -3013,11 +4534,65 @@ export function initConsoleRuntime(): () => void {
 
   applyPreferencesToDocument(userPrefs());
 
-  relayClient.setFocus({ active: activeChannel().id, general: 'general-console' });
+  if (activeChannel().id) {
+    relayClient.setFocus({ active: activeChannel().id });
+  }
   relayClient.start();
   void syncExportersAndSFrameRing(activeChannel().id, activeChannel().mlsEpoch);
-  void refreshActiveWorkspaceFingerprint(activeServer().id);
+  if (activeServer().id) {
+    void refreshActiveWorkspaceFingerprint(activeServer().id);
+  } else {
+    setActiveWorkspaceFingerprint('no server');
+  }
   void refreshHardwareDevices(false);
+  loadAllPersistedHistories();
+
+  // Phase 9: bidirectional presence heartbeat, stale sweep & `presence_bye` on unload
+  const presenceHeartbeat = window.setInterval(() => {
+    broadcastPresence();
+    setRemoteMediaStreamsRaw((prev) => {
+      const roster = presenceByServer();
+      const alive = (peer: string) =>
+        Object.values(roster).some((m) => {
+          const e = m[peer];
+          return Boolean(e && e.online && Date.now() - e.lastSeenMs < PRESENCE_STALE_MS);
+        });
+      const next = prev.filter((e) => alive(e.peerHandle));
+      return next.length === prev.length ? prev : next;
+    });
+  }, PRESENCE_HEARTBEAT_MS);
+  const presenceClockTimer = window.setInterval(() => setPresenceClock(Date.now()), 3_000);
+  const onBeforeUnload = () => {
+    if (!relayClient.isLive()) return;
+    for (const srv of servers()) {
+      void relayClient.sendControlMessage(ctrlGroupOf(srv.id), {
+        _ctrl: 'presence_bye',
+        workspaceId: srv.id,
+        handle: localHandle(),
+      });
+    }
+  };
+  window.addEventListener('beforeunload', onBeforeUnload);
+  window.addEventListener('pagehide', onBeforeUnload);
+
+  // Re-announce instantly whenever voice room / mic / deafen / camera / screen / profile changes
+  const disposePresenceRoot = createRoot((dispose) => {
+    const signature = createMemo(() =>
+      JSON.stringify([
+        localHandle(),
+        userProfile().displayName,
+        userProfile().avatarColor,
+        connectedVoiceRoomId(),
+        deviceState().micMuted,
+        deviceState().speakerDeafened,
+        localCameraStream() !== null,
+        liveScreenStats().active,
+        servers().map((s) => s.id),
+      ]),
+    );
+    createEffect(on(signature, () => broadcastPresence(), { defer: true }));
+    return dispose;
+  });
 
   const disposeDeviceListener = deviceManager.onDevicesChanged(() => {
     void refreshHardwareDevices(false);
@@ -3108,6 +4683,12 @@ export function initConsoleRuntime(): () => void {
   }, 950);
 
   return () => {
+    onBeforeUnload();
+    window.removeEventListener('beforeunload', onBeforeUnload);
+    window.removeEventListener('pagehide', onBeforeUnload);
+    window.clearInterval(presenceHeartbeat);
+    window.clearInterval(presenceClockTimer);
+    disposePresenceRoot();
     document.removeEventListener('visibilitychange', onVisibilityChange);
     disposeDeviceListener();
     window.clearTimeout(updateTimer);
@@ -3127,6 +4708,9 @@ export function initConsoleRuntime(): () => void {
 }
 
 export {
+  layoutConfig,
+  sidetoneEnabled,
+  activeDmId,
   userProfile,
   hasCompletedProfileSetup,
   profileSetupModalOpen,

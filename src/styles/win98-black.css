@@ -1,5 +1,5 @@
 /* ==========================================================================
-   AGORA98 / NT98 v0.3.0 — Pitch-Black Win98 Silver & Gunmetal Stylesheet
+   AGORA98 / NT98 v0.4.0 — Pitch-Black Win98 Silver & Gunmetal Stylesheet
    Strict Rules:
    1. Zero rounded corners anywhere (* { border-radius: 0px !important; })
    2. Zero blur shaders (0.0% minimized GPU budget)
@@ -435,6 +435,8 @@ body,
   top: 23px;
   left: 0;
   min-width: 280px;
+  max-height: calc(100vh - 80px);
+  overflow-y: auto;
   padding: 3px;
   z-index: var(--nt98-z-dropdown);
   background-color: var(--nt98-ui-gunmetal);
@@ -510,26 +512,180 @@ body,
   color: var(--nt98-ui-muted);
 }
 
-/* Main 3-Zone Workspace Grid (Sidebar | Chat Console | Optional Members) */
+/* Photoshop-Style Modular Docking Workspace (Sidebar | Stage + Chat | Right Dock) */
 .nt98-workspace {
-  display: grid;
-  grid-template-columns: 248px 1fr;
-  gap: 3px;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  gap: 0;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+}
+
+.nt98-dock-left,
+.nt98-dock-right {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  min-height: 0;
+  min-width: 0;
+  max-width: 60vw;
+}
+
+.nt98-dock-left > .nt98-sidebar,
+.nt98-dock-right > * {
   flex: 1;
   min-height: 0;
 }
 
-.nt98-workspace.has-members {
-  grid-template-columns: 248px 1fr 208px;
+.nt98-dock-center {
+  display: flex;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
 }
 
-@media (max-width: 900px) {
-  .nt98-workspace {
-    grid-template-columns: 210px 1fr;
-  }
-  .nt98-workspace.has-members {
-    grid-template-columns: 210px 1fr 180px;
-  }
+.nt98-dock-center[data-dock='top'],
+.nt98-dock-center[data-dock='bottom'],
+.nt98-dock-center[data-dock='floating'] {
+  flex-direction: column;
+}
+
+.nt98-dock-center[data-dock='left'],
+.nt98-dock-center[data-dock='right'] {
+  flex-direction: row;
+}
+
+.nt98-dock-stage {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.nt98-dock-stage > .nt98-stage {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+.nt98-dock-chat {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+}
+
+.nt98-dock-chat > .nt98-console-column {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+.nt98-dock-expander {
+  flex: 0 0 auto;
+  align-self: flex-start;
+  width: 20px;
+  min-width: 20px;
+  padding: 6px 0;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.nt98-dock-expander.is-right {
+  margin-left: 3px;
+}
+
+.nt98-dock-expander.is-left {
+  margin-right: 3px;
+}
+
+.nt98-empty-servers {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--nt98-ui-bg);
+  margin-left: 3px;
+}
+
+.nt98-empty-servers-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: center;
+  max-width: 460px;
+  padding: 22px 26px;
+  text-align: center;
+  background-color: var(--nt98-ui-panel);
+  font-size: 12px;
+}
+
+/* ---- Photoshop-style drag splitters (PointerEvent) ---- */
+.nt98-splitter {
+  flex: 0 0 auto;
+  position: relative;
+  z-index: 3;
+  background-color: transparent;
+  touch-action: none;
+  user-select: none;
+}
+
+.nt98-splitter-v {
+  width: 5px;
+  cursor: col-resize;
+}
+
+.nt98-splitter-h {
+  height: 5px;
+  cursor: row-resize;
+}
+
+.nt98-splitter::after {
+  content: '';
+  position: absolute;
+  background-color: var(--nt98-ui-bevel-mid);
+}
+
+.nt98-splitter-v::after {
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
+}
+
+.nt98-splitter-h::after {
+  left: 0;
+  right: 0;
+  top: 2px;
+  height: 1px;
+}
+
+.nt98-splitter:hover::after,
+.nt98-splitter.is-dragging::after {
+  background-color: var(--nt98-status-accent);
+}
+
+.nt98-splitter.is-dragging {
+  background-color: var(--nt98-status-accent-bg);
+}
+
+body.nt98-resizing-col,
+body.nt98-resizing-col * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
+body.nt98-resizing-row,
+body.nt98-resizing-row * {
+  cursor: row-resize !important;
+  user-select: none !important;
 }
 
 /* ==========================================================================
@@ -1431,7 +1587,7 @@ body,
 /* Status Bar (Clean 4-Cell Bar) */
 .nt98-statusbar {
   display: grid;
-  grid-template-columns: auto 1fr auto auto;
+  grid-template-columns: auto 1fr auto auto auto;
   gap: 3px;
   height: 24px;
   flex-shrink: 0;
@@ -1821,4 +1977,783 @@ body,
   font-size: 11px;
   color: var(--nt98-ui-text-bright);
   word-break: break-all;
+}
+
+/* ==========================================================================
+   PHASE 9 (v0.4.0) — Dockable Media Stage, Movable Tiles & Floating Window
+   (p9-ui-shell). Zero rounded corners, zero blur shaders.
+   ========================================================================== */
+
+.nt98-stage {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  gap: 4px;
+}
+
+.nt98-stage .nt98-media-deck-header {
+  flex: 0 0 auto;
+}
+
+.nt98-stage-actions {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.nt98-dock-switcher {
+  display: flex;
+  gap: 2px;
+  flex-wrap: wrap;
+  margin-right: 4px;
+}
+
+.nt98-dock-btn,
+.nt98-tile-btn {
+  padding: 1px 5px;
+  font-size: 10px;
+  min-height: 18px;
+  line-height: 14px;
+}
+
+.nt98-stage-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.nt98-stage-scroll {
+  display: flex;
+  gap: 6px;
+  height: 100%;
+  overflow: auto;
+  align-items: flex-start;
+}
+
+.nt98-stage-grid {
+  flex: 1 1 0;
+  min-width: 0;
+  align-content: start;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+}
+
+.nt98-stage-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 0 0 clamp(200px, 32%, 380px);
+  min-width: 0;
+}
+
+.nt98-stage-occupants {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.nt98-stage-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background-color: var(--nt98-ui-panel);
+  border: 1px solid #242424;
+}
+
+.nt98-stage-tile.is-pip {
+  z-index: 5;
+  border: 2px solid var(--nt98-status-accent);
+  box-shadow: 3px 3px 0px #000000;
+}
+
+.nt98-stage-tile-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  flex-wrap: wrap;
+  padding: 2px 4px;
+  background-color: var(--nt98-ui-gunmetal);
+  border-bottom: 1px solid var(--nt98-ui-bevel-lo);
+  user-select: none;
+}
+
+.nt98-stage-tile.is-pip .nt98-stage-tile-bar {
+  cursor: move;
+  touch-action: none;
+}
+
+.nt98-stage-tile-title {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.nt98-stage-tile-tools {
+  display: inline-flex;
+  gap: 2px;
+  flex-wrap: wrap;
+}
+
+.nt98-stage-tile-body {
+  position: relative;
+  background-color: var(--nt98-bg-void, #000000);
+  overflow: hidden;
+  min-height: 60px;
+}
+
+.nt98-stream-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background-color: #000000;
+  object-fit: contain;
+}
+
+.nt98-stream-video.is-cover {
+  object-fit: cover;
+}
+
+.nt98-stream-video.is-contain {
+  object-fit: contain;
+}
+
+.nt98-stage-tile-foot {
+  padding: 1px 5px;
+  font-size: 10px;
+  color: var(--nt98-ui-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nt98-tile-grip {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 6px;
+  cursor: ns-resize;
+  touch-action: none;
+  background-color: transparent;
+}
+
+.nt98-tile-grip:hover {
+  background-color: var(--nt98-status-accent-bg);
+}
+
+.nt98-stage-tile.is-pip .nt98-tile-grip {
+  left: auto;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+  background:
+    linear-gradient(135deg, transparent 0 50%, var(--nt98-ui-bevel-hi) 50% 58%, transparent 58% 70%, var(--nt98-ui-bevel-hi) 70% 78%, transparent 78%);
+}
+
+/* Floating Media Stage window */
+.nt98-stage.is-floating {
+  position: fixed;
+  z-index: var(--nt98-z-popover, 70);
+  min-width: 300px;
+  min-height: 180px;
+  padding: 2px;
+  background-color: var(--nt98-ui-bg);
+  box-shadow:
+    inset 1px 1px 0px var(--nt98-ui-bevel-hi),
+    inset -1px -1px 0px var(--nt98-bevel-deep),
+    4px 4px 0px #000000;
+}
+
+.nt98-float-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex: 0 0 auto;
+  height: 22px;
+  padding: 1px 3px 1px 6px;
+  background: var(--nt98-titlebar-active);
+  color: var(--nt98-ui-text-bright);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: move;
+  touch-action: none;
+  user-select: none;
+}
+
+.nt98-float-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nt98-stage.is-floating .nt98-media-deck-header {
+  padding: 2px 4px;
+}
+
+.nt98-float-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+  touch-action: none;
+  background:
+    linear-gradient(135deg, transparent 0 45%, var(--nt98-ui-bevel-hi) 45% 55%, transparent 55% 68%, var(--nt98-ui-bevel-hi) 68% 78%, transparent 78%);
+}
+
+.nt98-float-resize:hover {
+  background-color: var(--nt98-status-accent-bg);
+}
+
+/* Hidden managed WebRTC voice <audio> sinks */
+.nt98-remote-audio-host {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.nt98-menu-option.is-checked .nt98-menu-option-title {
+  color: var(--nt98-status-accent);
+}
+
+.nt98-menu-dropdown-wide {
+  min-width: 340px;
+}
+
+/* === PHASE 9 FILE HUB / RIGHT DOCK / CHANNEL HEADER (p9-store-docking-ui) === */
+
+/* ----- Channel / DM header with labeled Win98 call buttons ----- */
+.nt98-chan-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  background-color: var(--nt98-ui-panel);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.nt98-chan-header-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 160px;
+  overflow: hidden;
+}
+
+.nt98-chan-title {
+  color: var(--nt98-ui-text-bright);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.nt98-chan-topic {
+  color: var(--nt98-ui-muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.nt98-chan-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.nt98-chan-header-actions .win98-btn {
+  white-space: nowrap;
+  font-size: 11px;
+  padding: 3px 7px;
+}
+
+/* ----- Sidebar channel CRUD ----- */
+.nt98-chan-header-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.nt98-chan-add-btn {
+  padding: 0 5px;
+  font-size: 10px;
+  line-height: 14px;
+  min-width: 18px;
+}
+
+.nt98-chan-row {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+}
+
+.nt98-chan-row > .nt98-channel-item {
+  flex: 1;
+  min-width: 0;
+}
+
+.nt98-chan-del-btn {
+  padding: 0 5px;
+  font-size: 11px;
+  line-height: 16px;
+  flex-shrink: 0;
+  opacity: 0.55;
+}
+
+.nt98-chan-row:hover .nt98-chan-del-btn,
+.nt98-chan-del-btn.win98-btn-danger {
+  opacity: 1;
+}
+
+.nt98-chan-create-form {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 4px;
+  margin: 2px 0 4px;
+  background-color: var(--nt98-ui-panel);
+}
+
+.nt98-chan-create-form .nt98-text-input {
+  min-width: 0;
+  width: 100%;
+  font-size: 11px;
+  padding: 3px 6px;
+}
+
+.nt98-chan-create-actions,
+.nt98-chan-leave-row {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.nt98-chan-leave-row {
+  margin-top: 4px;
+}
+
+.nt98-sidebar-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--nt98-ui-muted);
+}
+
+.nt98-sidebar-empty strong {
+  color: var(--nt98-ui-text-bright);
+}
+
+/* ----- Direct Messages ----- */
+.nt98-dm-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+}
+
+.nt98-dm-unread {
+  min-width: 16px;
+  padding: 0 4px;
+  text-align: center;
+  font-size: 10px;
+  font-weight: 700;
+  color: #000000;
+  background-color: var(--nt98-status-accent);
+}
+
+.nt98-dm-empty,
+.nt98-dm-picker-empty {
+  padding: 4px 6px;
+  font-size: 10px;
+  color: var(--nt98-ui-dim);
+}
+
+.nt98-dm-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  margin: 2px 0 4px;
+  background-color: var(--nt98-ui-panel);
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.nt98-dm-picker-title {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--nt98-ui-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.nt98-dm-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 3px 5px;
+  background: transparent;
+  border: 1px solid transparent;
+  font-family: var(--nt98-font-stack);
+  font-size: 11px;
+  color: var(--nt98-ui-text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.nt98-dm-picker-row:hover {
+  background-color: var(--nt98-ui-gunmetal);
+  border-color: var(--nt98-ui-bevel-mid);
+  color: var(--nt98-ui-text-bright);
+}
+
+.nt98-dm-picker-sub {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--nt98-ui-muted);
+}
+
+.nt98-dm-picker-form {
+  display: flex;
+  gap: 4px;
+  align-items: stretch;
+  margin-top: 2px;
+}
+
+.nt98-dm-picker-form .nt98-text-input {
+  min-width: 0;
+  flex: 1;
+  font-size: 11px;
+  padding: 3px 6px;
+}
+
+/* ----- Live Preview Deck row-resize splitter ----- */
+.nt98-preview-splitter {
+  height: 5px;
+  flex-shrink: 0;
+  cursor: row-resize;
+  touch-action: none;
+  background-color: var(--nt98-ui-panel);
+  border-top: 1px solid var(--nt98-ui-bevel-hi);
+  border-bottom: 1px solid var(--nt98-bevel-deep);
+}
+
+.nt98-preview-splitter:hover,
+.nt98-preview-splitter:active {
+  background-color: var(--nt98-status-accent-bg);
+  border-top-color: var(--nt98-status-accent-dim);
+}
+
+/* ----- Right Dock Panel (Members / Files / Split) ----- */
+.nt98-rightdock {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.nt98-rightdock-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.nt98-rightdock-tab {
+  flex: 1;
+  padding: 3px 4px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.nt98-rightdock-close {
+  padding: 1px 6px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.nt98-rightdock-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-height: 0;
+}
+
+.nt98-rightdock-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 0;
+  min-width: 0;
+}
+
+.nt98-rightdock-body.is-members .nt98-rightdock-section,
+.nt98-rightdock-body.is-files .nt98-rightdock-section {
+  flex: 1;
+}
+
+.nt98-rightdock-body.is-split .nt98-rightdock-members {
+  flex: 1 1 50%;
+}
+
+.nt98-rightdock-body.is-split .nt98-rightdock-files {
+  flex: 1 1 50%;
+  overflow-y: auto;
+  border-top: 1px solid var(--nt98-ui-bevel-mid);
+  padding-top: 4px;
+}
+
+.nt98-rightdock-body.is-files .nt98-rightdock-files {
+  overflow-y: auto;
+}
+
+.nt98-rightdock-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.nt98-rightdock-member {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+}
+
+.nt98-rightdock-member.is-offline {
+  opacity: 0.55;
+}
+
+.nt98-rightdock-member.is-speaking {
+  border-color: var(--nt98-status-accent);
+}
+
+.nt98-rightdock-member-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.nt98-rightdock-member-name {
+  color: var(--nt98-ui-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.nt98-rightdock-member-state {
+  display: inline-flex;
+  gap: 3px;
+  margin-left: auto;
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.nt98-rightdock-member-side {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.nt98-rightdock-dm-btn {
+  padding: 1px 5px;
+  font-size: 10px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nt98-rightdock-avatar {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  flex-shrink: 0;
+  border: 1px solid var(--nt98-ui-bevel-hi);
+}
+
+/* ----- 📁 P2P File Share Panel ----- */
+.nt98-filehub {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.nt98-filehub-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--nt98-ui-text-bright);
+  flex-wrap: wrap;
+}
+
+.nt98-filehub-target {
+  font-size: 10px;
+  color: var(--nt98-ui-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.nt98-filehub-drop {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 10px 8px;
+  text-align: center;
+  background-color: var(--nt98-ui-bg);
+  border: 1px dashed var(--nt98-ui-bevel-hi);
+}
+
+.nt98-filehub.is-compact .nt98-filehub-drop {
+  padding: 6px 6px;
+}
+
+.nt98-filehub-drop.is-hover {
+  border-color: var(--nt98-status-accent);
+  background-color: var(--nt98-status-accent-bg);
+}
+
+.nt98-filehub-drop-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--nt98-ui-text-bright);
+}
+
+.nt98-filehub-drop-sub {
+  font-size: 10px;
+  color: var(--nt98-ui-muted);
+}
+
+.nt98-filehub-drop .win98-btn {
+  white-space: normal;
+  font-size: 11px;
+}
+
+.nt98-filehub-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.nt98-filehub-empty {
+  padding: 6px 4px;
+  font-size: 10px;
+  color: var(--nt98-ui-dim);
+}
+
+.nt98-filehub-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px;
+  background-color: var(--nt98-ui-panel);
+  min-width: 0;
+}
+
+.nt98-filehub-card-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.nt98-filehub-file {
+  font-size: 12px;
+  color: var(--nt98-ui-text-bright);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.nt98-filehub-size,
+.nt98-filehub-meta,
+.nt98-filehub-phase {
+  font-size: 10px;
+  color: var(--nt98-ui-muted);
+}
+
+.nt98-filehub-size {
+  white-space: nowrap;
+}
+
+.nt98-filehub-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.nt98-filehub-bar {
+  position: relative;
+  height: 14px;
+  background-color: var(--nt98-ui-bg);
+  border: 1px solid var(--nt98-ui-bevel-mid);
+  overflow: hidden;
+}
+
+.nt98-filehub-bar-fill {
+  height: 100%;
+  background-color: var(--nt98-status-accent-dim);
+  transition: width 120ms linear;
+}
+
+.nt98-filehub-bar-text {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--nt98-ui-text-bright);
+}
+
+.nt98-filehub-note {
+  font-size: 10px;
+  color: var(--nt98-status-warn);
+  word-break: break-word;
+}
+
+.nt98-filehub-actions {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.nt98-filehub-actions .win98-btn {
+  font-size: 10px;
+  padding: 2px 6px;
 }

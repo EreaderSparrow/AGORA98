@@ -70,6 +70,7 @@ describe('non-iOS mandate: zero iOS files, targets and configs', () => {
     const offenders = ALL.map(rel).filter((r) => {
       const base = path.basename(r);
       if (base.startsWith('non-ios')) return false; // this audit itself
+      if (r === 'src-tauri/Info.plist' || r === 'src-tauri/Entitlements.plist') return false; // macOS desktop app TCC (mic/camera/screen) plist files only
       return NAME.test(base) || /\.(xcodeproj|xcworkspace|pbxproj|xcscheme|storyboard|xib)$/i.test(base) || /^(Podfile|Podfile\.lock|Info\.plist|ExportOptions\.plist)$/.test(base) || /(^|\/)gen\/(apple|ios)(\/|$)/.test(r) || /(^|\/)(ios|apple)\//i.test(r);
     });
     assert.deepEqual(offenders, []);

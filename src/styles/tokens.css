@@ -1,5 +1,5 @@
 /* ==========================================================================
-   AGORA98 / NT98 v0.3.0 — Refined Pitch-Black Win98 Silver & Gunmetal Tokens
+   AGORA98 / NT98 v0.4.0 — Refined Pitch-Black Win98 Silver & Gunmetal Tokens
    Zero-Compositor-Overhead Palette (90% Sleek Monochrome + 10% High-Signal)
    ========================================================================== */
 
@@ -12,7 +12,7 @@
   --nt98-bg-selected: #1c211e;
   --nt98-bg-selected-amber: #241b0a;
 
-  /* v0.3.0 Refined Pitch-Black Win98 Silver & Gunmetal Charcoal Surfaces */
+  /* v0.4.0 Refined Pitch-Black Win98 Silver & Gunmetal Charcoal Surfaces */
   --nt98-ui-bg: #060606;
   --nt98-ui-panel: #0c0c0c;
   --nt98-ui-gunmetal: #161616;

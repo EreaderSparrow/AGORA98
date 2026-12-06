@@ -1,5 +1,5 @@
 /* ==========================================================================
-   AGORA98 (NT98 v0.3.0) — Hardware Media Device Manager
+   AGORA98 (NT98 v0.4.0) — Hardware Media Device Manager
    - Enumerates Microphones, Speakers/Headphones, and Cameras with friendly
      fallback labels prior to permission grant and clean headless defaults.
    - Real 48 kHz WebAudio Mic Test (GainNode + AnalyserNode @ 20 Hz, optional

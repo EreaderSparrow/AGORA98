@@ -3,39 +3,51 @@ import {
   For,
   Show,
   createEffect,
+  createMemo,
   createSignal,
   onCleanup,
   onMount,
 } from 'solid-js';
+import { roleLabelOf, sanitizeHandle } from '../bridge/liveRelayClient';
 import {
   activeChannel,
   activeChannelMessages,
-  activeServer,
+  activeDmId,
+  callActive,
   combinedLiveStreams,
   commitFlightGhost,
   commitLocalMessage,
-  connectedVoiceRoomId,
   ephemeralTransfers,
   handleLocalInputUpdate,
+  hangUpCall,
   lastStaleDropBanner,
+  layoutConfig,
   liveScreenStats,
+  localCameraStream,
   localDraft,
   localHandle,
-  memberListOpen,
   notifyMessageViewportIntersected,
-  rbacMembers,
+  openFileSharePanel,
+  openOrCreateDm,
+  presenceRoster,
   relayStatus,
   seedRealLocalFile,
   setMemberListOpen,
   setRelayModalOpen,
+  setRightPanelTab,
   setScreenShareModalOpen,
+  startVideoCall,
+  startVoiceOnlyCall,
+  stopUncappedScreenShare,
   toggleTraySuspension,
-  toggleVoiceRoom,
   traySuspended,
+  updateLayoutConfig,
   userProfile,
 } from '../state/consoleStore';
 import { EphemeralTransferWidget } from './EphemeralTransferWidget';
-import { LiveVoiceScreenDeck } from './LiveVoiceScreenDeck';
+import { P2pFileHubPanel } from './P2pFileHubPanel';
+
+const localCameraActiveHint = (): boolean => localCameraStream() !== null;
 
 export const ConsoleViewport: Component = () => {
   let logScrollRef: HTMLDivElement | undefined;
@@ -114,16 +126,37 @@ export const ConsoleViewport: Component = () => {
     }
   };
 
-  const handleVoiceButton = () => {
-    const current = connectedVoiceRoomId();
-    if (current) {
-      void toggleVoiceRoom(current);
-      return;
-    }
-    const firstRoom = activeServer().voiceRooms[0];
-    if (firstRoom) {
-      void toggleVoiceRoom(firstRoom.id);
-    }
+  const isDm = () => activeDmId() !== null;
+  const onlineCount = createMemo(() => presenceRoster().filter((m) => m.online).length);
+
+  // Row-resize splitter above the Live Preview Deck (PointerEvent drag, rAF throttled)
+  const startPreviewResize = (e: PointerEvent) => {
+    const handle = e.currentTarget as HTMLElement;
+    e.preventDefault();
+    handle.setPointerCapture(e.pointerId);
+    const startY = e.clientY;
+    const startH = layoutConfig().previewDeckHeightPx;
+    let raf = 0;
+    let lastY = startY;
+    const apply = () => {
+      raf = 0;
+      updateLayoutConfig({ previewDeckHeightPx: startH + (startY - lastY) });
+    };
+    const onMove = (ev: PointerEvent) => {
+      lastY = ev.clientY;
+      if (!raf) raf = requestAnimationFrame(apply);
+    };
+    const onUp = (ev: PointerEvent) => {
+      handle.releasePointerCapture?.(ev.pointerId);
+      handle.removeEventListener('pointermove', onMove);
+      handle.removeEventListener('pointerup', onUp);
+      handle.removeEventListener('pointercancel', onUp);
+      if (raf) cancelAnimationFrame(raf);
+      apply();
+    };
+    handle.addEventListener('pointermove', onMove);
+    handle.addEventListener('pointerup', onUp);
+    handle.addEventListener('pointercancel', onUp);
   };
 
   return (
@@ -174,66 +207,97 @@ export const ConsoleViewport: Component = () => {
         </div>
       </Show>
 
-      {/* Clean Channel Header Bar (#channel + topic + 5 self-explanatory buttons) */}
-      <div class="nt98-channel-banner win98-outset-thin">
-        <div class="nt98-channel-banner-info">
-          <strong style={{ color: 'var(--nt98-ui-text-bright)', 'font-size': '13px' }}>
-            #{activeChannel().name}
+      {/* Channel / DM Header — crystal-clear labeled call buttons (no ambiguous icons) */}
+      <div class="nt98-chan-header win98-outset-thin">
+        <div class="nt98-chan-header-info">
+          <strong class="nt98-chan-title">
+            {isDm() ? `✉ ${activeChannel().name}` : `#${activeChannel().name}`}
           </strong>
-          <span style={{ color: 'var(--nt98-ui-muted)', 'font-size': '11px' }}>
+          <span class="nt98-chan-topic" title={activeChannel().topic}>
             {activeChannel().topic}
           </span>
         </div>
 
-        <div class="nt98-channel-banner-actions">
+        <div class="nt98-chan-header-actions">
           <button
             type="button"
-            class="win98-btn win98-btn-primary"
-            onClick={() => setRelayModalOpen(true)}
-            data-tip-title="Invite Friends"
-            data-tip="Copy this server's encrypted invite link so friends can join in 1 click."
+            class={`win98-btn ${callActive() && !localCameraActiveHint() ? 'win98-btn-primary is-active' : ''}`}
+            onClick={() => void startVoiceOnlyCall()}
+            data-tip-title="Voice Call"
+            data-tip="Join this server's encrypted voice room with your microphone only (camera off). Audio travels directly peer-to-peer when possible."
           >
-            Invite Friends
+            [🎤 Voice Call]
           </button>
 
           <button
             type="button"
-            class={`win98-btn ${connectedVoiceRoomId() ? 'win98-btn-primary is-active' : ''}`}
-            onClick={handleVoiceButton}
-            data-tip-title={connectedVoiceRoomId() ? 'Leave Voice' : 'Join Voice'}
-            data-tip="Connect to encrypted 48 kHz voice chat in this server's Voice Lounge."
+            class={`win98-btn ${callActive() && localCameraActiveHint() ? 'win98-btn-primary is-active' : ''}`}
+            onClick={() => void startVideoCall()}
+            data-tip-title="Video Call"
+            data-tip="Join the voice room and turn on your camera so everyone can see and hear you."
           >
-            {connectedVoiceRoomId() ? 'Leave Voice' : 'Join Voice'}
+            [📹 Video Call]
           </button>
 
           <button
             type="button"
             class={`win98-btn ${liveScreenStats().active ? 'win98-btn-amber is-active' : ''}`}
-            onClick={() => setScreenShareModalOpen(true)}
-            data-tip-title="Share Screen"
-            data-tip="Broadcast your screen at native resolution & up to 240 FPS with end-to-end encryption."
+            onClick={() => {
+              if (liveScreenStats().active) void stopUncappedScreenShare();
+              else setScreenShareModalOpen(true);
+            }}
+            data-tip-title={liveScreenStats().active ? 'Stop Sharing Screen' : 'Share Screen'}
+            data-tip={
+              liveScreenStats().active
+                ? 'You are sharing your screen. Click to stop.'
+                : 'Pick a screen or window and broadcast it live, end-to-end encrypted, at up to 240 FPS.'
+            }
           >
-            {liveScreenStats().active ? 'Sharing Screen' : 'Share Screen'}
+            {liveScreenStats().active ? '[🖥 Stop Sharing]' : '[🖥 Share Screen]'}
           </button>
 
           <button
             type="button"
             class="win98-btn"
-            onClick={() => fileInputRef?.click()}
-            data-tip-title="Send File"
-            data-tip="Send any file directly to people in this channel with zero cloud upload or storage."
+            onClick={() => openFileSharePanel()}
+            data-tip-title="P2P File Share"
+            data-tip="Open the 📁 P2P File Share panel to send a file directly to people here with zero cloud storage."
           >
-            Send File
+            [📁 File Share]
           </button>
+
+          <Show when={!isDm()}>
+            <button
+              type="button"
+              class="win98-btn"
+              onClick={() => setRelayModalOpen(true)}
+              data-tip-title="Invite Friends"
+              data-tip="Copy this server's encrypted invite link so friends can join in 1 click."
+            >
+              [+ Invite]
+            </button>
+          </Show>
+
+          <Show when={callActive()}>
+            <button
+              type="button"
+              class="win98-btn win98-btn-danger"
+              onClick={() => hangUpCall()}
+              data-tip-title="Hang Up"
+              data-tip="End the call: stops your microphone, camera and screen share and leaves the voice room."
+            >
+              [☎ Hang Up]
+            </button>
+          </Show>
 
           <button
             type="button"
-            class={`win98-btn ${memberListOpen() ? 'is-active' : ''}`}
+            class={`win98-btn ${layoutConfig().rightPanelOpen ? 'is-active' : ''}`}
             onClick={() => setMemberListOpen((v) => !v)}
-            data-tip-title="Members"
-            data-tip="Show or hide the online members list on the right side."
+            data-tip-title="Members Panel"
+            data-tip="Show or hide the right-hand panel with online members and the P2P File Share drawer."
           >
-            Members ({rbacMembers().length})
+            Members ({onlineCount()})
           </button>
         </div>
       </div>
@@ -249,9 +313,12 @@ export const ConsoleViewport: Component = () => {
         aria-label="Encrypted Chat History"
       >
         <div class="nt98-log-motd">
-          <strong>#{activeChannel().name}</strong> — End-to-end encrypted chat. Everything you type
-          streams live in the preview bar below before you press Enter. Drag and drop any file here
-          for direct zero-cache sharing.
+          <strong>{isDm() ? activeChannel().name : `#${activeChannel().name}`}</strong> —{' '}
+          {isDm()
+            ? 'Private end-to-end encrypted direct message. Your history is stored encrypted on this device only.'
+            : 'End-to-end encrypted chat. Your history is stored encrypted on this device.'}{' '}
+          Everything you type streams live in the preview bar below before you press Enter. Drag and
+          drop any file here for direct zero-cache sharing.
         </div>
 
         <For each={activeChannelMessages()}>
@@ -316,9 +383,6 @@ export const ConsoleViewport: Component = () => {
         </For>
       </div>
 
-      {/* Live Voice + Camera + Screen Share Deck */}
-      <LiveVoiceScreenDeck />
-
       {/* Signature Mechanic #4: Floating GPU Flight Ghost (`translate3d` + `scale`) */}
       <Show when={commitFlightGhost()}>
         {(ghost) => (
@@ -332,7 +396,21 @@ export const ConsoleViewport: Component = () => {
           PART 2: PROMINENT BOTTOM LIVE PREVIEW DECK (19px Bold Crisp Text + Soft Accent Prefix)
           ==================================================================== */}
       <div
+        class="nt98-preview-splitter"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize Live Preview Deck"
+        onPointerDown={startPreviewResize}
+        data-tip-title="Resize Live Preview"
+        data-tip="Drag up or down to make the live typing preview taller or shorter."
+      />
+      <div
         class="nt98-live-deck win98-inset"
+        style={{
+          height: `${layoutConfig().previewDeckHeightPx}px`,
+          'min-height': '72px',
+          'max-height': 'none',
+        }}
         aria-label="Live Typing Preview Deck"
         data-tip-title="Live Typing Preview"
         data-tip="Shows messages character-by-character as you and your friends type — including backspaces — before pressing Enter."
@@ -398,7 +476,9 @@ export const ConsoleViewport: Component = () => {
         }}
       >
         <div class="nt98-input-field-wrap win98-inset">
-          <span class="nt98-prompt-prefix">#{activeChannel().name} &gt;</span>
+          <span class="nt98-prompt-prefix">
+            {isDm() ? activeChannel().name : `#${activeChannel().name}`} &gt;
+          </span>
           <input
             ref={inputRef}
             type="text"
@@ -411,7 +491,7 @@ export const ConsoleViewport: Component = () => {
                 target.selectionStart ?? target.value.length,
               );
             }}
-            placeholder={`Message #${activeChannel().name} as @${localHandle()} (Enter to send)...`}
+            placeholder={`Message ${isDm() ? activeChannel().name : `#${activeChannel().name}`} as @${localHandle()} (Enter to send)...`}
             aria-label="Encrypted Chat Input"
             autocomplete="off"
             spellcheck={false}
@@ -432,75 +512,224 @@ export const ConsoleViewport: Component = () => {
   );
 };
 
-export const MemberListDrawer: Component = () => {
+
+/* ==========================================================================
+   Right Dock Panel — Members (live presence) / 📁 P2P File Share / Split view
+   ========================================================================== */
+
+const MembersSection: Component = () => {
+  const [pickerOpen, setPickerOpen] = createSignal(false);
+  const [dmHandleDraft, setDmHandleDraft] = createSignal('');
+
+  const others = createMemo(() => presenceRoster().filter((m) => m.handle !== localHandle()));
+
+  const submitHandle = () => {
+    const clean = sanitizeHandle(dmHandleDraft());
+    if (!clean || clean === localHandle()) return;
+    openOrCreateDm(clean);
+    setDmHandleDraft('');
+    setPickerOpen(false);
+  };
+
   return (
-    <aside class="nt98-member-drawer win98-outset-thin" aria-label="Channel Members">
-      <div
-        style={{
-          display: 'flex',
-          'align-items': 'center',
-          'justify-content': 'space-between',
-          padding: '2px 4px',
-        }}
-      >
+    <div class="nt98-rightdock-section nt98-rightdock-members">
+      <div class="nt98-rightdock-section-head">
         <span class="nt98-sidebar-section-label">
-          Members — {rbacMembers().length}
+          Members — {presenceRoster().filter((m) => m.online).length} online
         </span>
         <button
           type="button"
-          class="win98-btn"
-          style={{ padding: '1px 5px', 'font-size': '10px' }}
+          class={`win98-btn ${pickerOpen() ? 'is-active' : ''}`}
+          style={{ padding: '1px 6px', 'font-size': '10px' }}
+          onClick={() => setPickerOpen((v) => !v)}
+          data-tip-title="New Direct Message"
+          data-tip="Start a private end-to-end encrypted 1-on-1 chat (with its own P2P File Share) with anyone in this server."
+        >
+          [+ New DM]
+        </button>
+      </div>
+
+      <Show when={pickerOpen()}>
+        <div class="nt98-dm-picker win98-inset">
+          <div class="nt98-dm-picker-title">Message who?</div>
+          <Show
+            when={others().length > 0}
+            fallback={<div class="nt98-dm-picker-empty">Nobody else is here yet. Type their @handle:</div>}
+          >
+            <For each={others()}>
+              {(m) => (
+                <button
+                  type="button"
+                  class="nt98-dm-picker-row"
+                  onClick={() => {
+                    openOrCreateDm(m.handle, m.displayName);
+                    setPickerOpen(false);
+                  }}
+                  data-tip-title={`Message @${m.handle}`}
+                  data-tip="Open a private encrypted direct message with this person."
+                >
+                  <span class={`nt98-dot ${m.online ? 'is-online' : ''}`} aria-hidden="true" />
+                  <span>@{m.handle}</span>
+                  <span class="nt98-dm-picker-sub">{m.online ? 'online' : 'offline'}</span>
+                </button>
+              )}
+            </For>
+          </Show>
+          <div class="nt98-dm-picker-form">
+            <input
+              type="text"
+              class="nt98-text-input win98-inset"
+              value={dmHandleDraft()}
+              placeholder="@handle"
+              aria-label="Direct message handle"
+              onInput={(e) => setDmHandleDraft(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  submitHandle();
+                }
+              }}
+            />
+            <button
+              type="button"
+              class="win98-btn win98-btn-primary"
+              onClick={submitHandle}
+              data-tip-title="Open DM"
+              data-tip="Open a private direct message with the @handle you typed."
+            >
+              Open
+            </button>
+          </div>
+        </div>
+      </Show>
+
+      <div class="nt98-member-list-scroll win98-inset">
+        <For each={presenceRoster()}>
+          {(member) => {
+            const isSelf = () => member.handle === localHandle();
+            return (
+              <div
+                class={`nt98-member-row nt98-rightdock-member ${member.speaking ? 'is-speaking' : ''} ${
+                  member.online ? '' : 'is-offline'
+                }`}
+                data-tip-title={isSelf() ? userProfile().displayName : `@${member.handle}`}
+                data-tip={
+                  isSelf()
+                    ? `Signed in as @${member.handle} (${roleLabelOf(member.handle)})`
+                    : `${member.online ? 'Online' : 'Offline'} · Role: ${roleLabelOf(member.handle)}`
+                }
+              >
+                <div class="nt98-rightdock-member-main">
+                  <span class={`nt98-dot ${member.online ? 'is-online' : ''}`} aria-hidden="true" />
+                  <span
+                    class="nt98-rightdock-avatar"
+                    style={{ 'background-color': member.avatarColor }}
+                    aria-hidden="true"
+                  />
+                  <span class="nt98-rightdock-member-name">
+                    {isSelf() ? `${member.displayName} (you)` : `@${member.handle}`}
+                  </span>
+                  <span class="nt98-rightdock-member-state">
+                    <Show when={member.voiceRoomId}>
+                      <span title="In a voice room">🔊</span>
+                    </Show>
+                    <Show when={member.voiceRoomId && member.micMuted}>
+                      <span title="Microphone muted">🎤✕</span>
+                    </Show>
+                    <Show when={member.cameraOn}>
+                      <span title="Camera on">📹</span>
+                    </Show>
+                    <Show when={member.screenOn}>
+                      <span title="Sharing screen">🖥</span>
+                    </Show>
+                  </span>
+                </div>
+                <div class="nt98-rightdock-member-side">
+                  <span class="nt98-role-badge">{roleLabelOf(member.handle)}</span>
+                  <Show when={!isSelf()}>
+                    <button
+                      type="button"
+                      class="win98-btn nt98-rightdock-dm-btn"
+                      onClick={() => openOrCreateDm(member.handle, member.displayName)}
+                      data-tip-title={`Message @${member.handle}`}
+                      data-tip="Open a private end-to-end encrypted 1-on-1 chat with this person, with its own P2P File Share."
+                    >
+                      [Message @{member.handle}]
+                    </button>
+                  </Show>
+                </div>
+              </div>
+            );
+          }}
+        </For>
+      </div>
+    </div>
+  );
+};
+
+export const RightDockPanel: Component = () => {
+  const tab = () => layoutConfig().rightPanelTab;
+
+  return (
+    <aside class="nt98-member-drawer nt98-rightdock win98-outset-thin" aria-label="Members and Files">
+      <div class="nt98-rightdock-tabs" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab() === 'members'}
+          class={`win98-btn nt98-rightdock-tab ${tab() === 'members' ? 'is-active' : ''}`}
+          onClick={() => setRightPanelTab('members')}
+          data-tip-title="Members"
+          data-tip="Show who is online, who is in which voice room, and start private DMs."
+        >
+          Members
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab() === 'files'}
+          class={`win98-btn nt98-rightdock-tab ${tab() === 'files' ? 'is-active' : ''}`}
+          onClick={() => setRightPanelTab('files')}
+          data-tip-title="P2P File Share"
+          data-tip="Show only the 📁 P2P File Share drawer: drag-and-drop zone and live transfers."
+        >
+          📁 Files
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab() === 'split'}
+          class={`win98-btn nt98-rightdock-tab ${tab() === 'split' ? 'is-active' : ''}`}
+          onClick={() => setRightPanelTab('split')}
+          data-tip-title="Split View"
+          data-tip="Show Members and 📁 P2P File Share together, one above the other."
+        >
+          Split
+        </button>
+        <button
+          type="button"
+          class="win98-btn nt98-rightdock-close"
           onClick={() => setMemberListOpen(false)}
-          data-tip-title="Hide Members"
-          data-tip="Close the right-hand member list panel."
+          data-tip-title="Hide Right Panel"
+          data-tip="Close the right-hand panel. Reopen it from the View menu or the Members button."
         >
           ×
         </button>
       </div>
 
-      <div class="nt98-member-list-scroll win98-inset">
-        <For each={rbacMembers()}>
-          {(member) => (
-            <div
-              class="nt98-member-row"
-              data-tip-title={member.isSelf ? userProfile().displayName : `@${member.handle}`}
-              data-tip={
-                member.isSelf
-                  ? `Signed in as @${member.handle} (${member.role})`
-                  : `${member.online ? 'Online' : 'Offline'} · Role: ${member.role}`
-              }
-            >
-              <div
-                style={{
-                  display: 'flex',
-                  'align-items': 'center',
-                  gap: '6px',
-                  'min-width': 0,
-                  overflow: 'hidden',
-                }}
-              >
-                <span
-                  class={`nt98-dot ${member.online ? 'is-online' : ''}`}
-                  aria-hidden="true"
-                />
-                <span
-                  style={{
-                    color: member.isSelf
-                      ? 'var(--nt98-ui-text-bright)'
-                      : 'var(--nt98-ui-text)',
-                    overflow: 'hidden',
-                    'text-overflow': 'ellipsis',
-                    'white-space': 'nowrap',
-                  }}
-                >
-                  {member.isSelf ? `${userProfile().displayName} (you)` : `@${member.handle}`}
-                </span>
-              </div>
-              <span class="nt98-role-badge">{member.role}</span>
-            </div>
-          )}
-        </For>
+      <div class={`nt98-rightdock-body is-${tab()}`}>
+        <Show when={tab() === 'members' || tab() === 'split'}>
+          <MembersSection />
+        </Show>
+        <Show when={tab() === 'files' || tab() === 'split'}>
+          <div class="nt98-rightdock-section nt98-rightdock-files">
+            <P2pFileHubPanel compact={tab() === 'split'} />
+          </div>
+        </Show>
       </div>
     </aside>
   );
 };
+
+/** Backwards-compatible alias (Phase 1–8 `MemberListDrawer`). */
+export const MemberListDrawer = RightDockPanel;

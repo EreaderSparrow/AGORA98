@@ -1,5 +1,5 @@
 /* ==========================================================================
-   AGORA98 (NT98 v0.3.0) — Auto-Updater, SHA-256 Verifier & Local Relay Helper
+   AGORA98 (NT98 v0.4.0) — Auto-Updater, SHA-256 Verifier & Local Relay Helper
    - Pure semver parsing & comparison (`normalizeSemver`, `compareSemver`)
    - OS/arch installer detection (Windows x64, macOS M-Series ARM64, macOS
      Intel x64, Linux amd64 AppImage, Android Universal APK)

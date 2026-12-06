@@ -65,7 +65,7 @@ pub mod direct {
     use crate::net::keystroke_datagram::KeystrokeTransportStats;
     use crate::state::{CommittedMessageDto, Nt98AppState, RuntimeTelemetryDto};
 
-    pub const APP_VERSION: &str = "0.3.0";
+    pub const APP_VERSION: &str = "0.4.0";
     pub const GITHUB_LATEST_RELEASE_URL: &str =
         "https://github.com/EreaderSparrow/AGORA98/releases/latest";
     pub const GITHUB_RELEASES_API_URL: &str =
@@ -444,7 +444,7 @@ pub mod direct {
                 "-H",
                 "Accept: application/vnd.github+json",
                 "-H",
-                "User-Agent: AGORA98/0.3.0",
+                "User-Agent: AGORA98/0.4.0",
                 GITHUB_RELEASES_API_URL,
             ])
             .output();
@@ -957,10 +957,10 @@ mod tests {
     #[test]
     fn updater_ipc_allowlist_and_dto_camel_case() {
         std::env::set_var("AGORA98_OFFLINE_UPDATE_CHECK", "1");
-        let res = check_app_update(Some("0.3.0".to_string())).unwrap();
+        let res = check_app_update(Some("0.4.0".to_string())).unwrap();
         std::env::remove_var("AGORA98_OFFLINE_UPDATE_CHECK");
 
-        assert_eq!(res.current_version, "0.3.0");
+        assert_eq!(res.current_version, "0.4.0");
         assert!(!res.update_available);
         let json = serde_json::to_value(&res).unwrap();
         assert!(json.get("checkedAtMs").is_some());

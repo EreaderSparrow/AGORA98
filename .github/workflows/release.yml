@@ -1,0 +1,324 @@
+name: NT98 Multi-OS Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: false
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  package-linux:
+    name: Package Linux (x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri & PipeWire dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libfuse2 \
+            patchelf \
+            rpm \
+            libpipewire-0.3-dev
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri v2 Linux packages (deb, rpm, appimage)
+        env:
+          NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npx tauri build --bundles deb,rpm,appimage
+
+      - name: Build standalone blind daemons (nt98-relayd, nt98-sfud)
+        run: cargo build --release -p nt98-relayd -p nt98-sfud
+
+      - name: Stage Linux release artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p release-stage
+          DEB_FILE="$(find target -type f -name '*.deb' -print -quit)"
+          RPM_FILE="$(find target -type f -name '*.rpm' -print -quit)"
+          APPIMAGE_FILE="$(find target -type f -name '*.AppImage' -print -quit)"
+
+          test -f "$DEB_FILE"
+          test -f "$RPM_FILE"
+          test -f "$APPIMAGE_FILE"
+          cp "$DEB_FILE" release-stage/NT98_0.1.0_linux_amd64.deb
+          cp "$RPM_FILE" release-stage/NT98_0.1.0_linux_x86_64.rpm
+          cp "$APPIMAGE_FILE" release-stage/NT98_0.1.0_linux_amd64.AppImage
+          chmod +x release-stage/NT98_0.1.0_linux_amd64.AppImage
+
+          cp target/release/nt98-relayd release-stage/nt98-relayd-linux-x64
+          cp target/release/nt98-sfud release-stage/nt98-sfud-linux-x64
+          chmod +x release-stage/nt98-relayd-linux-x64 release-stage/nt98-sfud-linux-x64
+          ls -lh release-stage
+
+      - name: Upload Linux assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name == 'main' && inputs.tag || github.ref_name }}
+          fail_on_unmatched_files: true
+          files: |
+            release-stage/NT98_0.1.0_linux_amd64.deb
+            release-stage/NT98_0.1.0_linux_x86_64.rpm
+            release-stage/NT98_0.1.0_linux_amd64.AppImage
+            release-stage/nt98-relayd-linux-x64
+            release-stage/nt98-sfud-linux-x64
+
+  package-windows:
+    name: Package Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri v2 Windows installers (msi, nsis)
+        run: npx tauri build --bundles msi,nsis
+
+      - name: Build standalone blind daemons (nt98-relayd, nt98-sfud)
+        run: cargo build --release -p nt98-relayd -p nt98-sfud
+
+      - name: Stage Windows release artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path release-stage | Out-Null
+          $msi = Get-ChildItem -Path target -Recurse -Filter "*.msi" | Select-Object -First 1
+          $nsis = Get-ChildItem -Path target -Recurse -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $msi) { throw "MSI installer not found" }
+          if (-not $nsis) { throw "NSIS setup.exe not found" }
+          Copy-Item -Path $msi.FullName -Destination "release-stage/NT98_0.1.0_windows_x64.msi" -Force
+          Copy-Item -Path $nsis.FullName -Destination "release-stage/NT98_0.1.0_windows_x64-setup.exe" -Force
+          Copy-Item -Path "target/release/nt98-relayd.exe" -Destination "release-stage/nt98-relayd-windows-x64.exe" -Force
+          Copy-Item -Path "target/release/nt98-sfud.exe" -Destination "release-stage/nt98-sfud-windows-x64.exe" -Force
+          Get-ChildItem release-stage
+
+      - name: Upload Windows assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name == 'main' && inputs.tag || github.ref_name }}
+          fail_on_unmatched_files: true
+          files: |
+            release-stage/NT98_0.1.0_windows_x64.msi
+            release-stage/NT98_0.1.0_windows_x64-setup.exe
+            release-stage/nt98-relayd-windows-x64.exe
+            release-stage/nt98-sfud-windows-x64.exe
+
+  package-macos:
+    name: Package macOS (${{ matrix.arch_label }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch_label: aarch64
+          - target: x86_64-apple-darwin
+            arch_label: x64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri v2 macOS bundle (dmg, app)
+        run: npx tauri build --target ${{ matrix.target }} --bundles dmg,app
+
+      - name: Stage macOS DMG installer
+        run: |
+          set -euo pipefail
+          mkdir -p release-stage
+          DMG_FILE="$(find "target/${{ matrix.target }}/release/bundle/dmg" -maxdepth 1 -type f -name '*.dmg' -print -quit)"
+          test -f "$DMG_FILE"
+          cp "$DMG_FILE" "release-stage/NT98_0.1.0_macos_${{ matrix.arch_label }}.dmg"
+          ls -lh release-stage
+
+      - name: Upload macOS DMG to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name == 'main' && inputs.tag || github.ref_name }}
+          fail_on_unmatched_files: true
+          files: |
+            release-stage/NT98_0.1.0_macos_${{ matrix.arch_label }}.dmg
+
+  package-android:
+    name: Package Android (Universal APK)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK & NDK r27
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 35 & 36, Build-Tools 35.0.0 & NDK 27.2.12479018
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install "platform-tools" "platforms;android-35" "platforms;android-36" "build-tools;35.0.0" "ndk;27.2.12479018"
+
+      - name: Setup Rust stable toolchain with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri v2 Android universal APK
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          export ANDROID_SDK_ROOT="${ANDROID_HOME}"
+          export NDK_HOME="${ANDROID_HOME}/ndk/27.2.12479018"
+          export ANDROID_NDK_HOME="${NDK_HOME}"
+          chmod +x src-tauri/gen/android/gradlew
+          npx tauri android build --apk -t aarch64 -t x86_64
+
+      - name: Zipalign and sign Android universal APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-stage
+          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BUILD_TOOLS="${ANDROID_HOME}/build-tools/35.0.0"
+
+          UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*universal*release*.apk' -print -quit)"
+          if [ -z "$UNSIGNED_APK" ]; then
+            UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*universal*.apk' -print -quit)"
+          fi
+          if [ -z "$UNSIGNED_APK" ]; then
+            UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' -print -quit)"
+          fi
+          test -f "$UNSIGNED_APK"
+
+          ALIGNED_APK="${RUNNER_TEMP:-/tmp}/NT98_0.1.0_android_universal-aligned.apk"
+          KEYSTORE_PATH="${RUNNER_TEMP:-/tmp}/nt98-release.keystore"
+
+          "${BUILD_TOOLS}/zipalign" -f -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_PATH}"
+            KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS}"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+          else
+            KS_PASS="nt98ci00"
+            KEY_ALIAS="nt98ci"
+            KEY_PASS="nt98ci00"
+            keytool -genkeypair -v \
+              -keystore "${KEYSTORE_PATH}" \
+              -storepass "${KS_PASS}" \
+              -keypass "${KEY_PASS}" \
+              -alias "${KEY_ALIAS}" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=NT98 CI, O=NT98, C=US"
+          fi
+
+          "${BUILD_TOOLS}/apksigner" sign \
+            --min-sdk-version 24 \
+            --v4-signing-enabled false \
+            --ks "${KEYSTORE_PATH}" \
+            --ks-pass "pass:${KS_PASS}" \
+            --ks-key-alias "${KEY_ALIAS}" \
+            --key-pass "pass:${KEY_PASS}" \
+            --out release-stage/NT98_0.1.0_android_universal.apk \
+            "${ALIGNED_APK}"
+
+          "${BUILD_TOOLS}/apksigner" verify --min-sdk-version 24 release-stage/NT98_0.1.0_android_universal.apk
+          rm -f "${ALIGNED_APK}" "${KEYSTORE_PATH}"
+          ls -lh release-stage
+
+      - name: Upload Android APK to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name == 'main' && inputs.tag || github.ref_name }}
+          fail_on_unmatched_files: true
+          files: |
+            release-stage/NT98_0.1.0_android_universal.apk

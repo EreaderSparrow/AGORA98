@@ -1,0 +1,16 @@
+[package]
+name = "nt98-sfud"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.81"
+license = "MIT OR Apache-2.0"
+description = "NT98 Blind Media SFU: forwards RTP/SFrame media byte-identically without ever holding media keys."
+
+[lib]
+name = "nt98_sfud"
+
+[[bin]]
+name = "nt98-sfud"
+path = "src/main.rs"
+
+[dependencies]

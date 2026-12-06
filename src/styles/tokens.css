@@ -1,0 +1,59 @@
+/* ==========================================================================
+   NT98 ("Windows 98 Pitch-Black Edition + Terminal Console")
+   Canonical Design Tokens — Gaming Zero-Compositor-Overhead Palette
+   ========================================================================== */
+
+:root {
+  /* Pitch-Black Surfaces */
+  --nt98-bg-void: #000000;
+  --nt98-bg-surface: #0d0d0d;
+  --nt98-bg-raised: #141414;
+  --nt98-bg-elevated: #1b1b1b;
+  --nt98-bg-selected: #002b12;
+  --nt98-bg-selected-amber: #291c00;
+
+  /* Authentic 1px/2px Win98 Pitch-Black Bevel Edges */
+  --nt98-bevel-light: #3a3a3a;
+  --nt98-bevel-mid: #242424;
+  --nt98-bevel-dark: #0a0a0a;
+  --nt98-bevel-deep: #000000;
+
+  /* High-Contrast Phosphor & Retro Terminal Accents */
+  --nt98-accent-green: #00ff66;
+  --nt98-accent-green-dim: #00993d;
+  --nt98-accent-green-faint: #003b18;
+  --nt98-accent-green-glow: rgba(0, 255, 102, 0.45);
+  --nt98-accent-amber: #ffb000;
+  --nt98-accent-amber-dim: #996900;
+  --nt98-accent-cyan: #00e5ff;
+  --nt98-accent-danger: #ff3b3b;
+
+  /* Typography & Chrome Foregrounds */
+  --nt98-text-silver: #c0c0c0;
+  --nt98-text-historic: #9e9e9e;
+  --nt98-text-bright: #e6e6e6;
+  --nt98-text-muted: #7a7a7a;
+  --nt98-text-dim: #525252;
+
+  /* Classic Win98 Titlebar Gradients */
+  --nt98-titlebar-active: linear-gradient(90deg, #002b12 0%, #000000 100%);
+  --nt98-titlebar-inactive: linear-gradient(90deg, #1a1a1a 0%, #0a0a0a 100%);
+
+  /* Typography Stack & Mandatory Font Hierarchy */
+  --nt98-font-stack: 'Fixedsys Excelsior 3.01', 'Terminus', 'PxPlus IBM VGA8', 'JetBrains Mono', 'Consolas', monospace;
+  --nt98-font-historic-size: 13px;
+  --nt98-font-chrome-size: 12px;
+  --nt98-font-live-size: 19px;
+
+  /* Geometry & Scrollbar Metrics */
+  --nt98-scrollbar-size: 16px;
+  --nt98-commit-duration: 230ms;
+  --nt98-commit-easing: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* Z-Index Stack */
+  --nt98-z-dropdown: 120;
+  --nt98-z-tooltip: 220;
+  --nt98-z-flight: 180;
+  --nt98-z-modal: 400;
+  --nt98-z-suspended: 900;
+}

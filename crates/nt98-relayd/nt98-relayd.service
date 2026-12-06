@@ -1,0 +1,60 @@
+[Unit]
+Description=NT98 Blind Relay (opaque rotating-tag router, 0 usernames, 0 disk writes)
+Documentation=https://github.com/nt98/nt98-console
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nt98-relayd --bind 0.0.0.0:4198 --p2p-budget-mib 6
+Restart=on-failure
+RestartSec=2s
+
+# --- Resource ceilings: keeps the relay under the < 15 MB RSS design budget ---
+MemoryHigh=14M
+MemoryMax=24M
+MemorySwapMax=0
+TasksMax=64
+LimitNOFILE=8192
+LimitCORE=0
+
+# --- Identity: ephemeral, unprivileged, no home, no state ---
+DynamicUser=yes
+UMask=0077
+
+# --- Zero disk writes: the whole filesystem is read-only and /tmp is private ---
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+
+# --- Kernel / namespace hardening ---
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivateUsers=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+
+# --- Network: IPv4/IPv6 sockets only (HTTP/SSE TCP + UDP datagram plane) ---
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# --- Syscall allow-list ---
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,430 @@
+/* ==========================================================================
+   NT98 (nt98-console) — Shared TypeScript Protocol & Domain Contracts
+   Strictly aligned 1:1 with INTERFACE_CONTRACTS.md & Tauri v2 Rust Backend.
+   Supported Targets: windows | macos | linux | android (iOS/iPadOS EXCLUDED)
+   ========================================================================== */
+
+export type SupportedPlatformTarget = 'windows' | 'macos' | 'linux' | 'android';
+
+export const SUPPORTED_PLATFORMS: readonly SupportedPlatformTarget[] = [
+  'windows',
+  'macos',
+  'linux',
+  'android',
+] as const;
+
+export const EXCLUDED_PLATFORMS = ['ios', 'ipados', 'tvos', 'watchos', 'visionos'] as const;
+
+/* Canonical MLS Exporter Labels (RFC 9420 Section 8.5) */
+export const MLS_EXPORTER_LABELS = {
+  SFRAME_V1: 'nt98-sframe-v1',
+  KEYSTROKE_DG_V1: 'nt98-keystroke-dg-v1',
+  P2P_SWARM_V1: 'nt98-p2p-swarm-v1',
+  BLIND_ROUTE_V1: 'nt98-blind-route-v1',
+} as const;
+
+/* KeystrokeDatagramV1 Wire Constants (26B AAD + ChaCha20Poly1305) */
+export const KEYSTROKE_WIRE = {
+  MAGIC_V1: 0x98,
+  HEADER_AAD_BYTES: 26,
+  POLY1305_TAG_BYTES: 16,
+  NONCE_BYTES: 12,
+  MAX_UTF8_BYTES: 512,
+  FLAG_ACTIVE_TYPING: 0x01,
+  FLAG_BACKSPACE_DELTA: 0x02,
+  FLAG_COMMIT_CLEAR: 0x04,
+  FLAG_IDLE_EXPIRE: 0x08,
+} as const;
+
+/* WebRTC Unreliable/Unordered DataChannel Config */
+export const KEYSTROKE_DATACHANNEL_INIT = {
+  ordered: false,
+  maxRetransmits: 0,
+} as const;
+
+/* 1. Runtime & Gaming Suspension Telemetry (`get_runtime_telemetry` / `set_tray_suspension_mode`) */
+export interface RuntimeTelemetryDto {
+  platform: SupportedPlatformTarget;
+  ios_excluded_compile_guard: boolean;
+  rss_memory_mb: number;
+  rust_core_mb: number;
+  webview_mb: number;
+  background_cpu_pct: number;
+  gpu_compositor_pct: number;
+  tray_suspended: boolean;
+  active_mls_groups: number;
+  sframe_key_ring_epochs: number[];
+  blind_relay_connected: boolean;
+  zero_app_cache_bytes: number;
+}
+
+/* 2. Unreliable Keystroke Datagram Engine (`KeystrokeDatagramV1`) */
+export interface KeystrokeDeltaEvent {
+  channel_id: string;
+  sender_leaf: number;
+  sender_handle: string;
+  mls_epoch: number;
+  monotonic_seq: number;
+  live_text: string;
+  cursor_pos: number;
+  is_backspace: boolean;
+  is_committed: boolean;
+}
+
+export interface KeystrokeTransportStats {
+  sent_datagrams: number;
+  received_datagrams: number;
+  dropped_stale_datagrams: number;
+  ordered: boolean;
+  max_retransmits: number;
+}
+
+export interface KeystrokeWireDissection {
+  total_wire_bytes: number;
+  magic_hex: string;
+  flags_hex: string;
+  flags_decoded: string[];
+  mls_epoch: number;
+  sender_leaf: number;
+  monotonic_seq: number;
+  cursor_pos: number;
+  utf8_len: number;
+  nonce_hex: string;
+  aad_header_hex: string;
+  ciphertext_preview_hex: string;
+  poly1305_tag_hex: string;
+}
+
+/* 3. MLS Encrypted Application Message & Single-`✓` Viewport Render Receipt */
+export interface MemberSeenEntry {
+  reader_leaf_index: number;
+  reader_handle: string;
+  rendered_at_ms: number;
+  formatted_hms: string;
+}
+
+export interface ViewportRenderReceipt {
+  message_id: string;
+  channel_id: string;
+  mls_epoch: number;
+  reader_leaf_index: number;
+  reader_handle: string;
+  rendered_at_ms: number;
+  signature_hex?: string;
+}
+
+export interface CommittedMessageDto {
+  message_id: string;
+  channel_id: string;
+  sender_leaf: number;
+  sender_handle: string;
+  mls_epoch: number;
+  plaintext: string;
+  ciphertext_len: number;
+  committed_at_ms: number;
+}
+
+/* 4. Ephemeral 100GB+ Zero-Cache P2P Transfer (`iroh-blobs` BLAKE3 Bao) */
+export type TransferPhase = 'ActiveSwarm' | 'CompletedVanished' | 'AbortedVanished';
+
+export interface EphemeralTransferDescriptor {
+  transfer_id: string;
+  channel_id: string;
+  file_name: string;
+  total_bytes: number;
+  chunk_size_bytes: number;
+  blake3_bao_root_hex: string;
+  mls_epoch: number;
+  active_peers: number;
+  transferred_bytes: number;
+  throughput_mbps: number;
+  direct_os_path: string;
+  zero_app_cache: boolean;
+  phase: TransferPhase;
+  /* Live real-file swarm extensions (all optional so Tauri/Rust DTOs stay 1:1) */
+  origin?: 'sim' | 'live-sender' | 'live-receiver' | 'live-offer' | 'local-loopback';
+  sender_handle?: string;
+  total_chunks?: number;
+  chunks_done?: number;
+  accepted_peers?: string[];
+  status_note?: string;
+  can_accept?: boolean;
+  save_mode?: 'fs-access-stream' | 'ram-blob' | 'none';
+}
+
+/* 5. Uncapped Hardware Video/Screen Share & 510kbps Opus DSP Pipeline */
+export type VideoCodecHw = 'Av1Hw' | 'HevcHw' | 'Vp9Hw';
+
+export type SystemAudioLoopbackMode =
+  | 'Disabled'
+  | { WindowsWasapiProcessLoopback: { target_pid: number | null } }
+  | { LinuxPipeWireNode: { node_id: number | null } }
+  | { MacOsScreenCaptureKitApp: { bundle_id: string | null } }
+  | 'AndroidAudioPlaybackCapture';
+
+export interface OpusProConfig {
+  bitrate_bps: number;
+  frame_duration_ms: 5 | 10 | 20;
+  stereo_fullband: boolean;
+  fec_enabled: boolean;
+  dtx_enabled: boolean;
+  rnnoise_enabled: boolean;
+  aec3_enabled: boolean;
+  agc_enabled: boolean;
+}
+
+export interface UncappedScreenShareConfig {
+  width: number;
+  height: number;
+  fps: number;
+  uncapped_vrr: boolean;
+  codec: VideoCodecHw;
+  target_bitrate_kbps: number;
+  max_bitrate_kbps: number;
+  keyframe_interval_ms: number;
+  chroma_444: boolean;
+  zero_copy_gpu_capture: boolean;
+  audio_loopback: SystemAudioLoopbackMode;
+  opus: OpusProConfig;
+}
+
+export interface PlatformMediaCapabilities {
+  os_name: string;
+  hw_encoders: string[];
+  zero_copy_capture_api: string;
+  audio_loopback_api: string;
+  max_supported_fps: number;
+  supports_av1_hw: boolean;
+  supports_opus_510k: boolean;
+}
+
+export interface MediaTelemetrySnapshot {
+  active_stream: boolean;
+  encoder_backend: string;
+  resolution_label: string;
+  target_fps: number;
+  encoded_fps: number;
+  bitrate_kbps: number;
+  opus_bitrate_kbps: number;
+  sframe_encrypted_frames: number;
+  estimated_cpu_pct: number;
+  estimated_ram_mb: number;
+}
+
+/* 6. Frontend Console Store Domain Models */
+export interface ConsoleHistoricMessage {
+  id: string;
+  channelId: string;
+  timestampHms: string;
+  committedAtMs: number;
+  senderLeaf: number;
+  senderHandle: string;
+  isSelf: boolean;
+  body: string;
+  mlsEpoch: number;
+  plaintextReady: boolean;
+  viewportIntersected: boolean;
+  /**
+   * Single-Checkmark Receipt Rule:
+   * null while sending/unread (renders NOTHING — NEVER double checkmarks or "sending/sent").
+   * Populated ONLY once decrypted + observed on recipient viewport (`IntersectionObserver >= 0.85`).
+   */
+  firstSeenHms: string | null;
+  seenByMembers: MemberSeenEntry[];
+  justCommittedUpward: boolean;
+}
+
+export interface LiveTyperStream {
+  senderLeaf: number;
+  senderHandle: string;
+  isSelf: boolean;
+  liveText: string;
+  cursorPos: number;
+  monotonicSeq: number;
+  mlsEpoch: number;
+  isBackspace: boolean;
+  updatedAtMs: number;
+  /** Live relay: text channel this stream belongs to (undefined => active channel / simulator) */
+  channelId?: string;
+}
+
+export interface CommitFlightGhost {
+  id: string;
+  senderHandle: string;
+  text: string;
+}
+
+export interface Nt98TextChannel {
+  id: string;
+  name: string;
+  topic: string;
+  mlsEpoch: number;
+  cipherSuiteLabel: string;
+  rolePolicy: string;
+  memberHandles: string[];
+}
+
+export interface Nt98VoiceRoom {
+  id: string;
+  name: string;
+  codecSummary: string;
+  sframeCipher: string;
+  connectedPeers: {
+    handle: string;
+    speaking: boolean;
+    pingMs: number;
+    streamTag?: string;
+  }[];
+}
+
+export interface Nt98Server {
+  id: string;
+  shortTag: string;
+  name: string;
+  relayEndpoint: string;
+  treeKemLeaves: number;
+  sealedSenderEnabled: boolean;
+  textChannels: Nt98TextChannel[];
+  voiceRooms: Nt98VoiceRoom[];
+}
+
+/* 7. Live Blind Relay (HTTP + SSE) — Phase 1–5 live E2EE client domain models */
+export type RelayMode = 'LIVE' | 'SIM';
+
+export interface LiveRelayStatus {
+  mode: RelayMode;
+  baseUrl: string | null;
+  portLabel: string;
+  connecting: boolean;
+  lastError: string | null;
+  activeSubscribers: number;
+  routedEnvelopes: number;
+  routedDatagrams: number;
+  routedSframePackets: number;
+  routedP2pChunks: number;
+  casConflictsRejected: number;
+  relayRssMb: number;
+  subscribedTagCount: number;
+}
+
+export type BlindEnvelopeKind =
+  | 'keystroke_dg'
+  | 'mls_app_msg'
+  | 'mls_commit'
+  | 'viewport_receipt'
+  | 'sframe_media'
+  | 'p2p_offer'
+  | 'p2p_vanish'
+  | 'rbac_proposal';
+
+export interface BlindWireEnvelope {
+  routing_tag_hex: string;
+  sender_nonce: string;
+  kind: BlindEnvelopeKind | 'p2p_chunk_ready';
+  epoch: number;
+  payload_b64: string;
+  seq?: number;
+  transfer_id?: string;
+  chunk_index?: number;
+  total_chunks?: number;
+  bao_hash_hex?: string;
+}
+
+export interface RelayInspectEnvelopeRow {
+  seq: number;
+  routing_tag_hex: string;
+  kind: string;
+  epoch: number;
+  byte_len: number;
+  ciphertext_sha256_prefix: string;
+  has_plaintext_fields: boolean;
+}
+
+export interface RelayInspectSnapshot {
+  zero_plaintext_verified: boolean;
+  persistent_db_bytes: number;
+  disk_bytes_written?: number;
+  usernames_stored?: number;
+  plaintext_rejections?: number;
+  active_routing_tags: string[];
+  recent_opaque_envelopes: RelayInspectEnvelopeRow[];
+  p2p_transfers_in_ram?: number;
+  p2p_chunks_in_ram?: number;
+  p2p_bytes_in_ram?: number;
+  p2p_purges?: number;
+}
+
+export type ServerRoleLabel = 'OWNER' | 'MOD' | 'SPEAKER' | 'MEMBER';
+
+export interface RbacMemberRow {
+  handle: string;
+  leaf: number;
+  role: ServerRoleLabel;
+  permissionsHex: string;
+  online: boolean;
+  isSelf: boolean;
+}
+
+export interface RbacLogEntry {
+  id: string;
+  atHms: string;
+  outcome: 'PERMISSION_DENIED' | 'AUTHORIZED' | 'INFO';
+  actor: string;
+  action: string;
+  detail: string;
+  remote: boolean;
+}
+
+export interface LiveVoiceStats {
+  active: boolean;
+  source: 'MIC' | 'SYNTH' | 'IDLE';
+  sampleRate: number;
+  ctxState: string;
+  rmsL: number;
+  rmsR: number;
+  peakL: number;
+  peakR: number;
+  gateOpen: boolean;
+  gainDb: number;
+  txPackets: number;
+  rxPackets: number;
+  monitor: boolean;
+  deafened: boolean;
+  note: string;
+}
+
+export interface RemoteVoicePeer {
+  handle: string;
+  rms: number;
+  peak: number;
+  rxPackets: number;
+  lastAtMs: number;
+}
+
+export interface LiveScreenStats {
+  active: boolean;
+  source: 'DISPLAY' | 'CANVAS-FALLBACK' | 'IDLE';
+  width: number;
+  height: number;
+  targetFps: number;
+  measuredFps: number;
+  bitrateKbps: number;
+  sframeFrames: number;
+  codecLabel: string;
+  note: string;
+}
+
+export interface RemoteScreenPeer {
+  handle: string;
+  url: string;
+  frames: number;
+  lastAtMs: number;
+}
+
+export interface MlsExporterPreviewSet {
+  epoch: number;
+  sframeBaseSecretHex: string;
+  keystrokeDgKeyHex: string;
+  p2pSwarmSecretHex: string;
+  blindRoutingTagHex: string;
+}

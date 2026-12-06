@@ -1,0 +1,37 @@
+{
+  "name": "nt98-console",
+  "version": "0.1.0",
+  "private": true,
+  "description": "NT98 — Zero-Trust E2EE Retro Console (Windows 98 Pitch-Black Edition) built on Tauri v2 + SolidJS + TypeScript",
+  "type": "module",
+  "os": [
+    "win32",
+    "darwin",
+    "linux",
+    "android",
+    "!ios"
+  ],
+  "scripts": {
+    "dev": "vite",
+    "tauri": "tauri",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "relay": "node server/nt98-blind-relay.mjs",
+    "test:lab": "node scripts/start-test-lab.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "test:security": "node --test tests/crypto-and-wire.test.mjs tests/non-ios-and-spec.test.mjs",
+    "test:e2e": "node --test tests/live-e2e-relay.test.mjs",
+    "bench": "node benchmarks/nt98-bench.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.1.1",
+    "solid-js": "^1.9.3"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5",
+    "vite-plugin-solid": "^2.11.0"
+  }
+}

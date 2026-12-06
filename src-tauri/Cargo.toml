@@ -1,0 +1,103 @@
+[package]
+name = "nt98-console"
+version = "0.1.0"
+description = "NT98 — Zero-Trust E2EE Console & Voice Client (MLS RFC 9420 + SFrame RFC 9605), hyper-optimized for minimal gaming CPU/RAM/GPU overhead"
+authors = ["NT98 Core Systems Team"]
+license = "MIT OR Apache-2.0"
+edition = "2021"
+rust-version = "1.81"
+
+[lib]
+name = "nt98_console_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.0", optional = true , features = [] }
+
+# Default build compiles the full graphical Tauri v2 desktop/Android Pitch-Black Console.
+# Use `--no-default-features` (or `--features headless-core`) for headless core unit benchmarks.
+[features]
+default = ["tauri-shell"]
+headless-core = []
+tauri-shell = ["dep:tauri", "dep:tauri-build"]
+native-libopus = ["dep:audiopus"]
+iroh-net = ["dep:iroh", "dep:iroh-blobs", "dep:tokio", "dep:bytes"]
+quinn-quic = ["dep:quinn", "dep:tokio", "dep:bytes"]
+str0m-rtc = ["dep:str0m", "dep:tokio"]
+openmls-sdk = ["dep:openmls", "dep:openmls_rust_crypto", "dep:openmls_basic_credential", "dep:openmls_traits"]
+os-native-sys = [
+    "dep:windows", "dep:webview2-com", "dep:core-foundation", "dep:objc2", "dep:io-surface",
+    "dep:pipewire", "dep:ash", "dep:ndk", "dep:jni",
+]
+
+# ==============================================================================
+# STRICT NON-iOS PLATFORM GATING
+# Supported targets ONLY: Windows, macOS, Linux, Android.
+# iOS / iPadOS / tvOS / watchOS / visionOS are explicitly excluded to preserve
+# lean binaries, unrestricted UDP/QUIC P2P swarms, and direct GPU encoders.
+# ==============================================================================
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+# Tauri v2 shell + system tray WebView suspension support
+tauri = { version = "2.2", features = ["tray-icon"], optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+parking_lot = "0.12"
+bytes = { version = "1.9", optional = true }
+tracing = { version = "0.1", optional = true }
+
+# Zero-Trust Applied Cryptography: IETF MLS (RFC 9420) + SFrame (RFC 9605) + Bao
+blake3 = "1.5"
+chacha20poly1305 = { version = "0.10", features = ["std"] }
+aes-gcm = { version = "0.10", features = ["std"] }
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+ed25519-dalek = { version = "2.1", features = ["rand_core", "serde"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+rand = "0.8"
+zeroize = { version = "1.8", features = ["derive"] }
+openmls = { version = "0.6", optional = true }
+openmls_rust_crypto = { version = "0.2", optional = true }
+openmls_basic_credential = { version = "0.3", optional = true }
+openmls_traits = { version = "0.2", optional = true }
+
+# Sans-I/O WebRTC, QUIC RFC 9221 Unreliable Datagrams & Zero-Cache P2P Swarms
+tokio = { version = "1.42", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"], optional = true }
+str0m = { version = "0.7", optional = true }
+quinn = { version = "0.11", optional = true }
+iroh = { version = "0.31", optional = true }
+iroh-blobs = { version = "0.31", optional = true }
+
+# Lock-Free Real-Time Audio DSP & Fullband 510 kbps Stereo Opus
+rtrb = "0.3"
+nnnoiseless = "0.5"
+audiopus = { version = "0.2", optional = true }
+
+# ------------------------------------------------------------------------------
+# Per-OS Direct Hardware Capture, Zero-Copy GPU Encoders & App Audio Loopback
+# (Explicitly Windows, macOS, Linux, Android — ZERO iOS/UIKit dependencies)
+# ------------------------------------------------------------------------------
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Threading",
+] }
+webview2-com = { version = "0.33", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { version = "0.10", optional = true }
+objc2 = { version = "0.5", optional = true }
+io-surface = { version = "0.15", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pipewire = { version = "0.8", optional = true }
+ash = { version = "0.38", optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk = { version = "0.9", optional = true, features = ["media", "audio"] }
+jni = { version = "0.21", optional = true }

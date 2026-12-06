@@ -1,0 +1,69 @@
+name: NT98 CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust workspace dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust workspace headless tests
+        run: cargo test --workspace --no-default-features
+
+      - name: Verify non-iOS compile_error! guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_DIR="${RUNNER_TEMP:-/tmp}"
+
+          BUILD_OUT="$(rustc --edition 2021 -A explicit_builtin_cfgs_in_flags --crate-type bin --cfg 'target_os="ios"' -o "${TMP_DIR}/nt98_ios_guard_check" src-tauri/build.rs 2>&1 || true)"
+          echo "$BUILD_OUT"
+          if ! echo "$BUILD_OUT" | grep -q "NT98 explicitly excludes iOS/iPadOS"; then
+            echo "ERROR: Expected compile_error! guard did not fire in src-tauri/build.rs"
+            exit 1
+          fi
+          if rustc --edition 2021 -A explicit_builtin_cfgs_in_flags --crate-type bin --cfg 'target_os="ios"' -o "${TMP_DIR}/nt98_ios_guard_check" src-tauri/build.rs >/dev/null 2>&1; then
+            echo "ERROR: src-tauri/build.rs unexpectedly compiled under target_os=ios"
+            exit 1
+          fi
+
+          LIB_OUT="$(rustc --edition 2021 -A explicit_builtin_cfgs_in_flags --crate-type lib --cfg 'target_os="ios"' --emit=metadata -o "${TMP_DIR}/nt98_lib_ios.rmeta" src-tauri/src/lib.rs 2>&1 || true)"
+          echo "$LIB_OUT"
+          if ! echo "$LIB_OUT" | grep -q "NT98 explicitly excludes iOS/iPadOS"; then
+            echo "ERROR: Expected compile_error! guard did not fire in src-tauri/src/lib.rs"
+            exit 1
+          fi
+
+          rm -f "${TMP_DIR}/nt98_ios_guard_check" "${TMP_DIR}/nt98_ios_guard_check.exe" "${TMP_DIR}/nt98_lib_ios.rmeta"
+
+      - name: Install npm dependencies and build frontend
+        run: npm ci && npm run build
+
+      - name: Run automated Node test suites
+        run: npm test
+
+      - name: Run gaming SLA benchmarks
+        run: npm run bench

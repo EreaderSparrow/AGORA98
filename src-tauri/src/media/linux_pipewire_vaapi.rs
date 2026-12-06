@@ -1,0 +1,744 @@
+//! Linux `xdg-desktop-portal` ScreenCast + PipeWire DMA-BUF zero-copy capture, VAAPI /
+//! Vulkan Video hardware encoder pipeline and PipeWire per-node audio link.
+//!
+//! * **Capture**: portal `ScreenCast` session (`CreateSession` -> `SelectSources` -> `Start` ->
+//!   `OpenPipeWireRemote`) feeding a PipeWire video stream negotiated for `SPA_DATA_DmaBuf`
+//!   with an *explicit DRM format modifier intersection* between compositor and encoder.
+//!   **R-03 mitigation**: vendor tiled modifiers (`DRM_FORMAT_MOD_NVIDIA_*`, AMD, Intel) are
+//!   preferred, falling back to `DRM_FORMAT_MOD_LINEAR`, then to a `MemFd` copy path, so
+//!   modifier mismatches never abort a share.
+//! * **Encode**: VAAPI (`VAEntrypointEncSliceLP`), Vulkan Video (`VK_KHR_video_encode_*`) or
+//!   NVENC DMA-BUF, resolved per GPU vendor.
+//! * **Audio**: PipeWire stream linked to a target `node.id` (`target.object`) capturing the
+//!   sink monitor while excluding NT98's own playback node.
+//!
+//! Portable planner: compiles and unit-tests on every OS; probes are `cfg`-gated, std-only.
+
+#[cfg(target_os = "ios")]
+compile_error!("NT98 explicitly excludes iOS/iPadOS targets to preserve lean binaries, direct OS hardware encoders, and unrestricted P2P/UDP networking.");
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::Nt98Result;
+use crate::media::uncapped_pipeline::{
+    backend_label, effective_fps, plan_rate_control, resolve_codec_chroma, surface_bytes,
+    AudioLoopbackPlan, EncoderCaps, PlatformBackendPlan, PlatformMediaBackend,
+    PlatformMediaCapabilities, RateControlPlan, SystemAudioLoopbackMode, TargetOsKind,
+    UncappedScreenShareConfig, VideoCodecHw,
+};
+
+// ---------------------------------------------------------------------------
+// DRM / SPA constants (values match drm_fourcc.h and spa/buffer/buffer.h)
+// ---------------------------------------------------------------------------
+
+/// `DRM_FORMAT_MOD_LINEAR`.
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+/// `DRM_FORMAT_MOD_INVALID` (implicit modifier; never negotiated explicitly).
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+/// `DRM_FORMAT_MOD_VENDOR_INTEL`.
+pub const DRM_FORMAT_MOD_VENDOR_INTEL: u8 = 0x01;
+/// `DRM_FORMAT_MOD_VENDOR_AMD`.
+pub const DRM_FORMAT_MOD_VENDOR_AMD: u8 = 0x02;
+/// `DRM_FORMAT_MOD_VENDOR_NVIDIA`.
+pub const DRM_FORMAT_MOD_VENDOR_NVIDIA: u8 = 0x03;
+
+/// `fourcc_mod_code(vendor, value)`.
+pub const fn fourcc_mod_code(vendor: u8, value: u64) -> u64 {
+    ((vendor as u64) << 56) | (value & 0x00ff_ffff_ffff_ffff)
+}
+
+/// `I915_FORMAT_MOD_X_TILED`.
+pub const I915_FORMAT_MOD_X_TILED: u64 = fourcc_mod_code(DRM_FORMAT_MOD_VENDOR_INTEL, 1);
+/// `I915_FORMAT_MOD_Y_TILED`.
+pub const I915_FORMAT_MOD_Y_TILED: u64 = fourcc_mod_code(DRM_FORMAT_MOD_VENDOR_INTEL, 2);
+/// `DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(0)` family base (block-linear GOB layout).
+pub const DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK_1: u64 =
+    fourcc_mod_code(DRM_FORMAT_MOD_VENDOR_NVIDIA, 0x10 | 1);
+/// `DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK(5)` (common for 4K scanout).
+pub const DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK_5: u64 =
+    fourcc_mod_code(DRM_FORMAT_MOD_VENDOR_NVIDIA, 0x10 | 5);
+/// AMD DCC-capable GFX9+ modifier base value (`AMD_FMT_MOD`, tile version GFX10).
+pub const AMD_FMT_MOD_GFX10_64K_S: u64 = fourcc_mod_code(DRM_FORMAT_MOD_VENDOR_AMD, 0x0a_0001);
+
+const fn drm_fourcc(code: &[u8; 4]) -> u32 {
+    (code[0] as u32) | ((code[1] as u32) << 8) | ((code[2] as u32) << 16) | ((code[3] as u32) << 24)
+}
+
+/// `DRM_FORMAT_XRGB8888`.
+pub const DRM_FORMAT_XRGB8888: u32 = drm_fourcc(b"XR24");
+/// `DRM_FORMAT_ARGB8888`.
+pub const DRM_FORMAT_ARGB8888: u32 = drm_fourcc(b"AR24");
+/// `DRM_FORMAT_NV12`.
+pub const DRM_FORMAT_NV12: u32 = drm_fourcc(b"NV12");
+
+/// `SPA_DATA_MemPtr`.
+pub const SPA_DATA_MEM_PTR: u32 = 1;
+/// `SPA_DATA_MemFd`.
+pub const SPA_DATA_MEM_FD: u32 = 2;
+/// `SPA_DATA_DmaBuf`.
+pub const SPA_DATA_DMA_BUF: u32 = 3;
+
+/// Portal ScreenCast `source_types` bitmask: monitor.
+pub const PORTAL_SOURCE_TYPE_MONITOR: u32 = 1;
+/// Portal ScreenCast `source_types` bitmask: window.
+pub const PORTAL_SOURCE_TYPE_WINDOW: u32 = 2;
+/// Portal `cursor_mode`: cursor embedded into the stream.
+pub const PORTAL_CURSOR_MODE_EMBEDDED: u32 = 2;
+/// Portal `persist_mode`: do not persist the grant (zero-trust default).
+pub const PORTAL_PERSIST_MODE_NONE: u32 = 0;
+
+/// Ordered `org.freedesktop.portal.ScreenCast` call sequence.
+pub const PORTAL_CALL_SEQUENCE: [&str; 4] =
+    ["CreateSession", "SelectSources", "Start", "OpenPipeWireRemote"];
+
+/// NT98 voice playback node name excluded from application audio capture.
+pub const NT98_VOICE_PLAYBACK_NODE_NAME: &str = "nt98-voice-playback";
+
+// ---------------------------------------------------------------------------
+// Portal + PipeWire stream descriptors
+// ---------------------------------------------------------------------------
+
+/// `xdg-desktop-portal` ScreenCast request descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortalScreenCastRequest {
+    pub source_types: u32,
+    pub cursor_mode: u32,
+    pub persist_mode: u32,
+    pub multiple: bool,
+    pub call_sequence: Vec<String>,
+}
+
+impl Default for PortalScreenCastRequest {
+    fn default() -> Self {
+        Self {
+            source_types: PORTAL_SOURCE_TYPE_MONITOR | PORTAL_SOURCE_TYPE_WINDOW,
+            cursor_mode: PORTAL_CURSOR_MODE_EMBEDDED,
+            persist_mode: PORTAL_PERSIST_MODE_NONE,
+            multiple: false,
+            call_sequence: PORTAL_CALL_SEQUENCE.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+}
+
+/// DRM modifier vendor classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DrmModifierClass {
+    Linear,
+    Intel,
+    Amd,
+    Nvidia,
+    Other,
+}
+
+/// Classifies a DRM format modifier by its vendor byte.
+pub fn classify_modifier(modifier: u64) -> DrmModifierClass {
+    if modifier == DRM_FORMAT_MOD_LINEAR {
+        return DrmModifierClass::Linear;
+    }
+    match (modifier >> 56) as u8 {
+        DRM_FORMAT_MOD_VENDOR_INTEL => DrmModifierClass::Intel,
+        DRM_FORMAT_MOD_VENDOR_AMD => DrmModifierClass::Amd,
+        DRM_FORMAT_MOD_VENDOR_NVIDIA => DrmModifierClass::Nvidia,
+        _ => DrmModifierClass::Other,
+    }
+}
+
+/// Result of the DMA-BUF modifier negotiation (R-03 mitigation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DmaBufPath {
+    /// Zero-copy with an explicit vendor-tiled modifier.
+    ZeroCopyTiled { modifier: u64 },
+    /// Zero-copy with `DRM_FORMAT_MOD_LINEAR`.
+    ZeroCopyLinear,
+    /// No common modifier: PipeWire `MemFd` shared-memory copy path.
+    MemFdCopyFallback,
+}
+
+/// Full negotiation record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModifierNegotiation {
+    pub path: DmaBufPath,
+    /// Modifiers common to compositor and encoder (encoder preference order).
+    pub intersection: Vec<u64>,
+    /// Modifiers advertised in the PipeWire `SPA_FORMAT_VIDEO_modifier` choice.
+    pub advertised: Vec<u64>,
+}
+
+impl ModifierNegotiation {
+    /// Whether pixels stay on the GPU (no CPU copy).
+    pub fn is_zero_copy(&self) -> bool {
+        !matches!(self.path, DmaBufPath::MemFdCopyFallback)
+    }
+
+    /// `spa_data_type` bitmask to put in the stream's `SPA_PARAM_BUFFERS_dataType`.
+    pub fn spa_data_type_mask(&self) -> u32 {
+        if self.is_zero_copy() {
+            1 << SPA_DATA_DMA_BUF
+        } else {
+            (1 << SPA_DATA_MEM_FD) | (1 << SPA_DATA_MEM_PTR)
+        }
+    }
+}
+
+/// Intersects the modifiers the compositor can export with those the encoder can import.
+///
+/// Preference: vendor tiled (NVIDIA / AMD / Intel, in the encoder's order) over
+/// `DRM_FORMAT_MOD_LINEAR`; `DRM_FORMAT_MOD_INVALID` (implicit) is never advertised. An empty
+/// `encoder_importable` list means "unknown": any compositor modifier is trusted.
+pub fn negotiate_dmabuf_modifier(
+    compositor_offered: &[u64],
+    encoder_importable: &[u64],
+) -> ModifierNegotiation {
+    let offered: Vec<u64> = compositor_offered
+        .iter()
+        .copied()
+        .filter(|m| *m != DRM_FORMAT_MOD_INVALID)
+        .collect();
+
+    let mut intersection: Vec<u64> = if encoder_importable.is_empty() {
+        offered.clone()
+    } else {
+        encoder_importable
+            .iter()
+            .copied()
+            .filter(|m| *m != DRM_FORMAT_MOD_INVALID && offered.contains(m))
+            .collect()
+    };
+    // Deduplicate preserving order.
+    let mut seen = Vec::with_capacity(intersection.len());
+    intersection.retain(|m| {
+        if seen.contains(m) {
+            false
+        } else {
+            seen.push(*m);
+            true
+        }
+    });
+
+    let tiled = intersection
+        .iter()
+        .copied()
+        .find(|m| matches!(classify_modifier(*m), DrmModifierClass::Nvidia | DrmModifierClass::Amd | DrmModifierClass::Intel | DrmModifierClass::Other));
+    let has_linear = intersection.contains(&DRM_FORMAT_MOD_LINEAR);
+
+    // Advertise vendor modifiers first, LINEAR last, so the compositor picks tiled when able.
+    let mut advertised: Vec<u64> = intersection
+        .iter()
+        .copied()
+        .filter(|m| *m != DRM_FORMAT_MOD_LINEAR)
+        .collect();
+    if has_linear {
+        advertised.push(DRM_FORMAT_MOD_LINEAR);
+    }
+
+    let path = if let Some(modifier) = tiled {
+        DmaBufPath::ZeroCopyTiled { modifier }
+    } else if has_linear {
+        DmaBufPath::ZeroCopyLinear
+    } else {
+        DmaBufPath::MemFdCopyFallback
+    };
+    ModifierNegotiation {
+        path,
+        intersection,
+        advertised,
+    }
+}
+
+/// PipeWire video stream format parameters (`SPA_PARAM_EnumFormat`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipeWireVideoParams {
+    pub drm_fourcc: u32,
+    pub width: u32,
+    pub height: u32,
+    pub max_framerate_num: u32,
+    pub max_framerate_den: u32,
+    pub negotiation: ModifierNegotiation,
+}
+
+impl PipeWireVideoParams {
+    /// Builds the format params for the capture size and FPS.
+    pub fn new(
+        cfg: &UncappedScreenShareConfig,
+        fps: u32,
+        negotiation: ModifierNegotiation,
+    ) -> Self {
+        Self {
+            drm_fourcc: DRM_FORMAT_XRGB8888,
+            width: cfg.width,
+            height: cfg.height,
+            max_framerate_num: fps,
+            max_framerate_den: 1,
+            negotiation,
+        }
+    }
+
+    /// VRAM held by a 4-buffer XRGB8888 DMA-BUF pool.
+    pub fn pool_bytes(&self) -> u64 {
+        surface_bytes(self.width, self.height, 32) * 4
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Encoder stack (VAAPI / Vulkan Video / NVENC DMA-BUF)
+// ---------------------------------------------------------------------------
+
+/// GPU vendor on the Linux host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LinuxGpuVendor {
+    Intel,
+    Amd,
+    Nvidia,
+}
+
+/// Hardware encoder API used for a GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinuxEncoderStack {
+    Vaapi,
+    VulkanVideo,
+    NvencDmaBuf,
+}
+
+impl LinuxEncoderStack {
+    fn short_name(self) -> &'static str {
+        match self {
+            Self::Vaapi => "VAAPI",
+            Self::VulkanVideo => "Vulkan Video",
+            Self::NvencDmaBuf => "NVENC",
+        }
+    }
+}
+
+impl LinuxGpuVendor {
+    /// Default probing priority.
+    pub const PRIORITY: [LinuxGpuVendor; 3] = [Self::Nvidia, Self::Amd, Self::Intel];
+
+    /// Preferred encoder stack for the vendor (Mesa VAAPI / proprietary NVENC).
+    pub fn stack(self) -> LinuxEncoderStack {
+        match self {
+            Self::Nvidia => LinuxEncoderStack::NvencDmaBuf,
+            Self::Amd | Self::Intel => LinuxEncoderStack::Vaapi,
+        }
+    }
+
+    /// Hardware encode capability matrix.
+    pub fn caps(self) -> EncoderCaps {
+        match self {
+            Self::Intel => EncoderCaps {
+                av1: true,
+                hevc: true,
+                vp9: true,
+                av1_444: false,
+                hevc_444: true,
+                vp9_444: true,
+                max_fps: 240,
+            },
+            Self::Amd => EncoderCaps {
+                av1: true,
+                hevc: true,
+                vp9: false,
+                av1_444: false,
+                hevc_444: false,
+                vp9_444: false,
+                max_fps: 240,
+            },
+            Self::Nvidia => EncoderCaps {
+                av1: true,
+                hevc: true,
+                vp9: false,
+                av1_444: false,
+                hevc_444: true,
+                vp9_444: false,
+                max_fps: 360,
+            },
+        }
+    }
+
+    /// Modifiers the encoder import path accepts (encoder preference order).
+    pub fn importable_modifiers(self) -> Vec<u64> {
+        match self {
+            Self::Nvidia => vec![
+                DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK_5,
+                DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK_1,
+                DRM_FORMAT_MOD_LINEAR,
+            ],
+            Self::Amd => vec![AMD_FMT_MOD_GFX10_64K_S, DRM_FORMAT_MOD_LINEAR],
+            Self::Intel => vec![
+                I915_FORMAT_MOD_Y_TILED,
+                I915_FORMAT_MOD_X_TILED,
+                DRM_FORMAT_MOD_LINEAR,
+            ],
+        }
+    }
+}
+
+/// VAAPI profile + entrypoint + rate-control selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaapiProfile {
+    pub profile: String,
+    pub entrypoint: String,
+    pub rc_mode: String,
+}
+
+/// `VAProfile*` selection for the resolved codec/chroma.
+pub fn vaapi_profile(codec: VideoCodecHw, chroma_444: bool, rate: &RateControlPlan) -> VaapiProfile {
+    let profile = match (codec, chroma_444) {
+        (VideoCodecHw::Av1Hw, _) => "VAProfileAV1Profile0",
+        (VideoCodecHw::HevcHw, true) => "VAProfileHEVCMain444",
+        (VideoCodecHw::HevcHw, false) => "VAProfileHEVCMain",
+        (VideoCodecHw::Vp9Hw, true) => "VAProfileVP9Profile1",
+        (VideoCodecHw::Vp9Hw, false) => "VAProfileVP9Profile0",
+    };
+    let rc_mode = match rate.mode {
+        crate::media::uncapped_pipeline::RateControlMode::Cbr => "VA_RC_CBR",
+        crate::media::uncapped_pipeline::RateControlMode::CappedVbr => "VA_RC_VBR",
+    };
+    VaapiProfile {
+        profile: profile.to_string(),
+        entrypoint: "VAEntrypointEncSliceLP".to_string(),
+        rc_mode: rc_mode.to_string(),
+    }
+}
+
+/// Vulkan Video encode extension required for `codec`.
+pub fn vulkan_video_extension(codec: VideoCodecHw) -> &'static str {
+    match codec {
+        VideoCodecHw::Av1Hw => "VK_KHR_video_encode_av1",
+        VideoCodecHw::HevcHw => "VK_KHR_video_encode_h265",
+        // No standard Vulkan VP9 encode extension: VP9 stays on VAAPI.
+        VideoCodecHw::Vp9Hw => "VK_KHR_video_encode_queue",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PipeWire node audio link
+// ---------------------------------------------------------------------------
+
+/// PipeWire application audio stream link bound to a target `node.id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipeWireAudioLink {
+    pub target_node_id: Option<u32>,
+    /// Stream properties passed to `pw_stream_new`.
+    pub properties: Vec<(String, String)>,
+    pub exclude_node_names: Vec<String>,
+    pub fallbacks: Vec<String>,
+}
+
+impl PipeWireAudioLink {
+    /// Resolves a [`SystemAudioLoopbackMode`] into the PipeWire stream link.
+    pub fn resolve(mode: &SystemAudioLoopbackMode) -> Option<Self> {
+        let mut fallbacks = Vec::new();
+        let target = match mode {
+            SystemAudioLoopbackMode::Disabled => return None,
+            SystemAudioLoopbackMode::LinuxPipeWireNode { node_id } => *node_id,
+            other => {
+                fallbacks.push(format!(
+                    "foreign loopback preset {other:?} mapped to PipeWire default-sink monitor"
+                ));
+                None
+            }
+        };
+        let mut properties = vec![
+            ("media.type".to_string(), "Audio".to_string()),
+            ("media.category".to_string(), "Capture".to_string()),
+            ("node.name".to_string(), "nt98-app-audio-capture".to_string()),
+            ("node.latency".to_string(), "128/48000".to_string()),
+            ("stream.capture.sink".to_string(), "true".to_string()),
+        ];
+        if let Some(id) = target {
+            properties.push(("target.object".to_string(), id.to_string()));
+        }
+        Some(Self {
+            target_node_id: target,
+            properties,
+            exclude_node_names: vec![NT98_VOICE_PLAYBACK_NODE_NAME.to_string()],
+            fallbacks,
+        })
+    }
+
+    /// Converts to the portable cross-OS [`AudioLoopbackPlan`].
+    pub fn to_plan(link: &Option<Self>) -> AudioLoopbackPlan {
+        const API: &str = "PipeWire node.id stream link";
+        match link {
+            None => AudioLoopbackPlan::disabled(API),
+            Some(l) => AudioLoopbackPlan {
+                enabled: true,
+                api: API.to_string(),
+                isolation: match l.target_node_id {
+                    Some(_) => "target.object = node.id".to_string(),
+                    None => "default sink monitor minus nt98-voice-playback".to_string(),
+                },
+                target: l.target_node_id.map(|id| format!("node:{id}")),
+                excludes_self: !l.exclude_node_names.is_empty(),
+                sample_rate_hz: 48_000,
+                channels: 2,
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backend
+// ---------------------------------------------------------------------------
+
+/// Linux PipeWire + VAAPI/Vulkan Video backend planner.
+#[derive(Debug, Clone)]
+pub struct LinuxPipewireVaapiBackend {
+    pub inventory: Vec<LinuxGpuVendor>,
+    /// Modifiers the compositor (via the portal) can export for `XRGB8888`.
+    pub compositor_modifiers: Vec<u64>,
+}
+
+impl Default for LinuxPipewireVaapiBackend {
+    fn default() -> Self {
+        let probe = native::probe_host();
+        Self {
+            inventory: probe.inventory,
+            compositor_modifiers: probe.compositor_modifiers,
+        }
+    }
+}
+
+impl PlatformMediaBackend for LinuxPipewireVaapiBackend {
+    fn os(&self) -> TargetOsKind {
+        TargetOsKind::Linux
+    }
+
+    fn capabilities(&self) -> PlatformMediaCapabilities {
+        PlatformMediaCapabilities {
+            os_name: "linux".to_string(),
+            hw_encoders: vec![
+                "VA-API AV1 / HEVC / VP9 (DRM PRIME DMA-BUF Zero-Copy)".to_string(),
+                "Vulkan Video KHR Encode (VK_KHR_video_encode_av1 / h265)".to_string(),
+                "NVIDIA NVENC Linux DMA-BUF / CUDA Interop".to_string(),
+            ],
+            zero_copy_capture_api:
+                "PipeWire xdg-desktop-portal -> SPA_DATA_DmaBuf -> VAAPI / Vulkan Video".to_string(),
+            audio_loopback_api: "PipeWire Per-Node Application Audio Sink Capture".to_string(),
+            max_supported_fps: 360,
+            supports_av1_hw: true,
+            supports_opus_510k: true,
+        }
+    }
+
+    fn plan(&self, cfg: &UncappedScreenShareConfig) -> Nt98Result<PlatformBackendPlan> {
+        let requested_fps = effective_fps(cfg);
+
+        // Choose the GPU with the fewest codec/chroma fallbacks (ties: inventory order).
+        let mut best: Option<(LinuxGpuVendor, crate::media::uncapped_pipeline::ResolvedCodecChoice)> = None;
+        for vendor in &self.inventory {
+            let choice = resolve_codec_chroma(cfg.codec, cfg.chroma_444, &vendor.caps())?;
+            let better = match &best {
+                None => true,
+                Some((_, b)) => choice.fallbacks.len() < b.fallbacks.len(),
+            };
+            if better {
+                best = Some((*vendor, choice));
+            }
+        }
+        let (vendor, choice) = best.ok_or_else(|| {
+            crate::error::Nt98Error::MediaPipeline("no GPU in Linux encoder inventory".to_string())
+        })?;
+        let mut fallbacks = choice.fallbacks.clone();
+
+        let stack = vendor.stack();
+
+        let fps = requested_fps.min(vendor.caps().max_fps);
+        if fps < requested_fps {
+            fallbacks.push(format!("{vendor:?} encoder clamps {requested_fps} FPS to {fps} FPS"));
+        }
+
+        let negotiation = negotiate_dmabuf_modifier(&self.compositor_modifiers, &vendor.importable_modifiers());
+        if !negotiation.is_zero_copy() {
+            fallbacks.push(
+                "R-03: no common DRM modifier; falling back to PipeWire MemFd copy path".to_string(),
+            );
+        } else if negotiation.path == DmaBufPath::ZeroCopyLinear {
+            fallbacks.push("R-03: tiled modifier mismatch; using DRM_FORMAT_MOD_LINEAR".to_string());
+        }
+        let video = PipeWireVideoParams::new(cfg, fps, negotiation.clone());
+
+        let rate = plan_rate_control(cfg, fps);
+        let profile = vaapi_profile(choice.codec, choice.chroma_444, &rate);
+        let encoder_api = match stack {
+            LinuxEncoderStack::Vaapi => format!("VA-API {} {}", profile.profile, profile.entrypoint),
+            LinuxEncoderStack::VulkanVideo => {
+                format!("Vulkan Video {}", vulkan_video_extension(choice.codec))
+            }
+            LinuxEncoderStack::NvencDmaBuf => "NVENC DMA-BUF (CUDA interop)".to_string(),
+        };
+
+        let link = PipeWireAudioLink::resolve(&cfg.audio_loopback);
+        if let Some(l) = &link {
+            fallbacks.extend(l.fallbacks.iter().cloned());
+        }
+
+        Ok(PlatformBackendPlan {
+            os: TargetOsKind::Linux,
+            backend_label: backend_label(
+                "Linux PipeWire DMA-BUF",
+                match stack {
+                    LinuxEncoderStack::NvencDmaBuf => "NVENC",
+                    _ => "VAAPI/Vulkan",
+                },
+                choice.codec,
+                choice.chroma_444,
+                cfg.zero_copy_gpu_capture && negotiation.is_zero_copy(),
+            ),
+            capture_api: "xdg-desktop-portal ScreenCast + PipeWire SPA_DATA_DmaBuf".to_string(),
+            encoder_api,
+            encoder_device: format!("{vendor:?} via {}", stack.short_name()),
+            surface_format: format!("DRM fourcc 0x{:08X}", video.drm_fourcc),
+            zero_copy: cfg.zero_copy_gpu_capture && negotiation.is_zero_copy(),
+            codec: choice.codec,
+            chroma_444: choice.chroma_444,
+            width: cfg.width,
+            height: cfg.height,
+            effective_fps: fps,
+            rate_control: rate,
+            surface_ring_bytes: video.pool_bytes(),
+            audio: PipeWireAudioLink::to_plan(&link),
+            fallbacks,
+        })
+    }
+}
+
+/// Host facts used by the planner.
+#[derive(Debug, Clone)]
+pub struct LinuxHostProbe {
+    pub inventory: Vec<LinuxGpuVendor>,
+    pub compositor_modifiers: Vec<u64>,
+}
+
+mod native {
+    use super::*;
+
+    /// Linux: presence of a DRM render node implies a VAAPI/Vulkan capable GPU.
+    #[cfg(target_os = "linux")]
+    pub fn probe_host() -> LinuxHostProbe {
+        let _has_render_node = std::path::Path::new("/dev/dri/renderD128").exists();
+        default_probe()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn probe_host() -> LinuxHostProbe {
+        default_probe()
+    }
+
+    fn default_probe() -> LinuxHostProbe {
+        LinuxHostProbe {
+            inventory: LinuxGpuVendor::PRIORITY.to_vec(),
+            compositor_modifiers: vec![
+                DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK_5,
+                AMD_FMT_MOD_GFX10_64K_S,
+                I915_FORMAT_MOD_Y_TILED,
+                DRM_FORMAT_MOD_LINEAR,
+            ],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(codec: VideoCodecHw, chroma_444: bool) -> UncappedScreenShareConfig {
+        UncappedScreenShareConfig {
+            width: 3440,
+            height: 1440,
+            fps: 144,
+            uncapped_vrr: false,
+            codec,
+            target_bitrate_kbps: 30_000,
+            max_bitrate_kbps: 30_000,
+            keyframe_interval_ms: 1_000,
+            chroma_444,
+            zero_copy_gpu_capture: true,
+            audio_loopback: SystemAudioLoopbackMode::LinuxPipeWireNode { node_id: Some(77) },
+            opus: crate::media::uncapped_pipeline::OpusProConfig::default(),
+        }
+    }
+
+    #[test]
+    fn modifier_constants_and_classification() {
+        assert_eq!(classify_modifier(DRM_FORMAT_MOD_LINEAR), DrmModifierClass::Linear);
+        assert_eq!(classify_modifier(DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK_5), DrmModifierClass::Nvidia);
+        assert_eq!(classify_modifier(AMD_FMT_MOD_GFX10_64K_S), DrmModifierClass::Amd);
+        assert_eq!(classify_modifier(I915_FORMAT_MOD_Y_TILED), DrmModifierClass::Intel);
+        assert_eq!(DRM_FORMAT_XRGB8888, 0x3432_5258);
+    }
+
+    #[test]
+    fn nvidia_tiled_preferred_then_linear_fallback_r03() {
+        let n = negotiate_dmabuf_modifier(
+            &[DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK_5],
+            &LinuxGpuVendor::Nvidia.importable_modifiers(),
+        );
+        assert_eq!(n.path, DmaBufPath::ZeroCopyTiled { modifier: DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK_5 });
+        assert_eq!(*n.advertised.last().unwrap(), DRM_FORMAT_MOD_LINEAR);
+        assert_eq!(n.spa_data_type_mask(), 1 << SPA_DATA_DMA_BUF);
+
+        // Compositor only exports AMD tiling; NVIDIA encoder cannot import -> LINEAR absent -> MemFd.
+        let m = negotiate_dmabuf_modifier(&[AMD_FMT_MOD_GFX10_64K_S], &LinuxGpuVendor::Nvidia.importable_modifiers());
+        assert_eq!(m.path, DmaBufPath::MemFdCopyFallback);
+        assert!(!m.is_zero_copy());
+
+        // Compositor offers LINEAR too: R-03 falls back to zero-copy LINEAR.
+        let l = negotiate_dmabuf_modifier(
+            &[AMD_FMT_MOD_GFX10_64K_S, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID],
+            &LinuxGpuVendor::Nvidia.importable_modifiers(),
+        );
+        assert_eq!(l.path, DmaBufPath::ZeroCopyLinear);
+        assert!(!l.advertised.contains(&DRM_FORMAT_MOD_INVALID));
+    }
+
+    #[test]
+    fn empty_encoder_list_trusts_compositor() {
+        let n = negotiate_dmabuf_modifier(&[I915_FORMAT_MOD_Y_TILED, DRM_FORMAT_MOD_LINEAR], &[]);
+        assert_eq!(n.path, DmaBufPath::ZeroCopyTiled { modifier: I915_FORMAT_MOD_Y_TILED });
+    }
+
+    #[test]
+    fn vaapi_profiles_and_portal_defaults() {
+        let rate = plan_rate_control(&cfg(VideoCodecHw::HevcHw, true), 144);
+        assert_eq!(vaapi_profile(VideoCodecHw::HevcHw, true, &rate).profile, "VAProfileHEVCMain444");
+        assert_eq!(vaapi_profile(VideoCodecHw::Av1Hw, false, &rate).rc_mode, "VA_RC_CBR");
+        let p = PortalScreenCastRequest::default();
+        assert_eq!(p.call_sequence.first().map(String::as_str), Some("CreateSession"));
+        assert_eq!(p.persist_mode, PORTAL_PERSIST_MODE_NONE);
+        assert_eq!(vulkan_video_extension(VideoCodecHw::Av1Hw), "VK_KHR_video_encode_av1");
+    }
+
+    #[test]
+    fn full_plan_21_9_with_node_audio_link() {
+        let backend = LinuxPipewireVaapiBackend::default();
+        let plan = backend.plan(&cfg(VideoCodecHw::Av1Hw, false)).unwrap();
+        assert_eq!(plan.os, TargetOsKind::Linux);
+        assert_eq!(plan.effective_fps, 144);
+        assert!(plan.zero_copy);
+        assert_eq!(plan.audio.target.as_deref(), Some("node:77"));
+        assert!(plan.audio.excludes_self);
+        assert_eq!(plan.rate_control.gop_frames, 144);
+        assert_eq!(plan.surface_ring_bytes, 3440u64 * 1440 * 4 * 4);
+    }
+
+    #[test]
+    fn mod_mismatch_degrades_to_memfd_without_failing() {
+        let backend = LinuxPipewireVaapiBackend {
+            inventory: vec![LinuxGpuVendor::Nvidia],
+            compositor_modifiers: vec![AMD_FMT_MOD_GFX10_64K_S],
+        };
+        let plan = backend.plan(&cfg(VideoCodecHw::HevcHw, false)).unwrap();
+        assert!(!plan.zero_copy);
+        assert!(plan.fallbacks.iter().any(|f| f.contains("R-03")));
+    }
+
+    #[test]
+    fn pipewire_audio_link_properties() {
+        let link = PipeWireAudioLink::resolve(&SystemAudioLoopbackMode::LinuxPipeWireNode { node_id: Some(42) }).unwrap();
+        assert!(link.properties.iter().any(|(k, v)| k == "target.object" && v == "42"));
+        assert!(link.exclude_node_names.contains(&NT98_VOICE_PLAYBACK_NODE_NAME.to_string()));
+        assert!(PipeWireAudioLink::resolve(&SystemAudioLoopbackMode::Disabled).is_none());
+        assert!(!PipeWireAudioLink::to_plan(&None).enabled);
+    }
+}

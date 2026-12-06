@@ -1,0 +1,23 @@
+# Dependencies & build caches
+node_modules/
+.vite/
+target/
+dist/
+release-assets/
+release-stage/
+
+# OS & log artifacts
+.DS_Store
+*.log
+
+# Signing keys & keystores (never commit secrets)
+*.jks
+*.keystore
+
+# Android generated build/local artifacts (keep src-tauri/gen/android/** sources tracked)
+.kotlin/
+src-tauri/gen/android/.kotlin/
+src-tauri/gen/android/local.properties
+src-tauri/gen/android/.gradle/
+src-tauri/gen/android/build/
+src-tauri/gen/android/app/build/

@@ -41,7 +41,7 @@ jobs:
 
           BUILD_OUT="$(rustc --edition 2021 -A explicit_builtin_cfgs_in_flags --crate-type bin --cfg 'target_os="ios"' -o "${TMP_DIR}/nt98_ios_guard_check" src-tauri/build.rs 2>&1 || true)"
           echo "$BUILD_OUT"
-          if ! echo "$BUILD_OUT" | grep -q "NT98 explicitly excludes iOS/iPadOS"; then
+          if [[ "$BUILD_OUT" != *"NT98 explicitly excludes iOS/iPadOS"* ]]; then
             echo "ERROR: Expected compile_error! guard did not fire in src-tauri/build.rs"
             exit 1
           fi
@@ -52,7 +52,7 @@ jobs:
 
           LIB_OUT="$(rustc --edition 2021 -A explicit_builtin_cfgs_in_flags --crate-type lib --cfg 'target_os="ios"' --emit=metadata -o "${TMP_DIR}/nt98_lib_ios.rmeta" src-tauri/src/lib.rs 2>&1 || true)"
           echo "$LIB_OUT"
-          if ! echo "$LIB_OUT" | grep -q "NT98 explicitly excludes iOS/iPadOS"; then
+          if [[ "$LIB_OUT" != *"NT98 explicitly excludes iOS/iPadOS"* ]]; then
             echo "ERROR: Expected compile_error! guard did not fire in src-tauri/src/lib.rs"
             exit 1
           fi

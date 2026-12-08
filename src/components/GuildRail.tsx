@@ -54,7 +54,7 @@ export const GuildRail: Component = () => {
         display: 'flex',
         'flex-direction': 'column',
         'align-items': 'center',
-        padding: '6px 4px',
+        padding: '6px 0',
         gap: '6px',
         'background-color': '#070707',
         'border-right': '1px solid var(--nt98-ui-bevel-lo)',
@@ -76,7 +76,7 @@ export const GuildRail: Component = () => {
             aria-hidden="true"
             style={{
               position: 'absolute',
-              left: '-4px',
+              left: '0px',
               top: '4px',
               bottom: '4px',
               width: '3px',
@@ -190,7 +190,7 @@ export const GuildRail: Component = () => {
                     aria-hidden="true"
                     style={{
                       position: 'absolute',
-                      left: '-4px',
+                      left: '0px',
                       top: '5px',
                       bottom: '5px',
                       width: '3px',
@@ -239,7 +239,7 @@ export const GuildRail: Component = () => {
                           cx="4"
                           cy="4"
                           r="3.5"
-                          fill="#2bd968"
+                          style={{ fill: 'var(--nt98-status-accent)' }}
                           stroke="#050505"
                           stroke-width="0.8"
                         />

@@ -4,6 +4,7 @@ import {
   Match,
   Show,
   Switch,
+  batch,
   createEffect,
   createMemo,
   createSignal,
@@ -24,10 +25,14 @@ import {
   deviceState,
   exportIdentityBackupJson,
   getConfiguredRelayEndpoint,
+  hasCompletedProfileSetup,
   importIdentityBackupJson,
+  isMobileViewport,
   lastRelayProbe,
   layoutConfig,
   myFriendInviteUri,
+  platformMediaCaps,
+  profileSetupModalOpen,
   resetWorkspaceLayout,
   scaledMinBounds,
   setCloseToTrayPreference,
@@ -64,6 +69,7 @@ import {
   type AccentIntensity,
   type LocalRelaySetupStatus,
   type SettingsTabId,
+  type SystemAudioLoopbackMode,
   type ThemePresetId,
   type UserPresenceStatus,
   type VideoCodecHw,
@@ -98,7 +104,7 @@ const SETTINGS_TABS: ReadonlyArray<{
     id: 'appearance',
     code: '04',
     label: 'Appearance',
-    tip: 'Pick your color theme, green accent intensity, chat font sizes, font smoothing, and tooltips.',
+    tip: 'Pick your color theme, accent intensity, chat font sizes, font smoothing, and tooltips.',
   },
   {
     id: 'network',
@@ -135,11 +141,35 @@ const PRESENCE_STATUS_OPTIONS: ReadonlyArray<{
   color: string;
   tip: string;
 }> = [
-  { id: 'online', label: 'Online', color: '#00ff66', tip: 'Show as active and available for chats and calls.' },
-  { id: 'idle', label: 'Idle', color: '#ffb000', tip: 'Show as away / idle.' },
-  { id: 'dnd', label: 'Do Not Disturb', color: '#ff4d4d', tip: 'Show Do Not Disturb status to friends and servers.' },
-  { id: 'invisible', label: 'Invisible', color: '#6b6b6b', tip: 'Appear offline while still reading encrypted channels.' },
+  {
+    id: 'online',
+    label: 'Online',
+    color: 'var(--nt98-status-accent)',
+    tip: 'Show as active and available for chats and calls.',
+  },
+  { id: 'idle', label: 'Idle', color: 'var(--nt98-status-warn)', tip: 'Show as away / idle.' },
+  {
+    id: 'dnd',
+    label: 'Do Not Disturb',
+    color: 'var(--nt98-status-danger)',
+    tip: 'Show Do Not Disturb status to friends and servers.',
+  },
+  {
+    id: 'invisible',
+    label: 'Invisible',
+    color: 'var(--nt98-ui-dim)',
+    tip: 'Appear offline while still reading encrypted channels.',
+  },
 ] as const;
+
+const FOCUSABLE_SELECTOR =
+  'input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+
+function isTopmostDialog(el: HTMLElement | undefined): boolean {
+  if (!el || typeof document === 'undefined') return true;
+  const dialogs = document.querySelectorAll('.nt98-modal-window');
+  return dialogs.length === 0 || dialogs[dialogs.length - 1] === el;
+}
 
 const UI_SCALE_PRESETS = [0.8, 0.9, 1.0, 1.15, 1.25, 1.5] as const;
 
@@ -232,6 +262,8 @@ function sanitizeHandle(raw: string): string {
 }
 
 export const SettingsModal: Component = () => {
+  let dialogRef: HTMLDivElement | undefined;
+
   // Tab 1: My Profile state
   const [profName, setProfName] = createSignal<string>('');
   const [profHandle, setProfHandle] = createSignal<string>('');
@@ -357,16 +389,98 @@ export const SettingsModal: Component = () => {
     }
   });
 
-  // Escape key closes Settings
+  // Focus capture, Tab focus trap & topmost Escape guard
   createEffect(() => {
     if (!settingsModalOpen()) return;
+    const prevFocus =
+      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    if (prevFocus && (!dialogRef || !dialogRef.contains(prevFocus))) {
+      prevFocus.blur?.();
+    }
+
+    const scheduleFocus =
+      typeof requestAnimationFrame === 'function' ? requestAnimationFrame : queueMicrotask;
+    scheduleFocus(() => {
+      if (!settingsModalOpen() || !dialogRef) return;
+      if (dialogRef.contains(document.activeElement)) return;
+      const candidates = Array.from(dialogRef.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      const preferred =
+        candidates.find(
+          (el) => el.getAttribute('role') === 'tab' && el.getAttribute('aria-selected') === 'true',
+        ) ??
+        candidates.find((el) => el.getAttribute('role') === 'tab') ??
+        candidates.find((el) => !el.classList.contains('nt98-caption-btn')) ??
+        candidates[0];
+      if (preferred) {
+        preferred.focus();
+      } else {
+        dialogRef.focus();
+      }
+    });
+
     const onKeyDown = (e: KeyboardEvent) => {
+      if (profileSetupModalOpen() && !hasCompletedProfileSetup()) return;
+      if (!isTopmostDialog(dialogRef)) return;
+
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         closeSettingsModal();
+        return;
+      }
+
+      if (e.key === 'Tab' && dialogRef) {
+        const nodes = Array.from(
+          dialogRef.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+        if (nodes.length === 0) {
+          e.preventDefault();
+          dialogRef.focus();
+          return;
+        }
+        const first = nodes[0];
+        const last = nodes[nodes.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!active || !dialogRef.contains(active) || active === first) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (!active || !dialogRef.contains(active) || active === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    onCleanup(() => window.removeEventListener('keydown', onKeyDown));
+
+    window.addEventListener('keydown', onKeyDown, true);
+    onCleanup(() => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      if (prevFocus && typeof prevFocus.focus === 'function' && document.contains(prevFocus)) {
+        queueMicrotask(() => {
+          if (!document.querySelector('.nt98-modal-window')) {
+            prevFocus.focus();
+          }
+        });
+      }
+    });
+  });
+
+  const shouldMirrorCameraPreview = createMemo<boolean>(() => {
+    const stream = cameraPreviewStream();
+    const track = stream?.getVideoTracks()?.[0];
+    const facing = track?.getSettings?.()?.facingMode;
+    if (facing === 'environment') return false;
+    const label = (
+      track?.label ||
+      availableCameras().find((c) => c.deviceId === deviceState().cameraDeviceId)?.label ||
+      ''
+    ).toLowerCase();
+    if (/\b(rear|back|environment|world|capture card|hdmi|obs|virtual)\b/.test(label)) {
+      return false;
+    }
+    return true;
   });
 
   onCleanup(() => {
@@ -405,6 +519,24 @@ export const SettingsModal: Component = () => {
     if (ok) {
       setCopiedIdTag(label);
       window.setTimeout(() => setCopiedIdTag(null), 2200);
+    }
+  };
+
+  const handleCopyBackupJson = async () => {
+    const json = exportIdentityBackupJson();
+    const ok = await copyText(json);
+    if (ok) {
+      setCopiedIdTag('backup-json');
+      window.setTimeout(() => setCopiedIdTag(null), 2400);
+      setProfileNotice({
+        kind: 'ok',
+        text: 'Copied Identity Backup JSON to clipboard. Save it in a private encrypted note.',
+      });
+    } else {
+      setProfileNotice({
+        kind: 'err',
+        text: 'Clipboard access blocked — grant clipboard permission or export to file.',
+      });
     }
   };
 
@@ -558,10 +690,26 @@ export const SettingsModal: Component = () => {
   // --- Tab 3 Screen Share helpers ---
   const systemAudioEnabled = createMemo(() => screenShareConfig().audio_loopback !== 'Disabled');
 
+  const resolveDefaultPlatformLoopback = (): SystemAudioLoopbackMode => {
+    const osLower = (platformMediaCaps().os_name || '').toLowerCase();
+    const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '').toLowerCase() : '';
+    const plat = typeof navigator !== 'undefined' ? (navigator.platform || '').toLowerCase() : '';
+    if (isMobileViewport() || osLower.includes('android') || ua.includes('android')) {
+      return 'AndroidAudioPlaybackCapture';
+    }
+    if (osLower.includes('mac') || ua.includes('mac') || plat.includes('mac')) {
+      return { MacOsScreenCaptureKitApp: { bundle_id: null } };
+    }
+    if (osLower.includes('linux') || osLower.includes('pipewire') || ua.includes('linux') || plat.includes('linux')) {
+      return { LinuxPipeWireNode: { node_id: null } };
+    }
+    return { WindowsWasapiProcessLoopback: { target_pid: null } };
+  };
+
   const toggleSystemAudioShare = () => {
-    const nextLoopback = systemAudioEnabled()
-      ? ('Disabled' as const)
-      : ({ WindowsWasapiProcessLoopback: { target_pid: null } } as const);
+    const nextLoopback: SystemAudioLoopbackMode = systemAudioEnabled()
+      ? 'Disabled'
+      : resolveDefaultPlatformLoopback();
     void applyUncappedScreenShare({
       ...screenShareConfig(),
       audio_loopback: nextLoopback,
@@ -619,23 +767,157 @@ export const SettingsModal: Component = () => {
     }
   };
 
+  // --- Mobile Responsive Style Helpers ---
+  const mobileTextInputStyle = () =>
+    isMobileViewport()
+      ? ({
+          color: 'var(--nt98-ui-text)',
+          padding: '10px',
+          'font-size': '16px',
+          'min-height': '44px',
+          width: '100%',
+          'min-width': '0',
+        } as const)
+      : ({
+          color: 'var(--nt98-ui-text)',
+          padding: '0.4rem 0.55rem',
+          'font-size': '0.8rem',
+        } as const);
+
+  const mobileSelectStyle = () =>
+    isMobileViewport()
+      ? ({
+          flex: '1',
+          width: '100%',
+          'min-width': '0',
+          'min-height': '44px',
+          'font-size': '16px',
+          color: 'var(--nt98-ui-text)',
+        } as const)
+      : ({
+          flex: '1',
+          'min-width': '220px',
+          'font-size': '0.78rem',
+          color: 'var(--nt98-ui-text)',
+        } as const);
+
+  const mobileChipBtnStyle = () =>
+    isMobileViewport()
+      ? ({
+          'min-height': '44px',
+          padding: '8px 10px',
+          'font-size': '13px',
+          'white-space': 'normal',
+          'max-width': '100%',
+        } as const)
+      : ({ 'font-size': '0.76rem' } as const);
+
+  const mobileActionBtnStyle = (primary = false) =>
+    isMobileViewport()
+      ? ({
+          'min-height': primary ? '48px' : '44px',
+          width: '100%',
+          padding: '8px 12px',
+          'font-size': primary ? '14px' : '13px',
+          'font-weight': primary ? '700' : undefined,
+          'white-space': 'normal',
+        } as const)
+      : primary
+        ? ({ padding: '0.4rem 0.78rem', 'font-weight': '700', 'font-size': '0.78rem' } as const)
+        : ({ 'font-size': '0.76rem' } as const);
+
+  const mobileSliderRowStyle = () =>
+    isMobileViewport()
+      ? ({
+          'grid-template-columns': '1fr auto',
+          gap: '4px 8px',
+        } as const)
+      : ({ 'font-size': '0.78rem' } as const);
+
+  const mobileRangeStyle = () =>
+    isMobileViewport()
+      ? ({
+          'grid-column': '1 / -1',
+          'font-size': '16px',
+        } as const)
+      : undefined;
+
+  const handleTabListKeyDown = (e: KeyboardEvent) => {
+    const currentIdx = SETTINGS_TABS.findIndex((t) => t.id === settingsActiveTab());
+    const len = SETTINGS_TABS.length;
+    let nextIdx = -1;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+      nextIdx = ((currentIdx >= 0 ? currentIdx : 0) - 1 + len) % len;
+    } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      nextIdx = ((currentIdx >= 0 ? currentIdx : 0) + 1) % len;
+    } else if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = len - 1;
+    } else {
+      return;
+    }
+    e.preventDefault();
+    const nextTab = SETTINGS_TABS[nextIdx];
+    openSettingsModal(nextTab.id);
+    const container = e.currentTarget as HTMLElement | null;
+    const buttons = container?.querySelectorAll<HTMLElement>('[role="tab"]');
+    buttons?.[nextIdx]?.focus();
+  };
+
   return (
     <Show when={settingsModalOpen()}>
       <div
         class="nt98-modal-backdrop"
+        style={
+          isMobileViewport()
+            ? {
+                padding:
+                  'calc(env(safe-area-inset-top, 0px) + 6px) calc(env(safe-area-inset-right, 0px) + 6px) calc(env(safe-area-inset-bottom, 0px) + 6px) calc(env(safe-area-inset-left, 0px) + 6px)',
+              }
+            : undefined
+        }
         onClick={(e) => {
           if (e.target === e.currentTarget) closeSettingsModal();
         }}
       >
         <div
+          ref={dialogRef}
+          tabIndex={-1}
           class="nt98-modal-window win98-window-frame"
-          style={{ width: 'min(920px, 96vw)', height: 'min(700px, 92vh)' }}
+          style={
+            isMobileViewport()
+              ? {
+                  width:
+                    'calc(100vw - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 12px)',
+                  'max-width': '100%',
+                  height:
+                    'calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px)',
+                  'max-height':
+                    'calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px)',
+                  outline: 'none',
+                }
+              : {
+                  width: 'min(96vw, calc(860px * var(--nt98-ui-scale, 1)))',
+                  height:
+                    'min(calc(100dvh - max(1.75rem, 28px) - 26px), calc(680px * var(--nt98-ui-scale, 1)))',
+                  'max-height': 'calc(100dvh - max(1.75rem, 28px) - 26px)',
+                  outline: 'none',
+                }
+          }
           role="dialog"
           aria-modal="true"
           aria-label="AGORA98 Settings"
         >
           {/* Win98 Titlebar */}
-          <div class="nt98-titlebar">
+          <div
+            class="nt98-titlebar"
+            style={
+              isMobileViewport()
+                ? { 'min-height': '46px', height: 'auto', padding: '4px 6px 4px 10px' }
+                : undefined
+            }
+          >
             <div class="nt98-titlebar-left">
               <span class="nt98-pixel-icon">CF</span>
               <span class="nt98-titlebar-title">
@@ -645,6 +927,17 @@ export const SettingsModal: Component = () => {
             <button
               type="button"
               class="win98-btn nt98-caption-btn win98-btn-danger"
+              style={
+                isMobileViewport()
+                  ? {
+                      width: '44px',
+                      'min-width': '44px',
+                      height: '44px',
+                      'min-height': '44px',
+                      'font-size': '18px',
+                    }
+                  : undefined
+              }
               onClick={closeSettingsModal}
               aria-label="Close Settings"
               data-tip-title="Close Settings"
@@ -654,63 +947,106 @@ export const SettingsModal: Component = () => {
             </button>
           </div>
 
-          {/* Spacious 2-Column Body: Left 7-Tab Rail + Right Content Area */}
+          {/* Desktop Scale-Aware 2-Column Body vs Mobile Top Horizontal Tab Strip + Full-Width Content Pane */}
           <div
-            style={{
-              display: 'grid',
-              'grid-template-columns': '210px 1fr',
-              flex: '1',
-              'min-height': '0',
-              'background-color': 'var(--nt98-ui-bg, #060606)',
-            }}
+            style={
+              isMobileViewport()
+                ? {
+                    display: 'flex',
+                    'flex-direction': 'column',
+                    flex: '1',
+                    'min-height': '0',
+                    overflow: 'hidden',
+                    'background-color': 'var(--nt98-ui-bg)',
+                  }
+                : {
+                    display: 'grid',
+                    'grid-template-columns':
+                      'calc(210px * var(--nt98-ui-scale, 1)) minmax(0, 1fr)',
+                    'grid-template-rows': 'minmax(0, 1fr)',
+                    flex: '1',
+                    'min-height': '0',
+                    overflow: 'hidden',
+                    'background-color': 'var(--nt98-ui-bg)',
+                  }
+            }
           >
-            {/* Left Vertical Tab Sidebar */}
+            {/* Navigation Tab Bar (Left Vertical Rail on Desktop, Horizontal Scrollable Strip on Mobile) */}
             <nav
               class="win98-inset-panel"
-              style={{
-                padding: '8px 6px',
-                display: 'flex',
-                'flex-direction': 'column',
-                gap: '4px',
-                'background-color': 'var(--nt98-ui-panel, #0c0c0c)',
-                'border-right': '1px solid var(--nt98-ui-bevel-hi, #383838)',
-                'overflow-y': 'auto',
-              }}
+              style={
+                isMobileViewport()
+                  ? {
+                      padding: '6px',
+                      display: 'flex',
+                      'flex-direction': 'row',
+                      gap: '4px',
+                      'flex-shrink': '0',
+                      'background-color': 'var(--nt98-ui-panel)',
+                      'border-bottom': '1px solid var(--nt98-ui-bevel-hi)',
+                      'overflow-x': 'auto',
+                      'overflow-y': 'hidden',
+                    }
+                  : {
+                      padding: '0.5rem 0.4rem',
+                      display: 'flex',
+                      'flex-direction': 'column',
+                      gap: '4px',
+                      'min-height': '0',
+                      'background-color': 'var(--nt98-ui-panel)',
+                      'border-right': '1px solid var(--nt98-ui-bevel-hi)',
+                      'overflow-y': 'auto',
+                    }
+              }
               role="tablist"
               aria-label="Settings Categories"
+              onKeyDown={handleTabListKeyDown}
             >
               <For each={SETTINGS_TABS}>
                 {(tab) => {
                   const active = () => settingsActiveTab() === tab.id;
                   return (
                     <button
+                      id={`nt98-settings-tab-${tab.id}`}
                       type="button"
                       role="tab"
                       aria-selected={active()}
+                      aria-controls="nt98-settings-tabpanel"
                       class={`win98-btn ${active() ? 'is-active' : ''}`}
-                      style={{
-                        width: '100%',
-                        'justify-content': 'flex-start',
-                        padding: '8px 9px',
-                        'font-size': '12px',
-                        'font-weight': active() ? '700' : '400',
-                        color: active()
-                          ? 'var(--nt98-ui-text, #dedede)'
-                          : 'var(--nt98-ui-muted, #8a8a8a)',
-                        'border-left': active()
-                          ? '3px solid var(--nt98-status-accent, #2bd968)'
-                          : '3px solid transparent',
-                      }}
+                      style={
+                        isMobileViewport()
+                          ? {
+                              width: 'auto',
+                              'flex-shrink': '0',
+                              'min-height': '44px',
+                              padding: '8px 10px',
+                              'font-size': '13px',
+                              'font-weight': active() ? '700' : '400',
+                              color: active() ? 'var(--nt98-ui-text)' : 'var(--nt98-ui-muted)',
+                              'border-bottom': active()
+                                ? '3px solid var(--nt98-status-accent)'
+                                : '3px solid transparent',
+                            }
+                          : {
+                              width: '100%',
+                              'justify-content': 'flex-start',
+                              padding: '0.48rem 0.55rem',
+                              'font-size': '0.76rem',
+                              'font-weight': active() ? '700' : '400',
+                              color: active() ? 'var(--nt98-ui-text)' : 'var(--nt98-ui-muted)',
+                              'border-left': active()
+                                ? '3px solid var(--nt98-status-accent)'
+                                : '3px solid transparent',
+                            }
+                      }
                       onClick={() => openSettingsModal(tab.id)}
                       data-tip-title={tab.label}
                       data-tip={tab.tip}
                     >
                       <span
                         style={{
-                          'font-size': '10px',
-                          color: active()
-                            ? 'var(--nt98-status-accent, #2bd968)'
-                            : 'var(--nt98-ui-muted, #8a8a8a)',
+                          'font-size': isMobileViewport() ? '10px' : '0.68rem',
+                          color: active() ? 'var(--nt98-status-accent)' : 'var(--nt98-ui-muted)',
                         }}
                       >
                         {tab.code}
@@ -723,22 +1059,30 @@ export const SettingsModal: Component = () => {
                 }}
               </For>
 
-              <div style={{ 'margin-top': 'auto', 'padding-top': '10px', 'border-top': '1px solid #222222' }}>
-                <div style={{ 'font-size': '10px', color: 'var(--nt98-ui-muted, #8a8a8a)', padding: '2px 4px' }}>
-                  AGORA98 v{APP_VERSION}
+              <Show when={!isMobileViewport()}>
+                <div style={{ 'margin-top': 'auto', 'padding-top': '10px', 'border-top': '1px solid #222222' }}>
+                  <div style={{ 'font-size': '0.68rem', color: 'var(--nt98-ui-muted)', padding: '2px 4px' }}>
+                    AGORA98 v{APP_VERSION}
+                  </div>
+                  <div style={{ 'font-size': '0.68rem', color: 'var(--nt98-ui-muted)', padding: '2px 4px' }}>
+                    Zero-Cache • Local Keys
+                  </div>
                 </div>
-                <div style={{ 'font-size': '10px', color: 'var(--nt98-ui-muted, #8a8a8a)', padding: '2px 4px' }}>
-                  Zero-Cache • Local Keys
-                </div>
-              </div>
+              </Show>
             </nav>
 
-            {/* Right Tab Panel Scroll Area */}
+            {/* Tab Panel Scroll Area */}
             <div
+              id="nt98-settings-tabpanel"
+              role="tabpanel"
+              aria-labelledby={`nt98-settings-tab-${settingsActiveTab()}`}
               class="nt98-modal-body"
               style={{
-                padding: '12px 14px',
+                padding: isMobileViewport() ? '10px' : '12px 14px',
+                flex: isMobileViewport() ? '1' : undefined,
+                'min-height': '0',
                 'overflow-y': 'auto',
+                'overflow-x': 'hidden',
                 gap: '12px',
                 'background-color': 'var(--nt98-ui-bg, #060606)',
               }}
@@ -769,7 +1113,9 @@ export const SettingsModal: Component = () => {
                     <div
                       style={{
                         display: 'grid',
-                        'grid-template-columns': 'repeat(auto-fit, minmax(220px, 1fr))',
+                        'grid-template-columns': isMobileViewport()
+                          ? '1fr'
+                          : 'repeat(auto-fit, minmax(220px, 1fr))',
                         gap: '10px',
                       }}
                     >
@@ -784,7 +1130,7 @@ export const SettingsModal: Component = () => {
                           id="nt98-set-display-name"
                           type="text"
                           class="nt98-text-input win98-inset"
-                          style={{ color: 'var(--nt98-ui-text, #dedede)', padding: '6px 8px' }}
+                          style={mobileTextInputStyle()}
                           maxLength={32}
                           value={profName()}
                           onInput={(e) => setProfName(e.currentTarget.value)}
@@ -804,7 +1150,7 @@ export const SettingsModal: Component = () => {
                           id="nt98-set-handle"
                           type="text"
                           class="nt98-text-input win98-inset"
-                          style={{ color: 'var(--nt98-ui-text, #dedede)', padding: '6px 8px' }}
+                          style={mobileTextInputStyle()}
                           maxLength={20}
                           spellcheck={false}
                           value={profHandle()}
@@ -826,7 +1172,7 @@ export const SettingsModal: Component = () => {
                         id="nt98-set-status"
                         type="text"
                         class="nt98-text-input win98-inset"
-                        style={{ color: 'var(--nt98-ui-text, #dedede)', padding: '6px 8px' }}
+                        style={mobileTextInputStyle()}
                         maxLength={60}
                         value={profStatus()}
                         onInput={(e) => setProfStatus(e.currentTarget.value)}
@@ -850,10 +1196,12 @@ export const SettingsModal: Component = () => {
                         maxLength={240}
                         style={{
                           width: '100%',
+                          'min-width': '0',
                           color: 'var(--nt98-ui-text, #dedede)',
-                          padding: '6px 8px',
+                          padding: isMobileViewport() ? '10px' : '6px 8px',
                           'font-family': 'inherit',
-                          'font-size': '12px',
+                          'font-size': isMobileViewport() ? '16px' : '12px',
+                          'min-height': isMobileViewport() ? '84px' : undefined,
                         }}
                         value={profBio()}
                         onInput={(e) => setProfBio(e.currentTarget.value)}
@@ -875,6 +1223,7 @@ export const SettingsModal: Component = () => {
                               <button
                                 type="button"
                                 class={`win98-btn ${selected() ? 'win98-btn-green is-active' : ''}`}
+                                style={mobileChipBtnStyle()}
                                 onClick={() => setProfPresence(opt.id)}
                                 data-tip-title={`Presence: ${opt.label}`}
                                 data-tip={opt.tip}
@@ -903,6 +1252,8 @@ export const SettingsModal: Component = () => {
                                 type="button"
                                 class={`win98-btn ${selected() ? 'is-active' : ''}`}
                                 style={{
+                                  'min-height': isMobileViewport() ? '44px' : undefined,
+                                  padding: isMobileViewport() ? '8px 10px' : undefined,
                                   border: selected()
                                     ? `1px solid ${sw.hex}`
                                     : '1px solid var(--nt98-ui-bevel-hi, #383838)',
@@ -928,37 +1279,49 @@ export const SettingsModal: Component = () => {
                       </div>
                     </div>
 
-                    <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'flex-wrap': 'wrap' }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        'flex-direction': isMobileViewport() ? 'column' : 'row',
+                        'align-items': isMobileViewport() ? 'stretch' : 'center',
+                        gap: '8px',
+                        'flex-wrap': 'wrap',
+                      }}
+                    >
                       <button
                         type="submit"
                         class="win98-btn win98-btn-green"
-                        style={{ padding: '6px 12px', 'font-weight': '700' }}
+                        style={mobileActionBtnStyle(true)}
                         data-tip-title="Save Profile"
                         data-tip="Apply and save your updated Display Name, @username, status, bio, presence, and color."
                       >
-                        [Save Profile Changes]
+                        Save Profile Changes
                       </button>
                       <button
                         type="button"
                         class="win98-btn"
-                        style={{ padding: '6px 12px' }}
+                        style={
+                          isMobileViewport()
+                            ? mobileActionBtnStyle()
+                            : { padding: '6px 12px' }
+                        }
                         onClick={() => void handleCopyIdentityField('friend-uri', myFriendInviteUri())}
                         data-tip-title="Copy My Friend Invite Link"
                         data-tip="Copy your encrypted agora98://friend?... invite link so friends can add you directly."
                       >
                         {copiedIdTag() === 'friend-uri'
-                          ? '[✓ Copied Friend Invite Link]'
-                          : '[Copy My Friend Invite Link]'}
+                          ? '✓ Copied Friend Invite Link'
+                          : 'Copy My Friend Invite Link'}
                       </button>
                       <Show when={profileNotice()}>
                         {(n) => (
                           <span
                             style={{
-                              'font-size': '11px',
+                              'font-size': isMobileViewport() ? '11px' : '0.74rem',
                               color:
                                 n().kind === 'err'
-                                  ? 'var(--nt98-accent-danger, #ff3b3b)'
-                                  : 'var(--nt98-status-accent, #2bd968)',
+                                  ? 'var(--nt98-status-danger)'
+                                  : 'var(--nt98-status-accent)',
                             }}
                           >
                             {n().text}
@@ -993,12 +1356,21 @@ export const SettingsModal: Component = () => {
                         'background-color': 'var(--nt98-ui-bg, #060606)',
                         display: 'flex',
                         'flex-direction': 'column',
-                        gap: '6px',
+                        gap: '8px',
                         'font-size': '11px',
                       }}
                     >
-                      <div style={{ display: 'flex', 'justify-content': 'space-between', 'align-items': 'center', gap: '8px', 'flex-wrap': 'wrap' }}>
-                        <div>
+                      <div
+                        style={{
+                          display: 'flex',
+                          'flex-direction': isMobileViewport() ? 'column' : 'row',
+                          'justify-content': 'space-between',
+                          'align-items': isMobileViewport() ? 'stretch' : 'center',
+                          gap: '8px',
+                          'flex-wrap': 'wrap',
+                        }}
+                      >
+                        <div style={{ 'word-break': 'break-all' }}>
                           <span style={{ color: 'var(--nt98-ui-muted, #8a8a8a)' }}>User ID: </span>
                           <code style={{ color: 'var(--nt98-ui-text, #dedede)' }}>
                             {userProfile().userId}
@@ -1007,16 +1379,26 @@ export const SettingsModal: Component = () => {
                         <button
                           type="button"
                           class="win98-btn"
+                          style={mobileActionBtnStyle()}
                           onClick={() => void handleCopyIdentityField('uid', userProfile().userId)}
                           data-tip-title="Copy User ID"
                           data-tip="Copy your unique local User ID to the clipboard."
                         >
-                          {copiedIdTag() === 'uid' ? '[✓ Copied]' : '[Copy User ID]'}
+                          {copiedIdTag() === 'uid' ? '✓ Copied' : 'Copy User ID'}
                         </button>
                       </div>
 
-                      <div style={{ display: 'flex', 'justify-content': 'space-between', 'align-items': 'center', gap: '8px', 'flex-wrap': 'wrap' }}>
-                        <div style={{ 'word-break': 'break-all', flex: '1', 'min-width': '180px' }}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          'flex-direction': isMobileViewport() ? 'column' : 'row',
+                          'justify-content': 'space-between',
+                          'align-items': isMobileViewport() ? 'stretch' : 'center',
+                          gap: '8px',
+                          'flex-wrap': 'wrap',
+                        }}
+                      >
+                        <div style={{ 'word-break': 'break-all', flex: '1', 'min-width': '0' }}>
                           <span style={{ color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
                             Ed25519 Public Key Fingerprint:{' '}
                           </span>
@@ -1027,48 +1409,75 @@ export const SettingsModal: Component = () => {
                         <button
                           type="button"
                           class="win98-btn"
+                          style={mobileActionBtnStyle()}
                           onClick={() =>
                             void handleCopyIdentityField('pk', userProfile().publicKeyHex)
                           }
                           data-tip-title="Copy Public Key Fingerprint"
                           data-tip="Copy your Ed25519 public key hex fingerprint to verify identity with friends."
                         >
-                          {copiedIdTag() === 'pk' ? '[✓ Copied]' : '[Copy Public Key]'}
+                          {copiedIdTag() === 'pk' ? '✓ Copied' : 'Copy Public Key'}
                         </button>
                       </div>
                     </div>
 
-                    <div class="nt98-chip-row">
+                    <div
+                      class="nt98-chip-row"
+                      style={{ 'flex-direction': isMobileViewport() ? 'column' : 'row' }}
+                    >
                       <button
                         type="button"
                         class="win98-btn win98-btn-green"
+                        style={mobileActionBtnStyle(true)}
                         onClick={handleExportBackupFile}
                         data-tip-title="Export Identity Backup"
-                        data-tip="Download a local .json backup of your profile and Ed25519 keys so you can move to another PC."
+                        data-tip="Download a local .json backup of your profile and Ed25519 keys so you can move to another device."
                       >
-                        [Export Identity Backup (.json)]
+                        Export Identity Backup (.json)
+                      </button>
+
+                      <button
+                        type="button"
+                        class={`win98-btn ${isMobileViewport() ? 'win98-btn-green' : ''}`}
+                        style={mobileActionBtnStyle(isMobileViewport())}
+                        onClick={() => void handleCopyBackupJson()}
+                        data-tip-title="Copy Identity Backup JSON"
+                        data-tip="Copy your Identity Backup JSON directly to the clipboard (recommended on Android)."
+                      >
+                        {copiedIdTag() === 'backup-json'
+                          ? '✓ Copied Backup JSON'
+                          : 'Copy Backup JSON'}
                       </button>
 
                       <button
                         type="button"
                         class="win98-btn"
+                        style={mobileActionBtnStyle()}
                         onClick={() => setImportPanelOpen((v) => !v)}
                         data-tip-title="Import Identity Backup"
                         data-tip="Restore your profile and keys from a previously exported Identity Backup JSON file."
                       >
-                        {importPanelOpen() ? '[Hide Import Panel]' : '[Import Identity Backup]'}
+                        {importPanelOpen() ? 'Hide Import Panel' : 'Import Identity Backup'}
                       </button>
                     </div>
 
                     <Show when={importPanelOpen()}>
                       <div style={{ display: 'flex', 'flex-direction': 'column', gap: '6px', 'margin-top': '4px' }}>
-                        <div style={{ display: 'flex', gap: '6px', 'align-items': 'center' }}>
+                        <div
+                          style={{
+                            display: 'flex',
+                            'flex-direction': isMobileViewport() ? 'column' : 'row',
+                            gap: '6px',
+                            'align-items': isMobileViewport() ? 'stretch' : 'center',
+                          }}
+                        >
                           <label
                             class="win98-btn"
+                            style={mobileActionBtnStyle()}
                             data-tip-title="Choose JSON File"
                             data-tip="Select an agora98-identity.json file from disk."
                           >
-                            <span>[Choose .json File]</span>
+                            <span>Choose .json File</span>
                             <input
                               type="file"
                               accept=".json,application/json"
@@ -1087,7 +1496,14 @@ export const SettingsModal: Component = () => {
                           class="nt98-text-input win98-inset"
                           rows={3}
                           spellcheck={false}
-                          style={{ width: '100%', color: 'var(--nt98-ui-text, #dedede)', 'font-size': '11px' }}
+                          style={{
+                            width: '100%',
+                            'min-width': '0',
+                            color: 'var(--nt98-ui-text, #dedede)',
+                            'font-size': isMobileViewport() ? '16px' : '11px',
+                            padding: isMobileViewport() ? '10px' : undefined,
+                            'min-height': isMobileViewport() ? '84px' : undefined,
+                          }}
                           value={importJsonText()}
                           onInput={(e) => setImportJsonText(e.currentTarget.value)}
                           placeholder='{"displayName":"...","handle":"..."}'
@@ -1098,11 +1514,12 @@ export const SettingsModal: Component = () => {
                           <button
                             type="button"
                             class="win98-btn win98-btn-green"
+                            style={mobileActionBtnStyle(true)}
                             onClick={handleImportBackup}
                             data-tip-title="Restore Backup Now"
                             data-tip="Validate and apply the backup JSON to your local AGORA98 profile."
                           >
-                            [Apply Imported Backup]
+                            Apply Imported Backup
                           </button>
                         </div>
                       </div>
@@ -1118,7 +1535,7 @@ export const SettingsModal: Component = () => {
                     class="nt98-fieldset"
                     style={{
                       'background-color': 'var(--nt98-ui-panel, #0c0c0c)',
-                      border: '2px solid var(--nt98-status-accent, #2bd968)',
+                      border: '2px solid var(--nt98-status-accent)',
                       padding: '8px 10px',
                       display: 'flex',
                       'flex-direction': 'column',
@@ -1128,10 +1545,11 @@ export const SettingsModal: Component = () => {
                     <button
                       type="button"
                       class={`win98-btn ${sidetoneEnabled() ? 'win98-btn-green is-active' : ''}`}
+                      style={mobileActionBtnStyle()}
                       aria-pressed={sidetoneEnabled()}
                       onClick={() => setSidetoneEnabled(!sidetoneEnabled())}
                     >
-                      [🔊 Hear Myself (Live Mic Sidetone)] — {sidetoneEnabled() ? 'ON' : 'OFF'}
+                      🔊 Hear Myself (Live Mic Sidetone): {sidetoneEnabled() ? 'ON' : 'OFF'}
                     </button>
                     <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
                       Hear your own processed microphone locally to check clarity. Keep OFF during normal calls to avoid echo.
@@ -1141,8 +1559,9 @@ export const SettingsModal: Component = () => {
                   <div
                     style={{
                       display: 'flex',
+                      'flex-direction': isMobileViewport() ? 'column' : 'row',
                       'justify-content': 'space-between',
-                      'align-items': 'center',
+                      'align-items': isMobileViewport() ? 'stretch' : 'center',
                       gap: '8px',
                       'flex-wrap': 'wrap',
                       padding: '8px 10px',
@@ -1157,14 +1576,15 @@ export const SettingsModal: Component = () => {
                     <button
                       type="button"
                       class="win98-btn win98-btn-green"
+                      style={mobileActionBtnStyle(true)}
                       disabled={refreshingDevices()}
                       onClick={() => void handleUnlockAndRefreshDevices()}
                       data-tip-title="Unlock & Refresh Hardware Devices"
                       data-tip="Ask your OS/browser for media permission so real hardware microphone, headset, and webcam names appear in the dropdowns."
                     >
                       {refreshingDevices()
-                        ? '[Scanning Devices...]'
-                        : '[Unlock / Refresh Mic, Speaker & Camera List]'}
+                        ? 'Scanning Devices...'
+                        : 'Unlock / Refresh Mic, Speaker & Camera List'}
                     </button>
                   </div>
 
@@ -1186,17 +1606,29 @@ export const SettingsModal: Component = () => {
                       Microphone Input
                     </div>
 
-                    <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'flex-wrap': 'wrap' }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        'flex-direction': isMobileViewport() ? 'column' : 'row',
+                        'align-items': isMobileViewport() ? 'stretch' : 'center',
+                        gap: isMobileViewport() ? '4px' : '8px',
+                        'flex-wrap': 'wrap',
+                      }}
+                    >
                       <label
                         for="nt98-mic-select"
-                        style={{ 'font-size': '12px', width: '140px', color: 'var(--nt98-ui-text, #dedede)' }}
+                        style={{
+                          'font-size': '12px',
+                          width: isMobileViewport() ? 'auto' : '140px',
+                          color: 'var(--nt98-ui-text, #dedede)',
+                        }}
                       >
                         Input Source:
                       </label>
                       <select
                         id="nt98-mic-select"
                         class="nt98-select"
-                        style={{ flex: '1', 'min-width': '220px', color: 'var(--nt98-ui-text, #dedede)' }}
+                        style={mobileSelectStyle()}
                         value={deviceState().micDeviceId}
                         onChange={(e) => {
                           const nextId = e.currentTarget.value;
@@ -1217,11 +1649,12 @@ export const SettingsModal: Component = () => {
                       </select>
                     </div>
 
-                    <div class="nt98-slider-row">
+                    <div class="nt98-slider-row" style={mobileSliderRowStyle()}>
                       <span style={{ color: 'var(--nt98-ui-text, #dedede)' }}>Input Volume:</span>
                       <input
                         type="range"
                         class="nt98-range"
+                        style={mobileRangeStyle()}
                         min={0}
                         max={200}
                         step={5}
@@ -1241,23 +1674,33 @@ export const SettingsModal: Component = () => {
                       </strong>
                     </div>
 
-                    <div style={{ display: 'flex', 'align-items': 'center', gap: '10px', 'flex-wrap': 'wrap' }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        'flex-direction': isMobileViewport() ? 'column' : 'row',
+                        'align-items': isMobileViewport() ? 'stretch' : 'center',
+                        gap: '10px',
+                        'flex-wrap': 'wrap',
+                      }}
+                    >
                       <button
                         type="button"
                         class={`win98-btn ${micTestActive() ? 'win98-btn-danger is-active' : 'win98-btn-green'}`}
+                        style={mobileActionBtnStyle()}
                         onClick={() => void toggleMicTest()}
                         data-tip-title="Test Microphone"
                         data-tip="Start or stop a live microphone check with stereo L/R input level meters."
                       >
-                        {micTestActive() ? '[Stop Mic Test]' : '[Test Microphone]'}
+                        {micTestActive() ? 'Stop Mic Test' : 'Test Microphone'}
                       </button>
 
                       <label
                         style={{
                           display: 'inline-flex',
                           'align-items': 'center',
-                          gap: '6px',
-                          'font-size': '12px',
+                          gap: '8px',
+                          'min-height': isMobileViewport() ? '44px' : undefined,
+                          'font-size': isMobileViewport() ? '13px' : '12px',
                           cursor: 'pointer',
                           color: 'var(--nt98-ui-text, #dedede)',
                         }}
@@ -1273,8 +1716,21 @@ export const SettingsModal: Component = () => {
                       </label>
 
                       <Show when={micTestActive()}>
-                        <span style={{ 'font-size': '11px', color: 'var(--nt98-status-accent, #2bd968)' }}>
-                          ● LIVE MIC LEVEL: {micRmsPct()}% (Peak {micPeakPct()}%)
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            'align-items': 'center',
+                            gap: '5px',
+                            'font-size': isMobileViewport() ? '11px' : '0.74rem',
+                            color: 'var(--nt98-status-accent)',
+                          }}
+                        >
+                          <svg width="8" height="8" viewBox="0 0 8 8" aria-hidden="true">
+                            <circle cx="4" cy="4" r="3.5" fill="currentColor" />
+                          </svg>
+                          <span>
+                            LIVE MIC LEVEL: {micRmsPct()}% (Peak {micPeakPct()}%)
+                          </span>
                         </span>
                       </Show>
                     </div>
@@ -1329,17 +1785,29 @@ export const SettingsModal: Component = () => {
                       Speaker / Headphones Output
                     </div>
 
-                    <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'flex-wrap': 'wrap' }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        'flex-direction': isMobileViewport() ? 'column' : 'row',
+                        'align-items': isMobileViewport() ? 'stretch' : 'center',
+                        gap: isMobileViewport() ? '4px' : '8px',
+                        'flex-wrap': 'wrap',
+                      }}
+                    >
                       <label
                         for="nt98-spk-select"
-                        style={{ 'font-size': '12px', width: '140px', color: 'var(--nt98-ui-text, #dedede)' }}
+                        style={{
+                          'font-size': '12px',
+                          width: isMobileViewport() ? 'auto' : '140px',
+                          color: 'var(--nt98-ui-text, #dedede)',
+                        }}
                       >
                         Output Source:
                       </label>
                       <select
                         id="nt98-spk-select"
                         class="nt98-select"
-                        style={{ flex: '1', 'min-width': '220px', color: 'var(--nt98-ui-text, #dedede)' }}
+                        style={mobileSelectStyle()}
                         value={deviceState().speakerDeviceId}
                         onChange={(e) =>
                           updateDeviceState({ speakerDeviceId: e.currentTarget.value })
@@ -1358,11 +1826,12 @@ export const SettingsModal: Component = () => {
                       </select>
                     </div>
 
-                    <div class="nt98-slider-row">
+                    <div class="nt98-slider-row" style={mobileSliderRowStyle()}>
                       <span style={{ color: 'var(--nt98-ui-text, #dedede)' }}>Output Volume:</span>
                       <input
                         type="range"
                         class="nt98-range"
+                        style={mobileRangeStyle()}
                         min={0}
                         max={200}
                         step={5}
@@ -1378,16 +1847,25 @@ export const SettingsModal: Component = () => {
                       </strong>
                     </div>
 
-                    <div style={{ display: 'flex', 'align-items': 'center', gap: '10px', 'flex-wrap': 'wrap' }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        'flex-direction': isMobileViewport() ? 'column' : 'row',
+                        'align-items': isMobileViewport() ? 'stretch' : 'center',
+                        gap: '10px',
+                        'flex-wrap': 'wrap',
+                      }}
+                    >
                       <button
                         type="button"
                         class="win98-btn"
+                        style={mobileActionBtnStyle()}
                         disabled={speakerTestBusy()}
                         onClick={() => void handlePlaySpeakerTest()}
                         data-tip-title="Play Test Sound"
                         data-tip="Play a short stereo two-tone chime through the selected output device at your chosen volume."
                       >
-                        {speakerTestBusy() ? '[Playing Chime...]' : '[Play Test Sound]'}
+                        {speakerTestBusy() ? 'Playing Chime...' : 'Play Test Sound'}
                       </button>
                       <Show when={speakerTestNote()}>
                         {(note) => (
@@ -1417,17 +1895,29 @@ export const SettingsModal: Component = () => {
                       Camera &amp; Video Preview
                     </div>
 
-                    <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'flex-wrap': 'wrap' }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        'flex-direction': isMobileViewport() ? 'column' : 'row',
+                        'align-items': isMobileViewport() ? 'stretch' : 'center',
+                        gap: isMobileViewport() ? '4px' : '8px',
+                        'flex-wrap': 'wrap',
+                      }}
+                    >
                       <label
                         for="nt98-cam-select"
-                        style={{ 'font-size': '12px', width: '140px', color: 'var(--nt98-ui-text, #dedede)' }}
+                        style={{
+                          'font-size': '12px',
+                          width: isMobileViewport() ? 'auto' : '140px',
+                          color: 'var(--nt98-ui-text, #dedede)',
+                        }}
                       >
                         Camera Source:
                       </label>
                       <select
                         id="nt98-cam-select"
                         class="nt98-select"
-                        style={{ flex: '1', 'min-width': '220px', color: 'var(--nt98-ui-text, #dedede)' }}
+                        style={mobileSelectStyle()}
                         value={deviceState().cameraDeviceId}
                         onChange={(e) => {
                           updateDeviceState({ cameraDeviceId: e.currentTarget.value });
@@ -1456,6 +1946,7 @@ export const SettingsModal: Component = () => {
                           <button
                             type="button"
                             class={`win98-btn ${deviceState().cameraResolution === res ? 'win98-btn-green is-active' : ''}`}
+                            style={mobileChipBtnStyle()}
                             onClick={() => {
                               updateDeviceState({ cameraResolution: res });
                               if (cameraPreviewActive()) void startCameraTest();
@@ -1472,7 +1963,7 @@ export const SettingsModal: Component = () => {
                         style={{
                           'font-size': '12px',
                           color: 'var(--nt98-ui-muted, #8a8a8a)',
-                          'margin-left': '6px',
+                          'margin-left': isMobileViewport() ? '0' : '6px',
                         }}
                       >
                         Frame Rate:
@@ -1482,6 +1973,7 @@ export const SettingsModal: Component = () => {
                           <button
                             type="button"
                             class={`win98-btn ${deviceState().cameraFps === fps ? 'win98-btn-green is-active' : ''}`}
+                            style={mobileChipBtnStyle()}
                             onClick={() => {
                               updateDeviceState({ cameraFps: fps });
                               if (cameraPreviewActive()) void startCameraTest();
@@ -1497,12 +1989,16 @@ export const SettingsModal: Component = () => {
                       <button
                         type="button"
                         class={`win98-btn ${cameraPreviewActive() ? 'win98-btn-danger is-active' : 'win98-btn-green'}`}
-                        style={{ 'margin-left': 'auto' }}
+                        style={
+                          isMobileViewport()
+                            ? mobileActionBtnStyle()
+                            : { 'margin-left': 'auto' }
+                        }
                         onClick={() => void toggleCameraPreview()}
                         data-tip-title="Test Camera Preview"
                         data-tip="Open a local-only live preview of your selected camera right inside Settings."
                       >
-                        {cameraPreviewActive() ? '[Stop Camera Preview]' : '[Test Camera Preview]'}
+                        {cameraPreviewActive() ? 'Stop Camera Preview' : 'Test Camera Preview'}
                       </button>
                     </div>
 
@@ -1519,7 +2015,8 @@ export const SettingsModal: Component = () => {
                           padding: '6px',
                           'background-color': '#000000',
                           display: 'flex',
-                          'align-items': 'center',
+                          'flex-direction': isMobileViewport() ? 'column' : 'row',
+                          'align-items': isMobileViewport() ? 'stretch' : 'center',
                           gap: '10px',
                           'flex-wrap': 'wrap',
                         }}
@@ -1530,17 +2027,20 @@ export const SettingsModal: Component = () => {
                           playsinline
                           muted
                           style={{
-                            width: '280px',
-                            height: '158px',
+                            width: isMobileViewport() ? '100%' : 'auto',
+                            'max-width': isMobileViewport() ? '100%' : '300px',
+                            height: 'auto',
+                            'max-height': isMobileViewport() ? '220px' : '170px',
                             'background-color': '#000000',
-                            border: '1px solid var(--nt98-ui-bevel-hi, #383838)',
+                            border: '1px solid var(--nt98-ui-bevel-hi)',
                             'object-fit': 'contain',
+                            transform: shouldMirrorCameraPreview() ? 'scaleX(-1)' : undefined,
                             display: 'block',
                           }}
                         />
-                        <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)', flex: '1', 'min-width': '160px' }}>
-                          <div style={{ color: 'var(--nt98-status-accent, #2bd968)', 'font-weight': '700', 'margin-bottom': '4px' }}>
-                            ● LOCAL PREVIEW ACTIVE
+                        <div style={{ 'font-size': isMobileViewport() ? '11px' : '0.74rem', color: 'var(--nt98-ui-muted)', flex: '1', 'min-width': '0' }}>
+                          <div style={{ color: 'var(--nt98-status-accent)', 'font-weight': '700', 'margin-bottom': '4px' }}>
+                            LOCAL PREVIEW ACTIVE{shouldMirrorCameraPreview() ? ' (Mirrored)' : ''}
                           </div>
                           <div>
                             Mode: {deviceState().cameraResolution} @ {deviceState().cameraFps} FPS
@@ -1576,6 +2076,7 @@ export const SettingsModal: Component = () => {
                       <button
                         type="button"
                         class={`win98-btn ${deviceState().rnnoiseEnabled ? 'win98-btn-green is-active' : ''}`}
+                        style={mobileChipBtnStyle()}
                         onClick={() =>
                           updateDeviceState({ rnnoiseEnabled: !deviceState().rnnoiseEnabled })
                         }
@@ -1589,6 +2090,7 @@ export const SettingsModal: Component = () => {
                       <button
                         type="button"
                         class={`win98-btn ${deviceState().aecEnabled ? 'win98-btn-green is-active' : ''}`}
+                        style={mobileChipBtnStyle()}
                         onClick={() => updateDeviceState({ aecEnabled: !deviceState().aecEnabled })}
                         data-tip-title="Echo Cancellation (AEC)"
                         data-tip="Prevent sound from your speakers from echoing back into your microphone."
@@ -1599,6 +2101,7 @@ export const SettingsModal: Component = () => {
                       <button
                         type="button"
                         class={`win98-btn ${deviceState().agcEnabled ? 'win98-btn-green is-active' : ''}`}
+                        style={mobileChipBtnStyle()}
                         onClick={() => updateDeviceState({ agcEnabled: !deviceState().agcEnabled })}
                         data-tip-title="Auto Volume Leveling (AGC)"
                         data-tip="Automatically keep your voice at a steady, comfortable volume without clipping."
@@ -1617,6 +2120,7 @@ export const SettingsModal: Component = () => {
                           <button
                             type="button"
                             class={`win98-btn ${deviceState().voiceBitrateKbps === preset.kbps ? 'win98-btn-green is-active' : ''}`}
+                            style={mobileChipBtnStyle()}
                             onClick={() => updateDeviceState({ voiceBitrateKbps: preset.kbps })}
                             data-tip-title={`Audio Quality: ${preset.label}`}
                             data-tip={`${preset.sub} — sets Opus voice encoding target to ${preset.kbps} kbps.`}
@@ -1665,6 +2169,7 @@ export const SettingsModal: Component = () => {
                               <button
                                 type="button"
                                 class={`win98-btn ${active() ? 'win98-btn-green is-active' : ''}`}
+                                style={mobileChipBtnStyle()}
                                 onClick={() =>
                                   void applyUncappedScreenShare({
                                     ...screenShareConfig(),
@@ -1694,6 +2199,7 @@ export const SettingsModal: Component = () => {
                             <button
                               type="button"
                               class={`win98-btn ${screenShareConfig().fps === fps ? 'win98-btn-green is-active' : ''}`}
+                              style={mobileChipBtnStyle()}
                               onClick={() =>
                                 void applyUncappedScreenShare({
                                   ...screenShareConfig(),
@@ -1727,6 +2233,7 @@ export const SettingsModal: Component = () => {
                           <button
                             type="button"
                             class={`win98-btn ${screenShareConfig().codec === enc.id ? 'win98-btn-green is-active' : ''}`}
+                            style={mobileChipBtnStyle()}
                             onClick={() =>
                               void applyUncappedScreenShare({
                                 ...screenShareConfig(),
@@ -1743,11 +2250,12 @@ export const SettingsModal: Component = () => {
                     </div>
 
                     {/* Bitrate Slider */}
-                    <div class="nt98-slider-row">
+                    <div class="nt98-slider-row" style={mobileSliderRowStyle()}>
                       <span style={{ color: 'var(--nt98-ui-text, #dedede)' }}>Video Bitrate:</span>
                       <input
                         type="range"
                         class="nt98-range"
+                        style={mobileRangeStyle()}
                         min={2000}
                         max={80000}
                         step={1000}
@@ -1770,8 +2278,9 @@ export const SettingsModal: Component = () => {
                     <div
                       style={{
                         display: 'flex',
+                        'flex-direction': isMobileViewport() ? 'column' : 'row',
                         'justify-content': 'space-between',
-                        'align-items': 'center',
+                        'align-items': isMobileViewport() ? 'stretch' : 'center',
                         gap: '8px',
                         'flex-wrap': 'wrap',
                         'padding-top': '4px',
@@ -1780,6 +2289,7 @@ export const SettingsModal: Component = () => {
                       <button
                         type="button"
                         class={`win98-btn ${systemAudioEnabled() ? 'win98-btn-green is-active' : ''}`}
+                        style={mobileActionBtnStyle()}
                         onClick={toggleSystemAudioShare}
                         data-tip-title="Share System / Game Audio"
                         data-tip="Include desktop or per-app game sound alongside your screen share video."
@@ -1790,15 +2300,17 @@ export const SettingsModal: Component = () => {
                       <button
                         type="button"
                         class="win98-btn win98-btn-green"
-                        style={{ padding: '6px 12px', 'font-weight': '700' }}
+                        style={mobileActionBtnStyle(true)}
                         onClick={() => {
-                          closeSettingsModal();
-                          setScreenShareModalOpen(true);
+                          batch(() => {
+                            closeSettingsModal();
+                            setScreenShareModalOpen(true);
+                          });
                         }}
                         data-tip-title="Open Full Screen Share Launcher"
                         data-tip="Open the full Uncapped Screen Share modal to start streaming or tweak advanced VRR/4:4:4 options."
                       >
-                        [Open Full Screen Share Launcher]
+                        Open Full Screen Share Launcher
                       </button>
                     </div>
                   </div>
@@ -1826,11 +2338,12 @@ export const SettingsModal: Component = () => {
                       Global UI Scale (80% – 150%)
                     </div>
 
-                    <div class="nt98-slider-row">
+                    <div class="nt98-slider-row" style={mobileSliderRowStyle()}>
                       <span style={{ color: 'var(--nt98-ui-text, #dedede)' }}>UI Zoom Scale:</span>
                       <input
                         type="range"
                         class="nt98-range"
+                        style={mobileRangeStyle()}
                         min={80}
                         max={150}
                         step={5}
@@ -1839,7 +2352,7 @@ export const SettingsModal: Component = () => {
                         data-tip-title="Global UI Scale"
                         data-tip="Proportionally scale all AGORA98 panels, text, controls, and minimum panel bounds between 80% and 150%."
                       />
-                      <strong style={{ 'text-align': 'right', color: 'var(--nt98-status-accent, #2bd968)' }}>
+                      <strong style={{ 'text-align': 'right', color: 'var(--nt98-status-accent)' }}>
                         {Math.round(uiScale() * 100)}%
                       </strong>
                     </div>
@@ -1850,6 +2363,7 @@ export const SettingsModal: Component = () => {
                           <button
                             type="button"
                             class={`win98-btn ${Math.abs(uiScale() - preset) < 0.01 ? 'win98-btn-green is-active' : ''}`}
+                            style={mobileChipBtnStyle()}
                             onClick={() => setUiScale(preset)}
                             data-tip-title={`Set UI Scale to ${Math.round(preset * 100)}%`}
                             data-tip={`Apply ${Math.round(preset * 100)}% global UI scale and recalculate scale-aware panel minimums.`}
@@ -1860,62 +2374,73 @@ export const SettingsModal: Component = () => {
                       </For>
                     </div>
 
-                    <div
-                      class="win98-inset"
-                      style={{
-                        padding: '6px 8px',
-                        'background-color': 'var(--nt98-ui-bg, #060606)',
-                        'font-size': '11px',
-                        color: 'var(--nt98-ui-muted, #8a8a8a)',
-                      }}
-                    >
-                      Scale-Aware Panel Minimums:{' '}
-                      <code style={{ color: 'var(--nt98-ui-text, #dedede)' }}>
-                        Sidebar ≥ {scaledMinBounds().sidebarMinW}px · Center ≥ {scaledMinBounds().centerMinW}px · Right ≥ {scaledMinBounds().rightMinW}px · Video Stage ≥ {scaledMinBounds().stageVideoMinH}px
-                      </code>
-                    </div>
+                    <Show when={!isMobileViewport()}>
+                      <div
+                        class="win98-inset"
+                        style={{
+                          padding: '6px 8px',
+                          'background-color': 'var(--nt98-ui-bg)',
+                          'font-size': '0.74rem',
+                          color: 'var(--nt98-ui-muted)',
+                          'word-break': 'break-word',
+                        }}
+                      >
+                        Scale-Aware Panel Minimums:{' '}
+                        <code style={{ color: 'var(--nt98-ui-text)' }}>
+                          Sidebar ≥ {scaledMinBounds().sidebarMinW}px · Center ≥ {scaledMinBounds().centerMinW}px · Right ≥ {scaledMinBounds().rightMinW}px · Video Stage ≥ {scaledMinBounds().stageVideoMinH}px
+                        </code>
+                      </div>
+                    </Show>
                   </div>
 
-                  <div
-                    class="nt98-fieldset"
-                    style={{
-                      'background-color': 'var(--nt98-ui-panel, #0c0c0c)',
-                      'border-color': 'var(--nt98-ui-bevel-hi, #383838)',
-                      display: 'flex',
-                      'flex-direction': 'column',
-                      gap: '8px',
-                    }}
-                  >
-                    <div class="nt98-fieldset-title" style={{ color: 'var(--nt98-ui-text, #dedede)', margin: 0 }}>
-                      Workspace Docking Layout Preset
+                  <Show when={!isMobileViewport()}>
+                    <div
+                      class="nt98-fieldset"
+                      style={{
+                        'background-color': 'var(--nt98-ui-panel)',
+                        'border-color': 'var(--nt98-ui-bevel-hi)',
+                        display: 'flex',
+                        'flex-direction': 'column',
+                        gap: '8px',
+                      }}
+                    >
+                      <div class="nt98-fieldset-title" style={{ color: 'var(--nt98-ui-text)', margin: 0 }}>
+                        Workspace Docking Layout Preset
+                      </div>
+                      <div style={{ 'font-size': '0.74rem', color: 'var(--nt98-ui-muted)' }}>
+                        Current preset: {String(layoutConfig().preset)}
+                      </div>
+                      <div style={{ display: 'flex', gap: '6px', 'flex-wrap': 'wrap' }}>
+                        <For
+                          each={[
+                            ['discord', 'Classic Discord'],
+                            ['streamer', 'Streamer / Stage Split'],
+                            ['studio', 'Pro Studio All-Panels'],
+                            ['compact', 'Compact Focus'],
+                          ] as ReadonlyArray<readonly [string, string]>}
+                        >
+                          {([id, label]) => (
+                            <button
+                              type="button"
+                              class={`win98-btn ${String(layoutConfig().preset) === id ? 'is-active' : ''}`}
+                              style={mobileChipBtnStyle()}
+                              onClick={() => applyLayoutPreset(id as WorkspaceLayoutPresetId)}
+                            >
+                              {label}
+                            </button>
+                          )}
+                        </For>
+                        <button
+                          type="button"
+                          class="win98-btn win98-btn-danger"
+                          style={mobileChipBtnStyle()}
+                          onClick={() => resetWorkspaceLayout()}
+                        >
+                          Reset Panel Positions
+                        </button>
+                      </div>
                     </div>
-                    <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
-                      Current preset: {String(layoutConfig().preset)}
-                    </div>
-                    <div style={{ display: 'flex', gap: '6px', 'flex-wrap': 'wrap' }}>
-                      <For
-                        each={[
-                          ['discord', 'Classic Discord'],
-                          ['streamer', 'Streamer / Stage Split'],
-                          ['studio', 'Pro Studio All-Panels'],
-                          ['compact', 'Compact Focus'],
-                        ] as ReadonlyArray<readonly [string, string]>}
-                      >
-                        {([id, label]) => (
-                          <button
-                            type="button"
-                            class={`win98-btn ${String(layoutConfig().preset) === id ? 'is-active' : ''}`}
-                            onClick={() => applyLayoutPreset(id as WorkspaceLayoutPresetId)}
-                          >
-                            {label}
-                          </button>
-                        )}
-                      </For>
-                      <button type="button" class="win98-btn win98-btn-danger" onClick={() => resetWorkspaceLayout()}>
-                        Reset Panel Positions
-                      </button>
-                    </div>
-                  </div>
+                  </Show>
                   {/* Theme Preset Cards */}
                   <div
                     class="nt98-fieldset"
@@ -1937,7 +2462,9 @@ export const SettingsModal: Component = () => {
                     <div
                       style={{
                         display: 'grid',
-                        'grid-template-columns': 'repeat(auto-fit, minmax(240px, 1fr))',
+                        'grid-template-columns': isMobileViewport()
+                          ? '1fr'
+                          : 'repeat(auto-fit, minmax(240px, 1fr))',
                         gap: '8px',
                       }}
                     >
@@ -1952,11 +2479,12 @@ export const SettingsModal: Component = () => {
                                 'flex-direction': 'column',
                                 'align-items': 'flex-start',
                                 'text-align': 'left',
-                                padding: '9px 10px',
+                                padding: isMobileViewport() ? '10px 12px' : '9px 10px',
+                                'min-height': isMobileViewport() ? '48px' : undefined,
                                 'white-space': 'normal',
                                 gap: '5px',
                                 border: selected()
-                                  ? '1px solid var(--nt98-status-accent, #2bd968)'
+                                  ? '1px solid var(--nt98-status-accent)'
                                   : '1px solid var(--nt98-ui-bevel-hi, #383838)',
                               }}
                               onClick={() => updateUserPrefs({ themePreset: card.id })}
@@ -1972,7 +2500,7 @@ export const SettingsModal: Component = () => {
                                     class="nt98-badge"
                                     style={{
                                       'margin-left': 'auto',
-                                      color: 'var(--nt98-status-accent, #2bd968)',
+                                      color: 'var(--nt98-status-accent)',
                                     }}
                                   >
                                     {card.badge}
@@ -2023,19 +2551,20 @@ export const SettingsModal: Component = () => {
                     </div>
 
                     <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'flex-wrap': 'wrap' }}>
-                      <span style={{ 'font-size': '12px', color: 'var(--nt98-ui-text, #dedede)' }}>
-                        Green Accent Intensity:
+                      <span style={{ 'font-size': isMobileViewport() ? '12px' : '0.78rem', color: 'var(--nt98-ui-text)' }}>
+                        Accent Intensity:
                       </span>
                       {(
                         [
-                          { id: 'subtle', label: 'Subtle (Recommended)', tip: 'Calm soft green on status dots and receipts only (~10% of screen).' },
-                          { id: 'off', label: 'Off (Neutral Silver)', tip: 'Completely neutral silver/gray UI with zero green accent.' },
-                          { id: 'classic', label: 'Classic Terminal', tip: 'Higher-contrast classic retro phosphor green highlights.' },
+                          { id: 'subtle', label: 'Subtle (Recommended)', tip: 'Calm soft accent on status dots and receipts only (~10% of screen).' },
+                          { id: 'off', label: 'Off (Neutral Silver)', tip: 'Completely neutral silver/gray UI with zero color accent.' },
+                          { id: 'classic', label: 'Classic Terminal', tip: 'Higher-contrast classic retro phosphor highlights.' },
                         ] as ReadonlyArray<{ id: AccentIntensity; label: string; tip: string }>
                       ).map((acc) => (
                         <button
                           type="button"
                           class={`win98-btn ${userPrefs().accentIntensity === acc.id ? 'win98-btn-green is-active' : ''}`}
+                          style={mobileChipBtnStyle()}
                           onClick={() => updateUserPrefs({ accentIntensity: acc.id })}
                           data-tip-title={`Accent Intensity: ${acc.label}`}
                           data-tip={acc.tip}
@@ -2045,13 +2574,14 @@ export const SettingsModal: Component = () => {
                       ))}
                     </div>
 
-                    <div class="nt98-slider-row">
-                      <span style={{ color: 'var(--nt98-ui-text, #dedede)' }}>
+                    <div class="nt98-slider-row" style={mobileSliderRowStyle()}>
+                      <span style={{ color: 'var(--nt98-ui-text)' }}>
                         Chat History Font Size:
                       </span>
                       <input
                         type="range"
                         class="nt98-range"
+                        style={mobileRangeStyle()}
                         min={12}
                         max={16}
                         step={1}
@@ -2062,18 +2592,19 @@ export const SettingsModal: Component = () => {
                         data-tip-title="Chat History Font Size"
                         data-tip="Scale committed chat message text between 12px and 16px for comfortable reading."
                       />
-                      <strong style={{ 'text-align': 'right', color: 'var(--nt98-ui-text, #dedede)' }}>
+                      <strong style={{ 'text-align': 'right', color: 'var(--nt98-ui-text)' }}>
                         {userPrefs().chatFontSizePx} px
                       </strong>
                     </div>
 
-                    <div class="nt98-slider-row">
-                      <span style={{ color: 'var(--nt98-ui-text, #dedede)' }}>
+                    <div class="nt98-slider-row" style={mobileSliderRowStyle()}>
+                      <span style={{ color: 'var(--nt98-ui-text)' }}>
                         Live Preview Font Size:
                       </span>
                       <input
                         type="range"
                         class="nt98-range"
+                        style={mobileRangeStyle()}
                         min={17}
                         max={22}
                         step={1}
@@ -2084,7 +2615,7 @@ export const SettingsModal: Component = () => {
                         data-tip-title="Live Preview Font Size"
                         data-tip="Scale the real-time keystroke preview strip between 17px and 22px."
                       />
-                      <strong style={{ 'text-align': 'right', color: 'var(--nt98-ui-text, #dedede)' }}>
+                      <strong style={{ 'text-align': 'right', color: 'var(--nt98-ui-text)' }}>
                         {userPrefs().previewFontSizePx} px
                       </strong>
                     </div>
@@ -2093,6 +2624,7 @@ export const SettingsModal: Component = () => {
                       <button
                         type="button"
                         class={`win98-btn ${userPrefs().crispPixelMode ? 'win98-btn-green is-active' : ''}`}
+                        style={mobileChipBtnStyle()}
                         onClick={() =>
                           updateUserPrefs({ crispPixelMode: !userPrefs().crispPixelMode })
                         }
@@ -2103,17 +2635,20 @@ export const SettingsModal: Component = () => {
                         {userPrefs().crispPixelMode ? 'Crisp Pixel Bitmap' : 'Smooth Crisp Font'}
                       </button>
 
-                      <button
-                        type="button"
-                        class={`win98-btn ${userPrefs().showHoverTooltips ? 'win98-btn-green is-active' : ''}`}
-                        onClick={() =>
-                          updateUserPrefs({ showHoverTooltips: !userPrefs().showHoverTooltips })
-                        }
-                        data-tip-title="Show Hover Tooltips"
-                        data-tip="Show helpful plain-English descriptions whenever you hover over buttons or controls."
-                      >
-                        Show Hover Tooltips: {userPrefs().showHoverTooltips ? 'ON' : 'OFF'}
-                      </button>
+                      <Show when={!isMobileViewport()}>
+                        <button
+                          type="button"
+                          class={`win98-btn ${userPrefs().showHoverTooltips ? 'win98-btn-green is-active' : ''}`}
+                          style={mobileChipBtnStyle()}
+                          onClick={() =>
+                            updateUserPrefs({ showHoverTooltips: !userPrefs().showHoverTooltips })
+                          }
+                          data-tip-title="Show Hover Tooltips"
+                          data-tip="Show helpful plain-English descriptions whenever you hover over buttons or controls."
+                        >
+                          Show Hover Tooltips: {userPrefs().showHoverTooltips ? 'ON' : 'OFF'}
+                        </button>
+                      </Show>
                     </div>
                   </div>
                 </Match>
@@ -2150,8 +2685,21 @@ export const SettingsModal: Component = () => {
                       </span>
                       <span
                         class={`nt98-badge ${relayStatus().mode === 'LIVE' ? 'nt98-badge-green' : 'nt98-badge-amber'}`}
+                        style={{ display: 'inline-flex', 'align-items': 'center', gap: '5px' }}
                       >
-                        {relayStatus().mode === 'LIVE' ? '● CONNECTED (LIVE)' : '○ STANDBY / OFFLINE'}
+                        <svg width="8" height="8" viewBox="0 0 8 8" aria-hidden="true">
+                          <circle
+                            cx="4"
+                            cy="4"
+                            r="3.5"
+                            fill={relayStatus().mode === 'LIVE' ? 'currentColor' : 'none'}
+                            stroke="currentColor"
+                            stroke-width="1"
+                          />
+                        </svg>
+                        <span>
+                          {relayStatus().mode === 'LIVE' ? 'CONNECTED (LIVE)' : 'STANDBY / OFFLINE'}
+                        </span>
                       </span>
                     </div>
 
@@ -2164,6 +2712,7 @@ export const SettingsModal: Component = () => {
                         'flex-direction': 'column',
                         gap: '5px',
                         'font-size': '11px',
+                        'word-break': 'break-word',
                       }}
                     >
                       <div>
@@ -2202,13 +2751,20 @@ export const SettingsModal: Component = () => {
                       >
                         Custom Relay URL
                       </label>
-                      <div class="nt98-net-input-row">
+                      <div
+                        class="nt98-net-input-row"
+                        style={
+                          isMobileViewport()
+                            ? { 'flex-direction': 'column', 'align-items': 'stretch', gap: '6px' }
+                            : undefined
+                        }
+                      >
                         <input
                           id="nt98-custom-relay-url"
                           type="text"
                           class="nt98-text-input win98-inset"
                           spellcheck={false}
-                          style={{ color: 'var(--nt98-ui-text, #dedede)', padding: '6px 8px' }}
+                          style={mobileTextInputStyle()}
                           value={relayUrlInput()}
                           onInput={(e) => setRelayUrlInput(e.currentTarget.value)}
                           placeholder="https://relay.agora98.workers.dev"
@@ -2218,42 +2774,50 @@ export const SettingsModal: Component = () => {
                         <button
                           type="button"
                           class="win98-btn win98-btn-green"
+                          style={mobileActionBtnStyle(true)}
                           disabled={relayConnecting()}
                           onClick={() => void handleConnectRelay()}
                           data-tip-title="Test & Connect Relay"
                           data-tip="Probe the relay endpoint for health and latency, then switch your active connection to it."
                         >
-                          {relayConnecting() ? '[Connecting...]' : '[Test & Connect]'}
+                          {relayConnecting() ? 'Connecting...' : 'Test & Connect'}
                         </button>
                       </div>
 
-                      <div class="nt98-chip-row">
+                      <div
+                        class="nt98-chip-row"
+                        style={{ 'flex-direction': isMobileViewport() ? 'column' : 'row' }}
+                      >
                         <button
                           type="button"
                           class="win98-btn"
+                          style={mobileActionBtnStyle()}
                           onClick={() => void handleConnectRelay(RELAY_PRESET_URLS.CLOUD_DEFAULT)}
                           data-tip-title="Use 24/7 Cloud Relay"
                           data-tip="Switch back to the built-in free global Cloudflare edge relay."
                         >
-                          [Use 24/7 Cloud Relay]
+                          Use 24/7 Cloud Relay
                         </button>
                         <button
                           type="button"
                           class="win98-btn"
+                          style={mobileActionBtnStyle()}
                           onClick={() => {
-                            closeSettingsModal();
-                            setRelayModalOpen(true);
+                            batch(() => {
+                              closeSettingsModal();
+                              setRelayModalOpen(true);
+                            });
                           }}
                           data-tip-title="Open Advanced Invite & Relay Manager"
                           data-tip="Open the full Network modal to manage 256-bit workspace keys, STUN/WebRTC telemetry, and raw invite URIs."
                         >
-                          [Open Advanced Invite &amp; Relay Manager]
+                          Open Advanced Invite &amp; Relay Manager
                         </button>
                       </div>
 
                       <Show when={relayNotice()}>
                         {(msg) => (
-                          <div style={{ 'font-size': '11px', color: 'var(--nt98-status-accent, #2bd968)' }}>
+                          <div style={{ 'font-size': isMobileViewport() ? '11px' : '0.74rem', color: 'var(--nt98-status-accent)' }}>
                             {msg()}
                           </div>
                         )}
@@ -2261,67 +2825,71 @@ export const SettingsModal: Component = () => {
                     </div>
                   </div>
 
-                  {/* 1-Click Private Local Relay */}
-                  <div
-                    class="nt98-fieldset"
-                    style={{
-                      'background-color': 'var(--nt98-ui-panel, #0c0c0c)',
-                      'border-color': 'var(--nt98-ui-bevel-hi, #383838)',
-                      display: 'flex',
-                      'flex-direction': 'column',
-                      gap: '8px',
-                    }}
-                  >
+                  {/* 1-Click Private Local Relay (Desktop Only) */}
+                  <Show when={!isMobileViewport()}>
                     <div
-                      class="nt98-fieldset-title"
-                      style={{ color: 'var(--nt98-ui-text, #dedede)', margin: 0 }}
+                      class="nt98-fieldset"
+                      style={{
+                        'background-color': 'var(--nt98-ui-panel)',
+                        'border-color': 'var(--nt98-ui-bevel-hi)',
+                        display: 'flex',
+                        'flex-direction': 'column',
+                        gap: '8px',
+                      }}
                     >
-                      Private Local LAN Relay (Optional)
-                    </div>
-                    <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
-                      Want to host a zero-storage relay right on this PC for LAN gaming? Click below
-                      to start or check <code>http://127.0.0.1:4198</code>.
-                    </div>
-                    <div class="nt98-chip-row">
-                      <button
-                        type="button"
-                        class="win98-btn win98-btn-green"
-                        disabled={localRelayBusy()}
-                        onClick={() => void handleOneClickLocalRelay()}
-                        data-tip-title="1-Click Setup Private Local Relay"
-                        data-tip="Check or launch a private zero-plaintext relay on your local machine (127.0.0.1:4198)."
+                      <div
+                        class="nt98-fieldset-title"
+                        style={{ color: 'var(--nt98-ui-text)', margin: 0 }}
                       >
-                        {localRelayBusy()
-                          ? '[Setting Up Local Relay...]'
-                          : '[1-Click Setup Private Local Relay]'}
-                      </button>
-
-                      <Show when={localRelayInfo()?.running}>
+                        Private Local LAN Relay (Optional)
+                      </div>
+                      <div style={{ 'font-size': '0.74rem', color: 'var(--nt98-ui-muted)' }}>
+                        Want to host a zero-storage relay right on this PC for LAN gaming? Click
+                        below to start or check <code>http://127.0.0.1:4198</code>.
+                      </div>
+                      <div class="nt98-chip-row">
                         <button
                           type="button"
-                          class="win98-btn"
-                          onClick={() =>
-                            void handleConnectRelay(
-                              localRelayInfo()?.localEndpoint || RELAY_PRESET_URLS.LOCALHOST,
-                            )
-                          }
-                          data-tip-title="Connect to Local Relay"
-                          data-tip="Switch your active relay connection to your newly started local relay."
+                          class="win98-btn win98-btn-green"
+                          style={mobileActionBtnStyle(true)}
+                          disabled={localRelayBusy()}
+                          onClick={() => void handleOneClickLocalRelay()}
+                          data-tip-title="1-Click Setup Private Local Relay"
+                          data-tip="Check or launch a private zero-plaintext relay on your local machine (127.0.0.1:4198)."
                         >
-                          [Connect to {localRelayInfo()?.localEndpoint}]
+                          {localRelayBusy()
+                            ? 'Setting Up Local Relay...'
+                            : '1-Click Setup Private Local Relay'}
                         </button>
+
+                        <Show when={localRelayInfo()?.running}>
+                          <button
+                            type="button"
+                            class="win98-btn"
+                            style={mobileActionBtnStyle()}
+                            onClick={() =>
+                              void handleConnectRelay(
+                                localRelayInfo()?.localEndpoint || RELAY_PRESET_URLS.LOCALHOST,
+                              )
+                            }
+                            data-tip-title="Connect to Local Relay"
+                            data-tip="Switch your active relay connection to your newly started local relay."
+                          >
+                            Connect to {localRelayInfo()?.localEndpoint}
+                          </button>
+                        </Show>
+                      </div>
+
+                      <Show when={localRelayInfo()}>
+                        {(st) => (
+                          <div class={`nt98-rbac-verdict ${st().running ? 'is-ok' : ''}`}>
+                            <strong>{st().running ? '✓ READY: ' : 'INFO: '}</strong>
+                            {st().detail}
+                          </div>
+                        )}
                       </Show>
                     </div>
-
-                    <Show when={localRelayInfo()}>
-                      {(st) => (
-                        <div class={`nt98-rbac-verdict ${st().running ? 'is-ok' : ''}`}>
-                          <strong>{st().running ? '✓ READY: ' : 'INFO: '}</strong>
-                          {st().detail}
-                        </div>
-                      )}
-                    </Show>
-                  </div>
+                  </Show>
                 </Match>
 
                 {/* ======================================================
@@ -2331,8 +2899,8 @@ export const SettingsModal: Component = () => {
                   <div
                     class="nt98-fieldset"
                     style={{
-                      'background-color': 'var(--nt98-ui-panel, #0c0c0c)',
-                      'border-color': 'var(--nt98-ui-bevel-hi, #383838)',
+                      'background-color': 'var(--nt98-ui-panel)',
+                      'border-color': 'var(--nt98-ui-bevel-hi)',
                       display: 'flex',
                       'flex-direction': 'column',
                       gap: '10px',
@@ -2340,128 +2908,171 @@ export const SettingsModal: Component = () => {
                   >
                     <div
                       class="nt98-fieldset-title"
-                      style={{ color: 'var(--nt98-ui-text, #dedede)', margin: 0 }}
+                      style={{ color: 'var(--nt98-ui-text)', margin: 0 }}
                     >
-                      Zero-Lag Gaming Mode &amp; Live Resource Budget
+                      {isMobileViewport()
+                        ? 'Mobile Performance & Live Resource Budget'
+                        : 'Zero-Lag Gaming Mode & Live Resource Budget'}
                     </div>
 
                     {/* Live RAM / CPU / GPU Readout */}
                     <div
                       style={{
                         display: 'grid',
-                        'grid-template-columns': 'repeat(auto-fit, minmax(150px, 1fr))',
+                        'grid-template-columns': isMobileViewport()
+                          ? '1fr'
+                          : 'repeat(auto-fit, minmax(150px, 1fr))',
                         gap: '8px',
                       }}
                     >
                       <div
                         class="win98-inset"
-                        style={{ padding: '8px 10px', 'background-color': 'var(--nt98-ui-bg, #060606)' }}
+                        style={{ padding: '8px 10px', 'background-color': 'var(--nt98-ui-bg)' }}
                       >
-                        <div style={{ 'font-size': '10px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
+                        <div style={{ 'font-size': '0.68rem', color: 'var(--nt98-ui-muted)' }}>
                           MEMORY (RAM)
                         </div>
-                        <div style={{ 'font-size': '16px', 'font-weight': '700', color: 'var(--nt98-ui-text, #dedede)' }}>
+                        <div style={{ 'font-size': '1rem', 'font-weight': '700', color: 'var(--nt98-ui-text)' }}>
                           {runtimeTelemetry().rss_memory_mb.toFixed(1)} MB
                         </div>
-                        <div style={{ 'font-size': '10px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
+                        <div style={{ 'font-size': '0.68rem', color: 'var(--nt98-ui-muted)' }}>
                           Core {runtimeTelemetry().rust_core_mb.toFixed(1)} MB · UI {runtimeTelemetry().webview_mb.toFixed(1)} MB
                         </div>
                       </div>
 
                       <div
                         class="win98-inset"
-                        style={{ padding: '8px 10px', 'background-color': 'var(--nt98-ui-bg, #060606)' }}
+                        style={{ padding: '8px 10px', 'background-color': 'var(--nt98-ui-bg)' }}
                       >
-                        <div style={{ 'font-size': '10px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
+                        <div style={{ 'font-size': '0.68rem', color: 'var(--nt98-ui-muted)' }}>
                           CPU USAGE
                         </div>
-                        <div style={{ 'font-size': '16px', 'font-weight': '700', color: 'var(--nt98-status-accent, #2bd968)' }}>
+                        <div style={{ 'font-size': '1rem', 'font-weight': '700', color: 'var(--nt98-status-accent)' }}>
                           {runtimeTelemetry().background_cpu_pct.toFixed(2)}%
                         </div>
-                        <div style={{ 'font-size': '10px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
-                          Target &lt;0.5% in game
+                        <div style={{ 'font-size': '0.68rem', color: 'var(--nt98-ui-muted)' }}>
+                          Target &lt;0.5% background
                         </div>
                       </div>
 
                       <div
                         class="win98-inset"
-                        style={{ padding: '8px 10px', 'background-color': 'var(--nt98-ui-bg, #060606)' }}
+                        style={{ padding: '8px 10px', 'background-color': 'var(--nt98-ui-bg)' }}
                       >
-                        <div style={{ 'font-size': '10px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
+                        <div style={{ 'font-size': '0.68rem', color: 'var(--nt98-ui-muted)' }}>
                           GPU COMPOSITOR
                         </div>
-                        <div style={{ 'font-size': '16px', 'font-weight': '700', color: 'var(--nt98-ui-text, #dedede)' }}>
+                        <div style={{ 'font-size': '1rem', 'font-weight': '700', color: 'var(--nt98-ui-text)' }}>
                           {runtimeTelemetry().gpu_compositor_pct.toFixed(1)}%
                         </div>
-                        <div style={{ 'font-size': '10px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
+                        <div style={{ 'font-size': '0.68rem', color: 'var(--nt98-ui-muted)' }}>
                           0 B Disk Cache
                         </div>
                       </div>
                     </div>
 
-                    {/* Gaming Toggles */}
-                    <div class="nt98-chip-row">
-                      <button
-                        type="button"
-                        class={`win98-btn ${traySuspended() ? 'win98-btn-amber is-active' : 'win98-btn-green'}`}
-                        onClick={() => void toggleTraySuspension()}
-                        data-tip-title="Minimize-to-Tray Zero-GPU Suspension"
-                        data-tip="Pause all UI rendering and CSS animations for 0.0% GPU overhead while playing fullscreen games (voice stays connected)."
-                      >
-                        Minimize-to-Tray Zero-GPU Suspension: {traySuspended() ? 'ACTIVE' : 'OFF'}
-                      </button>
+                    {/* Gaming & Motion Toggles */}
+                    <div
+                      class="nt98-chip-row"
+                      style={{ 'flex-direction': isMobileViewport() ? 'column' : 'row' }}
+                    >
+                      <Show when={!isMobileViewport()}>
+                        <button
+                          type="button"
+                          class={`win98-btn ${traySuspended() ? 'win98-btn-amber is-active' : 'win98-btn-green'}`}
+                          style={mobileActionBtnStyle()}
+                          onClick={() => void toggleTraySuspension()}
+                          data-tip-title="Minimize-to-Tray Zero-GPU Suspension"
+                          data-tip="Pause all UI rendering and CSS animations for 0.0% GPU overhead while playing fullscreen games (voice stays connected)."
+                        >
+                          Minimize-to-Tray Zero-GPU Suspension: {traySuspended() ? 'ACTIVE' : 'OFF'}
+                        </button>
+                      </Show>
 
                       <button
                         type="button"
                         class={`win98-btn ${userPrefs().reduceAnimations ? 'win98-btn-green is-active' : ''}`}
+                        style={mobileActionBtnStyle()}
                         onClick={() =>
                           updateUserPrefs({ reduceAnimations: !userPrefs().reduceAnimations })
                         }
-                        data-tip-title="Reduce Animations"
+                        data-tip-title="Reduce UI Animations"
                         data-tip="Disable slide and dot transitions for maximum responsiveness and zero visual motion."
                       >
-                        Reduce Animations: {userPrefs().reduceAnimations ? 'ON' : 'OFF'}
+                        Reduce UI Animations: {userPrefs().reduceAnimations ? 'ON' : 'OFF'}
                       </button>
                     </div>
 
-                    {/* Close Button Behavior Toggle — DEFAULT OFF */}
-                    <div
-                      class="win98-inset"
-                      style={{
-                        padding: '10px',
-                        'background-color': 'var(--nt98-ui-bg, #060606)',
-                        display: 'flex',
-                        'flex-direction': 'column',
-                        gap: '6px',
-                      }}
+                    {/* Desktop-Only Close-to-Tray vs Android Zero-Overhead Audio Priority Guidance */}
+                    <Show
+                      when={!isMobileViewport()}
+                      fallback={
+                        <div
+                          class="win98-inset"
+                          style={{
+                            padding: '10px',
+                            'background-color': 'var(--nt98-ui-bg)',
+                            display: 'flex',
+                            'flex-direction': 'column',
+                            gap: '4px',
+                          }}
+                        >
+                          <strong style={{ 'font-size': '12px', color: 'var(--nt98-ui-text)' }}>
+                            Zero-Overhead Mobile Audio &amp; Battery Priority
+                          </strong>
+                          <div
+                            style={{
+                              'font-size': '11px',
+                              color: 'var(--nt98-ui-muted)',
+                              'line-height': '1.4',
+                            }}
+                          >
+                            AGORA98 uses 0 B persistent disk cache, zero compositor shaders, and
+                            hardware-accelerated Opus voice pipelines to keep battery draw minimal
+                            during background encrypted voice calls.
+                          </div>
+                        </div>
+                      }
                     >
                       <div
+                        class="win98-inset"
                         style={{
+                          padding: '10px',
+                          'background-color': 'var(--nt98-ui-bg)',
                           display: 'flex',
-                          'align-items': 'center',
-                          'justify-content': 'space-between',
-                          gap: '8px',
-                          'flex-wrap': 'wrap',
+                          'flex-direction': 'column',
+                          gap: '6px',
                         }}
                       >
-                        <strong style={{ 'font-size': '12px', color: 'var(--nt98-ui-text, #dedede)' }}>
-                          Close [×] Minimizes to System Tray (0% GPU Gaming Mode) — DEFAULT OFF
-                        </strong>
-                        <button
-                          type="button"
-                          class={`win98-btn ${closeToTrayEnabled() ? 'win98-btn-green is-active' : ''}`}
-                          aria-pressed={closeToTrayEnabled()}
-                          onClick={() => void setCloseToTrayPreference(!closeToTrayEnabled())}
-                          data-tip-title="Close Button Behavior"
-                          data-tip="Toggle whether clicking the window Close [×] or macOS Red button exits AGORA98 immediately (OFF) or hides to the system tray (ON)."
+                        <div
+                          style={{
+                            display: 'flex',
+                            'align-items': 'center',
+                            'justify-content': 'space-between',
+                            gap: '8px',
+                            'flex-wrap': 'wrap',
+                          }}
                         >
-                          {closeToTrayEnabled() ? '[ON — Minimize to Tray]' : '[OFF — Quit App Immediately]'}
-                        </button>
+                          <strong style={{ 'font-size': '0.78rem', color: 'var(--nt98-ui-text)' }}>
+                            Close [×] Minimizes to System Tray (0% GPU Gaming Mode) — DEFAULT OFF
+                          </strong>
+                          <button
+                            type="button"
+                            class={`win98-btn ${closeToTrayEnabled() ? 'win98-btn-green is-active' : ''}`}
+                            style={mobileActionBtnStyle()}
+                            aria-pressed={closeToTrayEnabled()}
+                            onClick={() => void setCloseToTrayPreference(!closeToTrayEnabled())}
+                            data-tip-title="Close Button Behavior"
+                            data-tip="Toggle whether clicking the window Close [×] or macOS Red button exits AGORA98 immediately (OFF) or hides to the system tray (ON)."
+                          >
+                            {closeToTrayEnabled() ? 'ON — Minimize to Tray' : 'OFF — Quit App Immediately'}
+                          </button>
+                        </div>
+                        <div style={{ 'font-size': '0.74rem', color: 'var(--nt98-ui-muted)', 'line-height': '1.4' }}>
+                          When <strong>OFF (default)</strong>, clicking <code>×</code> or the macOS Red traffic light exits AGORA98 immediately. When <strong>ON</strong>, clicking <code>×</code> suspends the WebView to the system tray (0% GPU) while keeping encrypted voice rooms alive.
+                        </div>
                       </div>
-                      <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)', 'line-height': '1.4' }}>
-                        When <strong>OFF (default)</strong>, clicking <code>×</code> or the macOS Red traffic light exits AGORA98 immediately. When <strong>ON</strong>, clicking <code>×</code> suspends the WebView to the system tray (0% GPU) while keeping encrypted voice rooms alive.
-                      </div>
-                    </div>
+                    </Show>
                   </div>
 
                   {/* Collapsible Advanced Diagnostics */}
@@ -2476,7 +3087,12 @@ export const SettingsModal: Component = () => {
                     <button
                       type="button"
                       class="win98-btn"
-                      style={{ width: '100%', 'justify-content': 'space-between', padding: '5px 8px' }}
+                      style={{
+                        width: '100%',
+                        'justify-content': 'space-between',
+                        padding: isMobileViewport() ? '8px 10px' : '5px 8px',
+                        'min-height': isMobileViewport() ? '44px' : undefined,
+                      }}
                       onClick={() => setDiagOpen((v) => !v)}
                       data-tip-title="Advanced Diagnostics"
                       data-tip="Show developer inspection tools like the MLS Crypto & Wire Inspector and solo Demo Bot toggle."
@@ -2486,28 +3102,38 @@ export const SettingsModal: Component = () => {
                     </button>
 
                     <Show when={diagOpen()}>
-                      <div class="nt98-chip-row" style={{ 'margin-top': '8px' }}>
+                      <div
+                        class="nt98-chip-row"
+                        style={{
+                          'margin-top': '8px',
+                          'flex-direction': isMobileViewport() ? 'column' : 'row',
+                        }}
+                      >
                         <button
                           type="button"
                           class="win98-btn"
+                          style={mobileActionBtnStyle()}
                           onClick={() => {
-                            closeSettingsModal();
-                            setCryptoModalOpen(true);
+                            batch(() => {
+                              closeSettingsModal();
+                              setCryptoModalOpen(true);
+                            });
                           }}
                           data-tip-title="Open Crypto & Wire Inspector"
                           data-tip="Inspect live MLS encryption epochs, 16-byte blind routing tags, and zero-plaintext relay proof."
                         >
-                          [Open Crypto &amp; Wire Inspector]
+                          Open Crypto &amp; Wire Inspector
                         </button>
 
                         <button
                           type="button"
                           class={`win98-btn ${userPrefs().demoBotEnabled ? 'win98-btn-green is-active' : ''}`}
+                          style={mobileActionBtnStyle()}
                           onClick={() => toggleInteractiveDemoBot()}
                           data-tip-title="Toggle Interactive Demo Bot"
                           data-tip="Enable or disable local simulated peer typing messages for solo testing."
                         >
-                          [Toggle Interactive Demo Bot: {userPrefs().demoBotEnabled ? 'ON' : 'OFF'}]
+                          Toggle Interactive Demo Bot: {userPrefs().demoBotEnabled ? 'ON' : 'OFF'}
                         </button>
                       </div>
                     </Show>
@@ -2586,8 +3212,9 @@ export const SettingsModal: Component = () => {
                     <div
                       style={{
                         display: 'flex',
+                        'flex-direction': isMobileViewport() ? 'column' : 'row',
                         'justify-content': 'space-between',
-                        'align-items': 'center',
+                        'align-items': isMobileViewport() ? 'stretch' : 'center',
                         gap: '10px',
                         'flex-wrap': 'wrap',
                       }}
@@ -2596,7 +3223,8 @@ export const SettingsModal: Component = () => {
                         style={{
                           display: 'inline-flex',
                           'align-items': 'center',
-                          gap: '6px',
+                          gap: '8px',
+                          'min-height': isMobileViewport() ? '44px' : undefined,
                           'font-size': '12px',
                           cursor: 'pointer',
                           color: 'var(--nt98-ui-text, #dedede)',
@@ -2617,12 +3245,13 @@ export const SettingsModal: Component = () => {
                       <button
                         type="button"
                         class="win98-btn win98-btn-green"
+                        style={mobileActionBtnStyle()}
                         disabled={updateChecking()}
                         onClick={() => void runAppUpdateCheck()}
                         data-tip-title="Check for Updates Now"
                         data-tip="Contact GitHub Releases to check if a newer AGORA98 installer is available."
                       >
-                        {updateChecking() ? '[Checking for Updates...]' : '[Check for Updates Now]'}
+                        {updateChecking() ? 'Checking for Updates...' : 'Check for Updates Now'}
                       </button>
                     </div>
 
@@ -2662,19 +3291,27 @@ export const SettingsModal: Component = () => {
                     </div>
 
                     {/* 1-Click Download & Install Update + Releases Page Link */}
-                    <div style={{ display: 'flex', gap: '8px', 'align-items': 'center', 'flex-wrap': 'wrap' }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        'flex-direction': isMobileViewport() ? 'column' : 'row',
+                        gap: '8px',
+                        'align-items': isMobileViewport() ? 'stretch' : 'center',
+                        'flex-wrap': 'wrap',
+                      }}
+                    >
                       <button
                         type="button"
                         class="win98-btn win98-btn-green"
-                        style={{ padding: '6px 12px', 'font-weight': '700' }}
+                        style={mobileActionBtnStyle(true)}
                         disabled={installingUpdate() || updateChecking()}
                         onClick={() => void handleInstallOrDownload()}
                         data-tip-title="1-Click Download & Install Update"
                         data-tip="Download the verified installer for your operating system (with SHA-256 checksum verification when available)."
                       >
                         {installingUpdate()
-                          ? '[Downloading Update...]'
-                          : '[1-Click Download & Install Update]'}
+                          ? 'Downloading Update...'
+                          : '1-Click Download & Install Update'}
                       </button>
 
                       <a
@@ -2682,11 +3319,14 @@ export const SettingsModal: Component = () => {
                         target="_blank"
                         rel="noopener noreferrer"
                         class="win98-btn"
-                        style={{ 'text-decoration': 'none' }}
+                        style={{
+                          'text-decoration': 'none',
+                          ...(isMobileViewport() ? mobileActionBtnStyle() : {}),
+                        }}
                         data-tip-title="Open GitHub Releases Page"
                         data-tip="Open the official AGORA98 GitHub Releases page in your web browser."
                       >
-                        [View All Releases on GitHub]
+                        View All Releases on GitHub
                       </a>
                     </div>
 
@@ -2714,23 +3354,36 @@ export const SettingsModal: Component = () => {
               display: 'flex',
               'justify-content': 'space-between',
               'align-items': 'center',
-              padding: '6px 10px',
-              'background-color': 'var(--nt98-ui-panel, #0c0c0c)',
-              'border-top': '1px solid var(--nt98-ui-bevel-hi, #383838)',
+              gap: '8px',
+              padding: isMobileViewport() ? '8px 10px' : '7px 12px',
+              'background-color': 'var(--nt98-ui-panel)',
+              'border-top': '1px solid var(--nt98-ui-bevel-hi)',
+              'flex-shrink': '0',
             }}
           >
-            <span style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
+            <span style={{ 'font-size': isMobileViewport() ? '11px' : '0.74rem', color: 'var(--nt98-ui-muted)' }}>
               Changes save automatically unless marked with a Save button.
             </span>
             <button
               type="button"
               class="win98-btn win98-btn-green"
-              style={{ padding: '5px 14px', 'font-weight': '700' }}
+              style={
+                isMobileViewport()
+                  ? {
+                      'min-height': '44px',
+                      'min-width': '88px',
+                      padding: '8px 16px',
+                      'font-weight': '700',
+                      'font-size': '14px',
+                      'flex-shrink': '0',
+                    }
+                  : { padding: '0.35rem 0.9rem', 'font-weight': '700', 'font-size': '0.78rem' }
+              }
               onClick={closeSettingsModal}
               data-tip-title="Close Settings"
               data-tip="Return to the main AGORA98 window."
             >
-              [Done]
+              Done
             </button>
           </div>
         </div>

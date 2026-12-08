@@ -72,6 +72,7 @@ const relayClientMod = await import('../src/bridge/liveRelayClient.ts');
 const meshMod = await import('../src/bridge/webrtcPeerMesh.ts');
 const mediaMod = await import('../src/bridge/liveMediaWebAudio.ts');
 const popoutMod = await import('../src/bridge/popoutWindowManager.ts');
+const ipcMod = await import('../src/bridge/tauriIpc.ts');
 const storeMod = await import('../src/state/consoleStore.ts');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -838,5 +839,248 @@ describe('Phase-10 ITEM 10: Dedicated 5-Tab Android Mobile App Shell', () => {
     assert.match(mobileSrc, /voiceConnected\(\)\s*&&\s*mobileActiveTab\(\)\s*!==\s*'call'/);
     assert.match(mobileSrc, /In E2EE Call/);
     assert.doesNotMatch(stripComments(mobileSrc), /border-radius|borderRadius/i);
+  });
+});
+
+/* ==========================================================================
+   UI LEAD FIXES 1–6 — Desktop Min Size Lock, macOS Titlebar/Traffic Lights,
+   Desktop Never Morphs Into Mobile UI, Deduped ServerSidebar, Horizontal
+   Docked Call Toolbar & 100% Uncropped Aspect-Ratio Video Across Platforms
+   ========================================================================== */
+describe('UI Lead Fixes 1–6: Desktop Min Window Lock, macOS Chrome, Desktop-Only Layout, Deduped Sidebar, Horizontal Call Controls & Full-Frame Video', () => {
+  test('Fixes 1 & 2: tauri.conf.json, tauri.macos.conf.json, lib.rs & TitleBar.tsx enforce 960x600 min size on Windows/macOS/Linux and protect macOS traffic lights + drag region', () => {
+    const baseConf = JSON.parse(rd('src-tauri/tauri.conf.json'));
+    const macConf = JSON.parse(rd('src-tauri/tauri.macos.conf.json'));
+    const baseWin = baseConf.app?.windows?.[0];
+    const macWin = macConf.app?.windows?.[0];
+
+    assert.equal(baseWin.minWidth, 960);
+    assert.equal(baseWin.minHeight, 600);
+    // Crucial RFC 7396 Tauri v2 array-merge regression check: macOS window entry MUST carry minWidth & minHeight
+    assert.equal(macWin.minWidth, 960);
+    assert.equal(macWin.minHeight, 600);
+    assert.equal(macWin.width, 1280);
+    assert.equal(macWin.height, 800);
+    assert.equal(macWin.backgroundColor, '#000000');
+
+    const cap = JSON.parse(rd('src-tauri/capabilities/default.json'));
+    assert.ok(cap.permissions.includes('core:window:allow-set-min-size'));
+
+    const libRs = rd('src-tauri/src/lib.rs');
+    assert.match(libRs, /DESKTOP_MIN_W:\s*f64\s*=\s*960\.0/);
+    assert.match(libRs, /DESKTOP_MIN_H:\s*f64\s*=\s*600\.0/);
+    assert.match(libRs, /set_min_size\(Some\(tauri::LogicalSize::new\(/);
+
+    const titleBar = rd('src/components/TitleBar.tsx');
+    assert.match(titleBar, /class="nt98-pixel-icon"[^>]*data-tauri-drag-region/);
+    assert.match(titleBar, /onDblClick=/);
+
+    const css = rd('src/styles/win98-black.css');
+    assert.match(css, /\.nt98-shell\.is-desktop\s*\{\s*min-width:\s*960px;\s*min-height:\s*600px;\s*\}/);
+    assert.match(css, /min-height:\s*max\(1\.75rem,\s*28px\);/);
+  });
+
+  test('Fix 3: Desktop app never switches into MobileAppShell on narrow pixel width; isMobilePlatform activates only on Android / mobile handheld', () => {
+    assert.equal(ipcMod.DESKTOP_MIN_WINDOW_WIDTH, 960);
+    assert.equal(ipcMod.DESKTOP_MIN_WINDOW_HEIGHT, 600);
+    assert.equal(ipcMod.isMobilePlatform(), false);
+    assert.equal(storeMod.isMobileViewport(), false);
+
+    const storeSrc = rd('src/state/consoleStore.ts');
+    assert.doesNotMatch(
+      stripComments(storeSrc),
+      /viewportWidth\(\)\s*<\s*820/,
+      'Desktop viewport width must never trigger MobileAppShell',
+    );
+    assert.match(storeSrc, /const isMobileViewport\s*=\s*createMemo(?:<boolean>)?\(\(\)\s*=>\s*isMobilePlatform\(\)\)/);
+  });
+
+  test('Fix 4: ServerSidebar.tsx removes duplicate server switcher list and Create/Join server buttons (handled exclusively by GuildRail)', () => {
+    const sidebarSrc = stripComments(rd('src/components/ServerSidebar.tsx'));
+    assert.doesNotMatch(sidebarSrc, /nt98-server-list/);
+    assert.doesNotMatch(sidebarSrc, /nt98-server-tab/);
+    assert.doesNotMatch(sidebarSrc, /nt98-server-actions-row/);
+    assert.doesNotMatch(sidebarSrc, /openGettingStartedModal\('create'\)/);
+    assert.doesNotMatch(sidebarSrc, /openGettingStartedModal\('join'\)/);
+    assert.match(sidebarSrc, /nt98-server-header-card/);
+  });
+
+  test('Fix 5: .nt98-toolbar-row does NOT use container-type: inline-size (preventing 0px vertical button collapse), and Call Controls dock horizontally below stage canvas', () => {
+    const css = stripComments(rd('src/styles/win98-black.css'));
+    // Extract every selector block that sets container-type: inline-size
+    const containerBlocks = css.match(/[^{}]+\{[^}]*container-type:\s*inline-size[^}]*\}/g) ?? [];
+    assert.ok(containerBlocks.length >= 1, 'Expected panel container-type rules');
+    for (const block of containerBlocks) {
+      assert.doesNotMatch(
+        block,
+        /\.nt98-toolbar-row/,
+        '.nt98-toolbar-row must never have container-type: inline-size (collapses shrink-to-fit toolbars vertically)',
+      );
+    }
+    assert.match(css, /\.nt98-console-column\s*\{[^}]*flex:\s*1\s+1\s+0;[^}]*width:\s*100%;/);
+    assert.match(css, /\.nt98-sidebar\s*\{[^}]*width:\s*100%;/);
+    assert.match(css, /\.nt98-rightdock\s*\{[^}]*width:\s*100%;/);
+    assert.match(css, /\.nt98-stage:not\(\.is-floating\)\s*\{\s*width:\s*100%;/);
+    assert.match(css, /\.nt98-stage-floating-toolbar\.is-docked\s*\{[\s\S]*?position:\s*static;/);
+
+    const stageSrc = rd('src/components/LiveVoiceScreenDeck.tsx');
+    assert.match(stageSrc, /<Show when=\{!focusedTileId\(\)\}>\s*\{renderCallControlsToolbar\(false\)\}\s*<\/Show>/);
+  });
+
+  test('Fix 6: 16:9 (1920x1080) and native-ratio camera + screen share streams auto-fit 100% uncropped with zero vertical clipping across Desktop & Android', () => {
+    const stageSrc = rd('src/components/LiveVoiceScreenDeck.tsx');
+    assert.match(stageSrc, /const DEFAULT_TILE_HEIGHT\s*=\s*0;/);
+    assert.match(stageSrc, /export function mediaStageHasVideo\(\):\s*boolean/);
+    assert.match(stageSrc, /nt98-stage-voice-strip/);
+    assert.match(stageSrc, /onIntrinsicSize=/);
+
+    const videoSrc = rd('src/components/MediaStreamVideo.tsx');
+    assert.match(videoSrc, /onIntrinsicSize\?:\s*\(width:\s*number,\s*height:\s*number\)\s*=>\s*void/);
+    assert.match(videoSrc, /'max-width':\s*'100%'/);
+    assert.match(videoSrc, /'max-height':\s*'100%'/);
+
+    const mobileSrc = rd('src/components/MobileAppShell.tsx');
+    assert.match(mobileSrc, /onIntrinsicSize=/);
+    assert.match(mobileSrc, /'max-height':\s*'56dvh'/);
+
+    const css = stripComments(rd('src/styles/win98-black.css'));
+    assert.match(css, /\.nt98-stage-scroll\.is-autofit\s*\{[\s\S]*?overflow:\s*hidden;/);
+    assert.match(css, /\.nt98-stage-grid\.is-autofit\[data-tile-count='1'\]/);
+  });
+});
+
+/* ==========================================================================
+   UI LEAD AUDIT + 2x QA HARDENING REGRESSION SUITE
+   (Windows, macOS, Linux & Android — 13 Initial Bugs + QA Pass #1 + QA Pass #2)
+   ========================================================================== */
+describe('UI Lead Audit + 2x QA Hardening Regression Suite (Desktop & Android)', () => {
+  test('tokens.css scopes [data-accent="classic"] per theme, distinguishes Amber warn from accent, enforces Monochrome/Off zero-color overrides & orders z-index layers', () => {
+    const tokens = stripComments(rd('src/styles/tokens.css'));
+    assert.match(tokens, /\[data-theme='amber'\]\[data-accent='classic'\]/);
+    assert.match(tokens, /\[data-theme='cyan'\]\[data-accent='classic'\]/);
+    assert.match(tokens, /\[data-theme='monochrome'\]\[data-accent='classic'\]/);
+    assert.match(tokens, /\[data-theme='amber'\]\s*\{[\s\S]*?--nt98-status-warn:\s*#ff7324;/);
+    assert.match(tokens, /\[data-theme='monochrome'\]\s*\{[\s\S]*?--nt98-status-warn:\s*#a8a8a8;/);
+    assert.match(tokens, /\[data-accent='off'\]\s*\{[\s\S]*?--nt98-status-warn:\s*#a8a8a8;/);
+    assert.match(tokens, /--nt98-z-floating-stage:\s*120;/);
+    assert.match(tokens, /--nt98-z-popover:\s*180;/);
+    assert.match(tokens, /--nt98-z-dropdown:\s*220;/);
+  });
+
+  test('win98-black.css prevents .win98-btn:active width-jump, elevates device popover above splitters/chat, keeps desktop titlebar above modal backdrops, and styles sharp Win98 form controls', () => {
+    const css = stripComments(rd('src/styles/win98-black.css'));
+    assert.match(css, /--nt98-btn-py:/);
+    assert.match(css, /--nt98-btn-px:/);
+    assert.match(css, /\.nt98-dock-left:has\(\.nt98-device-popover\)\s*\{\s*z-index:\s*var\(--nt98-z-popover/);
+    assert.match(css, /\.nt98-shell\.is-desktop\s*>\s*\.nt98-titlebar\s*\{[\s\S]*?z-index:\s*calc\(var\(--nt98-z-modal/);
+    assert.match(css, /\.nt98-shell\.is-desktop\s+\.nt98-modal-backdrop\s*\{\s*top:\s*calc\(max\(1\.75rem,\s*28px\)\s*\+\s*2px\);/);
+    assert.match(css, /\.nt98-range::-webkit-slider-runnable-track/);
+    assert.match(css, /\.nt98-range::-moz-range-track/);
+    assert.match(css, /input\[type='checkbox'\]\s*\{[\s\S]*?appearance:\s*none;/);
+    assert.match(css, /select\.nt98-select,\s*select\.nt98-text-input\s*\{[\s\S]*?appearance:\s*none;/);
+
+    for (const modalFile of [
+      'src/components/SettingsModal.tsx',
+      'src/components/GettingStartedModal.tsx',
+      'src/components/ProfileSetupModal.tsx',
+      'src/components/RelaySettingsModal.tsx',
+      'src/components/UncappedScreenShareModal.tsx',
+      'src/components/CryptoInspectorModal.tsx',
+    ]) {
+      const src = rd(modalFile);
+      assert.match(
+        src,
+        /calc\(100dvh - max\(1\.75rem, 28px\) - 26px\)/,
+        `${modalFile} must fit cleanly inside 960x600 desktop window below titlebar`,
+      );
+      assert.match(
+        src,
+        /env\(safe-area-inset-left,\s*0px\)/,
+        `${modalFile} mobile backdrop must respect landscape display cutouts`,
+      );
+    }
+  });
+
+  test('Multi-window PopoutShell routes messages & keystrokes by channelId/byTargetId, supports SouthEast resize grip, and shouldMirrorCameraStream avoids mirroring rear/OBS cameras', () => {
+    const devModSrc = rd('src/bridge/deviceManager.ts');
+    assert.match(devModSrc, /export function shouldMirrorCameraStream\(/);
+
+    const storeSrc = rd('src/state/consoleStore.ts');
+    assert.match(storeSrc, /byTargetId/);
+    assert.match(storeSrc, /resolvePopoutTargetChannelId/);
+    assert.match(storeSrc, /commitPopoutMessageForChannel/);
+    assert.match(storeSrc, /handlePopoutKeystrokeForChannel/);
+
+    const popoutSrc = rd('src/components/PopoutShell.tsx');
+    assert.match(popoutSrc, /snapshot\(\)\.byTargetId\?\.\[props\.targetId\]/);
+    assert.match(popoutSrc, /channelId:\s*props\.targetId/);
+    assert.match(popoutSrc, /nt98-popout-resize-grip/);
+    assert.match(popoutSrc, /snapshot\(\)\.speakerDeafened/);
+
+    const cap = JSON.parse(rd('src-tauri/capabilities/default.json'));
+    assert.ok(cap.permissions.includes('core:window:allow-start-resize-dragging'));
+
+    // Docked LiveVoiceScreenDeck must not force inline stageMinHeightStyle on docked section (prevents 960x600 @ 150% toolbar clip)
+    const stageSrc = rd('src/components/LiveVoiceScreenDeck.tsx');
+    assert.doesNotMatch(
+      stageSrc,
+      /class="nt98-media-deck nt98-stage nt98-stage-panel win98-inset"\s+style=\{stageMinHeightStyle\(\)\}/,
+    );
+  });
+
+  test('Android Edge-to-Edge dark system bars, CAMERA permission, shortEdges cutout theme, resizes-content IME, persistent Send keyboard & first-run Back guard', () => {
+    const html = rd('index.html');
+    assert.match(html, /interactive-widget=resizes-content/);
+
+    const manifest = rd('src-tauri/gen/android/app/src/main/AndroidManifest.xml');
+    assert.match(manifest, /android\.permission\.CAMERA/);
+
+    const activityKt = rd('src-tauri/gen/android/app/src/main/java/io/nt98/console/MainActivity.kt');
+    assert.match(activityKt, /SystemBarStyle\.dark\(Color\.BLACK\)/);
+    assert.match(activityKt, /WindowInsetsCompat\.Type\.systemBars\(\)\s*or\s*WindowInsetsCompat\.Type\.displayCutout\(\)/);
+    assert.match(activityKt, /WindowInsetsCompat\.CONSUMED/);
+
+    const dayTheme = rd('src-tauri/gen/android/app/src/main/res/values/themes.xml');
+    const nightTheme = rd('src-tauri/gen/android/app/src/main/res/values-night/themes.xml');
+    assert.match(dayTheme, /shortEdges/);
+    assert.match(nightTheme, /shortEdges/);
+
+    const mobileSrc = rd('src/components/MobileAppShell.tsx');
+    assert.match(mobileSrc, /lastViewportWidth/);
+    assert.match(mobileSrc, /composerInputRef/);
+    assert.match(mobileSrc, /class="nt98-range"/);
+  });
+
+  test('Unified UserProfileHardwareDock (with Screen Share & Universal Status), Decluttered Headers, Permanent Collapsible RightDockPanel, Auto-Scrolling Live Preview Deck & Purposeful MenuBar', () => {
+    const dockSrc = rd('src/components/UserProfileHardwareDock.tsx');
+    assert.match(dockSrc, /nt98-user-dock-presence-select/);
+    assert.match(dockSrc, /setScreenShareModalOpen\(true\)/);
+    assert.match(dockSrc, /stopUncappedScreenShare\(\)/);
+
+    const serverSidebarSrc = rd('src/components/ServerSidebar.tsx');
+    const homeSrc = rd('src/components/HomeHubView.tsx');
+    assert.match(serverSidebarSrc, /<UserProfileHardwareDock\s*\/>/);
+    assert.match(homeSrc, /<UserProfileHardwareDock\s*\/>/);
+    assert.match(homeSrc, /<RightDockPanel\s+mode="dm"/);
+    assert.match(homeSrc, /📞 Call/);
+
+    const viewportSrc = stripComments(rd('src/components/ConsoleViewport.tsx'));
+    assert.doesNotMatch(viewportSrc, /startVoiceOnlyCall/);
+    assert.doesNotMatch(viewportSrc, /startVideoCall/);
+    assert.match(viewportSrc, /liveStreamsScrollRef\.scrollTop\s*=\s*liveStreamsScrollRef\.scrollHeight/);
+    assert.match(viewportSrc, /class="nt98-rightdock-body is-split"/);
+    assert.match(viewportSrc, /aria-label="Collapse Right Panel"/);
+
+    const css = stripComments(rd('src/styles/win98-black.css'));
+    assert.match(css, /\.nt98-live-deck-streams\s*\{[^}]*justify-content:\s*flex-start;/);
+    assert.match(css, /\.nt98-live-streams-stack\s*\{[^}]*margin-top:\s*auto;[^}]*margin-bottom:\s*auto;/);
+
+    const menuSrc = stripComments(rd('src/components/MenuBar.tsx'));
+    assert.doesNotMatch(menuSrc, /Show Member List/);
+    assert.doesNotMatch(menuSrc, /startVoiceOnlyCall/);
+    assert.doesNotMatch(menuSrc, /startVideoCall/);
+    assert.doesNotMatch(menuSrc, /UDP Jitter Test/);
+    assert.match(menuSrc, /AI Noise Suppression \(RNNoise\)/);
+    assert.match(menuSrc, /Screen Share Quality & Capture Defaults/);
   });
 });

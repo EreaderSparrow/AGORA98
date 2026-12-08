@@ -20,10 +20,12 @@
     "core:window:allow-set-focus",
     "core:window:allow-set-always-on-top",
     "core:window:allow-set-size",
+    "core:window:allow-set-min-size",
     "core:window:allow-set-position",
     "core:window:allow-set-decorations",
     "core:window:allow-set-title",
     "core:window:allow-start-dragging",
+    "core:window:allow-start-resize-dragging",
     "core:webview:allow-create-webview-window"
   ]
 }

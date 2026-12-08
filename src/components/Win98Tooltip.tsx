@@ -1,5 +1,5 @@
 import { type Component, Show, createSignal, onCleanup, onMount } from 'solid-js';
-import { setHoverStatusHint, userPrefs } from '../state/consoleStore';
+import { isMobileViewport, setHoverStatusHint, uiScale, userPrefs } from '../state/consoleStore';
 
 interface TooltipState {
   title: string;
@@ -14,6 +14,19 @@ export const Win98Tooltip: Component = () => {
   const [tip, setTip] = createSignal<TooltipState | null>(null);
   let activeEl: HTMLElement | null = null;
   let showTimer: number | null = null;
+  let lastPointerTouch = false;
+
+  const isCoarseTouchEnvironment = (): boolean => {
+    if (isMobileViewport() || lastPointerTouch) return true;
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      try {
+        return window.matchMedia('(hover: none) and (pointer: coarse)').matches;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  };
 
   const clearTimer = () => {
     if (showTimer !== null) {
@@ -24,8 +37,9 @@ export const Win98Tooltip: Component = () => {
 
   const clampPosition = (rawX: number, rawY: number): { x: number; y: number } => {
     const pad = 10;
-    const estWidth = 286;
-    const estHeight = 84;
+    const scale = uiScale();
+    const estWidth = Math.round(296 * scale);
+    const estHeight = Math.round(88 * scale);
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
     const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
 
@@ -49,7 +63,14 @@ export const Win98Tooltip: Component = () => {
     activeEl = el;
     setHoverStatusHint(title ? `${title}: ${body}` : body);
 
-    if (!userPrefs().showHoverTooltips) {
+    if (!userPrefs().showHoverTooltips || isCoarseTouchEnvironment()) {
+      setTip(null);
+      return;
+    }
+
+    // Never cover open MenuBar dropdown items beneath the cursor — StatusBar already shows the full hint!
+    if (el.closest('.nt98-menu-dropdown')) {
+      clearTimer();
       setTip(null);
       return;
     }
@@ -118,9 +139,13 @@ export const Win98Tooltip: Component = () => {
       hideTooltip();
     };
 
+    const onPointerDown = (e: PointerEvent) => {
+      lastPointerTouch = e.pointerType === 'touch';
+      hideTooltip();
+    };
+
     const onMouseDown = () => {
-      clearTimer();
-      setTip(null);
+      hideTooltip();
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -129,6 +154,7 @@ export const Win98Tooltip: Component = () => {
       }
     };
 
+    document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('mouseover', onMouseOver, true);
     document.addEventListener('mousemove', onMouseMove, true);
     document.addEventListener('mouseout', onMouseOut, true);
@@ -139,6 +165,7 @@ export const Win98Tooltip: Component = () => {
 
     onCleanup(() => {
       clearTimer();
+      document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('mouseover', onMouseOver, true);
       document.removeEventListener('mousemove', onMouseMove, true);
       document.removeEventListener('mouseout', onMouseOut, true);

@@ -52,7 +52,7 @@ export const StatusBar: Component = () => {
           class={`nt98-dot ${relayStatus().mode === 'LIVE' ? 'is-online' : 'is-warn'}`}
           aria-hidden="true"
         />
-        <span>{relayLabel()}</span>
+        <span class="nt98-ellipsis">{relayLabel()}</span>
       </div>
 
       {/* 2. Live Hover Hint */}
@@ -60,7 +60,7 @@ export const StatusBar: Component = () => {
         class="nt98-status-cell win98-inset-panel"
         style={{ color: 'var(--nt98-ui-muted)' }}
       >
-        <span>{hoverStatusHint()}</span>
+        <span class="nt98-ellipsis">{hoverStatusHint()}</span>
       </div>
 
       {/* 2b. Live Presence Count */}
@@ -70,7 +70,7 @@ export const StatusBar: Component = () => {
         data-tip={`${onlineCount()} online · ${offlineServerMembers().length} offline (${totalCount()} known members in this server's persistent directory).`}
       >
         <span class={`nt98-dot ${onlineCount() > 0 ? 'is-online' : ''}`} aria-hidden="true" />
-        <span>
+        <span class="nt98-ellipsis">
           {onlineCount()} online
           {totalCount() > onlineCount() ? ` / ${totalCount()}` : ''}
           {webrtcStats().connectedPeers > 0 ? ` · ${webrtcStats().connectedPeers} P2P` : ''}
@@ -92,7 +92,7 @@ export const StatusBar: Component = () => {
         data-tip-title="Performance Footprint"
         data-tip={`AGORA98 stays ultra-lightweight while gaming (UI Scale: ${scalePct()}%). Click to open Gaming & Performance settings.`}
       >
-        <span>
+        <span class="nt98-ellipsis">
           RAM {runtimeTelemetry().rss_memory_mb.toFixed(1)} MB · CPU{' '}
           {runtimeTelemetry().background_cpu_pct.toFixed(2)}%
           {scalePct() !== 100 ? ` · ${scalePct()}%` : ''}

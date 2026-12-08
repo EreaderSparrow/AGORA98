@@ -1154,8 +1154,10 @@ export class ScreenShareEngine {
     let note = '';
     let stream: MediaStream | null = null;
 
+    const hasNativeDisplayMedia =
+      typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getDisplayMedia === 'function';
     try {
-      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
+      if (!hasNativeDisplayMedia) {
         throw new Error('getDisplayMedia unavailable');
       }
       stream = await navigator.mediaDevices.getDisplayMedia({
@@ -1177,6 +1179,10 @@ export class ScreenShareEngine {
       this.attachVideoCounter(stream);
     } catch (e) {
       const name = (e as Error)?.name ?? 'Error';
+      if (hasNativeDisplayMedia && (name === 'NotAllowedError' || name === 'AbortError')) {
+        this.stopped = true;
+        throw e;
+      }
       this.source = 'CANVAS-FALLBACK';
       note = `OS screen picker unavailable (${name}) — animated ${cfg.fps} fps canvas telemetry stream`;
       stream = this.startCanvasStream(cfg);

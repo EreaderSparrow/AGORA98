@@ -66,6 +66,23 @@ function normalizeDeviceState(raw: Partial<DeviceSelectionState> | null | undefi
   };
 }
 
+export function shouldMirrorCameraStream(
+  stream: MediaStream | null | undefined,
+  fallbackLabel = '',
+): boolean {
+  const track = stream?.getVideoTracks?.()[0];
+  const facing =
+    typeof track?.getSettings === 'function'
+      ? (track.getSettings() as MediaTrackSettings & { facingMode?: string }).facingMode
+      : undefined;
+  if (facing === 'environment') return false;
+  const label = `${track?.label ?? ''} ${fallbackLabel}`.trim();
+  if (/\b(rear|back|environment|world|capture card|hdmi|obs|virtual)\b/i.test(label)) {
+    return false;
+  }
+  return true;
+}
+
 export function loadDeviceSelection(): DeviceSelectionState {
   if (typeof localStorage === 'undefined') {
     return { ...DEFAULT_DEVICE_STATE };

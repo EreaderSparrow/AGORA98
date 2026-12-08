@@ -31,6 +31,9 @@ import {
 } from '../types/nt98';
 import { checkAppUpdate, setupLocalPrivateRelay } from './autoUpdater';
 
+export const DESKTOP_MIN_WINDOW_WIDTH = 960;
+export const DESKTOP_MIN_WINDOW_HEIGHT = 600;
+
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
 }
@@ -39,6 +42,24 @@ export function isAndroidPlatform(): boolean {
   if (typeof navigator === 'undefined') return false;
   const ua = (navigator.userAgent || '').toLowerCase();
   return ua.includes('android');
+}
+
+export function isMobilePlatform(): boolean {
+  if (isAndroidPlatform()) return true;
+  if (typeof window !== 'undefined') {
+    try {
+      const mobileParam = new URLSearchParams(window.location.search).get('mobile');
+      if (mobileParam === '1' || mobileParam === 'true') return true;
+      if (mobileParam === '0' || mobileParam === 'false') return false;
+    } catch {
+      /* ignore malformed URL */
+    }
+  }
+  // Native Tauri desktop builds (Windows, macOS, Linux) must NEVER switch into the mobile shell!
+  if (isTauriRuntime()) return false;
+  if (typeof navigator === 'undefined') return false;
+  const ua = (navigator.userAgent || '').toLowerCase();
+  return /android|webos|blackberry|iemobile|opera mini|mobile/i.test(ua);
 }
 
 export function isMacOsPlatform(): boolean {
@@ -936,6 +957,40 @@ export async function ipcQuitApplication(): Promise<void> {
   }
 }
 
+export async function ipcCloseCurrentWindow(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    try {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      await getCurrentWindow().close();
+      return true;
+    } catch {
+      // Fall back to caller
+    }
+  }
+  return false;
+}
+
+export async function ipcStartResizeDragging(
+  direction:
+    | 'East'
+    | 'North'
+    | 'NorthEast'
+    | 'NorthWest'
+    | 'South'
+    | 'SouthEast'
+    | 'SouthWest'
+    | 'West' = 'SouthEast',
+): Promise<void> {
+  if (isTauriRuntime()) {
+    try {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      await getCurrentWindow().startResizeDragging(direction);
+    } catch {
+      // Ignore if capability or platform resize drag unavailable
+    }
+  }
+}
+
 export async function ipcMinimizeWindow(): Promise<void> {
   if (isTauriRuntime()) {
     try {
@@ -983,4 +1038,24 @@ export async function ipcSetAlwaysOnTop(pinned: boolean): Promise<boolean> {
     }
   }
   return protocolSim.alwaysOnTop;
+}
+
+export async function ipcEnforceDesktopMinWindowSize(
+  minWidth: number = DESKTOP_MIN_WINDOW_WIDTH,
+  minHeight: number = DESKTOP_MIN_WINDOW_HEIGHT,
+): Promise<void> {
+  if (!isTauriRuntime() || isAndroidPlatform()) return;
+  try {
+    const { LogicalSize, getCurrentWindow } = await import('@tauri-apps/api/window');
+    const win = getCurrentWindow();
+    await win.setMinSize(new LogicalSize(minWidth, minHeight));
+    const [phys, factor] = await Promise.all([win.innerSize(), win.scaleFactor()]);
+    const logW = phys.width / Math.max(0.5, factor);
+    const logH = phys.height / Math.max(0.5, factor);
+    if (logW < minWidth || logH < minHeight) {
+      await win.setSize(new LogicalSize(Math.max(minWidth, Math.round(logW)), Math.max(minHeight, Math.round(logH))));
+    }
+  } catch {
+    // Rust setup hook already enforces LogicalSize min bounds on main window
+  }
 }

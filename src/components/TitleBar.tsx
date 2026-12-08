@@ -1,5 +1,6 @@
 import { type Component, Show } from 'solid-js';
 import {
+  ipcCloseCurrentWindow,
   ipcMinimizeWindow,
   ipcQuitApplication,
   ipcToggleMaximizeWindow,
@@ -50,10 +51,17 @@ export const TitleBar: Component = () => {
 
   const handleClose = () => {
     if (closeToTrayEnabled()) {
-      if (!traySuspended()) {
-        void toggleTraySuspension();
-      }
-      void ipcMinimizeWindow();
+      void (async () => {
+        // In native Tauri (Windows, macOS, Linux), trigger WindowEvent::CloseRequested
+        // so Rust hides the window cleanly to the System Tray without freezing on the taskbar.
+        const handledNatively = await ipcCloseCurrentWindow();
+        if (!handledNatively) {
+          if (!traySuspended()) {
+            await toggleTraySuspension();
+          }
+          await ipcMinimizeWindow();
+        }
+      })();
       return;
     }
     void ipcQuitApplication();
@@ -65,6 +73,11 @@ export const TitleBar: Component = () => {
         isMacBrowser ? 'is-macos-browser' : ''
       }`}
       data-tauri-drag-region
+      onDblClick={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('button')) return;
+        handleMaximize();
+      }}
     >
       <div class="nt98-titlebar-left" data-tauri-drag-region>
         {/* macOS Browser: crisp inline SVG traffic lights (zero CSS border-radius!) */}
@@ -113,7 +126,7 @@ export const TitleBar: Component = () => {
           </div>
         </Show>
 
-        <span class="nt98-pixel-icon" aria-hidden="true">
+        <span class="nt98-pixel-icon" aria-hidden="true" data-tauri-drag-region>
           98
         </span>
         <span class="nt98-titlebar-title" data-tauri-drag-region>
@@ -150,7 +163,7 @@ export const TitleBar: Component = () => {
             data-tip-title="New Version Available"
             data-tip={`AGORA98 v${updateCheckState()?.latestVersion} is ready. Click to view release notes and install in 1 click.`}
           >
-            [Update Available: v{updateCheckState()?.latestVersion}]
+            Update Available: v{updateCheckState()?.latestVersion}
           </button>
         </Show>
 

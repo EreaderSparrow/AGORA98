@@ -128,7 +128,28 @@ pub fn run() {
         .manage(app_state)
         .setup(|app| {
             #[cfg(not(target_os = "android"))]
-            setup_desktop_gaming_tray(app)?;
+            {
+                setup_desktop_gaming_tray(app)?;
+                if let Some(main_win) = app.get_webview_window("main") {
+                    const DESKTOP_MIN_W: f64 = 960.0;
+                    const DESKTOP_MIN_H: f64 = 600.0;
+                    let _ = main_win.set_min_size(Some(tauri::LogicalSize::new(
+                        DESKTOP_MIN_W,
+                        DESKTOP_MIN_H,
+                    )));
+                    if let (Ok(phys_size), Ok(scale)) =
+                        (main_win.inner_size(), main_win.scale_factor())
+                    {
+                        let log_size = phys_size.to_logical::<f64>(scale);
+                        if log_size.width < DESKTOP_MIN_W || log_size.height < DESKTOP_MIN_H {
+                            let _ = main_win.set_size(tauri::LogicalSize::new(
+                                log_size.width.max(DESKTOP_MIN_W),
+                                log_size.height.max(DESKTOP_MIN_H),
+                            ));
+                        }
+                    }
+                }
+            }
             #[cfg(target_os = "macos")]
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = main_win.set_decorations(true);

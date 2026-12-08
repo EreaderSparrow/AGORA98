@@ -12,7 +12,11 @@ import { CryptoInspectorModal } from './components/CryptoInspectorModal';
 import { GettingStartedModal } from './components/GettingStartedModal';
 import { GuildRail } from './components/GuildRail';
 import { HomeHubView } from './components/HomeHubView';
-import { LiveVoiceScreenDeck, mediaStageHasContent } from './components/LiveVoiceScreenDeck';
+import {
+  LiveVoiceScreenDeck,
+  mediaStageHasContent,
+  mediaStageHasVideo,
+} from './components/LiveVoiceScreenDeck';
 import { RemoteVoiceAudioSinks } from './components/MediaStreamVideo';
 import { MenuBar } from './components/MenuBar';
 import { MobileAppShell } from './components/MobileAppShell';
@@ -74,12 +78,22 @@ interface PanelSplitterProps {
 const PanelSplitter: Component<PanelSplitterProps> = (props) => {
   const [dragging, setDragging] = createSignal(false);
 
+  const resolveActualSize = (el: HTMLElement): number => {
+    const target = (props.invert ? el.nextElementSibling : el.previousElementSibling) as
+      | HTMLElement
+      | null;
+    if (!target) return props.value();
+    const rect = target.getBoundingClientRect();
+    const measured = props.axis === 'x' ? rect.width : rect.height;
+    return measured > 0 ? Math.round(measured) : props.value();
+  };
+
   const onPointerDown = (e: PointerEvent) => {
     if (e.button !== 0) return;
     const el = e.currentTarget as HTMLElement;
     e.preventDefault();
     const startPos = props.axis === 'x' ? e.clientX : e.clientY;
-    const startValue = props.value();
+    const startValue = resolveActualSize(el);
     let raf = 0;
     let pending = startValue;
     try {
@@ -129,18 +143,36 @@ const PanelSplitter: Component<PanelSplitterProps> = (props) => {
     el.addEventListener('pointercancel', onUp);
   };
 
+  const onKeyDown = (e: KeyboardEvent) => {
+    const decKey = props.axis === 'x' ? 'ArrowLeft' : 'ArrowUp';
+    const incKey = props.axis === 'x' ? 'ArrowRight' : 'ArrowDown';
+    if (e.key === decKey || e.key === incKey) {
+      e.preventDefault();
+      const dir = (e.key === incKey ? 1 : -1) * (props.invert ? -1 : 1);
+      const cur = resolveActualSize(e.currentTarget as HTMLElement);
+      const next = Math.max(props.min(), Math.min(props.max, cur + dir * 16));
+      props.onChange(next);
+    } else if (e.key === 'Enter' || e.key === 'Home') {
+      e.preventDefault();
+      props.onChange(Math.max(props.min(), props.defaultValue));
+    }
+  };
+
   return (
     <div
       class={`nt98-splitter ${props.axis === 'x' ? 'nt98-splitter-v' : 'nt98-splitter-h'} ${
         dragging() ? 'is-dragging' : ''
       }`}
       role="separator"
+      tabIndex={0}
+      aria-label={props.tipTitle}
       aria-orientation={props.axis === 'x' ? 'vertical' : 'horizontal'}
       style={props.order !== undefined ? { order: props.order } : undefined}
       onPointerDown={onPointerDown}
+      onKeyDown={onKeyDown}
       onDblClick={() => props.onChange(Math.max(props.min(), props.defaultValue))}
       data-tip-title={props.tipTitle}
-      data-tip={`${props.tip} Double-click to reset.`}
+      data-tip={`${props.tip} Double-click or press Enter to reset.`}
     />
   );
 };
@@ -151,19 +183,28 @@ const PanelSplitter: Component<PanelSplitterProps> = (props) => {
 
 const MAGNETIC_DRAG_THRESHOLD_PX = 24;
 
-function resolveZoneForPointer(clientX: number, clientY: number, rect: DOMRect): MagneticSnapZone {
+function resolveZoneForPointer(
+  clientX: number,
+  clientY: number,
+  rect: DOMRect,
+  tile?: DesktopTileId | null,
+): MagneticSnapZone {
   const relX = (clientX - rect.left) / Math.max(1, rect.width);
   const relY = (clientY - rect.top) / Math.max(1, rect.height);
+  const offsetY = clientY - rect.top;
 
-  // Top-right corner pop-out target or dragging outside workspace bounds
+  // Top-right corner `.nt98-magnetic-zone.is-popout` (`top: 10px; height: 54px; width: 25%`) or outside workspace bounds
   if (
     clientX < rect.left - 18 ||
     clientX > rect.right + 18 ||
     clientY < rect.top - 18 ||
     clientY > rect.bottom + 18 ||
-    (relX > 0.72 && relY < 0.22)
+    (relX > 0.73 && offsetY <= 68)
   ) {
     return 'popout';
+  }
+  if (tile === 'files') {
+    return relX > 0.68 ? 'right' : 'center';
   }
   if (relX < 0.22) return 'left';
   if (relX > 0.78) return 'right';
@@ -210,6 +251,7 @@ const MainConsoleApp: Component = () => {
 
     // Global UI Scale Zoom Shortcuts: Ctrl/Cmd + (+/=), (-), (0)
     const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       if (e.key === '=' || e.key === '+') {
         e.preventDefault();
@@ -255,7 +297,7 @@ const MainConsoleApp: Component = () => {
       }
       const rect = workspaceRef?.getBoundingClientRect();
       if (rect) {
-        setHoveredMagneticZone(resolveZoneForPointer(ev.clientX, ev.clientY, rect));
+        setHoveredMagneticZone(resolveZoneForPointer(ev.clientX, ev.clientY, rect, tile));
       }
     };
 
@@ -301,8 +343,9 @@ const MainConsoleApp: Component = () => {
   const dock = () => cfg().mediaStageDock;
   const stagePopped = () => isPanelPoppedOut('stage', 'main');
   const stagePoppedWin = () => poppedOutWindows().find((w) => w.kind === 'stage');
-  const chatPopped = () => isPanelPoppedOut('chat');
-  const chatPoppedWin = () => poppedOutWindows().find((w) => w.kind === 'chat');
+  const chatPopped = () => isPanelPoppedOut('chat', activeChannel()?.id);
+  const chatPoppedWin = () =>
+    poppedOutWindows().find((w) => w.kind === 'chat' && w.targetId === activeChannel()?.id);
   const stageDocked = () => dock() !== 'floating' && (mediaStageHasContent() || stagePopped());
   const stageVertical = () => dock() === 'left' || dock() === 'right';
   const stageFirst = () => dock() === 'top' || dock() === 'left';
@@ -311,20 +354,33 @@ const MainConsoleApp: Component = () => {
     const order = stageFirst() ? 0 : 2;
     if (stagePopped()) {
       return stageVertical()
-        ? { width: `${Math.max(220, bounds().sidebarMinW)}px`, order }
+        ? { width: `${Math.max(200, bounds().sidebarMinW)}px`, 'max-width': '48%', order }
         : { height: 'auto', order };
     }
-    return stageVertical()
-      ? {
-          width: `${Math.max(bounds().centerMinW, cfg().mediaStageWidthPx)}px`,
-          'min-width': `${bounds().centerMinW}px`,
-          order,
-        }
-      : {
-          height: `${Math.max(bounds().stageVoiceMinH, cfg().mediaStageHeightPx)}px`,
-          'min-height': `${bounds().stageVoiceMinH}px`,
-          order,
-        };
+    if (stageVertical()) {
+      return {
+        width: `${Math.max(bounds().centerMinW, cfg().mediaStageWidthPx)}px`,
+        'min-width': 'min(200px, 46%)',
+        'max-width': '50%',
+        order,
+      };
+    }
+    // Voice-only (no camera/screen video): hug compact voice bar height automatically.
+    // Video/screen active: reserve full uncropped 16:9-capable stage height while keeping chat visible at 960x600 & 150% scale.
+    if (!mediaStageHasVideo()) {
+      return {
+        height: 'auto',
+        'min-height': `${Math.min(180, bounds().stageVoiceMinH)}px`,
+        'max-height': 'min(42%, calc(100% - 170px))',
+        order,
+      };
+    }
+    return {
+      height: `${Math.max(bounds().stageVideoMinH, cfg().mediaStageHeightPx)}px`,
+      'min-height': '180px',
+      'max-height': 'min(56%, calc(100% - 170px))',
+      order,
+    };
   };
 
   const EmptyServersPanel: Component = () => (
@@ -375,7 +431,7 @@ const MainConsoleApp: Component = () => {
   });
 
   const rootClass = () =>
-    `nt98-shell win98-window-frame ${
+    `nt98-shell ${isMobileViewport() ? 'is-mobile' : 'is-desktop win98-window-frame'} ${
       crispPixelMode() ? 'nt98-crisp-pixel' : 'nt98-smoothed-font'
     } ${traySuspended() ? 'nt98-tray-suspended' : ''} ${
       userPrefs().reduceAnimations ? 'nt98-reduce-motion' : ''
@@ -433,7 +489,7 @@ const MainConsoleApp: Component = () => {
                   class="nt98-dock-left"
                   style={{
                     width: `${Math.max(bounds().sidebarMinW, cfg().leftSidebarWidthPx)}px`,
-                    'min-width': `${bounds().sidebarMinW}px`,
+                    'min-width': `${Math.min(184, bounds().sidebarMinW)}px`,
                   }}
                 >
                   <ServerSidebar />
@@ -455,7 +511,7 @@ const MainConsoleApp: Component = () => {
                 <div
                   class="nt98-dock-center"
                   data-dock={dock()}
-                  style={{ 'min-width': `${bounds().centerMinW}px` }}
+                  style={{ 'min-width': `${Math.min(280, bounds().centerMinW)}px` }}
                 >
                   <Show when={stageDocked()}>
                     <div class="nt98-dock-stage" style={stageStyle()}>
@@ -472,7 +528,7 @@ const MainConsoleApp: Component = () => {
                                 if (w) void dockBackOsWindow(w.windowLabel);
                               }}
                             >
-                              [⧉ Popped Out to OS Window — Click to Dock Back]
+                              ↙ Click to Dock Back
                             </button>
                           </div>
                         }
@@ -480,18 +536,18 @@ const MainConsoleApp: Component = () => {
                         <LiveVoiceScreenDeck />
                       </Show>
                     </div>
-                    <Show when={!stagePopped()}>
+                    <Show when={!stagePopped() && (stageVertical() || mediaStageHasVideo())}>
                       <PanelSplitter
                         axis={stageVertical() ? 'x' : 'y'}
                         value={() =>
                           stageVertical() ? cfg().mediaStageWidthPx : cfg().mediaStageHeightPx
                         }
                         min={() =>
-                          stageVertical() ? bounds().centerMinW : bounds().stageVoiceMinH
+                          stageVertical() ? bounds().centerMinW : bounds().stageVideoMinH
                         }
                         max={stageVertical() ? 920 : 680}
                         invert={!stageFirst()}
-                        defaultValue={stageVertical() ? 460 : 280}
+                        defaultValue={stageVertical() ? 460 : 380}
                         order={1}
                         onChange={(v) =>
                           updateLayoutConfig(
@@ -510,7 +566,9 @@ const MainConsoleApp: Component = () => {
                     class="nt98-dock-chat"
                     style={{
                       order: stageDocked() && !stageFirst() ? 0 : 3,
-                      'min-width': `${bounds().centerMinW}px`,
+                      'min-width': stageVertical()
+                        ? 'min(200px, 48%)'
+                        : `${Math.min(260, bounds().centerMinW)}px`,
                     }}
                   >
                     <Show
@@ -530,7 +588,7 @@ const MainConsoleApp: Component = () => {
                               if (w) void dockBackOsWindow(w.windowLabel);
                             }}
                           >
-                            [⧉ Popped Out to OS Window — Click to Dock Back]
+                            ↙ Click to Dock Back
                           </button>
                         </div>
                       }
@@ -575,7 +633,7 @@ const MainConsoleApp: Component = () => {
                     class="nt98-dock-right"
                     style={{
                       width: `${Math.max(bounds().rightMinW, cfg().rightPanelWidthPx)}px`,
-                      'min-width': `${bounds().rightMinW}px`,
+                      'min-width': `${Math.min(184, bounds().rightMinW)}px`,
                     }}
                   >
                     <RightDockPanel />
@@ -591,44 +649,54 @@ const MainConsoleApp: Component = () => {
                     pop out (Esc to cancel)
                   </div>
 
-                  <div
-                    class={`nt98-magnetic-zone is-left ${
-                      hoveredMagneticZone() === 'left' ? 'is-hovered' : ''
-                    }`}
-                  >
-                    <span>◧ Left Column</span>
-                  </div>
+                  <Show when={activeMagneticDragTile() !== 'files'}>
+                    <div
+                      class={`nt98-magnetic-zone is-left ${
+                        hoveredMagneticZone() === 'left' ? 'is-hovered' : ''
+                      }`}
+                    >
+                      <span>◧ Left Column</span>
+                    </div>
+                  </Show>
 
                   <div
                     class={`nt98-magnetic-zone is-right ${
                       hoveredMagneticZone() === 'right' ? 'is-hovered' : ''
                     }`}
                   >
-                    <span>◨ Right Column</span>
+                    <span>
+                      {activeMagneticDragTile() === 'files' ? '◨ Files Tab' : '◨ Right Column'}
+                    </span>
                   </div>
 
-                  <div
-                    class={`nt98-magnetic-zone is-top ${
-                      hoveredMagneticZone() === 'top' ? 'is-hovered' : ''
-                    }`}
-                  >
-                    <span>⬒ Top Stage</span>
-                  </div>
+                  <Show when={activeMagneticDragTile() !== 'files'}>
+                    <div
+                      class={`nt98-magnetic-zone is-top ${
+                        hoveredMagneticZone() === 'top' ? 'is-hovered' : ''
+                      }`}
+                    >
+                      <span>⬒ Top Stage</span>
+                    </div>
 
-                  <div
-                    class={`nt98-magnetic-zone is-bottom ${
-                      hoveredMagneticZone() === 'bottom' ? 'is-hovered' : ''
-                    }`}
-                  >
-                    <span>⬓ Bottom Deck</span>
-                  </div>
+                    <div
+                      class={`nt98-magnetic-zone is-bottom ${
+                        hoveredMagneticZone() === 'bottom' ? 'is-hovered' : ''
+                      }`}
+                    >
+                      <span>⬓ Bottom Deck</span>
+                    </div>
+                  </Show>
 
                   <div
                     class={`nt98-magnetic-zone is-center ${
                       hoveredMagneticZone() === 'center' ? 'is-hovered' : ''
                     }`}
                   >
-                    <span>⊞ Center Swap</span>
+                    <span>
+                      {activeMagneticDragTile() === 'files'
+                        ? '⊞ Split Members + Files'
+                        : '⊞ Center Swap'}
+                    </span>
                   </div>
 
                   <div
@@ -650,13 +718,13 @@ const MainConsoleApp: Component = () => {
       {/* Managed hidden <audio> sinks for incoming WebRTC voice (always mounted on desktop & mobile) */}
       <RemoteVoiceAudioSinks />
 
-      {/* Modals & Onboarding */}
+      {/* Modals & Onboarding (ProfileSetupModal mounted last so mandatory first-run onboarding stays topmost) */}
       <SettingsModal />
-      <ProfileSetupModal />
       <GettingStartedModal />
       <UncappedScreenShareModal />
       <CryptoInspectorModal />
       <RelaySettingsModal />
+      <ProfileSetupModal />
 
       {/* Universal Hover Tooltip Overlay */}
       <Win98Tooltip />

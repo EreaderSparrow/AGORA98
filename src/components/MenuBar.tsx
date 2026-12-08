@@ -10,47 +10,53 @@ import {
 import { ipcMinimizeWindow, ipcQuitApplication } from '../bridge/tauriIpc';
 import {
   activeChannel,
+  activeNavMode,
+  activeServer,
   applyLayoutPreset,
-  connectedVoiceRoomId,
+  callActive,
+  closeGettingStartedModal,
+  closeSettingsModal,
+  cryptoModalOpen,
+  deleteOrLeaveServer,
   deviceState,
+  exportIdentityBackupJson,
+  getActiveWorkspaceInviteUri,
+  gettingStartedModalOpen,
   hangUpCall,
-  injectStaleOutOfOrderBurst,
+  hasAnyServer,
+  hasCompletedProfileSetup,
   layoutConfig,
-  liveScreenStats,
-  localCameraStream,
-  openFileSharePanel,
   openGettingStartedModal,
-  openSecondPeerTab,
   openSettingsModal,
   popOutPanelToOsWindow,
+  profileSetupModalOpen,
+  refreshHardwareDevices,
   refreshRelayInspect,
+  relayModalOpen,
   resetWorkspaceLayout,
   rotateCurrentChannelEpoch,
   runAppUpdateCheck,
   saveCustomLayoutPreset,
+  screenShareModalOpen,
   seedRealLocalFile,
+  selectHomeDms,
   setCryptoModalOpen,
+  setHoverStatusHint,
+  setProfileSetupModalOpen,
   setRelayModalOpen,
-  setRightPanelTab,
   setScreenShareModalOpen,
   setSidetoneEnabled,
   setUiScale,
+  settingsModalOpen,
   sidetoneEnabled,
-  startNew100GbSeed,
-  startVideoCall,
-  startVoiceOnlyCall,
-  testUnauthorizedKick,
-  toggleCameraActive,
-  toggleInteractiveDemoBot,
   toggleMicMute,
   toggleSpeakerDeafen,
   toggleTraySuspension,
-  toggleUdpChaosMode,
   traySuspended,
-  udpChaosEnabled,
   uiScale,
+  updateDeviceState,
   updateLayoutConfig,
-  userPrefs,
+  userProfile,
 } from '../state/consoleStore';
 import { APP_VERSION, type MediaStageDockMode, type WorkspaceLayoutPresetId } from '../types/nt98';
 
@@ -97,8 +103,8 @@ const LAYOUT_PRESETS: Array<{
   {
     id: 'discord',
     title: 'Preset: Classic Discord',
-    sub: 'Sidebar · stage on top · chat · members',
-    tip: 'Familiar layout: servers sidebar, media stage docked on top, chat in the middle and the member list on the right.',
+    sub: 'Sidebar · stage on top · chat · members & files',
+    tip: 'Familiar layout: servers sidebar, media stage docked on top, chat in the middle, and Members + P2P File Share on the right.',
   },
   {
     id: 'streamer',
@@ -109,8 +115,8 @@ const LAYOUT_PRESETS: Array<{
   {
     id: 'studio',
     title: 'Preset: Pro Studio All-Panels',
-    sub: 'Sidebar + stage + chat + Members & P2P File Share',
-    tip: 'Everything visible at once: sidebar, media stage, chat, and a split right panel showing Members and the P2P File Share hub.',
+    sub: 'Sidebar + stage + chat + wide Members & File Share',
+    tip: 'Everything visible at once with an expanded right panel for Members and P2P File Share.',
   },
   {
     id: 'compact',
@@ -135,6 +141,7 @@ const UI_SCALE_PRESETS: Array<{ value: number; label: string }> = [
   { value: 1.15, label: 'UI Scale: 115%' },
   { value: 1.25, label: 'UI Scale: 125%' },
   { value: 1.4, label: 'UI Scale: 140%' },
+  { value: 1.5, label: 'UI Scale: 150%' },
 ];
 
 export const MenuBar: Component = () => {
@@ -161,12 +168,50 @@ export const MenuBar: Component = () => {
     menuFileInputRef?.click();
   };
 
+  const downloadIdentityBackup = () => {
+    try {
+      const json = exportIdentityBackupJson();
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `agora98-identity-${userProfile().handle || 'backup'}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setHoverStatusHint('Identity & server backup exported as JSON.');
+    } catch {
+      openSettingsModal('profile');
+    }
+  };
+
+  const copyCurrentServerInvite = () => {
+    const uri = getActiveWorkspaceInviteUri();
+    if (!uri) {
+      setRelayModalOpen(true);
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard
+        .writeText(uri)
+        .then(() => setHoverStatusHint(`Copied invite link for ${activeServer().name} to clipboard.`))
+        .catch(() => setRelayModalOpen(true));
+    } else {
+      setRelayModalOpen(true);
+    }
+  };
+
   const stepUiScale = (delta: number) => {
     const next = Math.round((uiScale() + delta) * 100) / 100;
     setUiScale(next);
   };
 
   const currentScalePct = () => Math.round(uiScale() * 100);
+  const isMacPlatform =
+    typeof navigator !== 'undefined' &&
+    /mac|darwin/i.test(`${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`);
+  const modPrefix = isMacPlatform ? '⌘' : 'Ctrl+';
 
   onMount(() => {
     const onDocumentMouseDown = (e: MouseEvent) => {
@@ -177,9 +222,163 @@ export const MenuBar: Component = () => {
       }
     };
 
+    const isEditableElement = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+    };
+
+    const anyModalOpen = () =>
+      settingsModalOpen() ||
+      gettingStartedModalOpen() ||
+      relayModalOpen() ||
+      screenShareModalOpen() ||
+      cryptoModalOpen() ||
+      profileSetupModalOpen();
+
+    const closeAllModals = () => {
+      closeSettingsModal();
+      closeGettingStartedModal();
+      setRelayModalOpen(false);
+      setScreenShareModalOpen(false);
+      setCryptoModalOpen(false);
+      if (hasCompletedProfileSetup()) {
+        setProfileSetupModalOpen(false);
+      }
+    };
+
+    const MENU_ORDER: Array<Exclude<MenuKey, null>> = [
+      'file',
+      'view',
+      'servers',
+      'media',
+      'tools',
+      'help',
+    ];
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && openMenu() !== null) {
+        e.preventDefault();
         setOpenMenu(null);
+        return;
+      }
+
+      if (openMenu() !== null && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          const curIdx = MENU_ORDER.indexOf(openMenu()!);
+          const nextIdx =
+            (curIdx + (e.key === 'ArrowRight' ? 1 : -1) + MENU_ORDER.length) % MENU_ORDER.length;
+          setOpenMenu(MENU_ORDER[nextIdx]);
+          return;
+        }
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          const items = Array.from(
+            menubarRef?.querySelectorAll<HTMLButtonElement>(
+              '.nt98-menu-dropdown [role="menuitem"]',
+            ) ?? [],
+          );
+          if (items.length > 0) {
+            e.preventDefault();
+            const cur = items.indexOf(document.activeElement as HTMLButtonElement);
+            const next =
+              cur < 0
+                ? e.key === 'ArrowDown'
+                  ? 0
+                  : items.length - 1
+                : (cur + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+            items[next]?.focus();
+            return;
+          }
+        }
+      }
+
+      if (profileSetupModalOpen() && !hasCompletedProfileSetup()) {
+        return;
+      }
+
+      const mod = isMacPlatform ? e.metaKey : e.ctrlKey;
+      if (mod && !e.altKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === 'o') {
+          e.preventDefault();
+          setOpenMenu(null);
+          openRealFilePicker();
+          return;
+        }
+        if (e.key === ',') {
+          e.preventDefault();
+          setOpenMenu(null);
+          closeAllModals();
+          openSettingsModal('audio-video');
+          return;
+        }
+      }
+
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === 'F1') {
+          e.preventDefault();
+          setOpenMenu(null);
+          closeAllModals();
+          openGettingStartedModal('setup');
+          return;
+        }
+        if (e.key === 'F8') {
+          e.preventDefault();
+          setOpenMenu(null);
+          closeAllModals();
+          setRelayModalOpen(true);
+          return;
+        }
+        if (e.key === 'F9') {
+          e.preventDefault();
+          setOpenMenu(null);
+          closeAllModals();
+          setCryptoModalOpen(true);
+          void refreshRelayInspect();
+          return;
+        }
+        if (e.key === 'F10') {
+          e.preventDefault();
+          setOpenMenu(null);
+          closeAllModals();
+          if (callActive()) {
+            setScreenShareModalOpen(true);
+          } else {
+            openSettingsModal('screenshare');
+          }
+          return;
+        }
+      }
+
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !anyModalOpen() &&
+        !isEditableElement(e.target)
+      ) {
+        const codeMap: Record<string, Exclude<MenuKey, null>> = {
+          KeyF: 'file',
+          KeyV: 'view',
+          KeyS: 'servers',
+          KeyO: 'media',
+          KeyT: 'tools',
+          KeyH: 'help',
+        };
+        const keyMap: Record<string, Exclude<MenuKey, null>> = {
+          f: 'file',
+          v: 'view',
+          s: 'servers',
+          o: 'media',
+          t: 'tools',
+          h: 'help',
+        };
+        const targetMenu = codeMap[e.code] ?? keyMap[e.key.toLowerCase()];
+        if (targetMenu) {
+          e.preventDefault();
+          toggleMenu(targetMenu);
+        }
       }
     };
 
@@ -201,6 +400,8 @@ export const MenuBar: Component = () => {
     <button
       type="button"
       class={`nt98-menu-trigger ${openMenu() === p.k ? 'is-open' : ''}`}
+      aria-haspopup="menu"
+      aria-expanded={openMenu() === p.k}
       onClick={() => toggleMenu(p.k)}
       onMouseEnter={() => hoverMenu(p.k)}
       data-tip-title={p.tipTitle}
@@ -235,53 +436,53 @@ export const MenuBar: Component = () => {
                 </>
               }
               tipTitle="File Menu"
-              tip="Send files, open the P2P File Share panel, edit your profile, open Settings, minimize to Gaming Tray, or exit AGORA98."
+              tip="Send a file directly peer-to-peer, edit your profile & status, export an identity backup, open Settings, or exit AGORA98."
             />
             <Show when={openMenu() === 'file'}>
               <div class="nt98-menu-dropdown" role="menu">
                 <MenuItem
                   title="Send Encrypted File..."
                   sub="Direct zero-cache peer-to-peer transfer"
-                  hint="Ctrl+O"
+                  hint={`${modPrefix}O`}
                   tipTitle="Send Encrypted File"
-                  tip="Pick a file on your computer to stream directly to peers with zero cloud storage."
+                  tip="Pick a file on your computer to stream directly to peers in the active conversation with zero cloud storage."
                   onSelect={() => closeAndRun(openRealFilePicker)}
                 />
                 <MenuItem
-                  title="📁 P2P File Share Panel..."
-                  sub="Drag & drop hub with live transfer progress"
-                  hint="Files"
-                  tipTitle="P2P File Share Panel"
-                  tip="Open the dedicated P2P File Share panel for this server or private DM. Files go straight to your peer and never stay in history."
-                  onSelect={() => closeAndRun(openFileSharePanel)}
-                />
-                <MenuItem
-                  title="Edit Profile & Identity..."
-                  sub="Display name, @handle, and key backup"
+                  title="Edit Profile & Status..."
+                  sub="Display name, @handle, presence & avatar"
                   hint="Profile"
-                  tipTitle="Edit Profile & Identity"
-                  tip="Change your display name, @handle, status, avatar color, or back up your keys."
+                  tipTitle="Edit Profile & Status"
+                  tip="Change your display name, @handle, online presence status, bio, or avatar color."
                   onSelect={() => closeAndRun(() => openSettingsModal('profile'))}
                 />
                 <MenuItem
+                  title="Export Identity Backup (.json)..."
+                  sub="Save your local profile & server keys"
+                  hint="Backup"
+                  tipTitle="Export Identity Backup"
+                  tip="Download a JSON backup of your local identity, friends list, and server encryption keys."
+                  onSelect={() => closeAndRun(downloadIdentityBackup)}
+                />
+                <MenuItem
                   title="Settings..."
-                  sub="Audio, video, appearance, network & updates"
-                  hint="Ctrl+,"
+                  sub="Audio, video, screen share, appearance & network"
+                  hint={`${modPrefix},`}
                   tipTitle="Settings"
-                  tip="Configure microphone, speakers, camera, theme, fonts, UI scale, network, and updates."
+                  tip="Open the full AGORA98 Settings dialog."
                   onSelect={() => closeAndRun(() => openSettingsModal('audio-video'))}
                 />
                 <div class="nt98-menu-sep" />
                 <MenuItem
                   title={
                     traySuspended()
-                      ? 'Resume Window from System Tray'
-                      : 'Minimize to System Tray (0% GPU Gaming Mode)'
+                      ? 'Resume Window from Gaming Tray'
+                      : 'Minimize to System Tray (0% GPU Mode)'
                   }
-                  sub="Freeze UI animations & minimize while gaming"
+                  sub="Pause UI animations while gaming"
                   hint={traySuspended() ? 'ON' : '0% GPU'}
-                  tipTitle="Minimize to System Tray (0% GPU Gaming Mode)"
-                  tip="Pauses UI rendering for 0.0% GPU usage and minimizes the window while keeping voice and encrypted messages connected."
+                  tipTitle="Gaming Tray Mode"
+                  tip="Pauses UI rendering for 0.0% GPU overhead and minimizes the window while keeping calls and encrypted messages active."
                   onSelect={() =>
                     closeAndRun(() => {
                       const enteringTray = !traySuspended();
@@ -314,32 +515,32 @@ export const MenuBar: Component = () => {
                 </>
               }
               tipTitle="View Menu"
-              tip="Magnetic tiling workspace, UI Scale zoom controls (80%-150%), dock positions, panel visibility, and OS pop-out windows."
+              tip="UI Scale zoom (80%–150%), sidebar & right-panel visibility, workspace layout presets, stage docking, and pop-out windows."
             />
             <Show when={openMenu() === 'view'}>
               <div class="nt98-menu-dropdown nt98-menu-dropdown-wide" role="menu">
                 <MenuItem
                   title="Zoom In"
                   sub={`Increase global UI scale (currently ${currentScalePct()}%)`}
-                  hint="Ctrl/Cmd +"
+                  hint={`${modPrefix}+`}
                   tipTitle="Zoom In"
-                  tip="Scale the entire AGORA98 console up by 10% (up to 150%)."
+                  tip="Scale the entire AGORA98 interface up by 10% (up to 150%)."
                   onSelect={() => closeAndRun(() => stepUiScale(0.1))}
                 />
                 <MenuItem
                   title="Zoom Out"
                   sub={`Decrease global UI scale (currently ${currentScalePct()}%)`}
-                  hint="Ctrl/Cmd -"
+                  hint={`${modPrefix}-`}
                   tipTitle="Zoom Out"
-                  tip="Scale the entire AGORA98 console down by 10% (down to 80%)."
+                  tip="Scale the entire AGORA98 interface down by 10% (down to 80%)."
                   onSelect={() => closeAndRun(() => stepUiScale(-0.1))}
                 />
                 <MenuItem
                   title="Reset Zoom"
                   sub="Restore global UI scale to 100%"
-                  hint="Ctrl/Cmd 0"
+                  hint={`${modPrefix}0`}
                   tipTitle="Reset Zoom"
-                  tip="Reset the global UI scale to 100% default."
+                  tip="Reset global UI scale to 100% default."
                   onSelect={() => closeAndRun(() => setUiScale(1.0))}
                 />
                 <div class="nt98-menu-sep" />
@@ -356,6 +557,38 @@ export const MenuBar: Component = () => {
                   )}
                 </For>
                 <div class="nt98-menu-sep" />
+                <MenuItem
+                  title="Left Sidebar (Channels & Rooms)"
+                  hint={layoutConfig().leftSidebarCollapsed ? 'Collapsed' : 'Shown'}
+                  checked={!layoutConfig().leftSidebarCollapsed}
+                  tipTitle="Toggle Left Sidebar"
+                  tip="Show or collapse the left channels and voice rooms sidebar."
+                  onSelect={() =>
+                    closeAndRun(() =>
+                      updateLayoutConfig({
+                        leftSidebarCollapsed: !layoutConfig().leftSidebarCollapsed,
+                        preset: 'custom',
+                      }),
+                    )
+                  }
+                />
+                <MenuItem
+                  title="Right Panel (Members & File Share)"
+                  hint={layoutConfig().rightPanelOpen ? 'Shown' : 'Collapsed'}
+                  checked={layoutConfig().rightPanelOpen}
+                  tipTitle="Toggle Right Panel"
+                  tip="Show or collapse the permanent right-side Members & P2P File Share panel."
+                  onSelect={() =>
+                    closeAndRun(() =>
+                      updateLayoutConfig({
+                        rightPanelOpen: !layoutConfig().rightPanelOpen,
+                        rightPanelTab: 'split',
+                        preset: 'custom',
+                      }),
+                    )
+                  }
+                />
+                <div class="nt98-menu-sep" />
                 {LAYOUT_PRESETS.map((p) => (
                   <MenuItem
                     title={p.title}
@@ -367,88 +600,22 @@ export const MenuBar: Component = () => {
                     onSelect={() => closeAndRun(() => applyLayoutPreset(p.id))}
                   />
                 ))}
-                <div class="nt98-menu-sep" />
                 <MenuItem
                   title="Save Custom Layout"
-                  sub="Remember your current panel sizes & docks"
+                  sub="Remember current panel widths & stage dock"
                   hint="Save"
                   checked={layoutConfig().preset === 'custom'}
                   tipTitle="Save Custom Layout"
-                  tip="Store your current panel sizes, dock positions and tile placements as your Custom layout."
+                  tip="Save your current panel widths and stage dock position."
                   onSelect={() => closeAndRun(saveCustomLayoutPreset)}
                 />
                 <MenuItem
                   title="Reset Panel Positions"
-                  sub="Return to the Classic Discord layout"
+                  sub="Restore default Classic Discord layout"
                   hint="Reset"
                   tipTitle="Reset Panel Positions"
-                  tip="Restore every panel, splitter, dock and video tile to its default position."
+                  tip="Restore every panel, splitter, and stage dock to its default position."
                   onSelect={() => closeAndRun(resetWorkspaceLayout)}
-                />
-                <div class="nt98-menu-sep" />
-                <MenuItem
-                  title="Left Sidebar (Servers & Channels)"
-                  hint={layoutConfig().leftSidebarCollapsed ? 'Hidden' : 'Shown'}
-                  checked={!layoutConfig().leftSidebarCollapsed}
-                  tipTitle="Toggle Left Sidebar"
-                  tip="Show or hide the servers, channels and voice rooms sidebar."
-                  onSelect={() =>
-                    closeAndRun(() =>
-                      updateLayoutConfig({
-                        leftSidebarCollapsed: !layoutConfig().leftSidebarCollapsed,
-                        preset: 'custom',
-                      }),
-                    )
-                  }
-                />
-                <MenuItem
-                  title="Right Panel"
-                  hint={layoutConfig().rightPanelOpen ? 'Shown' : 'Hidden'}
-                  checked={layoutConfig().rightPanelOpen}
-                  tipTitle="Toggle Right Panel"
-                  tip="Show or hide the right-hand Members and P2P File Share panel."
-                  onSelect={() =>
-                    closeAndRun(() =>
-                      updateLayoutConfig({
-                        rightPanelOpen: !layoutConfig().rightPanelOpen,
-                        preset: 'custom',
-                      }),
-                    )
-                  }
-                />
-                <MenuItem
-                  title="Right Panel: Members"
-                  hint="Tab"
-                  checked={layoutConfig().rightPanelOpen && layoutConfig().rightPanelTab === 'members'}
-                  tipTitle="Members Tab"
-                  tip="Show the online & offline server members list on the right."
-                  onSelect={() =>
-                    closeAndRun(() => {
-                      updateLayoutConfig({ rightPanelOpen: true, preset: 'custom' });
-                      setRightPanelTab('members');
-                    })
-                  }
-                />
-                <MenuItem
-                  title="Right Panel: 📁 P2P File Share"
-                  hint="Tab"
-                  checked={layoutConfig().rightPanelOpen && layoutConfig().rightPanelTab === 'files'}
-                  tipTitle="P2P File Share Tab"
-                  tip="Show the dedicated P2P File Share hub on the right."
-                  onSelect={() => closeAndRun(openFileSharePanel)}
-                />
-                <MenuItem
-                  title="Right Panel: Split (Members + Files)"
-                  hint="Tab"
-                  checked={layoutConfig().rightPanelOpen && layoutConfig().rightPanelTab === 'split'}
-                  tipTitle="Split Tab"
-                  tip="Show Members and the P2P File Share hub together, stacked on the right."
-                  onSelect={() =>
-                    closeAndRun(() => {
-                      updateLayoutConfig({ rightPanelOpen: true, preset: 'custom' });
-                      setRightPanelTab('split');
-                    })
-                  }
                 />
                 <div class="nt98-menu-sep" />
                 {DOCK_MODES.map((d) => (
@@ -457,7 +624,7 @@ export const MenuBar: Component = () => {
                     hint={layoutConfig().mediaStageDock === d.mode ? 'Active' : ''}
                     checked={layoutConfig().mediaStageDock === d.mode}
                     tipTitle={d.label}
-                    tip="Choose where the voice, camera and screen-share media stage is docked."
+                    tip="Choose where the active voice, camera, and screen-share stage docks during calls."
                     onSelect={() =>
                       closeAndRun(() =>
                         updateLayoutConfig({ mediaStageDock: d.mode, preset: 'custom' }),
@@ -467,51 +634,49 @@ export const MenuBar: Component = () => {
                 ))}
                 <div class="nt98-menu-sep" />
                 <MenuItem
-                  title="⧉ Pop Out Media Stage to OS Window"
-                  sub="Separate always-on-top window with Ghost Bar"
-                  hint="Pop Out"
-                  tipTitle="Pop Out Media Stage"
-                  tip="Detach the Voice & Video Stage into its own OS window that can pin above games."
-                  onSelect={() =>
-                    closeAndRun(
-                      () => void popOutPanelToOsWindow('stage', 'main', 'AGORA98 Voice & Video Stage'),
-                    )
-                  }
-                />
-                <MenuItem
-                  title="⧉ Pop Out Chat Console to OS Window"
-                  sub="Separate chat & live keystroke window"
+                  title="⧉ Pop Out Active Chat Window"
+                  sub="Separate always-on-top OS window with Ghost Bar"
                   hint="Pop Out"
                   tipTitle="Pop Out Chat"
-                  tip="Detach the active channel chat into its own OS window."
+                  tip="Detach the active channel or private DM into its own OS window."
                   onSelect={() =>
-                    closeAndRun(
-                      () =>
-                        void popOutPanelToOsWindow(
-                          'chat',
-                          activeChannel()?.id || 'general',
-                          `AGORA98 #${activeChannel()?.name || 'chat'}`,
-                        ),
-                    )
+                    closeAndRun(() => {
+                      const ch = activeChannel();
+                      const label = ch.id.startsWith('dm:') ? ch.name : `#${ch.name || 'chat'}`;
+                      void popOutPanelToOsWindow('chat', ch.id || 'general', `AGORA98 ${label}`);
+                    })
                   }
                 />
                 <MenuItem
-                  title="⧉ Pop Out P2P File Share to OS Window"
-                  sub="Separate zero-cache transfer deck"
+                  title="⧉ Pop Out P2P File Share Window"
+                  sub="Separate zero-cache transfer monitor"
                   hint="Pop Out"
                   tipTitle="Pop Out File Share"
-                  tip="Detach the P2P File Share transfer deck into its own OS window."
+                  tip="Detach P2P File Share into its own OS window."
                   onSelect={() =>
-                    closeAndRun(
-                      () =>
-                        void popOutPanelToOsWindow(
-                          'files',
-                          activeChannel()?.id || 'files',
-                          'AGORA98 P2P File Share',
-                        ),
+                    closeAndRun(() =>
+                      void popOutPanelToOsWindow(
+                        'files',
+                        activeChannel()?.id || 'files',
+                        'AGORA98 P2P File Share',
+                      ),
                     )
                   }
                 />
+                <Show when={callActive()}>
+                  <MenuItem
+                    title="⧉ Pop Out Active Call Stage"
+                    sub="Pin active call video over games"
+                    hint="Pop Out"
+                    tipTitle="Pop Out Media Stage"
+                    tip="Detach the active call stage into its own OS window."
+                    onSelect={() =>
+                      closeAndRun(() =>
+                        void popOutPanelToOsWindow('stage', 'main', 'AGORA98 Voice & Video Stage'),
+                      )
+                    }
+                  />
+                </Show>
               </div>
             </Show>
           </div>
@@ -526,58 +691,70 @@ export const MenuBar: Component = () => {
                 </>
               }
               tipTitle="Servers Menu"
-              tip="Create a new encrypted server, join a friend's invite link, or configure your relay."
+              tip="Switch to Home & Direct Messages, create a new server, join an invite link, copy your server invite, or manage relay settings."
             />
             <Show when={openMenu() === 'servers'}>
               <div class="nt98-menu-dropdown" role="menu">
                 <MenuItem
-                  title="Create New Server..."
-                  sub="1-click private server + shareable invite"
-                  hint="+ New"
-                  tipTitle="Create New Server"
-                  tip="Launch a new private server in 1 click with #general, Voice Lounge, and an invite code."
-                  onSelect={() => closeAndRun(() => openGettingStartedModal('create'))}
-                />
-                <MenuItem
-                  title="Join a Friend's Server..."
-                  sub="Paste an agora98:// invite link"
-                  hint="Join"
-                  tipTitle="Join a Friend's Server"
-                  tip="Paste an agora98:// invite code from a friend to join their encrypted room."
-                  onSelect={() => closeAndRun(() => openGettingStartedModal('join'))}
-                />
-                <MenuItem
-                  title="Invite Friends & Relay..."
-                  sub="Copy invite link or change relay server"
-                  hint="F8"
-                  tipTitle="Invite Friends & Relay Settings"
-                  tip="Copy the invite link for this server or switch between Cloud and Self-Hosted relays."
-                  onSelect={() => closeAndRun(() => setRelayModalOpen(true))}
+                  title="Home & Direct Messages"
+                  sub="Friends list, private 1-on-1 DMs & profile"
+                  hint={activeNavMode() === 'home' ? 'Active' : 'Home'}
+                  checked={activeNavMode() === 'home'}
+                  tipTitle="Home & Direct Messages"
+                  tip="Switch to AGORA98 Home for your Friends list and private Direct Messages."
+                  onSelect={() => closeAndRun(() => selectHomeDms())}
                 />
                 <div class="nt98-menu-sep" />
                 <MenuItem
-                  title="Show Member List"
-                  sub="Toggle right-hand participants panel"
-                  hint={
-                    layoutConfig().rightPanelOpen && layoutConfig().rightPanelTab !== 'files'
-                      ? 'Shown'
-                      : 'Hidden'
-                  }
-                  tipTitle="Toggle Member List"
-                  tip="Show or hide the list of online and offline members on the right side of the chat window."
-                  onSelect={() =>
-                    closeAndRun(() => {
-                      const showing =
-                        layoutConfig().rightPanelOpen && layoutConfig().rightPanelTab !== 'files';
-                      if (showing) {
-                        updateLayoutConfig({ rightPanelOpen: false, preset: 'custom' });
-                      } else {
-                        updateLayoutConfig({ rightPanelOpen: true, preset: 'custom' });
-                        setRightPanelTab('members');
-                      }
-                    })
-                  }
+                  title="Create New Server..."
+                  sub="1-click private server + encrypted invite link"
+                  hint="+ New"
+                  tipTitle="Create New Server"
+                  tip="Create a new private encrypted server with #general, Voice Lounge, and a shareable invite link."
+                  onSelect={() => closeAndRun(() => openGettingStartedModal('create'))}
                 />
+                <MenuItem
+                  title="Join Server via Invite Link..."
+                  sub="Paste an agora98:// server invite"
+                  hint="Join"
+                  tipTitle="Join a Server"
+                  tip="Paste an agora98:// invite link from a friend to join their encrypted server."
+                  onSelect={() => closeAndRun(() => openGettingStartedModal('join'))}
+                />
+                <Show when={hasAnyServer()}>
+                  <MenuItem
+                    title="Copy Current Server Invite Link"
+                    sub={`Copy agora98:// link for ${activeServer().name}`}
+                    hint="Copy"
+                    tipTitle="Copy Server Invite"
+                    tip="Copy the active server's encrypted invite link directly to your clipboard."
+                    onSelect={() => closeAndRun(copyCurrentServerInvite)}
+                  />
+                </Show>
+                <MenuItem
+                  title="Server Invite & Relay Configuration..."
+                  sub="Inspect invite link or switch Cloud / Self-Hosted relay"
+                  hint="F8"
+                  tipTitle="Server Invite & Relay Settings"
+                  tip="View the full invite QR/link or configure the relay endpoint for your servers."
+                  onSelect={() => closeAndRun(() => setRelayModalOpen(true))}
+                />
+                <Show when={hasAnyServer() && activeNavMode() === 'server'}>
+                  <div class="nt98-menu-sep" />
+                  <MenuItem
+                    title={`Leave "${activeServer().name}"`}
+                    sub="Remove this server from your local sidebar"
+                    hint="Leave"
+                    tipTitle="Leave Current Server"
+                    tip="Leave the currently selected server on this device."
+                    onSelect={() =>
+                      closeAndRun(() => {
+                        const srv = activeServer();
+                        if (srv.id) deleteOrLeaveServer(srv.id);
+                      })
+                    }
+                  />
+                </Show>
               </div>
             </Show>
           </div>
@@ -588,91 +765,113 @@ export const MenuBar: Component = () => {
               k="media"
               label={
                 <>
-                  <u>V</u>oice &amp; Video
+                  V<u>o</u>ice &amp; Video
                 </>
               }
               tipTitle="Voice & Video Menu"
-              tip="Start a voice or video call, mute your mic, deafen speakers, toggle camera, hear yourself, or start screen sharing."
+              tip="Configure audio & video hardware devices, screen-share capture defaults, microphone/speaker state, and voice DSP filters."
             />
             <Show when={openMenu() === 'media'}>
               <div class="nt98-menu-dropdown" role="menu">
                 <MenuItem
-                  title="🎤 Voice Call"
-                  sub="Join the voice room with microphone only"
-                  hint={connectedVoiceRoomId() ? 'Live' : 'Start'}
-                  tipTitle="Voice Call"
-                  tip="Join this server's voice room with your microphone only. Camera stays off."
-                  onSelect={() => closeAndRun(() => void startVoiceOnlyCall())}
+                  title="Audio & Video Hardware Settings..."
+                  sub="Select microphone, speakers, camera & run tests"
+                  hint={`${modPrefix},`}
+                  tipTitle="Audio & Video Settings"
+                  tip="Choose your input/output devices, adjust mic & speaker gain, and test your hardware."
+                  onSelect={() => closeAndRun(() => openSettingsModal('audio-video'))}
                 />
                 <MenuItem
-                  title="📹 Video Call"
-                  sub="Join the voice room with microphone + camera"
-                  hint="Start"
-                  tipTitle="Video Call"
-                  tip="Join this server's voice room with your microphone and webcam."
-                  onSelect={() => closeAndRun(() => void startVideoCall())}
+                  title="Screen Share Quality & Capture Defaults..."
+                  sub="Default resolution, FPS cap, codec & system audio"
+                  hint="F10"
+                  tipTitle="Screen Share Defaults"
+                  tip="Configure default resolution (1080p/1440p/4K), frame rate (60–240 FPS), video codec, and OS audio loopback."
+                  onSelect={() => closeAndRun(() => openSettingsModal('screenshare'))}
                 />
-                <Show when={connectedVoiceRoomId() !== null}>
-                  <MenuItem
-                    title="☎ Hang Up"
-                    sub="Leave the call and stop mic / camera"
-                    hint="End"
-                    tipTitle="Hang Up"
-                    tip="Leave the current voice or video call."
-                    onSelect={() => closeAndRun(() => hangUpCall())}
-                  />
-                </Show>
+                <MenuItem
+                  title="Rescan Audio & Video Devices"
+                  sub="Detect newly plugged headsets, mics & webcams"
+                  hint="Refresh"
+                  tipTitle="Rescan Hardware Devices"
+                  tip="Refresh the list of connected microphones, speakers, and cameras."
+                  onSelect={() => closeAndRun(() => void refreshHardwareDevices(true))}
+                />
                 <div class="nt98-menu-sep" />
                 <MenuItem
-                  title={deviceState().micMuted ? 'Unmute Microphone' : 'Mute Microphone'}
-                  sub="Pause or resume outgoing mic audio"
+                  title="Mute Microphone"
+                  sub="Silence outgoing microphone audio"
                   hint={deviceState().micMuted ? 'Muted' : 'Live'}
+                  checked={deviceState().micMuted}
                   tipTitle="Mute Microphone"
-                  tip="Quickly mute or unmute your microphone."
+                  tip="Toggle microphone mute on or off."
                   onSelect={() => closeAndRun(toggleMicMute)}
                 />
                 <MenuItem
-                  title={deviceState().speakerDeafened ? 'Undeafen Audio' : 'Deafen Audio'}
-                  sub="Silence all incoming voice playback"
+                  title="Deafen Speaker Output"
+                  sub="Silence all incoming call audio"
                   hint={deviceState().speakerDeafened ? 'Deaf' : 'On'}
-                  tipTitle="Deafen Speakers"
-                  tip="Silence all incoming voice audio without leaving the voice room."
+                  checked={deviceState().speakerDeafened}
+                  tipTitle="Deafen Speaker Output"
+                  tip="Toggle incoming call audio playback on or off."
                   onSelect={() => closeAndRun(toggleSpeakerDeafen)}
-                />
-                <MenuItem
-                  title="🔊 Hear Myself (Sidetone)"
-                  sub="Listen to your own processed mic"
-                  hint={sidetoneEnabled() ? 'ON' : 'OFF'}
-                  checked={sidetoneEnabled()}
-                  tipTitle="Hear Myself"
-                  tip="Hear your own processed microphone locally to check clarity. Keep OFF during normal calls to avoid echo."
-                  onSelect={() => closeAndRun(() => setSidetoneEnabled(!sidetoneEnabled()))}
-                />
-                <MenuItem
-                  title={localCameraStream() ? 'Turn Off Camera' : 'Turn On Camera'}
-                  sub="Show your webcam in the media stage"
-                  hint={localCameraStream() ? 'Live' : 'Off'}
-                  tipTitle="Toggle Camera"
-                  tip="Start or stop your local webcam video."
-                  onSelect={() => closeAndRun(() => void toggleCameraActive())}
-                />
-                <MenuItem
-                  title="🖥 Share Screen (Uncapped FPS)..."
-                  sub="Up to 4K 240 FPS hardware-accelerated share"
-                  hint={liveScreenStats().active ? 'Live' : 'F10'}
-                  tipTitle="Share Screen"
-                  tip="Configure and broadcast your screen at native resolution & uncapped FPS."
-                  onSelect={() => closeAndRun(() => setScreenShareModalOpen(true))}
                 />
                 <div class="nt98-menu-sep" />
                 <MenuItem
-                  title="Audio & Video Hardware Settings..."
-                  sub="Pick mic, speakers, webcam & run tests"
-                  hint="Devices"
-                  tipTitle="Audio & Video Devices"
-                  tip="Choose your microphone, speakers, camera, input volume, and test audio."
-                  onSelect={() => closeAndRun(() => openSettingsModal('audio-video'))}
+                  title="AI Noise Suppression (RNNoise)"
+                  sub="Filter keyboard clicks & background noise"
+                  hint={deviceState().rnnoiseEnabled ? 'ON' : 'OFF'}
+                  checked={deviceState().rnnoiseEnabled}
+                  tipTitle="RNNoise Suppression"
+                  tip="Enable or disable neural background noise suppression on your microphone."
+                  onSelect={() =>
+                    closeAndRun(() =>
+                      updateDeviceState({ rnnoiseEnabled: !deviceState().rnnoiseEnabled }),
+                    )
+                  }
                 />
+                <MenuItem
+                  title="Echo Cancellation (AEC3)"
+                  sub="Prevent speaker audio from feeding back into mic"
+                  hint={deviceState().aecEnabled ? 'ON' : 'OFF'}
+                  checked={deviceState().aecEnabled}
+                  tipTitle="Acoustic Echo Cancellation"
+                  tip="Enable or disable acoustic echo cancellation."
+                  onSelect={() =>
+                    closeAndRun(() => updateDeviceState({ aecEnabled: !deviceState().aecEnabled }))
+                  }
+                />
+                <MenuItem
+                  title="Automatic Gain Control (AGC)"
+                  sub="Normalize quiet and loud voice volume"
+                  hint={deviceState().agcEnabled ? 'ON' : 'OFF'}
+                  checked={deviceState().agcEnabled}
+                  tipTitle="Automatic Gain Control"
+                  tip="Enable or disable automatic microphone volume leveling."
+                  onSelect={() =>
+                    closeAndRun(() => updateDeviceState({ agcEnabled: !deviceState().agcEnabled }))
+                  }
+                />
+                <MenuItem
+                  title="Mic Monitor / Sidetone (Local Test)"
+                  sub="Hear your own processed mic locally"
+                  hint={sidetoneEnabled() ? 'ON' : 'OFF'}
+                  checked={sidetoneEnabled()}
+                  tipTitle="Mic Monitor (Sidetone)"
+                  tip="Listen to your own processed microphone locally to test audio quality. Keep OFF during calls."
+                  onSelect={() => closeAndRun(() => setSidetoneEnabled(!sidetoneEnabled()))}
+                />
+                <Show when={callActive()}>
+                  <div class="nt98-menu-sep" />
+                  <MenuItem
+                    title="☎ Disconnect Active Call"
+                    sub="Leave current voice room or private call"
+                    hint="End"
+                    tipTitle="Disconnect Active Call"
+                    tip="Leave the active call and stop transmitting audio, camera, and screen share."
+                    onSelect={() => closeAndRun(() => hangUpCall())}
+                  />
+                </Show>
               </div>
             </Show>
           </div>
@@ -687,16 +886,16 @@ export const MenuBar: Component = () => {
                 </>
               }
               tipTitle="Tools & Diagnostics"
-              tip="Advanced crypto inspector, MLS epoch rotation, packet tests, and optional solo Demo Bot."
+              tip="Encryption & zero-plaintext wire inspector, MLS key rotation, network/TURN diagnostics, and gaming performance settings."
             />
             <Show when={openMenu() === 'tools'}>
               <div class="nt98-menu-dropdown" role="menu">
                 <MenuItem
-                  title="Crypto & Relay Wire Inspector..."
-                  sub="Audit MLS keys, RBAC & zero-plaintext relay"
+                  title="Encryption & Zero-Plaintext Inspector..."
+                  sub="Verify MLS epoch keys & zero-knowledge relay"
                   hint="F9"
-                  tipTitle="Crypto & Relay Wire Inspector"
-                  tip="Verify live zero-plaintext relay envelopes, MLS exporter keys, and wire headers."
+                  tipTitle="Encryption & Wire Inspector"
+                  tip="Audit live MLS forward-secrecy exporter keys, SFrame media status, and blind-relay zero-plaintext metrics."
                   onSelect={() =>
                     closeAndRun(() => {
                       setCryptoModalOpen(true);
@@ -705,62 +904,38 @@ export const MenuBar: Component = () => {
                   }
                 />
                 <MenuItem
-                  title="Rotate MLS Epoch"
-                  sub="Ratchet channel forward-secrecy keys now"
+                  title="Rotate Channel Encryption Keys"
+                  sub="Advance active conversation to a fresh MLS epoch"
                   hint="MLS"
-                  tipTitle="Rotate MLS Epoch"
-                  tip="Advance forward-secrecy channel encryption keys in O(log N) steps."
+                  tipTitle="Rotate Encryption Keys"
+                  tip="Ratchet forward-secrecy encryption keys immediately for the active channel or DM."
                   onSelect={() => closeAndRun(() => void rotateCurrentChannelEpoch())}
                 />
+                <div class="nt98-menu-sep" />
                 <MenuItem
-                  title="RBAC Kick Test"
-                  sub="Test signed ACL permission rejection"
-                  hint="0xF998"
-                  tipTitle="RBAC Kick Test"
-                  tip="Run a cryptographic permission check proving unauthorized kicks are rejected."
-                  onSelect={() => closeAndRun(testUnauthorizedKick)}
+                  title="Network, Relay & TURN/NAT Settings..."
+                  sub="Cloudflare / self-hosted relay & WebRTC NAT traversal"
+                  hint="Network"
+                  tipTitle="Network & TURN Settings"
+                  tip="Configure blind-relay endpoints, STUN/TURN servers, and P2P connectivity options."
+                  onSelect={() => closeAndRun(() => openSettingsModal('network'))}
+                />
+                <MenuItem
+                  title="Connection & System Auto-Verify..."
+                  sub="Run 1-click relay, crypto & media health check"
+                  hint="Verify"
+                  tipTitle="Connection Auto-Verify"
+                  tip="Run an automated diagnostic verifying relay reachability, WebCrypto, and WebRTC support."
+                  onSelect={() => closeAndRun(() => openGettingStartedModal('setup'))}
                 />
                 <div class="nt98-menu-sep" />
                 <MenuItem
-                  title="UDP Jitter Test"
-                  sub="Simulate 15% out-of-order keystroke packets"
-                  hint={udpChaosEnabled() ? '15%' : 'Off'}
-                  tipTitle="UDP Jitter Test"
-                  tip="Simulate 15% packet reordering on live typing datagrams to verify smooth recovery."
-                  onSelect={() => closeAndRun(toggleUdpChaosMode)}
-                />
-                <MenuItem
-                  title="Stale Packet Test"
-                  sub="Inject 3 stale UDP packets to verify O(1) drop"
-                  hint="Burst"
-                  tipTitle="Stale Packet Test"
-                  tip="Inject 3 delayed keystroke packets to verify instant O(1) stale drops."
-                  onSelect={() => closeAndRun(injectStaleOutOfOrderBurst)}
-                />
-                <MenuItem
-                  title="128GB Sparse P2P Benchmark"
-                  sub="Test ephemeral transfer auto-vanish"
-                  hint="Bench"
-                  tipTitle="128GB Sparse Transfer Bench"
-                  tip="Test the zero-cache P2P transfer bar and instant 0ms auto-vanish at 100%."
-                  onSelect={() => closeAndRun(() => void startNew100GbSeed())}
-                />
-                <div class="nt98-menu-sep" />
-                <MenuItem
-                  title="Interactive Demo Bot (Solo Test)"
-                  sub="Simulate a peer typing & backspacing"
-                  hint={userPrefs().demoBotEnabled ? 'ON' : 'OFF'}
-                  tipTitle="Interactive Demo Bot"
-                  tip="Optional solo typing simulator for testing live keystroke preview without a friend."
-                  onSelect={() => closeAndRun(() => toggleInteractiveDemoBot())}
-                />
-                <MenuItem
-                  title="Open 2nd Peer Tab"
-                  sub="Test live encrypted chat between two tabs"
-                  hint="Tab 2"
-                  tipTitle="Open 2nd Local Peer Tab"
-                  tip="Launch a second browser tab with another handle to test real multi-window chat."
-                  onSelect={() => closeAndRun(() => openSecondPeerTab())}
+                  title="Gaming Performance & System Tray..."
+                  sub="Close-to-Tray, 0% GPU mode & reduced motion"
+                  hint="Gaming"
+                  tipTitle="Gaming & Performance"
+                  tip="Configure background Gaming Tray behavior, Close-to-Tray, and compositor optimizations."
+                  onSelect={() => closeAndRun(() => openSettingsModal('gaming'))}
                 />
               </div>
             </Show>
@@ -776,29 +951,29 @@ export const MenuBar: Component = () => {
                 </>
               }
               tipTitle="Help Menu"
-              tip="Open the Quick Start Guide, appearance settings, or check for app updates."
+              tip="Open the Quick Start Guide, appearance & accessibility settings, or check for AGORA98 updates."
             />
             <Show when={openMenu() === 'help'}>
               <div class="nt98-menu-dropdown" role="menu">
                 <MenuItem
-                  title="Quick Start & 1-Click Auto-Setup..."
-                  sub="Verify connection, downloads & FAQ"
+                  title="Quick Start & Setup Guide..."
+                  sub="How AGORA98 works, downloads & FAQ"
                   hint="F1"
-                  tipTitle="Quick Start & Auto-Setup"
-                  tip="Run 1-click system verification, copy download links, or read how AGORA98 works."
+                  tipTitle="Quick Start Guide"
+                  tip="Read the plain-English overview, verify your setup, or grab desktop & Android installers."
                   onSelect={() => closeAndRun(() => openGettingStartedModal('setup'))}
                 />
                 <MenuItem
-                  title="Appearance & Theme..."
-                  sub="Theme presets, accent level, UI scale & workspace layout"
+                  title="Themes, Fonts & Appearance..."
+                  sub="Color themes, accent intensity, font size & UI scale"
                   hint="Theme"
-                  tipTitle="Appearance & Fonts"
-                  tip="Switch between Balanced, Monochrome, Amber, or Cyan themes and adjust global UI scale."
+                  tipTitle="Appearance & Accessibility"
+                  tip="Switch between Balanced, Monochrome, Amber, or Cyan themes and adjust chat/preview font sizes."
                   onSelect={() => closeAndRun(() => openSettingsModal('appearance'))}
                 />
                 <MenuItem
                   title="Check for Updates..."
-                  sub="Verify latest release on GitHub"
+                  sub="Verify latest signed release on GitHub"
                   hint={`v${APP_VERSION}`}
                   tipTitle="Check for Updates"
                   tip="Check GitHub Releases for a newer version of AGORA98 with SHA-256 verification."
@@ -835,15 +1010,6 @@ export const MenuBar: Component = () => {
             >
               Scale {currentScalePct()}%
             </button>
-          </Show>
-          <Show when={userPrefs().demoBotEnabled}>
-            <span
-              class="nt98-badge nt98-badge-amber"
-              data-tip-title="Demo Bot Active"
-              data-tip="Simulated peer typing is enabled for solo testing. Turn it off anytime in Tools -> Interactive Demo Bot."
-            >
-              Demo Bot: ON
-            </span>
           </Show>
           <Show when={traySuspended()}>
             <span

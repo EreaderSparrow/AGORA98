@@ -16,8 +16,11 @@ import {
   createRoot,
   createSignal,
   onCleanup,
+  onMount,
 } from 'solid-js';
+import { shouldMirrorCameraStream } from '../bridge/deviceManager';
 import {
+  availableCameras,
   connectedVoiceRoomId,
   deviceState,
   dockBackOsWindow,
@@ -42,6 +45,7 @@ import {
   toggleCameraActive,
   toggleMicMute,
   toggleSpeakerDeafen,
+  uiScale,
   updateLayoutConfig,
   updateVideoTileLayout,
   userProfile,
@@ -113,7 +117,32 @@ function startPointerDrag(e: PointerEvent, move: (dx: number, dy: number) => voi
   el.addEventListener('pointercancel', onUp);
 }
 
-const DEFAULT_TILE_HEIGHT = 210;
+/** `0` = auto-fit 100% of visible stage height (uncropped full 16:9 / native aspect ratio, zero scroll clipping). */
+const DEFAULT_TILE_HEIGHT = 0;
+
+function gcd(a: number, b: number): number {
+  let x = Math.abs(Math.round(a));
+  let y = Math.abs(Math.round(b));
+  while (y !== 0) {
+    const t = y;
+    y = x % y;
+    x = t;
+  }
+  return x || 1;
+}
+
+function formatAspectLabel(w: number, h: number): string {
+  if (w <= 0 || h <= 0) return '16:9';
+  const ratio = w / h;
+  if (Math.abs(ratio - 16 / 9) < 0.03) return '16:9';
+  if (Math.abs(ratio - 9 / 16) < 0.03) return '9:16';
+  if (Math.abs(ratio - 16 / 10) < 0.03) return '16:10';
+  if (Math.abs(ratio - 4 / 3) < 0.03) return '4:3';
+  if (Math.abs(ratio - 21 / 9) < 0.08) return '21:9';
+  if (Math.abs(ratio - 32 / 9) < 0.08) return '32:9';
+  const d = gcd(w, h);
+  return `${Math.round(w / d)}:${Math.round(h / d)}`;
+}
 
 function defaultTileLayout(tileId: string): VideoTileLayout {
   return {
@@ -160,6 +189,8 @@ function resolveTile(id: string): StageTileData | null {
   if (id === 'self:camera') {
     const cam = localCameraStream();
     if (!cam) return null;
+    const activeCamLabel =
+      availableCameras().find((c) => c.deviceId === deviceState().cameraDeviceId)?.label ?? '';
     return {
       id,
       label: 'Your Camera',
@@ -169,7 +200,7 @@ function resolveTile(id: string): StageTileData | null {
       thumbUrl: null,
       subtitle: `${userProfile().displayName} · ${deviceState().cameraResolution} @ ${deviceState().cameraFps} FPS`,
       muted: true,
-      mirror: true,
+      mirror: shouldMirrorCameraStream(cam, activeCamLabel),
     };
   }
   if (id === 'self:screen') {
@@ -249,6 +280,10 @@ const { stageTileIds } = createRoot(() => {
   return { stageTileIds: ids };
 });
 
+export function mediaStageHasVideo(): boolean {
+  return stageTileIds().length > 0;
+}
+
 export function mediaStageHasContent(): boolean {
   return (
     connectedVoiceRoomId() !== null ||
@@ -319,17 +354,23 @@ const StageTileView: Component<{
   focused: () => boolean;
   onToggleFocus: () => void;
 }> = (props) => {
+  let tileBodyEl: HTMLDivElement | undefined;
   const [fitMode, setFitMode] = createSignal<'contain' | 'cover'>('contain');
+  const [intrinsicSize, setIntrinsicSize] = createSignal<{ w: number; h: number } | null>(null);
   const data = createMemo(() => resolveTile(props.id));
   const layout = createMemo(() => tileLayoutOf(props.id));
   const isPip = () => layout().placement === 'pip' && !props.focused();
+  const hasManualHeight = () => !isPip() && !props.focused() && layout().heightPx > 0;
   const poppedWindow = createMemo(() =>
     poppedOutWindows().find((w) => w.kind === 'tile' && w.targetId === props.id),
   );
   const isPopped = () => isPanelPoppedOut('tile', props.id);
 
   const resizeHeight = (e: PointerEvent) => {
-    const startH = layout().heightPx;
+    const startH =
+      layout().heightPx > 0
+        ? layout().heightPx
+        : Math.max(160, tileBodyEl?.clientHeight ?? 240);
     const minH = Math.max(120, scaledMinBounds().tileMinH);
     startPointerDrag(e, (_dx, dy) => {
       updateVideoTileLayout(props.id, { heightPx: clamp(Math.round(startH + dy), minH, 640) });
@@ -385,13 +426,26 @@ const StageTileView: Component<{
     };
   };
 
+  const formattedSubtitle = (baseSubtitle: string): string => {
+    const dim = intrinsicSize();
+    if (!dim || dim.w <= 0 || dim.h <= 0) return baseSubtitle;
+    const aspect = formatAspectLabel(dim.w, dim.h);
+    const resStr = `${dim.w}×${dim.h}`;
+    if (baseSubtitle.includes(resStr)) {
+      return `${baseSubtitle} (${aspect})`;
+    }
+    return `${baseSubtitle} · ${resStr} (${aspect})`;
+  };
+
   return (
     <Show when={data()}>
       {(tile) => (
         <div
           class={`nt98-stage-tile ${isPip() ? 'is-pip' : ''} ${
             props.focused() ? 'is-focused' : ''
-          } ${tile().kind === 'screen' ? 'is-screen' : 'is-camera'}`}
+          } ${hasManualHeight() ? 'has-manual-height' : 'is-autofit'} ${
+            tile().kind === 'screen' ? 'is-screen' : 'is-camera'
+          }`}
           style={pipStyle()}
           data-tile-id={props.id}
         >
@@ -427,7 +481,7 @@ const StageTileView: Component<{
                     : 'Currently Fill (cropped to fill). Click for Fit (uncropped full frame).'
                 }
               >
-                {fitMode() === 'contain' ? '[Fit]' : '[Fill]'}
+                {fitMode() === 'contain' ? 'Fit' : 'Fill'}
               </button>
 
               <button
@@ -441,7 +495,7 @@ const StageTileView: Component<{
                     : 'Expand this video tile across the entire stage.'
                 }
               >
-                [⛶]
+                ⛶
               </button>
 
               <button
@@ -451,7 +505,7 @@ const StageTileView: Component<{
                 data-tip-title="Pop Out OS Window"
                 data-tip="Detach this video stream into its own OS window (supports Pin On Top & Ghost Bar)."
               >
-                [⧉ Pop Out]
+                ⧉ Pop Out
               </button>
 
               <Show when={!props.focused()}>
@@ -484,18 +538,19 @@ const StageTileView: Component<{
                       : 'End your live screen broadcast immediately.'
                   }
                 >
-                  [Stop]
+                  Stop
                 </button>
               </Show>
             </span>
           </div>
 
           <div
+            ref={tileBodyEl}
             class="nt98-stage-tile-body nt98-stage-video-frame"
             style={
-              isPip() || props.focused()
-                ? { flex: '1 1 auto' }
-                : { height: `${Math.max(layout().heightPx, scaledMinBounds().tileMinH)}px` }
+              hasManualHeight()
+                ? { height: `${Math.max(layout().heightPx, scaledMinBounds().tileMinH)}px`, flex: '0 0 auto' }
+                : { flex: '1 1 0', 'min-height': '0' }
             }
           >
             <Show
@@ -511,7 +566,7 @@ const StageTileView: Component<{
                       if (w) void dockBackOsWindow(w.windowLabel);
                     }}
                   >
-                    [↙ Click to Dock Back]
+                    ↙ Click to Dock Back
                   </button>
                 </div>
               }
@@ -526,6 +581,12 @@ const StageTileView: Component<{
                         alt={tile().label}
                         class={`nt98-stream-video ${fitMode() === 'cover' ? 'is-cover' : 'is-contain'}`}
                         style={{ 'object-fit': fitMode() }}
+                        onLoad={(e) => {
+                          const img = e.currentTarget;
+                          if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                            setIntrinsicSize({ w: img.naturalWidth, h: img.naturalHeight });
+                          }
+                        }}
                       />
                     )}
                   </Show>
@@ -537,6 +598,7 @@ const StageTileView: Component<{
                     muted={tile().muted}
                     mirror={tile().mirror}
                     fit={fitMode()}
+                    onIntrinsicSize={(w, h) => setIntrinsicSize({ w, h })}
                   />
                 )}
               </Show>
@@ -544,18 +606,21 @@ const StageTileView: Component<{
           </div>
 
           <div class="nt98-stage-tile-foot">
-            <span class="nt98-stage-tile-sub">{tile().subtitle}</span>
+            <span class="nt98-stage-tile-sub">{formattedSubtitle(tile().subtitle)}</span>
           </div>
 
           <Show when={!props.focused()}>
             <div
               class="nt98-tile-grip"
               onPointerDown={(e) => (isPip() ? resizePip(e) : resizeHeight(e))}
+              onDblClick={() => {
+                if (!isPip()) updateVideoTileLayout(props.id, { heightPx: 0 });
+              }}
               data-tip-title="Resize Tile"
               data-tip={
                 isPip()
                   ? 'Drag the corner to resize this floating tile.'
-                  : 'Drag the bottom edge up or down to change this tile height.'
+                  : 'Drag the bottom edge to set custom tile height, or double-click to auto-fit full 16:9.'
               }
             />
           </Show>
@@ -569,7 +634,11 @@ const StageTileView: Component<{
    The Media Stage
    -------------------------------------------------------------------------- */
 
-export const LiveVoiceScreenDeck: Component = () => {
+export interface LiveVoiceScreenDeckProps {
+  hideMagneticGrip?: boolean;
+}
+
+export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) => {
   let stageBodyRef: HTMLDivElement | undefined;
   const [focusedTileId, setFocusedTileId] = createSignal<string | null>(null);
   const [toolbarIdle, setToolbarIdle] = createSignal(false);
@@ -617,24 +686,49 @@ export const LiveVoiceScreenDeck: Component = () => {
     }
   });
 
+  const [viewportSize, setViewportSize] = createSignal<{ w: number; h: number }>({
+    w: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    h: typeof window !== 'undefined' ? window.innerHeight : 800,
+  });
+
+  onMount(() => {
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && focusedTileId() !== null) {
+        e.preventDefault();
+        setFocusedTileId(null);
+      }
+    };
+    const onWinResize = () => {
+      setViewportSize({ w: window.innerWidth, h: window.innerHeight });
+    };
+    window.addEventListener('keydown', onEsc);
+    window.addEventListener('resize', onWinResize);
+    onCleanup(() => {
+      window.removeEventListener('keydown', onEsc);
+      window.removeEventListener('resize', onWinResize);
+    });
+  });
+
   onCleanup(() => {
     if (idleTimer !== undefined) window.clearTimeout(idleTimer);
   });
+
+  const minFloatY = () => Math.round(Math.max(28, 28 * uiScale()) + 4);
 
   const floatRect = (): FloatingRect => {
     const r = layoutConfig().mediaStageFloating;
     const bounds = scaledMinBounds();
     const minW = Math.max(300, bounds.centerMinW);
     const minH = hasVideoTiles() ? bounds.stageVideoMinH : bounds.stageVoiceMinH;
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const { w: vw, h: vh } = viewportSize();
+    const topFloor = minFloatY();
     const width = clamp(r.width, minW, Math.max(minW, vw));
-    const height = clamp(r.height, minH, Math.max(minH, vh));
+    const height = clamp(r.height, minH, Math.max(minH, vh - topFloor));
     return {
       width,
       height,
       x: clamp(r.x, 0, Math.max(0, vw - Math.min(width, 140))),
-      y: clamp(r.y, 0, Math.max(0, vh - 60)),
+      y: clamp(r.y, topFloor, Math.max(topFloor, vh - 60)),
     };
   };
 
@@ -642,12 +736,13 @@ export const LiveVoiceScreenDeck: Component = () => {
     const start = floatRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
+    const topFloor = minFloatY();
     startPointerDrag(e, (dx, dy) => {
       updateLayoutConfig({
         mediaStageFloating: {
           ...start,
           x: clamp(Math.round(start.x + dx), 0, Math.max(0, vw - 140)),
-          y: clamp(Math.round(start.y + dy), 0, Math.max(0, vh - 60)),
+          y: clamp(Math.round(start.y + dy), topFloor, Math.max(topFloor, vh - 60)),
         },
         preset: 'custom',
       });
@@ -673,27 +768,138 @@ export const LiveVoiceScreenDeck: Component = () => {
     });
   };
 
-  const stageMinHeightStyle = (): JSX.CSSProperties => ({
-    'min-height': `${hasVideoTiles() ? scaledMinBounds().stageVideoMinH : scaledMinBounds().stageVoiceMinH}px`,
+  const hasManualTileHeights = createMemo(() =>
+    [...gridIds(), ...dockLeftIds(), ...dockRightIds()].some((id) => tileLayoutOf(id).heightPx > 0),
+  );
+
+  const gridTileCountAttr = createMemo(() => {
+    const n = gridIds().length;
+    if (n <= 1) return '1';
+    if (n === 2) return '2';
+    if (n <= 4) return '4';
+    return 'many';
   });
+
+  const renderCallControlsToolbar = (overlayMode: boolean) => (
+    <div
+      class={`nt98-stage-floating-toolbar ${overlayMode ? 'is-overlay' : 'is-docked'} nt98-toolbar-row win98-outset ${
+        overlayMode && toolbarIdle() ? 'is-idle' : ''
+      }`}
+      role="toolbar"
+      aria-label="Call Controls"
+      onMouseEnter={() => {
+        if (idleTimer !== undefined) window.clearTimeout(idleTimer);
+        setToolbarIdle(false);
+      }}
+      onMouseLeave={() => {
+        if (overlayMode) bumpToolbarActivity();
+      }}
+    >
+      <button
+        type="button"
+        class={`win98-btn ${deviceState().micMuted ? 'win98-btn-danger is-active' : ''}`}
+        onClick={toggleMicMute}
+        data-tip-title={deviceState().micMuted ? 'Unmute Microphone' : 'Mute Microphone'}
+        data-tip="Toggle your microphone audio."
+      >
+        <span class="nt98-btn-label-full">
+          {deviceState().micMuted ? '🎤 Unmute' : '🎤 Mute'}
+        </span>
+        <span class="nt98-btn-label-short">{deviceState().micMuted ? '🎤✕' : '🎤'}</span>
+      </button>
+
+      <button
+        type="button"
+        class={`win98-btn ${deviceState().speakerDeafened ? 'win98-btn-danger is-active' : ''}`}
+        onClick={toggleSpeakerDeafen}
+        data-tip-title={deviceState().speakerDeafened ? 'Undeafen Audio' : 'Deafen Audio'}
+        data-tip="Mute or restore incoming voice playback."
+      >
+        <span class="nt98-btn-label-full">
+          {deviceState().speakerDeafened ? '🔇 Undeafen' : '🔊 Deafen'}
+        </span>
+        <span class="nt98-btn-label-short">
+          {deviceState().speakerDeafened ? '🔇' : '🔊'}
+        </span>
+      </button>
+
+      <button
+        type="button"
+        class={`win98-btn ${localCameraStream() ? 'win98-btn-primary is-active' : ''}`}
+        onClick={() => void toggleCameraActive()}
+        data-tip-title={localCameraStream() ? 'Turn Off Camera' : 'Turn On Camera'}
+        data-tip="Toggle your encrypted webcam stream."
+      >
+        <span class="nt98-btn-label-full">
+          {localCameraStream() ? '📹 Cam: On' : '📹 Camera'}
+        </span>
+        <span class="nt98-btn-label-short">📹</span>
+      </button>
+
+      <button
+        type="button"
+        class={`win98-btn ${liveScreenStats().active ? 'win98-btn-amber is-active' : ''}`}
+        onClick={() =>
+          liveScreenStats().active
+            ? void stopUncappedScreenShare()
+            : setScreenShareModalOpen(true)
+        }
+        data-tip-title={liveScreenStats().active ? 'Stop Screen Share' : 'Share Screen'}
+        data-tip="Broadcast or stop broadcasting your screen at up to 240 FPS."
+      >
+        <span class="nt98-btn-label-full">
+          {liveScreenStats().active ? '🖥 Stop Share' : '🖥 Screen Share'}
+        </span>
+        <span class="nt98-btn-label-short">🖥</span>
+      </button>
+
+      <button
+        type="button"
+        class="win98-btn"
+        onClick={() =>
+          void popOutPanelToOsWindow('stage', 'main', 'AGORA98 Voice & Video Stage')
+        }
+        data-tip-title="Pop Out Stage to OS Window"
+        data-tip="Detach the entire Voice & Video Stage into a separate always-on-top OS window with Ghost Bar."
+      >
+        <span class="nt98-btn-label-full">Pop Out ⧉</span>
+        <span class="nt98-btn-label-short">⧉</span>
+      </button>
+
+      <Show when={connectedVoiceRoomId() !== null}>
+        <button
+          type="button"
+          class="win98-btn win98-btn-danger"
+          onClick={() => hangUpCall()}
+          data-tip-title="Disconnect Call"
+          data-tip="Leave the voice room and stop mic, camera, and screen share."
+        >
+          <span class="nt98-btn-label-full">☎ Disconnect</span>
+          <span class="nt98-btn-label-short">☎</span>
+        </button>
+      </Show>
+    </div>
+  );
 
   const stageInner = () => (
     <>
       {/* Minimal Stage Header: Magnetic Drag Handle + Room Status + Dock Position */}
       <div class="nt98-media-deck-header">
         <div style={{ display: 'flex', 'align-items': 'center', gap: '6px', 'flex-wrap': 'wrap', 'min-width': 0 }}>
-          <span
-            class="nt98-drag-handle"
-            data-magnetic-tile="stage"
-            data-magnetic-title="Voice & Video Stage"
-            role="button"
-            tabIndex={0}
-            aria-label="Drag Media Stage to snap or pop out"
-            data-tip-title="Magnetic Tile Grip"
-            data-tip="Drag (24px+) to snap the Voice & Video Stage to Top, Bottom, Left, Right, or Pop Out OS Window."
-          >
-            ⠿
-          </span>
+          <Show when={!props.hideMagneticGrip}>
+            <span
+              class="nt98-drag-handle"
+              data-magnetic-tile="stage"
+              data-magnetic-title="Voice & Video Stage"
+              role="button"
+              tabIndex={0}
+              aria-label="Drag Media Stage to snap or pop out"
+              data-tip-title="Magnetic Tile Grip"
+              data-tip="Drag (24px+) to snap the Voice & Video Stage to Top, Bottom, Left, Right, or Pop Out OS Window."
+            >
+              ⠿
+            </span>
+          </Show>
           <span class="nt98-dot is-online" aria-hidden="true" />
           <strong style={{ color: 'var(--nt98-ui-text-bright)' }}>Media Stage</strong>
           <Show when={occupants().length > 0}>
@@ -725,9 +931,80 @@ export const LiveVoiceScreenDeck: Component = () => {
         </div>
       </div>
 
+      {/* Compact 1-Row Voice Telemetry Strip when Video/Screen Tiles are active (never steals 50% of video width!) */}
+      <Show when={hasVideoTiles() && !focusedTileId() && (liveVoiceStats().active || remoteVoiceList().length > 0)}>
+        <div
+          class={`nt98-stage-voice-strip ${
+            liveVoiceStats().gateOpen && !deviceState().micMuted ? 'is-speaking' : ''
+          }`}
+        >
+          <div class="nt98-stage-voice-strip-left">
+            <span
+              class={`nt98-badge ${
+                liveVoiceStats().active && !deviceState().micMuted ? 'nt98-badge-green' : ''
+              }`}
+            >
+              Voice · {deviceState().micMuted ? 'Muted' : liveVoiceStats().source}
+            </span>
+            <span class="nt98-stage-voice-strip-meta">
+              {liveVoiceStats().sampleRate / 1000} kHz ·{' '}
+              {deviceState().micMuted
+                ? 'Mic Muted'
+                : liveVoiceStats().gateOpen
+                  ? 'Speaking'
+                  : 'Quiet'}
+            </span>
+            <Show when={liveVoiceStats().active}>
+              <div class="nt98-stage-voice-mini-meters" aria-label="Microphone stereo level">
+                <span class="nt98-vu-label">L</span>
+                <div class="nt98-vu-track nt98-vu-track-mini">
+                  <div
+                    class="nt98-vu-fill"
+                    style={{ width: `${levelToPct(liveVoiceStats().rmsL)}%` }}
+                  />
+                </div>
+                <span class="nt98-vu-label">R</span>
+                <div class="nt98-vu-track nt98-vu-track-mini">
+                  <div
+                    class="nt98-vu-fill"
+                    style={{ width: `${levelToPct(liveVoiceStats().rmsR)}%` }}
+                  />
+                </div>
+              </div>
+            </Show>
+          </div>
+
+          <div class="nt98-stage-voice-strip-right">
+            <Show when={occupants().length > 0}>
+              <div class="nt98-stage-occupants">
+                <For each={occupants()}>
+                  {(m) => (
+                    <span
+                      class={`nt98-badge ${m.speaking ? 'nt98-badge-green' : ''}`}
+                      data-tip-title={`@${m.handle}`}
+                      data-tip={`${m.micMuted ? 'Mic muted' : 'Mic live'} · ${
+                        m.cameraOn ? 'Camera on' : 'Camera off'
+                      }${m.screenOn ? ' · Sharing screen' : ''}`}
+                    >
+                      {m.displayName || m.handle}
+                      {m.micMuted ? ' 🔇' : ''}
+                      {m.cameraOn ? ' 📹' : ''}
+                      {m.screenOn ? ' 🖥' : ''}
+                    </span>
+                  )}
+                </For>
+              </div>
+            </Show>
+            <span class="nt98-stage-voice-strip-meta">
+              {deviceState().voiceBitrateKbps} kbps Opus
+            </span>
+          </div>
+        </div>
+      </Show>
+
       {/* Stage Video & Voice Canvas */}
       <div
-        class="nt98-stage-body"
+        class={`nt98-stage-body ${hasVideoTiles() ? 'has-video' : 'is-voice-only'}`}
         ref={stageBodyRef}
         onPointerMove={bumpToolbarActivity}
         onMouseEnter={bumpToolbarActivity}
@@ -735,7 +1012,11 @@ export const LiveVoiceScreenDeck: Component = () => {
         <Show
           when={focusedTileId()}
           fallback={
-            <div class="nt98-stage-scroll">
+            <div
+              class={`nt98-stage-scroll ${
+                hasVideoTiles() && !hasManualTileHeights() ? 'is-autofit' : ''
+              }`}
+            >
               <Show when={dockLeftIds().length > 0}>
                 <div class="nt98-stage-col is-left">
                   <For each={dockLeftIds()}>
@@ -751,9 +1032,14 @@ export const LiveVoiceScreenDeck: Component = () => {
                 </div>
               </Show>
 
-              <div class="nt98-media-deck-grid nt98-stage-grid">
-                {/* Compact Voice Telemetry & Occupants Pane */}
-                <Show when={liveVoiceStats().active || remoteVoiceList().length > 0}>
+              <div
+                class={`nt98-media-deck-grid nt98-stage-grid ${
+                  hasVideoTiles() && !hasManualTileHeights() ? 'is-autofit' : ''
+                }`}
+                data-tile-count={hasVideoTiles() ? gridTileCountAttr() : 'voice'}
+              >
+                {/* Full-width Voice Telemetry Pane ONLY when no video/screen tiles are active */}
+                <Show when={!hasVideoTiles() && (liveVoiceStats().active || remoteVoiceList().length > 0)}>
                   <div
                     class={`nt98-media-pane ${
                       liveVoiceStats().gateOpen && !deviceState().micMuted ? 'is-speaking' : ''
@@ -932,104 +1218,16 @@ export const LiveVoiceScreenDeck: Component = () => {
           </For>
         </Show>
 
-        {/* Consolidated Single Auto-Fading Stage Toolbar */}
-        <div
-          class={`nt98-stage-floating-toolbar nt98-toolbar-row win98-outset ${
-            hasVideoTiles() && toolbarIdle() ? 'is-idle' : ''
-          }`}
-          role="toolbar"
-          aria-label="Call Controls"
-          onMouseEnter={() => {
-            if (idleTimer !== undefined) window.clearTimeout(idleTimer);
-            setToolbarIdle(false);
-          }}
-          onMouseLeave={bumpToolbarActivity}
-        >
-          <button
-            type="button"
-            class={`win98-btn ${deviceState().micMuted ? 'win98-btn-danger is-active' : ''}`}
-            onClick={toggleMicMute}
-            data-tip-title={deviceState().micMuted ? 'Unmute Microphone' : 'Mute Microphone'}
-            data-tip="Toggle your microphone audio."
-          >
-            <span class="nt98-btn-label-full">
-              {deviceState().micMuted ? '🎤 Unmute' : '🎤 Mute'}
-            </span>
-            <span class="nt98-btn-label-short">{deviceState().micMuted ? '🎤✕' : '🎤'}</span>
-          </button>
-
-          <button
-            type="button"
-            class={`win98-btn ${deviceState().speakerDeafened ? 'win98-btn-danger is-active' : ''}`}
-            onClick={toggleSpeakerDeafen}
-            data-tip-title={deviceState().speakerDeafened ? 'Undeafen Audio' : 'Deafen Audio'}
-            data-tip="Mute or restore incoming voice playback."
-          >
-            <span class="nt98-btn-label-full">
-              {deviceState().speakerDeafened ? '🔇 Undeafen' : '🔊 Deafen'}
-            </span>
-            <span class="nt98-btn-label-short">
-              {deviceState().speakerDeafened ? '🔇' : '🔊'}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            class={`win98-btn ${localCameraStream() ? 'win98-btn-primary is-active' : ''}`}
-            onClick={() => void toggleCameraActive()}
-            data-tip-title={localCameraStream() ? 'Turn Off Camera' : 'Turn On Camera'}
-            data-tip="Toggle your encrypted webcam stream."
-          >
-            <span class="nt98-btn-label-full">
-              {localCameraStream() ? '📹 Cam: On' : '📹 Camera'}
-            </span>
-            <span class="nt98-btn-label-short">📹</span>
-          </button>
-
-          <button
-            type="button"
-            class={`win98-btn ${liveScreenStats().active ? 'win98-btn-amber is-active' : ''}`}
-            onClick={() =>
-              liveScreenStats().active
-                ? void stopUncappedScreenShare()
-                : setScreenShareModalOpen(true)
-            }
-            data-tip-title={liveScreenStats().active ? 'Stop Screen Share' : 'Share Screen'}
-            data-tip="Broadcast or stop broadcasting your screen at up to 240 FPS."
-          >
-            <span class="nt98-btn-label-full">
-              {liveScreenStats().active ? '🖥 Stop Share' : '🖥 Screen Share'}
-            </span>
-            <span class="nt98-btn-label-short">🖥</span>
-          </button>
-
-          <button
-            type="button"
-            class="win98-btn"
-            onClick={() =>
-              void popOutPanelToOsWindow('stage', 'main', 'AGORA98 Voice & Video Stage')
-            }
-            data-tip-title="Pop Out Stage to OS Window"
-            data-tip="Detach the entire Voice & Video Stage into a separate always-on-top OS window with Ghost Bar."
-          >
-            <span class="nt98-btn-label-full">Pop Out ⧉</span>
-            <span class="nt98-btn-label-short">⧉</span>
-          </button>
-
-          <Show when={connectedVoiceRoomId() !== null}>
-            <button
-              type="button"
-              class="win98-btn win98-btn-danger"
-              onClick={() => hangUpCall()}
-              data-tip-title="Disconnect Call"
-              data-tip="Leave the voice room and stop mic, camera, and screen share."
-            >
-              <span class="nt98-btn-label-full">☎ Disconnect</span>
-              <span class="nt98-btn-label-short">☎</span>
-            </button>
-          </Show>
-        </div>
+        {/* Overlay Call Controls ONLY when a single video tile is expanded fullscreen ([⛶] Focus) */}
+        <Show when={Boolean(focusedTileId())}>
+          {renderCallControlsToolbar(true)}
+        </Show>
       </div>
+
+      {/* Docked Horizontal Call Controls Bar at the bottom of Media Stage in normal view (never overlaps video!) */}
+      <Show when={!focusedTileId()}>
+        {renderCallControlsToolbar(false)}
+      </Show>
     </>
   );
 
@@ -1040,7 +1238,6 @@ export const LiveVoiceScreenDeck: Component = () => {
         fallback={
           <section
             class="nt98-media-deck nt98-stage nt98-stage-panel win98-inset"
-            style={stageMinHeightStyle()}
             aria-label="Live Voice, Camera, and Screen Share Stage"
           >
             {stageInner()}

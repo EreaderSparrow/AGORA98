@@ -1,11 +1,14 @@
-import { type Component, For, Show } from 'solid-js';
+import { type Component, For, Show, createEffect, onCleanup } from 'solid-js';
 import {
   activeChannel,
   activeMlsExporters,
   cryptoModalOpen,
+  hasCompletedProfileSetup,
   injectStaleOutOfOrderBurst,
+  isMobileViewport,
   keystrokeStats,
   lastWireDissection,
+  profileSetupModalOpen,
   rbacLogs,
   rbacMembers,
   refreshRelayInspect,
@@ -18,22 +21,149 @@ import {
 } from '../state/consoleStore';
 import { EXCLUDED_PLATFORMS, MLS_EXPORTER_LABELS, SUPPORTED_PLATFORMS } from '../types/nt98';
 
+const FOCUSABLE_SELECTOR =
+  'input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+
+function isTopmostDialog(el: HTMLElement | undefined): boolean {
+  if (!el || typeof document === 'undefined') return true;
+  const dialogs = document.querySelectorAll('.nt98-modal-window');
+  return dialogs.length === 0 || dialogs[dialogs.length - 1] === el;
+}
+
 export const CryptoInspectorModal: Component = () => {
+  let dialogRef: HTMLDivElement | undefined;
+
+  createEffect(() => {
+    if (!cryptoModalOpen()) return;
+    const prevFocus =
+      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    if (prevFocus && (!dialogRef || !dialogRef.contains(prevFocus))) {
+      prevFocus.blur?.();
+    }
+
+    const scheduleFocus =
+      typeof requestAnimationFrame === 'function' ? requestAnimationFrame : queueMicrotask;
+    scheduleFocus(() => {
+      if (!cryptoModalOpen() || !dialogRef) return;
+      if (dialogRef.contains(document.activeElement)) return;
+      const candidates = Array.from(dialogRef.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      const preferred =
+        candidates.find((el) => !el.classList.contains('nt98-caption-btn')) ?? candidates[0];
+      if (preferred) {
+        preferred.focus();
+      } else {
+        dialogRef.focus();
+      }
+    });
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (profileSetupModalOpen() && !hasCompletedProfileSetup()) return;
+      if (!isTopmostDialog(dialogRef)) return;
+
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setCryptoModalOpen(false);
+        return;
+      }
+
+      if (e.key === 'Tab' && dialogRef) {
+        const nodes = Array.from(
+          dialogRef.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+        if (nodes.length === 0) {
+          e.preventDefault();
+          dialogRef.focus();
+          return;
+        }
+        const first = nodes[0];
+        const last = nodes[nodes.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!active || !dialogRef.contains(active) || active === first) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (!active || !dialogRef.contains(active) || active === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    onCleanup(() => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      if (prevFocus && typeof prevFocus.focus === 'function' && document.contains(prevFocus)) {
+        queueMicrotask(() => {
+          if (!document.querySelector('.nt98-modal-window')) {
+            prevFocus.focus();
+          }
+        });
+      }
+    });
+  });
+
+  const mobileActionBtnStyle = () =>
+    isMobileViewport()
+      ? ({
+          'min-height': '44px',
+          width: '100%',
+          padding: '8px 12px',
+          'font-size': '13px',
+          'white-space': 'normal',
+        } as const)
+      : ({ 'font-size': '0.76rem' } as const);
+
   return (
     <Show when={cryptoModalOpen()}>
       <div
         class="nt98-modal-backdrop"
+        style={
+          isMobileViewport()
+            ? {
+                padding:
+                  'calc(env(safe-area-inset-top, 0px) + 6px) calc(env(safe-area-inset-right, 0px) + 6px) calc(env(safe-area-inset-bottom, 0px) + 6px) calc(env(safe-area-inset-left, 0px) + 6px)',
+              }
+            : undefined
+        }
         onClick={(e) => {
           if (e.target === e.currentTarget) setCryptoModalOpen(false);
         }}
       >
         <div
+          ref={dialogRef}
+          tabIndex={-1}
           class="nt98-modal-window win98-window-frame"
+          style={
+            isMobileViewport()
+              ? {
+                  width:
+                    'calc(100vw - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 12px)',
+                  'max-width': '100%',
+                  'max-height':
+                    'calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px)',
+                  outline: 'none',
+                }
+              : {
+                  width: 'min(96vw, calc(840px * var(--nt98-ui-scale, 1)))',
+                  'max-height': 'calc(100dvh - max(1.75rem, 28px) - 26px)',
+                  outline: 'none',
+                }
+          }
           role="dialog"
           aria-modal="true"
           aria-label="NT98 Cryptographic, RBAC ACL and Blind Relay Inspector"
         >
-          <div class="nt98-titlebar">
+          <div
+            class="nt98-titlebar"
+            style={
+              isMobileViewport()
+                ? { 'min-height': '46px', height: 'auto', padding: '4px 6px 4px 10px' }
+                : undefined
+            }
+          >
             <div class="nt98-titlebar-left">
               <span class="nt98-pixel-icon">ZK</span>
               <span class="nt98-titlebar-title">
@@ -43,68 +173,98 @@ export const CryptoInspectorModal: Component = () => {
             <button
               type="button"
               class="win98-btn nt98-caption-btn win98-btn-danger"
+              style={
+                isMobileViewport()
+                  ? {
+                      width: '44px',
+                      'min-width': '44px',
+                      height: '44px',
+                      'min-height': '44px',
+                      'font-size': '18px',
+                    }
+                  : undefined
+              }
+              aria-label="Close Crypto Inspector"
               onClick={() => setCryptoModalOpen(false)}
             >
               ×
             </button>
           </div>
 
-          <div class="nt98-modal-body">
+          <div
+            class="nt98-modal-body"
+            style={{
+              padding: isMobileViewport() ? '10px' : '12px',
+              'overflow-y': 'auto',
+              'overflow-x': 'hidden',
+              'min-height': '0',
+              flex: '1 1 auto',
+            }}
+          >
             {/* 1. MLS Epoch & Exporter Derivations */}
             <div class="nt98-fieldset">
               <div
                 style={{
                   display: 'flex',
+                  'flex-direction': isMobileViewport() ? 'column' : 'row',
                   'justify-content': 'space-between',
-                  'align-items': 'center',
+                  'align-items': isMobileViewport() ? 'stretch' : 'center',
                   'margin-bottom': '6px',
                   gap: '6px',
                   'flex-wrap': 'wrap',
                 }}
               >
                 <span class="nt98-fieldset-title" style={{ margin: 0 }}>
-                  1. Canonical MLS Exporter Secrets (WebCrypto HKDF-SHA256 — #{activeChannel().name} E#
-                  {activeChannel().mlsEpoch})
+                  1. Canonical MLS Exporter Secrets (WebCrypto HKDF-SHA256 — #{activeChannel().name}{' '}
+                  E#{activeChannel().mlsEpoch})
                 </span>
                 <button
                   type="button"
                   class="win98-btn win98-btn-green"
+                  style={mobileActionBtnStyle()}
                   onClick={() => void rotateCurrentChannelEpoch(true)}
                 >
-                  [COMMIT MOD EPOCH RATCHET -&gt; E#{activeChannel().mlsEpoch + 1}]
+                  Commit Mod Epoch Ratchet → E#{activeChannel().mlsEpoch + 1}
                 </button>
               </div>
 
-              <div style={{ 'font-size': '11px', display: 'grid', gap: '4px' }}>
+              <div
+                style={{
+                  'font-size': isMobileViewport() ? '11px' : '0.74rem',
+                  display: 'grid',
+                  gap: '4px',
+                  'word-break': 'break-word',
+                }}
+              >
                 <div>
-                  <span style={{ color: 'var(--nt98-accent-amber)' }}>
+                  <span style={{ color: 'var(--nt98-status-warn)' }}>
                     MLS-Exporter(&quot;{MLS_EXPORTER_LABELS.SFRAME_V1}&quot;, ctx, 32):
                   </span>{' '}
-                  <code style={{ color: 'var(--nt98-accent-green)' }}>
+                  <code style={{ color: 'var(--nt98-status-accent)', 'word-break': 'break-all' }}>
                     {activeMlsExporters().sframeBaseSecretHex}
                   </code>
                 </div>
                 <div>
-                  <span style={{ color: 'var(--nt98-accent-amber)' }}>
+                  <span style={{ color: 'var(--nt98-status-warn)' }}>
                     MLS-Exporter(&quot;{MLS_EXPORTER_LABELS.KEYSTROKE_DG_V1}&quot;, epoch_be, 32):
                   </span>{' '}
-                  <code style={{ color: 'var(--nt98-accent-green)' }}>
+                  <code style={{ color: 'var(--nt98-status-accent)', 'word-break': 'break-all' }}>
                     {activeMlsExporters().keystrokeDgKeyHex}
                   </code>
                 </div>
                 <div>
-                  <span style={{ color: 'var(--nt98-accent-amber)' }}>
+                  <span style={{ color: 'var(--nt98-status-warn)' }}>
                     MLS-Exporter(&quot;{MLS_EXPORTER_LABELS.P2P_SWARM_V1}&quot;, xfer_id, 32):
                   </span>{' '}
-                  <code style={{ color: 'var(--nt98-accent-green)' }}>
+                  <code style={{ color: 'var(--nt98-status-accent)', 'word-break': 'break-all' }}>
                     {activeMlsExporters().p2pSwarmSecretHex}
                   </code>
                 </div>
                 <div>
-                  <span style={{ color: 'var(--nt98-accent-amber)' }}>
+                  <span style={{ color: 'var(--nt98-status-warn)' }}>
                     MLS-Exporter(&quot;{MLS_EXPORTER_LABELS.BLIND_ROUTE_V1}&quot;, epoch_be, 16):
                   </span>{' '}
-                  <code style={{ color: 'var(--nt98-text-silver)' }}>
+                  <code style={{ color: 'var(--nt98-text-silver)', 'word-break': 'break-all' }}>
                     {activeMlsExporters().blindRoutingTagHex}
                   </code>
                 </div>
@@ -121,8 +281,9 @@ export const CryptoInspectorModal: Component = () => {
               <div
                 style={{
                   display: 'flex',
+                  'flex-direction': isMobileViewport() ? 'column' : 'row',
                   'justify-content': 'space-between',
-                  'align-items': 'center',
+                  'align-items': isMobileViewport() ? 'stretch' : 'center',
                   'margin-bottom': '6px',
                   gap: '6px',
                   'flex-wrap': 'wrap',
@@ -131,29 +292,47 @@ export const CryptoInspectorModal: Component = () => {
                 <span class="nt98-fieldset-title" style={{ margin: 0 }}>
                   2. Phase 1 Cryptographic RBAC Enforcement (nt98_acl_tree Extension 0xF998)
                 </span>
-                <div style={{ display: 'flex', gap: '4px', 'flex-wrap': 'wrap' }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    'flex-direction': isMobileViewport() ? 'column' : 'row',
+                    gap: '6px',
+                    'flex-wrap': 'wrap',
+                    width: isMobileViewport() ? '100%' : undefined,
+                  }}
+                >
                   <button
                     type="button"
                     class="win98-btn win98-btn-danger"
+                    style={mobileActionBtnStyle()}
                     onClick={testUnauthorizedKick}
                   >
-                    [TEST UNAUTHORIZED KICK]
+                    Test Unauthorized Kick
                   </button>
                   <button
                     type="button"
                     class="win98-btn win98-btn-green"
+                    style={mobileActionBtnStyle()}
                     onClick={() => void rotateCurrentChannelEpoch(true)}
                   >
-                    [AUTHORIZED MOD EPOCH COMMIT]
+                    Authorized Mod Epoch Commit
                   </button>
                 </div>
               </div>
 
-              <div style={{ display: 'flex', gap: '6px', 'flex-wrap': 'wrap', 'margin-bottom': '6px', 'font-size': '11px' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  gap: '6px',
+                  'flex-wrap': 'wrap',
+                  'margin-bottom': '6px',
+                  'font-size': isMobileViewport() ? '11px' : '0.74rem',
+                }}
+              >
                 <For each={rbacMembers()}>
                   {(m) => (
                     <span class="nt98-badge">
-                      @{m.handle} [{m.role} · L#{m.leaf} · {m.permissionsHex}]
+                      @{m.handle} · {m.role} · L#{m.leaf} · {m.permissionsHex}
                     </span>
                   )}
                 </For>
@@ -170,9 +349,9 @@ export const CryptoInspectorModal: Component = () => {
                             ? 'is-ok'
                             : ''
                       }`}
+                      style={{ 'word-break': 'break-word' }}
                     >
-                      <span>[{log.atHms}]</span>{' '}
-                      <strong>[{log.outcome}]</strong>{' '}
+                      <span>[{log.atHms}]</span> <strong>[{log.outcome}]</strong>{' '}
                       <span>
                         {log.remote ? '(REMOTE) ' : ''}@{log.actor} :: {log.action} — {log.detail}
                       </span>
@@ -187,8 +366,9 @@ export const CryptoInspectorModal: Component = () => {
               <div
                 style={{
                   display: 'flex',
+                  'flex-direction': isMobileViewport() ? 'column' : 'row',
                   'justify-content': 'space-between',
-                  'align-items': 'center',
+                  'align-items': isMobileViewport() ? 'stretch' : 'center',
                   'margin-bottom': '6px',
                   gap: '6px',
                   'flex-wrap': 'wrap',
@@ -200,24 +380,37 @@ export const CryptoInspectorModal: Component = () => {
                 <button
                   type="button"
                   class="win98-btn win98-btn-green"
+                  style={mobileActionBtnStyle()}
                   onClick={() => void refreshRelayInspect()}
                 >
-                  [REFRESH /v1/blind/inspect]
+                  Refresh /v1/blind/inspect
                 </button>
               </div>
 
               <Show
                 when={relayStatus().mode === 'LIVE' && relayInspect()}
                 fallback={
-                  <div style={{ 'font-size': '11px', color: 'var(--nt98-text-muted)' }}>
+                  <div
+                    style={{
+                      'font-size': isMobileViewport() ? '11px' : '0.74rem',
+                      color: 'var(--nt98-text-muted)',
+                    }}
+                  >
                     {relayStatus().mode === 'LIVE'
-                      ? 'Click [REFRESH /v1/blind/inspect] to query live blind-relay envelope audit...'
-                      : 'Running in LOCAL SIM MODE (no relay at :4198). Start `npm run test:lab` or `npm run relay` to audit live zero-plaintext envelopes.'}
+                      ? 'Click "Refresh /v1/blind/inspect" to query live blind-relay envelope audit...'
+                      : 'Connect to the Cloudflare Zero-Knowledge Relay or configure a relay in Network Settings to audit live zero-plaintext envelopes.'}
                   </div>
                 }
               >
                 {(snap) => (
-                  <div style={{ 'font-size': '11px', display: 'grid', gap: '6px' }}>
+                  <div
+                    style={{
+                      'font-size': isMobileViewport() ? '11px' : '0.74rem',
+                      display: 'grid',
+                      gap: '6px',
+                      'min-width': '0',
+                    }}
+                  >
                     <div style={{ display: 'flex', gap: '6px', 'flex-wrap': 'wrap' }}>
                       <span class="nt98-badge nt98-badge-green">
                         ZERO_PLAINTEXT: {String(snap().zero_plaintext_verified).toUpperCase()}
@@ -235,18 +428,22 @@ export const CryptoInspectorModal: Component = () => {
                         400 PLAINTEXT REJECTS: {snap().plaintext_rejections ?? 0}
                       </span>
                       <span class="nt98-badge">
-                        P2P RAM CHUNKS: {snap().p2p_chunks_in_ram ?? 0} (PURGES: {snap().p2p_purges ?? 0})
+                        P2P RAM CHUNKS: {snap().p2p_chunks_in_ram ?? 0} (PURGES:{' '}
+                        {snap().p2p_purges ?? 0})
                       </span>
                     </div>
 
-                    <div style={{ color: 'var(--nt98-text-muted)' }}>
+                    <div style={{ color: 'var(--nt98-text-muted)', 'word-break': 'break-all' }}>
                       Active 16B Routing Tags ({snap().active_routing_tags.length}):{' '}
-                      <code style={{ color: 'var(--nt98-text-silver)' }}>
+                      <code style={{ color: 'var(--nt98-text-silver)', 'word-break': 'break-all' }}>
                         {snap().active_routing_tags.slice(0, 4).join(', ')}
                       </code>
                     </div>
 
-                    <div class="nt98-inspect-table-wrap win98-inset">
+                    <div
+                      class="nt98-inspect-table-wrap win98-inset"
+                      style={{ 'max-width': '100%', 'overflow-x': 'auto' }}
+                    >
                       <table class="nt98-inspect-table">
                         <thead>
                           <tr>
@@ -267,9 +464,13 @@ export const CryptoInspectorModal: Component = () => {
                                 <td>{row.kind}</td>
                                 <td>E#{row.epoch}</td>
                                 <td>{row.byte_len}B</td>
-                                <td><code>{row.routing_tag_hex.slice(0, 14)}…</code></td>
-                                <td><code>{row.ciphertext_sha256_prefix}</code></td>
-                                <td style={{ color: 'var(--nt98-accent-green)' }}>
+                                <td>
+                                  <code>{row.routing_tag_hex.slice(0, 14)}…</code>
+                                </td>
+                                <td>
+                                  <code>{row.ciphertext_sha256_prefix}</code>
+                                </td>
+                                <td style={{ color: 'var(--nt98-status-accent)' }}>
                                   {String(row.has_plaintext_fields)}
                                 </td>
                               </tr>
@@ -288,38 +489,57 @@ export const CryptoInspectorModal: Component = () => {
               <div
                 style={{
                   display: 'flex',
+                  'flex-direction': isMobileViewport() ? 'column' : 'row',
                   'justify-content': 'space-between',
-                  'align-items': 'center',
+                  'align-items': isMobileViewport() ? 'stretch' : 'center',
+                  gap: '6px',
                   'margin-bottom': '6px',
                 }}
               >
                 <span class="nt98-fieldset-title" style={{ margin: 0 }}>
                   4. KeystrokeDatagramV1 Live Packet Dissector (26B AAD + Stateless Nonce)
                 </span>
-                <button type="button" class="win98-btn" onClick={injectStaleOutOfOrderBurst}>
-                  [TEST O(1) STALE SEQ DROP]
+                <button
+                  type="button"
+                  class="win98-btn"
+                  style={mobileActionBtnStyle()}
+                  onClick={injectStaleOutOfOrderBurst}
+                >
+                  Test O(1) Stale Seq Drop
                 </button>
               </div>
 
               <Show
                 when={lastWireDissection()}
                 fallback={
-                  <div style={{ 'font-size': '11px', color: 'var(--nt98-text-muted)' }}>
+                  <div
+                    style={{
+                      'font-size': isMobileViewport() ? '11px' : '0.74rem',
+                      color: 'var(--nt98-text-muted)',
+                    }}
+                  >
                     Type in the console or wait for a peer keystroke to inspect live wire bytes...
                   </div>
                 }
               >
                 {(pkt) => (
-                  <div style={{ 'font-size': '11px', display: 'grid', gap: '3px' }}>
+                  <div
+                    style={{
+                      'font-size': isMobileViewport() ? '11px' : '0.74rem',
+                      display: 'grid',
+                      gap: '3px',
+                      'word-break': 'break-word',
+                    }}
+                  >
                     <div>
-                      Magic: <code>{pkt().magic_hex}</code> | Flags:{' '}
-                      <code>{pkt().flags_hex}</code> ({pkt().flags_decoded.join(' | ')}) | Wire
-                      Bytes: <strong>{pkt().total_wire_bytes} B</strong>
+                      Magic: <code>{pkt().magic_hex}</code> | Flags: <code>{pkt().flags_hex}</code>{' '}
+                      ({pkt().flags_decoded.join(' | ')}) | Wire Bytes:{' '}
+                      <strong>{pkt().total_wire_bytes} B</strong>
                     </div>
                     <div>
                       MLS Epoch: <code>{pkt().mls_epoch}</code> | Sender Leaf:{' '}
                       <code>{pkt().sender_leaf}</code> | Monotonic Seq:{' '}
-                      <strong style={{ color: 'var(--nt98-accent-green)' }}>
+                      <strong style={{ color: 'var(--nt98-status-accent)' }}>
                         #{pkt().monotonic_seq}
                       </strong>{' '}
                       | Cursor: <code>{pkt().cursor_pos}</code> | UTF-8:{' '}
@@ -327,17 +547,21 @@ export const CryptoInspectorModal: Component = () => {
                     </div>
                     <div>
                       12B Stateless Nonce (leaf_u32 || seq_u64):{' '}
-                      <code style={{ color: 'var(--nt98-accent-amber)' }}>{pkt().nonce_hex}</code>
+                      <code style={{ color: 'var(--nt98-status-warn)', 'word-break': 'break-all' }}>
+                        {pkt().nonce_hex}
+                      </code>
                     </div>
                     <div>
                       26B Cleartext AAD Header:{' '}
-                      <code style={{ color: 'var(--nt98-text-silver)' }}>
+                      <code style={{ color: 'var(--nt98-text-silver)', 'word-break': 'break-all' }}>
                         {pkt().aad_header_hex}
                       </code>
                     </div>
                     <div>
                       Poly1305 16B Auth Tag:{' '}
-                      <code style={{ color: 'var(--nt98-accent-green)' }}>
+                      <code
+                        style={{ color: 'var(--nt98-status-accent)', 'word-break': 'break-all' }}
+                      >
                         {pkt().poly1305_tag_hex}
                       </code>
                     </div>
@@ -357,7 +581,14 @@ export const CryptoInspectorModal: Component = () => {
               <div class="nt98-fieldset-title">
                 5. Strict Non-iOS Compile-Time Platform Matrix
               </div>
-              <div style={{ display: 'flex', gap: '6px', 'flex-wrap': 'wrap', 'font-size': '11px' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  gap: '6px',
+                  'flex-wrap': 'wrap',
+                  'font-size': isMobileViewport() ? '11px' : '0.74rem',
+                }}
+              >
                 <For each={SUPPORTED_PLATFORMS}>
                   {(plat) => (
                     <span class="nt98-badge nt98-badge-green">{plat.toUpperCase()}: SUPPORTED</span>
@@ -372,16 +603,49 @@ export const CryptoInspectorModal: Component = () => {
                 </For>
               </div>
             </div>
+          </div>
 
-            <div style={{ display: 'flex', 'justify-content': 'flex-end' }}>
-              <button
-                type="button"
-                class="win98-btn win98-btn-green"
-                onClick={() => setCryptoModalOpen(false)}
-              >
-                [OK // RETURN TO CONSOLE]
-              </button>
-            </div>
+          {/* Sticky Bottom Footer Bar (Outside Scrollable .nt98-modal-body) */}
+          <div
+            class="win98-outset-thin"
+            style={{
+              display: 'flex',
+              'justify-content': 'space-between',
+              'align-items': 'center',
+              gap: '8px',
+              padding: isMobileViewport() ? '8px 10px' : '7px 12px',
+              'background-color': 'var(--nt98-ui-panel)',
+              'border-top': '1px solid var(--nt98-ui-bevel-hi)',
+              'flex-shrink': '0',
+            }}
+          >
+            <span
+              style={{
+                'font-size': isMobileViewport() ? '11px' : '0.74rem',
+                color: 'var(--nt98-ui-muted)',
+              }}
+            >
+              RFC 9420 MLS + RFC 9605 SFrame Zero-Plaintext Verification
+            </span>
+            <button
+              type="button"
+              class="win98-btn win98-btn-green"
+              style={
+                isMobileViewport()
+                  ? {
+                      'min-height': '44px',
+                      'min-width': '88px',
+                      padding: '8px 16px',
+                      'font-weight': '700',
+                      'font-size': '14px',
+                      'flex-shrink': '0',
+                    }
+                  : { padding: '0.35rem 0.9rem', 'font-weight': '700', 'font-size': '0.78rem' }
+              }
+              onClick={() => setCryptoModalOpen(false)}
+            >
+              Done
+            </button>
           </div>
         </div>
       </div>

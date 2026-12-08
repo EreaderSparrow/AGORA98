@@ -17,10 +17,24 @@ import {
   onCleanup,
   onMount,
 } from 'solid-js';
-import { type PopoutSyncSnapshot, popoutManager } from '../bridge/popoutWindowManager';
-import { ipcMinimizeWindow, ipcSetAlwaysOnTop } from '../bridge/tauriIpc';
+import { shouldMirrorCameraStream } from '../bridge/deviceManager';
+import {
+  type PopoutSyncSnapshot,
+  buildPopoutWindowLabel,
+  popoutManager,
+} from '../bridge/popoutWindowManager';
+import {
+  ipcCloseCurrentWindow,
+  ipcMinimizeWindow,
+  ipcSetAlwaysOnTop,
+  ipcStartResizeDragging,
+  ipcToggleMaximizeWindow,
+  isMacOsPlatform,
+  isTauriRuntime,
+} from '../bridge/tauriIpc';
 import type { PopoutPanelKind } from '../types/nt98';
 import { MediaStreamVideo } from './MediaStreamVideo';
+import { Win98Tooltip } from './Win98Tooltip';
 
 export interface PopoutShellProps {
   kind: PopoutPanelKind;
@@ -33,8 +47,7 @@ function resolvePopoutLabel(kind: PopoutPanelKind, targetId: string): string {
     const q = new URLSearchParams(window.location.search).get('label');
     if (q && q.trim()) return q.trim();
   }
-  const safeTarget = targetId.replace(/[^a-zA-Z0-9_-]/g, '-');
-  return `popout-${kind}-${safeTarget}`;
+  return buildPopoutWindowLabel(kind, targetId);
 }
 
 function formatBytes(bytes: number): string {
@@ -51,7 +64,7 @@ function asciiBar(ratio: number, slots = 24): string {
 }
 
 const DEFAULT_SNAPSHOT: PopoutSyncSnapshot = {
-  activeChannelName: 'general',
+  activeChannelName: '#general',
   messages: [],
   liveTypers: [],
   transfers: [],
@@ -63,7 +76,17 @@ const DEFAULT_SNAPSHOT: PopoutSyncSnapshot = {
   uiScale: 1,
   themePreset: 'balanced',
   accentIntensity: 'subtle',
+  crispPixelMode: false,
+  reduceAnimations: false,
 };
+
+function friendlyPopoutTileTag(tileId: string): string {
+  if (tileId === 'self:camera') return 'Your Camera';
+  if (tileId === 'self:screen') return 'Your Screen';
+  if (tileId.endsWith(':camera')) return `@${tileId.slice(0, -':camera'.length)} Camera`;
+  if (tileId.endsWith(':screen')) return `@${tileId.slice(0, -':screen'.length)} Screen`;
+  return tileId;
+}
 
 export const PopoutShell: Component<PopoutShellProps> = (props) => {
   const windowLabel = resolvePopoutLabel(props.kind, props.targetId);
@@ -75,19 +98,28 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
   const [fitMode, setFitMode] = createSignal<'contain' | 'cover'>('contain');
   const [draft, setDraft] = createSignal('');
   let logScrollRef: HTMLDivElement | undefined;
+  let liveStreamsScrollRef: HTMLDivElement | undefined;
   let sendChildAction: ((type: string, payload?: unknown) => void) | null = null;
+
+  const closeSelfWindow = () => {
+    void ipcCloseCurrentWindow().then((closed) => {
+      if (!closed && typeof window !== 'undefined') {
+        try {
+          window.close();
+        } catch {
+          /* ignore */
+        }
+      }
+    });
+  };
 
   const dockBackAndClose = () => {
     sendChildAction?.('dock-back', { windowLabel, kind: props.kind, targetId: props.targetId });
     void popoutManager.closeAndDockBack(windowLabel).catch(() => undefined);
     if (typeof window !== 'undefined') {
       window.setTimeout(() => {
-        try {
-          window.close();
-        } catch {
-          /* ignore */
-        }
-      }, 60);
+        closeSelfWindow();
+      }, 40);
     }
   };
 
@@ -96,45 +128,65 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
       onSnapshot: (s: PopoutSyncSnapshot) => {
         setSnapshot(s);
         if (typeof document !== 'undefined' && Number.isFinite(s.uiScale)) {
-          document.documentElement.style.setProperty(
-            '--nt98-ui-scale',
-            String(Math.max(0.8, Math.min(1.5, s.uiScale))),
-          );
+          const scale = Math.max(0.8, Math.min(1.5, s.uiScale));
+          document.documentElement.style.setProperty('--nt98-ui-scale', String(scale));
+          if (s.chatFontSizePx) {
+            document.documentElement.style.setProperty(
+              '--nt98-chat-font-size',
+              `${Math.round(s.chatFontSizePx * scale * 10) / 10}px`,
+            );
+          }
+          if (s.previewFontSizePx) {
+            document.documentElement.style.setProperty(
+              '--nt98-preview-font-size',
+              `${Math.round(s.previewFontSizePx * scale * 10) / 10}px`,
+            );
+          }
         }
       },
       onRemoteStream: (tileId: string, stream: MediaStream) => {
         setStreams((prev) => ({ ...prev, [tileId]: stream }));
       },
       onForceClose: () => {
-        if (typeof window !== 'undefined') {
-          try {
-            window.close();
-          } catch {
-            /* ignore */
-          }
-        }
+        closeSelfWindow();
       },
     });
     sendChildAction = conn.sendAction;
     conn.sendAction('request-sync', { kind: props.kind, targetId: props.targetId });
 
-    const onBeforeUnload = () => {
-      conn.sendAction('dock-back', { windowLabel, kind: props.kind, targetId: props.targetId });
-    };
-    window.addEventListener('beforeunload', onBeforeUnload);
-
     onCleanup(() => {
-      window.removeEventListener('beforeunload', onBeforeUnload);
       sendChildAction = null;
       conn.dispose();
     });
   });
 
+  const targetFeed = createMemo(() => snapshot().byTargetId?.[props.targetId]);
+  const chatChannelName = createMemo(
+    () => targetFeed()?.channelName || snapshot().activeChannelName,
+  );
+  const chatMessages = createMemo(() => targetFeed()?.messages ?? snapshot().messages);
+  const chatLiveTypers = createMemo(() => targetFeed()?.liveTypers ?? snapshot().liveTypers);
+  const activeTransfers = createMemo(() => targetFeed()?.transfers ?? snapshot().transfers);
+
   createEffect(() => {
-    const msgCount = snapshot().messages.length;
+    const msgCount = chatMessages().length;
     if (props.kind === 'chat' && msgCount >= 0 && logScrollRef) {
       queueMicrotask(() => {
         if (logScrollRef) logScrollRef.scrollTop = logScrollRef.scrollHeight;
+      });
+    }
+  });
+
+  createEffect(() => {
+    const streamSig = chatLiveTypers()
+      .map((s) => `${s.senderHandle}:${s.liveText.length}:${s.cursorPos}`)
+      .join('|');
+    if (props.kind === 'chat' && streamSig.length >= 0 && liveStreamsScrollRef) {
+      liveStreamsScrollRef.scrollTop = liveStreamsScrollRef.scrollHeight;
+      queueMicrotask(() => {
+        if (liveStreamsScrollRef) {
+          liveStreamsScrollRef.scrollTop = liveStreamsScrollRef.scrollHeight;
+        }
       });
     }
   });
@@ -171,22 +223,80 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     setDraft('');
   };
 
+  const isMac = isMacOsPlatform();
+  const isTauri = isTauriRuntime();
+  const popoutRootStyle = createMemo(() => {
+    const scale = Math.max(0.8, Math.min(1.5, snapshot().uiScale || 1));
+    const chatPx = snapshot().chatFontSizePx ?? 13;
+    const previewPx = snapshot().previewFontSizePx ?? 19;
+    return {
+      '--nt98-ui-scale': String(scale),
+      '--nt98-chat-font-size': `${Math.round(chatPx * scale * 10) / 10}px`,
+      '--nt98-preview-font-size': `${Math.round(previewPx * scale * 10) / 10}px`,
+    };
+  });
+
   return (
     <main
-      class="nt98-popout-shell win98-window-frame nt98-smoothed-font"
+      class={`nt98-popout-shell win98-window-frame ${
+        snapshot().crispPixelMode ? 'nt98-crisp-pixel' : 'nt98-smoothed-font'
+      } ${snapshot().reduceAnimations ? 'nt98-reduce-motion' : ''}`}
       data-theme={snapshot().themePreset}
       data-accent={snapshot().accentIntensity}
-      style={{
-        '--nt98-ui-scale': String(snapshot().uiScale || 1),
-      }}
+      style={popoutRootStyle()}
     >
       {/* Sleek Custom Pop-Out Top Bar with Pin On Top & Ghost Bar */}
       <header
         class={`nt98-popout-topbar ${ghostBar() ? 'is-ghost' : ''}`}
         data-tauri-drag-region
+        onDblClick={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('button')) return;
+          void ipcToggleMaximizeWindow();
+        }}
       >
         <div class="nt98-popout-topbar-left" data-tauri-drag-region>
-          <span class="nt98-pixel-icon" aria-hidden="true">
+          <Show when={isMac}>
+            <div class="nt98-macos-lights" role="group" aria-label="Popout Window Controls">
+              <button
+                type="button"
+                class="nt98-macos-light-btn"
+                onClick={dockBackAndClose}
+                aria-label="Close and Dock Back"
+                data-tip-title="Close & Dock Back"
+                data-tip="Close this pop-out window and return the panel to AGORA98."
+              >
+                <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                  <circle cx="6" cy="6" r="5.5" fill="#ff5f57" stroke="#e0443e" stroke-width="0.7" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                class="nt98-macos-light-btn"
+                onClick={() => void ipcMinimizeWindow()}
+                aria-label="Minimize Popout Window"
+                data-tip-title="Minimize"
+                data-tip="Minimize this pop-out window."
+              >
+                <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                  <circle cx="6" cy="6" r="5.5" fill="#febc2e" stroke="#d89e24" stroke-width="0.7" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                class="nt98-macos-light-btn"
+                onClick={() => void ipcToggleMaximizeWindow()}
+                aria-label="Maximize Popout Window"
+                data-tip-title="Maximize / Restore"
+                data-tip="Expand this pop-out window or restore its size."
+              >
+                <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                  <circle cx="6" cy="6" r="5.5" fill="#28c840" stroke="#1aab29" stroke-width="0.7" />
+                </svg>
+              </button>
+            </div>
+          </Show>
+          <span class="nt98-pixel-icon" aria-hidden="true" data-tauri-drag-region>
             98
           </span>
           <span class="nt98-popout-title" data-tauri-drag-region>
@@ -205,7 +315,8 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
             data-tip-title="Pin Always On Top"
             data-tip="Keep this popped-out window above games and all other desktop windows."
           >
-            [📌 {pinned() ? 'Pinned' : 'Pin On Top'}]
+            <span class="nt98-btn-label-full">📌 {pinned() ? 'Pinned' : 'Pin On Top'}</span>
+            <span class="nt98-btn-label-short">📌</span>
           </button>
 
           <button
@@ -215,18 +326,8 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
             data-tip-title="Ghost Bar Mode"
             data-tip="When enabled, this top bar fades to near-invisible (4% opacity) until you hover the window."
           >
-            [👻 Ghost Bar]
-          </button>
-
-          <button
-            type="button"
-            class="win98-btn nt98-caption-btn"
-            onClick={() => void ipcMinimizeWindow()}
-            aria-label="Minimize Popout Window"
-            data-tip-title="Minimize"
-            data-tip="Minimize this pop-out window."
-          >
-            _
+            <span class="nt98-btn-label-full">👻 Ghost Bar</span>
+            <span class="nt98-btn-label-short">👻</span>
           </button>
 
           <button
@@ -236,19 +337,44 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
             data-tip-title="Dock Back to Main Window"
             data-tip="Close this pop-out window and return the panel to the main AGORA98 console."
           >
-            [↙ Dock Back]
+            <span class="nt98-btn-label-full">↙ Dock Back</span>
+            <span class="nt98-btn-label-short">↙</span>
           </button>
 
-          <button
-            type="button"
-            class="win98-btn nt98-caption-btn win98-btn-danger"
-            onClick={dockBackAndClose}
-            aria-label="Close and Dock Back"
-            data-tip-title="Close & Dock Back"
-            data-tip="Close this OS window and dock the panel back into AGORA98."
-          >
-            ×
-          </button>
+          <Show when={!isMac}>
+            <button
+              type="button"
+              class="win98-btn nt98-caption-btn"
+              onClick={() => void ipcMinimizeWindow()}
+              aria-label="Minimize Popout Window"
+              data-tip-title="Minimize"
+              data-tip="Minimize this pop-out window."
+            >
+              _
+            </button>
+
+            <button
+              type="button"
+              class="win98-btn nt98-caption-btn"
+              onClick={() => void ipcToggleMaximizeWindow()}
+              aria-label="Maximize Popout Window"
+              data-tip-title="Maximize / Restore"
+              data-tip="Maximize or restore this pop-out window."
+            >
+              □
+            </button>
+
+            <button
+              type="button"
+              class="win98-btn nt98-caption-btn win98-btn-danger"
+              onClick={dockBackAndClose}
+              aria-label="Close and Dock Back"
+              data-tip-title="Close & Dock Back"
+              data-tip="Close this OS window and dock the panel back into AGORA98."
+            >
+              ×
+            </button>
+          </Show>
         </div>
       </header>
 
@@ -281,10 +407,14 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
                       <MediaStreamVideo
                         stream={stream}
                         fit={fitMode()}
-                        muted={tileId.startsWith('self:')}
-                        mirror={tileId === 'self:camera'}
+                        muted={
+                          tileId.startsWith('self:') ||
+                          tileId.endsWith(':camera') ||
+                          snapshot().speakerDeafened
+                        }
+                        mirror={tileId === 'self:camera' && shouldMirrorCameraStream(stream)}
                       />
-                      <span class="nt98-popout-tile-tag">{tileId}</span>
+                      <span class="nt98-popout-tile-tag">{friendlyPopoutTileTag(tileId)}</span>
                     </div>
                   )}
                 </For>
@@ -298,7 +428,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
                 class={`win98-btn ${fitMode() === 'cover' ? 'is-active' : ''}`}
                 onClick={() => setFitMode((m) => (m === 'contain' ? 'cover' : 'contain'))}
               >
-                {fitMode() === 'contain' ? '[Fit]' : '[Fill]'}
+                {fitMode() === 'contain' ? 'Fit' : 'Fill'}
               </button>
               <button
                 type="button"
@@ -338,8 +468,8 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
         <Show when={props.kind === 'chat'}>
           <div class="nt98-popout-chat-wrap">
             <div ref={logScrollRef} class="nt98-historic-log win98-inset">
-              <For each={snapshot().messages}>
-                {(msg) => (
+              <For each={chatMessages()}>
+                {(msg, idx) => (
                   <div class="nt98-msg-row">
                     <div class="nt98-msg-main">
                       <span class="nt98-msg-ts">[{msg.timestampHms}]</span>
@@ -354,20 +484,38 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
                           <span class="nt98-receipt" aria-hidden="true">
                             ✓
                           </span>
-                          <div class="nt98-receipt-tooltip" role="tooltip">
+                          <div
+                            class="nt98-receipt-tooltip"
+                            classList={{ 'is-below': idx() < 2 && chatMessages().length > 2 }}
+                            role="tooltip"
+                          >
                             <div class="nt98-receipt-tooltip-title">Seen On Screen (Encrypted)</div>
-                            <For each={msg.seenByMembers}>
-                              {(entry) => (
+                            <Show
+                              when={msg.seenByMembers.length > 0}
+                              fallback={
                                 <div class="nt98-receipt-member-row">
                                   <span style={{ color: 'var(--nt98-status-accent)' }}>
-                                    Seen by @{entry.reader_handle}
+                                    Seen on screen
                                   </span>
                                   <span style={{ color: 'var(--nt98-ui-muted)' }}>
-                                    at {entry.formatted_hms}
+                                    at {msg.firstSeenHms}
                                   </span>
                                 </div>
-                              )}
-                            </For>
+                              }
+                            >
+                              <For each={msg.seenByMembers}>
+                                {(entry) => (
+                                  <div class="nt98-receipt-member-row">
+                                    <span style={{ color: 'var(--nt98-status-accent)' }}>
+                                      Seen by @{entry.reader_handle}
+                                    </span>
+                                    <span style={{ color: 'var(--nt98-ui-muted)' }}>
+                                      at {entry.formatted_hms}
+                                    </span>
+                                  </div>
+                                )}
+                              </For>
+                            </Show>
                           </div>
                         </span>
                       </Show>
@@ -379,9 +527,9 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
 
             {/* Live Preview Deck in Pop-Out */}
             <div class="nt98-live-deck win98-inset" style={{ 'min-height': '64px', 'max-height': '120px' }}>
-              <div class="nt98-live-deck-streams">
+              <div ref={liveStreamsScrollRef} class="nt98-live-deck-streams">
                 <Show
-                  when={snapshot().liveTypers.length > 0}
+                  when={chatLiveTypers().length > 0}
                   fallback={
                     <div class="nt98-live-idle-placeholder">
                       Live typing preview active
@@ -393,26 +541,28 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
                     </div>
                   }
                 >
-                  <For each={snapshot().liveTypers}>
-                    {(stream) => (
-                      <div class={`nt98-live-stream-line ${stream.isSelf ? 'is-self-stream' : ''}`}>
-                        <span class="nt98-live-stream-user">@{stream.senderHandle}:</span>
-                        <span>{stream.liveText}</span>
-                        <span class="nt98-retro-dots" aria-hidden="true">
-                          <span class="nt98-retro-dot">.</span>
-                          <span class="nt98-retro-dot">.</span>
-                          <span class="nt98-retro-dot">.</span>
-                        </span>
-                      </div>
-                    )}
-                  </For>
+                  <div class="nt98-live-streams-stack">
+                    <For each={chatLiveTypers()}>
+                      {(stream) => (
+                        <div class={`nt98-live-stream-line ${stream.isSelf ? 'is-self-stream' : ''}`}>
+                          <span class="nt98-live-stream-user">@{stream.senderHandle}:</span>
+                          <span>{stream.liveText}</span>
+                          <span class="nt98-retro-dots" aria-hidden="true">
+                            <span class="nt98-retro-dot">.</span>
+                            <span class="nt98-retro-dot">.</span>
+                            <span class="nt98-retro-dot">.</span>
+                          </span>
+                        </div>
+                      )}
+                    </For>
+                  </div>
                 </Show>
               </div>
             </div>
 
             <form class="nt98-input-bar win98-outset-thin" onSubmit={submitChat}>
               <div class="nt98-input-field-wrap win98-inset">
-                <span class="nt98-prompt-prefix">#{snapshot().activeChannelName} &gt;</span>
+                <span class="nt98-prompt-prefix">{chatChannelName()} &gt;</span>
                 <input
                   type="text"
                   class="nt98-console-input"
@@ -423,9 +573,10 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
                     sendChildAction?.('send-keystroke', {
                       text: val,
                       cursorPos: e.currentTarget.selectionStart ?? val.length,
+                      channelId: props.targetId,
                     });
                   }}
-                  placeholder={`Message #${snapshot().activeChannelName} (Enter to send)...`}
+                  placeholder={`Message ${chatChannelName()} (Enter to send)...`}
                   autocomplete="off"
                   spellcheck={false}
                 />
@@ -441,10 +592,10 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
         <Show when={props.kind === 'files'}>
           <div class="nt98-popout-files-wrap win98-inset">
             <div class="nt98-sidebar-section-label">
-              Zero-Cache P2P BLAKE3 Bao Transfers ({snapshot().transfers.length} active)
+              Zero-Cache P2P BLAKE3 Bao Transfers ({activeTransfers().length} active)
             </div>
             <Show
-              when={snapshot().transfers.length > 0}
+              when={activeTransfers().length > 0}
               fallback={
                 <div class="nt98-popout-waiting">
                   <strong>No active P2P transfers</strong>
@@ -455,7 +606,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
                 </div>
               }
             >
-              <For each={snapshot().transfers}>
+              <For each={activeTransfers()}>
                 {(t) => {
                   const ratio = () => (t.total_bytes > 0 ? t.transferred_bytes / t.total_bytes : 0);
                   return (
@@ -481,6 +632,20 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
           </div>
         </Show>
       </div>
+      <Show when={isTauri}>
+        <div
+          class="nt98-popout-resize-grip"
+          onPointerDown={(e) => {
+            if (e.button === 0) {
+              e.preventDefault();
+              void ipcStartResizeDragging('SouthEast');
+            }
+          }}
+          data-tip-title="Resize Window"
+          data-tip="Drag the bottom-right corner to resize this pop-out window."
+        />
+      </Show>
+      <Win98Tooltip />
     </main>
   );
 };

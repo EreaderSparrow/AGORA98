@@ -6,6 +6,7 @@ import {
   activeDmId,
   dmThreads,
   ephemeralTransfers,
+  isMobileViewport,
   seedRealLocalFile,
 } from '../state/consoleStore';
 import type { EphemeralTransferDescriptor } from '../types/nt98';
@@ -73,10 +74,19 @@ export const P2pFileHubPanel: Component<{ compact?: boolean }> = (props) => {
       />
 
       <div class="nt98-filehub-head">
-        <strong>📁 P2P File Share</strong>
-        <span class="nt98-filehub-target" title={targetLabel()}>
-          → {targetLabel()}
-        </span>
+        <Show
+          when={!isMobileViewport()}
+          fallback={
+            <span class="nt98-filehub-target" title={targetLabel()}>
+              Sending to → {targetLabel()}
+            </span>
+          }
+        >
+          <strong>📁 P2P File Share</strong>
+          <span class="nt98-filehub-target" title={targetLabel()}>
+            → {targetLabel()}
+          </span>
+        </Show>
       </div>
 
       <div
@@ -88,28 +98,40 @@ export const P2pFileHubPanel: Component<{ compact?: boolean }> = (props) => {
             setHovering(true);
           }
         }}
-        onDragLeave={() => setHovering(false)}
+        onDragLeave={(e) => {
+          const next = e.relatedTarget as Node | null;
+          if (!next || !e.currentTarget.contains(next)) {
+            setHovering(false);
+          }
+        }}
         onDrop={(e) => {
           e.preventDefault();
           e.stopPropagation();
           setHovering(false);
           pickFile(e.dataTransfer?.files?.[0]);
         }}
-        data-tip-title="Drop a File Here"
-        data-tip="Drag any file from your computer into this box to send it directly to the people here — end-to-end encrypted, with zero cloud storage."
+        data-tip-title={isMobileViewport() ? 'Send a File Directly' : 'Drop a File Here'}
+        data-tip="Send any file directly to the people here — end-to-end encrypted, with zero cloud storage."
       >
-        <div class="nt98-filehub-drop-title">Drag &amp; drop a file here</div>
+        <div class="nt98-filehub-drop-title">
+          {isMobileViewport() ? 'Tap below to send any file directly' : 'Drag & drop a file here'}
+        </div>
         <div class="nt98-filehub-drop-sub">
           Direct peer-to-peer · encrypted · nothing is stored on any server
         </div>
         <button
           type="button"
           class="win98-btn win98-btn-primary"
+          style={
+            isMobileViewport()
+              ? { width: '100%', 'min-height': '48px', 'font-size': '14px', 'font-weight': '700' }
+              : undefined
+          }
           onClick={() => fileInputRef?.click()}
           data-tip-title="Select File to Send"
-          data-tip="Pick a file on your computer. It streams straight to the other person (Direct P2P) and vanishes from this list the moment it finishes."
+          data-tip="Pick a file on your device. It streams straight to the other person (Direct P2P) and vanishes from this list the moment it finishes."
         >
-          [Select File to Send (Direct P2P)]
+          Select File to Send (Direct P2P)
         </button>
       </div>
 
@@ -126,7 +148,11 @@ export const P2pFileHubPanel: Component<{ compact?: boolean }> = (props) => {
             {(t) => (
               <div class="nt98-filehub-card win98-outset-thin" role="listitem">
                 <div class="nt98-filehub-card-top">
-                  <strong class="nt98-filehub-file" title={t.file_name}>
+                  <strong
+                    class="nt98-filehub-file"
+                    title={t.file_name}
+                    style={{ 'min-width': '0', 'overflow-wrap': 'anywhere', 'word-break': 'break-word' }}
+                  >
                     {t.file_name}
                   </strong>
                   <span class="nt98-filehub-size">
@@ -150,26 +176,43 @@ export const P2pFileHubPanel: Component<{ compact?: boolean }> = (props) => {
                 <Show when={t.status_note}>
                   <div class="nt98-filehub-note">{t.status_note}</div>
                 </Show>
-                <div class="nt98-filehub-actions">
+                <div
+                  class="nt98-filehub-actions"
+                  style={
+                    isMobileViewport()
+                      ? { display: 'flex', gap: '8px', 'flex-wrap': 'wrap', width: '100%' }
+                      : undefined
+                  }
+                >
                   <Show when={t.can_accept}>
                     <button
                       type="button"
                       class="win98-btn win98-btn-green"
+                      style={
+                        isMobileViewport()
+                          ? { flex: '1', 'min-height': '48px', 'font-size': '14px', 'font-weight': '700' }
+                          : undefined
+                      }
                       onClick={() => void acceptIncomingP2pTransfer(t.transfer_id)}
                       data-tip-title="Accept & Save"
                       data-tip="Choose where to save the file. It is decrypted and verified chunk by chunk as it arrives."
                     >
-                      [Accept &amp; Save]
+                      Accept &amp; Save
                     </button>
                   </Show>
                   <button
                     type="button"
                     class="win98-btn win98-btn-danger"
+                    style={
+                      isMobileViewport()
+                        ? { flex: '1', 'min-height': '48px', 'font-size': '14px', 'font-weight': '700' }
+                        : undefined
+                    }
                     onClick={() => void abortTransferAndVanish(t.transfer_id)}
                     data-tip-title="Cancel Transfer"
                     data-tip="Stop this transfer now. It disappears immediately for everyone and leaves nothing behind."
                   >
-                    [Cancel]
+                    Cancel
                   </button>
                 </div>
               </div>

@@ -71,6 +71,7 @@ import {
   ipcAcknowledgeViewportRender,
   ipcCommitEncryptedMessage,
   ipcConfigureUncappedScreenshare,
+  ipcEnforceDesktopMinWindowSize,
   ipcGetPlatformMediaCapabilities,
   ipcGetRuntimeTelemetry,
   ipcListEphemeralTransfers,
@@ -80,7 +81,7 @@ import {
   ipcSetTraySuspensionMode,
   ipcStartEphemeralP2pOffer,
   ipcStopUncappedScreenshare,
-  isAndroidPlatform,
+  isMobilePlatform,
   protocolSim,
   simAdvanceTransfersTick,
   simCompleteTransferAndVanishNow,
@@ -339,8 +340,14 @@ function applyPreferencesToDocument(prefs: UserPreferences): void {
   root.setAttribute('data-theme', prefs.themePreset);
   root.setAttribute('data-accent', prefs.accentIntensity);
   root.style.setProperty('--nt98-ui-scale', String(clampUiScale(prefs.uiScale)));
-  root.style.setProperty('--nt98-chat-font-size', `${prefs.chatFontSizePx}px`);
-  root.style.setProperty('--nt98-preview-font-size', `${prefs.previewFontSizePx}px`);
+  root.style.setProperty(
+    '--nt98-chat-font-size',
+    `calc(${prefs.chatFontSizePx}px * var(--nt98-ui-scale, 1))`,
+  );
+  root.style.setProperty(
+    '--nt98-preview-font-size',
+    `calc(${prefs.previewFontSizePx}px * var(--nt98-ui-scale, 1))`,
+  );
 }
 
 /* ==========================================================================
@@ -754,7 +761,7 @@ const [liveScreenStats, setLiveScreenStats] = createSignal<LiveScreenStats>({
   bitrateKbps: 0,
   sframeFrames: 0,
   codecLabel: 'STANDBY',
-  note: 'Click [Share Screen] to broadcast your display end-to-end encrypted',
+  note: 'Click Share Screen to broadcast your display end-to-end encrypted',
 });
 
 const [liveScreenStream, setLiveScreenStream] = createSignal<MediaStream | null>(null);
@@ -997,14 +1004,14 @@ function defaultLayoutConfig(): WorkspaceLayoutConfig {
     preset: 'discord',
     leftSidebarWidthPx: 248,
     leftSidebarCollapsed: false,
-    rightPanelWidthPx: 268,
+    rightPanelWidthPx: 276,
     rightPanelOpen: true,
-    rightPanelTab: 'members',
+    rightPanelTab: 'split',
     mediaStageDock: 'top',
     mediaStageHeightPx: 280,
     mediaStageWidthPx: 460,
     mediaStageFloating: { ...DEFAULT_STAGE_FLOATING },
-    previewDeckHeightPx: 96,
+    previewDeckHeightPx: 104,
     tileLayouts: {},
   };
 }
@@ -1041,10 +1048,11 @@ function normalizeLayout(
     for (const [id, t] of Object.entries(r.tileLayouts)) {
       if (!t || typeof t !== 'object') continue;
       const placements = ['grid', 'dock-left', 'dock-right', 'pip'];
+      const rawH = Number(t.heightPx);
       tiles[id] = {
         tileId: id,
         placement: placements.includes(t.placement) ? t.placement : 'grid',
-        heightPx: clampNum(t.heightPx, 90, 560, 180),
+        heightPx: Number.isFinite(rawH) && rawH > 0 ? clampNum(rawH, 120, 640, 220) : 0,
         floatingRect: normalizeRect(t.floatingRect, DEFAULT_TILE_RECT),
       };
     }
@@ -1225,7 +1233,7 @@ export function updateVideoTileLayout(tileId: string, patch: Partial<VideoTileLa
   const prev: VideoTileLayout = cur.tileLayouts[tileId] ?? {
     tileId,
     placement: 'grid',
-    heightPx: 180,
+    heightPx: 0,
     floatingRect: { ...DEFAULT_TILE_RECT },
   };
   const next: VideoTileLayout = {
@@ -1245,9 +1253,7 @@ export function setRightPanelTab(tab: RightPanelTabId): void {
 
 export function openFileSharePanel(): void {
   const cur = layoutConfig();
-  // `split` already shows Members + 📁 P2P File Share together
-  const tab: RightPanelTabId = cur.rightPanelTab === 'split' ? 'split' : 'files';
-  setLayoutAndPersist(normalizeLayout({ ...cur, rightPanelTab: tab, rightPanelOpen: true }));
+  setLayoutAndPersist(normalizeLayout({ ...cur, rightPanelTab: 'split', rightPanelOpen: true }));
 }
 
 const memberListOpen = (): boolean => layoutConfig().rightPanelOpen;
@@ -1259,7 +1265,7 @@ function setMemberListOpen(next: boolean | ((prev: boolean) => boolean)): void {
     normalizeLayout({
       ...cur,
       rightPanelOpen: value,
-      rightPanelTab: value && cur.rightPanelTab === 'files' ? 'members' : cur.rightPanelTab,
+      rightPanelTab: 'split',
     }),
   );
 }
@@ -1283,14 +1289,35 @@ function hasActiveVideoContent(): boolean {
 function ensureVideoStageHeight(): void {
   if (!hasActiveVideoContent()) return;
   const s = uiScale();
-  const minThreshold = Math.round(310 * s);
+  const vh = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800;
+  const idealH = Math.min(
+    Math.max(Math.round(280 * s), Math.round(vh * 0.50)),
+    Math.round(420 * s),
+  );
+  const minThreshold = Math.min(idealH, Math.round(350 * s));
   const cur = layoutConfig();
-  if (cur.mediaStageHeightPx < minThreshold) {
+  // Also clear any legacy forced tile heights so 16:9 camera & screen share show 100% uncropped automatically
+  const prevTiles = cur.tileLayouts ?? {};
+  let resetLegacyTileHeight = false;
+  const cleanedTiles: Record<string, VideoTileLayout> = {};
+  for (const [id, tl] of Object.entries(prevTiles)) {
+    if (tl && (tl.heightPx === 180 || tl.heightPx === 210)) {
+      cleanedTiles[id] = { ...tl, heightPx: 0 };
+      resetLegacyTileHeight = true;
+    } else if (tl) {
+      cleanedTiles[id] = tl;
+    }
+  }
+  if (cur.mediaStageHeightPx < minThreshold || resetLegacyTileHeight) {
     setLayoutAndPersist(
-      normalizeLayout({
-        ...cur,
-        mediaStageHeightPx: Math.round(320 * s),
-      }, s),
+      normalizeLayout(
+        {
+          ...cur,
+          mediaStageHeightPx: Math.max(cur.mediaStageHeightPx, idealH),
+          tileLayouts: resetLegacyTileHeight ? cleanedTiles : cur.tileLayouts,
+        },
+        s,
+      ),
     );
   }
 }
@@ -1327,11 +1354,77 @@ const [activeMagneticDragTile, setActiveMagneticDragTile] = createSignal<Desktop
 const [hoveredMagneticZone, setHoveredMagneticZone] = createSignal<MagneticSnapZone | null>(null);
 
 const [poppedOutWindows, setPoppedOutWindows] = createSignal<PopoutWindowSpec[]>([]);
+const [popoutLiveStreamsByChannel, setPopoutLiveStreamsByChannel] = createSignal<
+  Record<string, LiveTyperStream | undefined>
+>({});
+const popoutDraftsByChannel: Record<string, string> = {};
+
+function resolveChannelById(targetId?: string): Nt98TextChannel {
+  const chId = (targetId ?? '').trim();
+  if (!chId || chId === 'main' || chId === activeChannel().id) {
+    return activeChannel();
+  }
+  if (chId.startsWith('dm:')) {
+    const thread = dmThreadsAll().find((t) => t.id === chId);
+    if (thread) {
+      return {
+        id: thread.id,
+        name: `@${thread.peerHandle}`,
+        topic: `Private end-to-end encrypted direct message with ${thread.peerDisplayName} (@${thread.peerHandle})`,
+        mlsEpoch: dmEpochs()[thread.id] ?? 1,
+        cipherSuiteLabel: 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (0x0003)',
+        rolePolicy: '256-Bit E2EE Direct Message',
+        memberHandles: [localHandle(), thread.peerHandle],
+      };
+    }
+  }
+  for (const srv of servers()) {
+    const found = srv.textChannels.find((c) => c.id === chId);
+    if (found) return found;
+  }
+  return activeChannel();
+}
+
+function buildChannelFeedForPopout(targetId: string) {
+  const ch = resolveChannelById(targetId);
+  const resolvedId = ch.id;
+  const channelName = resolvedId.startsWith('dm:') ? ch.name : `#${ch.name}`;
+  const messages = messagesByChannel()[resolvedId] ?? [];
+  const live = liveTransfers().filter((t) => t.channel_id === resolvedId && t.phase === 'ActiveSwarm');
+  const sim = simTransfers().filter((t) => t.channel_id === resolvedId && t.phase === 'ActiveSwarm');
+  const peers = Object.values(peerLiveStreams()).filter(
+    (p) => (!p.channelId && resolvedId === activeChannel().id) || p.channelId === resolvedId,
+  );
+  const selfStream =
+    resolvedId === activeChannel().id
+      ? localLiveStream()
+      : (popoutLiveStreamsByChannel()[resolvedId] ?? null);
+  const liveTypers =
+    selfStream && selfStream.liveText.length > 0 ? [...peers, selfStream] : peers;
+  return {
+    channelName,
+    messages,
+    liveTypers,
+    transfers: [...live, ...sim],
+  };
+}
 
 function buildPopoutSnapshot(): PopoutSyncSnapshot {
   const ch = activeChannel();
   const p = userPrefs();
   const dev = deviceState();
+  const byTargetId: NonNullable<PopoutSyncSnapshot['byTargetId']> = {};
+  const targetIds = new Set<string>([ch.id]);
+  for (const w of poppedOutWindows()) {
+    if (w.targetId && w.targetId !== 'main') {
+      targetIds.add(w.targetId);
+    }
+  }
+  for (const tid of targetIds) {
+    if (tid) {
+      byTargetId[tid] = buildChannelFeedForPopout(tid);
+    }
+  }
   return {
     activeChannelName: ch.id.startsWith('dm:') ? ch.name : `#${ch.name}`,
     messages: activeChannelMessages(),
@@ -1345,6 +1438,11 @@ function buildPopoutSnapshot(): PopoutSyncSnapshot {
     uiScale: uiScale(),
     themePreset: p.themePreset,
     accentIntensity: p.accentIntensity,
+    crispPixelMode: p.crispPixelMode,
+    reduceAnimations: p.reduceAnimations,
+    chatFontSizePx: p.chatFontSizePx,
+    previewFontSizePx: p.previewFontSizePx,
+    byTargetId,
   };
 }
 
@@ -1476,12 +1574,14 @@ export function commitMagneticTileDrop(tile: DesktopTileId, zone: MagneticSnapZo
   }
 }
 
-const [viewportWidth, setViewportWidth] = createSignal<number>(
+const [_viewportWidth, setViewportWidth] = createSignal<number>(
   typeof window !== 'undefined' ? window.innerWidth : 1280,
 );
-export const isMobileViewport = createMemo<boolean>(
-  () => isAndroidPlatform() || viewportWidth() < 820,
-);
+/**
+ * Mobile shell activates ONLY on actual mobile platforms (Android / handheld mobile UA or `?mobile=1`),
+ * NEVER when narrowing the desktop Windows / macOS / Linux window!
+ */
+export const isMobileViewport = createMemo<boolean>(() => isMobilePlatform());
 const [mobileActiveTab, setMobileActiveTab] = createSignal<MobileTabId>('friends');
 
 /* ==========================================================================
@@ -3320,8 +3420,18 @@ export function updateUserPrefs(patch: Partial<UserPreferences>): void {
 }
 
 export function openSettingsModal(tab: SettingsTabId = 'profile'): void {
-  setSettingsActiveTab(tab);
-  setSettingsModalOpen(true);
+  if (profileSetupModalOpen() && !hasCompletedProfileSetup()) return;
+  batch(() => {
+    setGettingStartedModalOpen(false);
+    setRelayModalOpen(false);
+    setScreenShareModalOpen(false);
+    setCryptoModalOpen(false);
+    if (hasCompletedProfileSetup()) {
+      setProfileSetupModalOpen(false);
+    }
+    setSettingsActiveTab(tab);
+    setSettingsModalOpen(true);
+  });
 }
 
 export function closeSettingsModal(): void {
@@ -3329,8 +3439,18 @@ export function closeSettingsModal(): void {
 }
 
 export function openGettingStartedModal(tab: 'create' | 'join' | 'setup' = 'create'): void {
-  setGettingStartedTab(tab);
-  setGettingStartedModalOpen(true);
+  if (profileSetupModalOpen() && !hasCompletedProfileSetup()) return;
+  batch(() => {
+    setSettingsModalOpen(false);
+    setRelayModalOpen(false);
+    setScreenShareModalOpen(false);
+    setCryptoModalOpen(false);
+    if (hasCompletedProfileSetup()) {
+      setProfileSetupModalOpen(false);
+    }
+    setGettingStartedTab(tab);
+    setGettingStartedModalOpen(true);
+  });
 }
 
 export function closeGettingStartedModal(): void {
@@ -3369,6 +3489,31 @@ export function updateDeviceState(patch: Partial<DeviceSelectionState>): void {
   if (patch.speakerDeviceId !== undefined) {
     void voiceEngine?.setSpeakerDevice(patch.speakerDeviceId);
     void remoteVoicePlayer?.setSpeakerDevice(patch.speakerDeviceId);
+  }
+  if (
+    patch.cameraDeviceId !== undefined &&
+    patch.cameraActive !== false &&
+    localCameraStream() !== null
+  ) {
+    const prevStream = localCameraStream();
+    void deviceManager
+      .startCameraPreview(next.cameraDeviceId, next.cameraResolution, next.cameraFps)
+      .then((stream: MediaStream) => {
+        if (prevStream) {
+          for (const tr of prevStream.getTracks()) tr.stop();
+        }
+        setLocalCameraStream(stream);
+        const [videoTrack] = stream.getVideoTracks();
+        if (videoTrack) {
+          videoTrack.onended = () => {
+            setLocalCameraStream(null);
+            updateDeviceState({ cameraActive: false });
+            syncLocalMediaToMesh();
+          };
+        }
+        syncLocalMediaToMesh();
+      })
+      .catch(() => undefined);
   }
   if (patch.outputVolumePct !== undefined) {
     remoteVoicePlayer?.setOutputVolume(patch.outputVolumePct);
@@ -3452,6 +3597,7 @@ export async function toggleCameraActive(): Promise<void> {
     );
     setLocalCameraStream(stream);
     updateDeviceState({ cameraActive: true });
+    void refreshHardwareDevices(false);
     const [videoTrack] = stream.getVideoTracks();
     if (videoTrack) {
       videoTrack.onended = () => {
@@ -4255,7 +4401,6 @@ export async function startLiveUncappedScreenShare(
 ): Promise<void> {
   setScreenShareConfig(nextConfig);
   const mediaGrp = mediaGroup();
-  await syncExportersAndSFrameRing(mediaGrp.id, mediaGrp.epoch, true);
 
   if (screenEngine?.active) {
     await screenEngine.applyConfig({
@@ -4264,6 +4409,7 @@ export async function startLiveUncappedScreenShare(
       fps: nextConfig.fps,
       targetBitrateKbps: nextConfig.target_bitrate_kbps,
     });
+    await syncExportersAndSFrameRing(mediaGrp.id, mediaGrp.epoch, true);
     const snap = await ipcConfigureUncappedScreenshare(nextConfig);
     setMediaTelemetry(snap);
     return;
@@ -4318,12 +4464,24 @@ export async function startLiveUncappedScreenShare(
     },
   });
 
-  const started = await screenEngine.start({
-    width: nextConfig.width,
-    height: nextConfig.height,
-    fps: nextConfig.fps,
-    targetBitrateKbps: nextConfig.target_bitrate_kbps,
-  });
+  let started;
+  try {
+    // Invoke start() synchronously before any pre-await so WebView keeps transient user activation!
+    started = await screenEngine.start({
+      width: nextConfig.width,
+      height: nextConfig.height,
+      fps: nextConfig.fps,
+      targetBitrateKbps: nextConfig.target_bitrate_kbps,
+    });
+  } catch (err) {
+    screenEngine = null;
+    setHoverStatusHint(
+      `Screen share canceled or unavailable (${(err as Error)?.name ?? 'not supported'})`,
+    );
+    return;
+  }
+
+  await syncExportersAndSFrameRing(mediaGrp.id, mediaGrp.epoch, true);
 
   setLiveScreenStream(started.stream);
   syncLocalMediaToMesh();
@@ -5709,7 +5867,7 @@ relayClient.setHandlers({
         total_chunks: totalChunks,
         chunks_done: 0,
         can_accept: true,
-        status_note: `Incoming encrypted file from @${msg.from} — click [ACCEPT & SAVE STREAM]`,
+        status_note: `Incoming encrypted file from @${msg.from} — click Accept & Save`,
       });
     } else if (msg.type === 'accept') {
       const job = outboundJobs.get(id);
@@ -5750,6 +5908,7 @@ export function initConsoleRuntime(): () => void {
 
   applyPreferencesToDocument(userPrefs());
   void ipcSetCloseToTrayEnabled(closeToTrayEnabled());
+  void ipcEnforceDesktopMinWindowSize();
 
   if (PERSIST_ENABLED && typeof localStorage !== 'undefined' && userProfile().secretSeedHex) {
     void encryptHistorySnapshot(userProfile().secretSeedHex, FRIEND_SECRET_STORAGE_KEY, [
@@ -5881,6 +6040,167 @@ export function initConsoleRuntime(): () => void {
     return dispose;
   });
 
+  const resolvePopoutTargetChannelId = (windowLabel: string, payload: unknown): string => {
+    const explicit =
+      typeof (payload as { channelId?: unknown } | undefined)?.channelId === 'string'
+        ? String((payload as { channelId: string }).channelId).trim()
+        : '';
+    if (explicit && explicit !== 'main') return explicit;
+    const spec = poppedOutWindows().find((w) => w.windowLabel === windowLabel);
+    if (spec?.targetId && spec.targetId !== 'main') return spec.targetId;
+    return activeChannel().id;
+  };
+
+  const handlePopoutKeystrokeForChannel = async (
+    targetChannelId: string,
+    nextValue: string,
+    cursorPos: number,
+  ): Promise<void> => {
+    if (!targetChannelId || targetChannelId === activeChannel().id) {
+      await handleLocalInputUpdate(nextValue, cursorPos);
+      return;
+    }
+    const channel = resolveChannelById(targetChannelId);
+    if (!channel.id) return;
+    const prevValue = popoutDraftsByChannel[channel.id] ?? '';
+    const isBackspace = nextValue.length < prevValue.length;
+    popoutDraftsByChannel[channel.id] = nextValue;
+
+    const updatePopoutStream = (seq: number) => {
+      setPopoutLiveStreamsByChannel((prev) => {
+        const copy = { ...prev };
+        if (nextValue.length === 0) {
+          delete copy[channel.id];
+        } else {
+          copy[channel.id] = {
+            senderLeaf: localLeaf(),
+            senderHandle: localHandle(),
+            isSelf: true,
+            liveText: nextValue,
+            cursorPos,
+            monotonicSeq: seq,
+            mlsEpoch: channel.mlsEpoch,
+            isBackspace,
+            updatedAtMs: Date.now(),
+            channelId: channel.id,
+          };
+        }
+        return copy;
+      });
+    };
+
+    if (relayClient.isLive()) {
+      const sent = await relayClient.sendKeystroke(
+        channel.id,
+        nextValue,
+        cursorPos,
+        isBackspace,
+        false,
+      );
+      if (sent) {
+        setKeystrokeStats((prev) => ({
+          ...prev,
+          sent_datagrams: prev.sent_datagrams + 1,
+        }));
+        setLastWireDissection(sent.dissection);
+        updatePopoutStream(sent.seq);
+        return;
+      }
+    }
+
+    const stats = await ipcSendKeystrokeDatagram(
+      channel.id,
+      nextValue,
+      cursorPos,
+      isBackspace,
+      false,
+    );
+    setKeystrokeStats({ ...stats });
+    setLastWireDissection(protocolSim.lastWireDissection);
+    updatePopoutStream(protocolSim.localMonotonicSeq);
+  };
+
+  const commitPopoutMessageForChannel = async (
+    targetChannelId: string,
+    rawInput: string,
+  ): Promise<void> => {
+    const raw = rawInput.trim();
+    if (!raw) return;
+    if (!targetChannelId || targetChannelId === activeChannel().id) {
+      setLocalDraft(raw);
+      await commitLocalMessage();
+      return;
+    }
+    const channel = resolveChannelById(targetChannelId);
+    if (!channel.id) return;
+    popoutDraftsByChannel[channel.id] = '';
+    setPopoutLiveStreamsByChannel((prev) => {
+      if (!(channel.id in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[channel.id];
+      return copy;
+    });
+
+    const myHandle = localHandle();
+    const myLeaf = localLeaf();
+
+    if (relayClient.isLive()) {
+      const cleared = await relayClient.sendKeystroke(channel.id, '', 0, false, true);
+      if (cleared) {
+        setKeystrokeStats((prev) => ({ ...prev, sent_datagrams: prev.sent_datagrams + 1 }));
+        setLastWireDissection(cleared.dissection);
+      }
+      const now = Date.now();
+      const msgId = `mls-${toHex(randomBytes(8))}`;
+      const newMsg: ConsoleHistoricMessage = {
+        id: msgId,
+        channelId: channel.id,
+        timestampHms: formatHms(now),
+        committedAtMs: now,
+        senderLeaf: myLeaf,
+        senderHandle: myHandle,
+        isSelf: true,
+        body: raw,
+        mlsEpoch: channel.mlsEpoch,
+        plaintextReady: true,
+        viewportIntersected: true,
+        firstSeenHms: null,
+        seenByMembers: [],
+        justCommittedUpward: true,
+      };
+      appendHistoricMessage(channel.id, newMsg);
+      await relayClient.sendAppMessage(channel.id, msgId, raw, now);
+      if (channel.id.startsWith('dm:')) {
+        touchDmThread(channel.id, { lastMessageAtMs: now });
+        const carrier = dmServerOf[channel.id] ?? activeServer().id;
+        if (carrier) sendHistorySync(carrier, channel.id, [newMsg]);
+      }
+      return;
+    }
+
+    const clearStats = await ipcSendKeystrokeDatagram(channel.id, '', 0, false, true);
+    setKeystrokeStats({ ...clearStats });
+    setLastWireDissection(protocolSim.lastWireDissection);
+    const dto = await ipcCommitEncryptedMessage(channel.id, raw);
+    const newMsg: ConsoleHistoricMessage = {
+      id: dto.message_id,
+      channelId: channel.id,
+      timestampHms: formatHms(dto.committed_at_ms),
+      committedAtMs: dto.committed_at_ms,
+      senderLeaf: myLeaf,
+      senderHandle: myHandle,
+      isSelf: true,
+      body: raw,
+      mlsEpoch: dto.mls_epoch,
+      plaintextReady: true,
+      viewportIntersected: false,
+      firstSeenHms: null,
+      seenByMembers: [],
+      justCommittedUpward: true,
+    };
+    appendHistoricMessage(channel.id, newMsg);
+  };
+
   const disposePopoutActions = popoutManager.onPopoutAction((action) => {
     switch (action.type) {
       case 'dock-back':
@@ -5894,14 +6214,25 @@ export function initConsoleRuntime(): () => void {
               ? String((action.payload as { text: string }).text)
               : '';
         if (text.trim()) {
-          setLocalDraft(text);
-          void commitLocalMessage();
+          const targetId = resolvePopoutTargetChannelId(action.windowLabel, action.payload);
+          void commitPopoutMessageForChannel(targetId, text);
         }
         break;
       }
       case 'send-keystroke': {
-        const text = typeof action.payload === 'string' ? action.payload : '';
-        void handleLocalInputUpdate(text, text.length);
+        const raw = action.payload;
+        const text =
+          typeof raw === 'string'
+            ? raw
+            : typeof (raw as { text?: unknown } | undefined)?.text === 'string'
+              ? String((raw as { text: string }).text)
+              : '';
+        const cursorPos =
+          typeof (raw as { cursorPos?: unknown } | undefined)?.cursorPos === 'number'
+            ? Number((raw as { cursorPos: number }).cursorPos)
+            : text.length;
+        const targetId = resolvePopoutTargetChannelId(action.windowLabel, raw);
+        void handlePopoutKeystrokeForChannel(targetId, text, cursorPos);
         break;
       }
       case 'toggle-mic':

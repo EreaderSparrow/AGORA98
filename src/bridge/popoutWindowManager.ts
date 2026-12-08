@@ -90,6 +90,13 @@ export function parsePopoutQuery(
   };
 }
 
+export interface PopoutTargetChannelFeed {
+  channelName: string;
+  messages: ConsoleHistoricMessage[];
+  liveTypers: LiveTyperStream[];
+  transfers: EphemeralTransferDescriptor[];
+}
+
 export interface PopoutSyncSnapshot {
   activeChannelName: string;
   messages: ConsoleHistoricMessage[];
@@ -103,6 +110,11 @@ export interface PopoutSyncSnapshot {
   uiScale: number;
   themePreset: ThemePresetId;
   accentIntensity: AccentIntensity;
+  crispPixelMode?: boolean;
+  reduceAnimations?: boolean;
+  chatFontSizePx?: number;
+  previewFontSizePx?: number;
+  byTargetId?: Record<string, PopoutTargetChannelFeed>;
 }
 
 export type PopoutActionType =
@@ -495,8 +507,8 @@ export class PopoutWindowManager {
   }): Promise<{ mode: 'tauri' | 'browser' | 'inline-fallback'; windowLabel: string }> {
     const windowLabel = buildPopoutWindowLabel(spec.kind, spec.targetId);
     const defaults = defaultDimensionsForKind(spec.kind);
-    const width = Math.max(320, Math.round(spec.width ?? defaults.width));
-    const height = Math.max(220, Math.round(spec.height ?? defaults.height));
+    const width = Math.max(420, Math.round(spec.width ?? defaults.width));
+    const height = Math.max(300, Math.round(spec.height ?? defaults.height));
     const query = `popout=${encodeURIComponent(spec.kind)}&target=${encodeURIComponent(spec.targetId)}&title=${encodeURIComponent(spec.title)}&label=${encodeURIComponent(windowLabel)}`;
     const tauriUrl = `index.html?${query}`;
 
@@ -518,8 +530,8 @@ export class PopoutWindowManager {
           title: spec.title,
           width,
           height,
-          minWidth: 320,
-          minHeight: 220,
+          minWidth: 420,
+          minHeight: 300,
           decorations: false,
           alwaysOnTop: false,
           resizable: true,

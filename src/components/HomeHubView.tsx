@@ -11,31 +11,38 @@ import {
   addFriendByInviteOrHandle,
   callActive,
   callFriend,
-  deviceState,
   dmThreadsAll,
+  dockBackOsWindow,
   exportIdentityBackupJson,
   friendsList,
   hangUpCall,
   homeSubView,
+  isPanelPoppedOut,
   knownMembersAcrossServers,
   layoutConfig,
   localHandle,
   myFriendInviteUri,
   openFriendDm,
-  openSettingsModal,
+  popOutPanelToOsWindow,
+  poppedOutWindows,
   removeFriend,
   saveUserProfile,
+  scaledMinBounds,
   seedRealLocalFile,
   selectHomeDms,
   selectHomeFriends,
   selectHomeProfile,
-  toggleMicMute,
-  toggleSpeakerDeafen,
+  updateLayoutConfig,
   userProfile,
 } from '../state/consoleStore';
 import type { FriendRecord, UserPresenceStatus } from '../types/nt98';
-import { ConsoleViewport } from './ConsoleViewport';
-import { LiveVoiceScreenDeck, mediaStageHasContent } from './LiveVoiceScreenDeck';
+import { ConsoleViewport, RightDockPanel } from './ConsoleViewport';
+import {
+  LiveVoiceScreenDeck,
+  mediaStageHasContent,
+  mediaStageHasVideo,
+} from './LiveVoiceScreenDeck';
+import { UserProfileHardwareDock } from './UserProfileHardwareDock';
 
 const AVATAR_SWATCHES = [
   '#2bd968',
@@ -49,10 +56,10 @@ const AVATAR_SWATCHES = [
 ] as const;
 
 const PRESENCE_OPTIONS: Array<{ value: UserPresenceStatus; label: string; color: string }> = [
-  { value: 'online', label: 'Online', color: '#2bd968' },
-  { value: 'idle', label: 'Idle', color: '#e0a630' },
-  { value: 'dnd', label: 'Do Not Disturb', color: '#e05252' },
-  { value: 'invisible', label: 'Invisible', color: '#6b6b6b' },
+  { value: 'online', label: 'Online', color: 'var(--nt98-status-accent)' },
+  { value: 'idle', label: 'Idle', color: 'var(--nt98-status-warn)' },
+  { value: 'dnd', label: 'Do Not Disturb', color: 'var(--nt98-status-danger)' },
+  { value: 'invisible', label: 'Invisible', color: 'var(--nt98-ui-dim)' },
 ];
 
 function monogramOf(displayName: string, handle: string): string {
@@ -65,10 +72,10 @@ function monogramOf(displayName: string, handle: string): string {
 }
 
 function presenceDotColor(status: UserPresenceStatus | undefined, online: boolean): string {
-  if (!online || status === 'invisible') return '#5e5e5e';
-  if (status === 'idle') return '#e0a630';
-  if (status === 'dnd') return '#e05252';
-  return '#2bd968';
+  if (!online || status === 'invisible') return 'var(--nt98-ui-dim)';
+  if (status === 'idle') return 'var(--nt98-status-warn)';
+  if (status === 'dnd') return 'var(--nt98-status-danger)';
+  return 'var(--nt98-status-accent)';
 }
 
 const StatusDotSvg: Component<{ color: string; size?: number }> = (props) => {
@@ -443,135 +450,8 @@ export const HomeHubView: Component = () => {
           </Show>
         </div>
 
-        {/* Bottom Mini User Status Card */}
-        <div
-          class="nt98-user-dock win98-inset"
-          style={{ padding: '6px', display: 'flex', 'flex-direction': 'column', gap: '6px' }}
-        >
-          <div
-            style={{
-              display: 'flex',
-              'align-items': 'center',
-              gap: '7px',
-              'min-width': 0,
-            }}
-          >
-            <div
-              onClick={() => selectHomeProfile()}
-              role="button"
-              tabIndex={0}
-              style={{
-                width: '28px',
-                height: '28px',
-                'background-color': userProfile().avatarColor || '#2bd968',
-                color: '#050505',
-                display: 'grid',
-                'place-items': 'center',
-                'font-weight': '800',
-                'font-size': '11px',
-                border: '1px solid var(--nt98-ui-bevel-hi)',
-                cursor: 'pointer',
-                'flex-shrink': 0,
-              }}
-              title="Edit Profile"
-            >
-              {monogramOf(userProfile().displayName, userProfile().handle)}
-            </div>
-            <div style={{ flex: '1 1 auto', 'min-width': 0 }}>
-              <div
-                style={{
-                  display: 'flex',
-                  'align-items': 'center',
-                  gap: '5px',
-                  'font-size': '12px',
-                  'font-weight': '700',
-                  color: 'var(--nt98-ui-text-bright)',
-                }}
-              >
-                <StatusDotSvg
-                  color={presenceDotColor(userProfile().presenceStatus, true)}
-                  size={8}
-                />
-                <span
-                  style={{
-                    overflow: 'hidden',
-                    'text-overflow': 'ellipsis',
-                    'white-space': 'nowrap',
-                  }}
-                >
-                  @{userProfile().handle}
-                </span>
-              </div>
-              <div
-                style={{
-                  'font-size': '10px',
-                  color: 'var(--nt98-ui-muted)',
-                  overflow: 'hidden',
-                  'text-overflow': 'ellipsis',
-                  'white-space': 'nowrap',
-                }}
-              >
-                {userProfile().statusText}
-              </div>
-            </div>
-          </div>
-
-          <div
-            style={{
-              display: 'flex',
-              'align-items': 'center',
-              gap: '4px',
-              'flex-wrap': 'wrap',
-            }}
-          >
-            <select
-              aria-label="Presence Status"
-              class="nt98-text-input win98-inset"
-              style={{ flex: '1 1 85px', 'font-size': '10px', padding: '2px 4px', 'min-width': 0 }}
-              value={userProfile().presenceStatus ?? 'online'}
-              onChange={(e) => {
-                const next = e.currentTarget.value as UserPresenceStatus;
-                saveUserProfile({
-                  displayName: userProfile().displayName,
-                  handle: userProfile().handle,
-                  presenceStatus: next,
-                });
-              }}
-            >
-              <For each={PRESENCE_OPTIONS}>
-                {(opt) => <option value={opt.value}>{opt.label}</option>}
-              </For>
-            </select>
-
-            <button
-              type="button"
-              class={`win98-btn ${deviceState().micMuted ? 'win98-btn-danger is-active' : ''}`}
-              style={{ padding: '2px 6px', 'font-size': '11px' }}
-              onClick={() => toggleMicMute()}
-              title={deviceState().micMuted ? 'Unmute Mic' : 'Mute Mic'}
-            >
-              {deviceState().micMuted ? '🎤✕' : '🎤'}
-            </button>
-            <button
-              type="button"
-              class={`win98-btn ${deviceState().speakerDeafened ? 'win98-btn-danger is-active' : ''}`}
-              style={{ padding: '2px 6px', 'font-size': '11px' }}
-              onClick={() => toggleSpeakerDeafen()}
-              title={deviceState().speakerDeafened ? 'Undeafen Audio' : 'Deafen Audio'}
-            >
-              {deviceState().speakerDeafened ? '🔇' : '🔊'}
-            </button>
-            <button
-              type="button"
-              class="win98-btn"
-              style={{ padding: '2px 6px', 'font-size': '11px' }}
-              onClick={() => openSettingsModal('profile')}
-              title="Open Settings"
-            >
-              ⚙
-            </button>
-          </div>
-        </div>
+        {/* Unified User Profile, Presence Status & Quick Hardware Dock */}
+        <UserProfileHardwareDock />
       </aside>
 
       {/* MAIN PANE: Friends / Direct Messages / My Profile */}
@@ -582,6 +462,8 @@ export const HomeHubView: Component = () => {
           flex: '1 1 auto',
           'min-width': 0,
           'min-height': 0,
+          padding: '0',
+          gap: '0',
           display: 'flex',
           'flex-direction': 'column',
           'background-color': 'var(--nt98-ui-panel)',
@@ -646,7 +528,7 @@ export const HomeHubView: Component = () => {
                 data-tip-title="Copy My Friend Link"
                 data-tip="Copy your personal agora98://friend invite link (includes your 256-bit E2EE DM key)."
               >
-                {copiedLinkToast() ? '[✓ Copied Friend Link]' : '[Copy My Friend Link]'}
+                {copiedLinkToast() ? '✓ Copied Friend Link' : 'Copy My Friend Link'}
               </button>
             </div>
 
@@ -689,7 +571,7 @@ export const HomeHubView: Component = () => {
                   style={{ flex: '1 1 260px', padding: '5px 8px', 'font-size': '12px' }}
                 />
                 <button type="submit" class="win98-btn win98-btn-primary">
-                  [+ Add Friend]
+                  + Add Friend
                 </button>
               </div>
 
@@ -759,7 +641,7 @@ export const HomeHubView: Component = () => {
                         class="win98-btn win98-btn-primary"
                         onClick={() => void handleCopyFriendLink()}
                       >
-                        {copiedLinkToast() ? '[✓ Copied]' : '[Copy Link]'}
+                        {copiedLinkToast() ? '✓ Copied' : 'Copy Link'}
                       </button>
                     </div>
                   </div>
@@ -852,28 +734,28 @@ export const HomeHubView: Component = () => {
                               class="win98-btn win98-btn-primary"
                               onClick={() => openFriendDm(friend.handle)}
                             >
-                              [💬 Message]
+                              💬 Message
                             </button>
                             <button
                               type="button"
                               class="win98-btn"
                               onClick={() => void callFriend(friend.handle, false)}
                             >
-                              [📞 Voice Call]
+                              📞 Voice
                             </button>
                             <button
                               type="button"
                               class="win98-btn"
                               onClick={() => void callFriend(friend.handle, true)}
                             >
-                              [📹 Video Call]
+                              📹 Video
                             </button>
                             <button
                               type="button"
                               class="win98-btn"
                               onClick={() => handleSendFileToFriend(friend.handle)}
                             >
-                              [📁 Send File]
+                              📁 Send File
                             </button>
                             <button
                               type="button"
@@ -881,7 +763,7 @@ export const HomeHubView: Component = () => {
                               onClick={() => removeFriend(friend.handle)}
                               title={`Remove @${friend.handle}`}
                             >
-                              [× Remove]
+                              × Remove
                             </button>
                           </div>
                         </div>
@@ -969,14 +851,14 @@ export const HomeHubView: Component = () => {
                               );
                             }}
                           >
-                            [+ Add Friend]
+                            + Add Friend
                           </button>
                           <button
                             type="button"
                             class="win98-btn"
                             onClick={() => openFriendDm(member.handle)}
                           >
-                            [💬 Message]
+                            💬 Message
                           </button>
                         </div>
                       </div>
@@ -1030,7 +912,7 @@ export const HomeHubView: Component = () => {
                     class="win98-btn"
                     onClick={() => selectHomeFriends()}
                   >
-                    [View All Friends]
+                    View All Friends
                   </button>
                 </div>
               </div>
@@ -1040,91 +922,290 @@ export const HomeHubView: Component = () => {
               <div
                 style={{
                   display: 'flex',
-                  'flex-direction': 'column',
+                  'flex-direction': 'row',
+                  flex: '1 1 0',
+                  width: '100%',
                   height: '100%',
+                  'min-width': 0,
                   'min-height': 0,
-                  gap: '2px',
+                  gap: '0',
+                  overflow: 'hidden',
                 }}
               >
-                {/* DM Workspace Header */}
+                {/* Center DM Column: Clean DM Header (Dedicated Call Button) + Media Stage + Chat Console */}
                 <div
-                  class="win98-outset-thin"
                   style={{
                     display: 'flex',
-                    'align-items': 'center',
-                    'justify-content': 'space-between',
-                    'flex-wrap': 'wrap',
-                    gap: '6px',
-                    padding: '5px 8px',
-                    'flex-shrink': 0,
+                    'flex-direction': 'column',
+                    flex: '1 1 0',
+                    width: '100%',
+                    height: '100%',
+                    'min-width': 'min(260px, 52%)',
+                    'min-height': 0,
+                    gap: '2px',
+                    overflow: 'hidden',
                   }}
                 >
-                  <div style={{ display: 'flex', 'align-items': 'center', gap: '8px' }}>
-                    <StatusDotSvg
-                      color={presenceDotColor(
-                        activeDmFriend()?.presenceStatus,
-                        Boolean(activeDmFriend()?.online),
-                      )}
-                      size={10}
-                    />
-                    <strong style={{ color: 'var(--nt98-ui-text-bright)', 'font-size': '13px' }}>
-                      @{thread().peerHandle}
-                    </strong>
-                    <span class="nt98-badge nt98-badge-green">E2EE 256-Bit DM</span>
-                  </div>
+                  {/* DM Workspace Header — Dedicated Top-Right Call Button */}
+                  <div
+                    class="nt98-chan-header win98-outset-thin"
+                  >
+                    <div class="nt98-chan-header-info">
+                      <StatusDotSvg
+                        color={presenceDotColor(
+                          activeDmFriend()?.presenceStatus,
+                          Boolean(activeDmFriend()?.online),
+                        )}
+                        size={10}
+                      />
+                      <strong class="nt98-chan-title">@{thread().peerHandle}</strong>
+                      <span class="nt98-badge nt98-badge-green">E2EE 256-Bit DM</span>
+                    </div>
 
-                  <div style={{ display: 'flex', gap: '4px', 'flex-wrap': 'wrap' }}>
-                    <button
-                      type="button"
-                      class="win98-btn win98-btn-primary"
-                      onClick={() => void callFriend(thread().peerHandle, false)}
-                    >
-                      [📞 Voice Call]
-                    </button>
-                    <button
-                      type="button"
-                      class="win98-btn"
-                      onClick={() => void callFriend(thread().peerHandle, true)}
-                    >
-                      [📹 Video Call]
-                    </button>
-                    <button
-                      type="button"
-                      class="win98-btn"
-                      onClick={() => fileInputRef?.click()}
-                    >
-                      [📁 Send File]
-                    </button>
-                    <Show when={callActive()}>
+                    <div class="nt98-chan-header-actions nt98-toolbar-row">
+                      <Show
+                        when={!callActive()}
+                        fallback={
+                          <button
+                            type="button"
+                            class="win98-btn win98-btn-danger"
+                            onClick={() => hangUpCall()}
+                            data-tip-title="End Call"
+                            data-tip="Disconnect the active voice or video call."
+                          >
+                            ☎ End Call
+                          </button>
+                        }
+                      >
+                        <button
+                          type="button"
+                          class="win98-btn win98-btn-primary"
+                          onClick={() => void callFriend(thread().peerHandle, false)}
+                          data-tip-title={`Call @${thread().peerHandle}`}
+                          data-tip="Start an end-to-end encrypted 1-on-1 call (turn on Camera or Screen Share anytime from the bottom-left dock or stage)."
+                        >
+                          📞 Call
+                        </button>
+                      </Show>
+
                       <button
                         type="button"
-                        class="win98-btn win98-btn-danger"
-                        onClick={() => hangUpCall()}
+                        class="win98-btn"
+                        onClick={() =>
+                          void popOutPanelToOsWindow(
+                            'chat',
+                            thread().id,
+                            `AGORA98 @${thread().peerHandle}`,
+                          )
+                        }
+                        data-tip-title="Pop Out DM Window"
+                        data-tip="Detach this private conversation into its own always-on-top OS window."
                       >
-                        [☎ Hang Up]
+                        ⧉
                       </button>
-                    </Show>
+                    </div>
                   </div>
-                </div>
 
-                {/* Embedded Live Media Stage when in Call / Sharing */}
-                <Show when={mediaStageHasContent()}>
+                  {/* DM Stage + Chat Stack */}
                   <div
                     style={{
-                      height: `${Math.max(220, layoutConfig().mediaStageHeightPx)}px`,
-                      'flex-shrink': 0,
-                      display: 'flex',
+                      flex: '1 1 0',
+                      width: '100%',
+                      'min-width': 0,
                       'min-height': 0,
+                      display: 'flex',
+                      'flex-direction':
+                        layoutConfig().mediaStageDock === 'left' ||
+                        layoutConfig().mediaStageDock === 'right'
+                          ? 'row'
+                          : 'column',
+                      gap: '2px',
+                      overflow: 'hidden',
                     }}
                   >
-                    <LiveVoiceScreenDeck />
+                    {/* Docked Live Media Stage when in Call / Sharing (Top / Bottom / Left / Right) */}
+                    <Show
+                      when={
+                        (mediaStageHasContent() || isPanelPoppedOut('stage', 'main')) &&
+                        layoutConfig().mediaStageDock !== 'floating'
+                      }
+                    >
+                      <div
+                        style={
+                          layoutConfig().mediaStageDock === 'left' ||
+                          layoutConfig().mediaStageDock === 'right'
+                            ? {
+                                width: '46%',
+                                'min-width': 'min(200px, 44%)',
+                                'max-width': '50%',
+                                order: layoutConfig().mediaStageDock === 'left' ? 0 : 2,
+                                display: 'flex',
+                                'flex-direction': 'column',
+                                'min-height': 0,
+                                overflow: 'hidden',
+                              }
+                            : {
+                                height:
+                                  mediaStageHasVideo() && !isPanelPoppedOut('stage', 'main')
+                                    ? `${Math.max(240, layoutConfig().mediaStageHeightPx)}px`
+                                    : 'auto',
+                                'max-height': mediaStageHasVideo()
+                                  ? 'min(56%, calc(100% - 170px))'
+                                  : 'min(42%, calc(100% - 170px))',
+                                width: '100%',
+                                order: layoutConfig().mediaStageDock === 'bottom' ? 2 : 0,
+                                'flex-shrink': 0,
+                                display: 'flex',
+                                'flex-direction': 'column',
+                                'min-width': 0,
+                                'min-height': 0,
+                                overflow: 'hidden',
+                              }
+                        }
+                      >
+                        <Show
+                          when={!isPanelPoppedOut('stage', 'main')}
+                          fallback={
+                            <div class="nt98-popped-out-banner win98-inset">
+                              <span>⧉ Media Stage is popped out to its own OS window.</span>
+                              <button
+                                type="button"
+                                class="win98-btn win98-btn-primary"
+                                onClick={() => {
+                                  const w = poppedOutWindows().find((win) => win.kind === 'stage');
+                                  if (w) void dockBackOsWindow(w.windowLabel);
+                                }}
+                              >
+                                ↙ Click to Dock Back
+                              </button>
+                            </div>
+                          }
+                        >
+                          <LiveVoiceScreenDeck hideMagneticGrip />
+                        </Show>
+                      </div>
+                    </Show>
+
+                    {/* Floating Live Media Stage */}
+                    <Show
+                      when={
+                        mediaStageHasContent() &&
+                        !isPanelPoppedOut('stage', 'main') &&
+                        layoutConfig().mediaStageDock === 'floating'
+                      }
+                    >
+                      <LiveVoiceScreenDeck hideMagneticGrip />
+                    </Show>
+
+                    {/* Embedded E2EE Chat Console */}
+                    <div
+                      style={{
+                        flex: '1 1 0',
+                        width: '100%',
+                        order: 1,
+                        'min-width': 'min(200px, 48%)',
+                        'min-height': 0,
+                        display: 'flex',
+                        'flex-direction': 'column',
+                        overflow: 'hidden',
+                      }}
+                    >
+                      <Show
+                        when={!isPanelPoppedOut('chat', thread().id)}
+                        fallback={
+                          <div class="nt98-popped-out-banner nt98-popped-out-banner-full win98-inset">
+                            <strong>⧉ Private DM is popped out in an OS window</strong>
+                            <span>
+                              Messages, live typing previews, and read receipts are active in your
+                              detached DM window.
+                            </span>
+                            <button
+                              type="button"
+                              class="win98-btn win98-btn-primary"
+                              onClick={() => {
+                                const w = poppedOutWindows().find(
+                                  (win) => win.kind === 'chat' && win.targetId === thread().id,
+                                );
+                                if (w) void dockBackOsWindow(w.windowLabel);
+                              }}
+                            >
+                              ↙ Click to Dock Back
+                            </button>
+                          </div>
+                        }
+                      >
+                        <ConsoleViewport hideHeader />
+                      </Show>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Unified Right-Side Panel (Participants + P2P File Share) — Collapsible to Right (`»` / `«`) */}
+                <Show
+                  when={layoutConfig().rightPanelOpen}
+                  fallback={
+                    <button
+                      type="button"
+                      class="win98-btn nt98-dock-expander is-right"
+                      onClick={() => updateLayoutConfig({ rightPanelOpen: true })}
+                      data-tip-title="Show Right Panel"
+                      data-tip="Open the Participants and P2P File Share panel."
+                    >
+                      «
+                    </button>
+                  }
+                >
+                  <div
+                    class="nt98-splitter nt98-splitter-v"
+                    role="separator"
+                    tabIndex={0}
+                    aria-orientation="vertical"
+                    aria-label="Resize Right Panel"
+                    onPointerDown={(e) => {
+                      if (e.button !== 0) return;
+                      const el = e.currentTarget;
+                      e.preventDefault();
+                      const startX = e.clientX;
+                      const rightPane = el.nextElementSibling as HTMLElement | null;
+                      const startW =
+                        rightPane?.getBoundingClientRect().width ||
+                        Math.max(scaledMinBounds().rightMinW, layoutConfig().rightPanelWidthPx);
+                      el.setPointerCapture(e.pointerId);
+                      document.body.classList.add('nt98-resizing-col');
+                      const onMove = (ev: PointerEvent) => {
+                        const nextW = Math.max(
+                          scaledMinBounds().rightMinW,
+                          Math.min(520, Math.round(startW + (startX - ev.clientX))),
+                        );
+                        updateLayoutConfig({ rightPanelWidthPx: nextW, preset: 'custom' });
+                      };
+                      const onUp = (ev: PointerEvent) => {
+                        document.body.classList.remove('nt98-resizing-col');
+                        el.releasePointerCapture?.(ev.pointerId);
+                        el.removeEventListener('pointermove', onMove);
+                        el.removeEventListener('pointerup', onUp);
+                        el.removeEventListener('pointercancel', onUp);
+                      };
+                      el.addEventListener('pointermove', onMove);
+                      el.addEventListener('pointerup', onUp);
+                      el.addEventListener('pointercancel', onUp);
+                    }}
+                    onDblClick={() =>
+                      updateLayoutConfig({ rightPanelWidthPx: 276, preset: 'custom' })
+                    }
+                    data-tip-title="Resize Right Panel"
+                    data-tip="Drag left or right to resize Participants and P2P File Share (double-click to reset)."
+                  />
+                  <div
+                    class="nt98-dock-right"
+                    style={{
+                      width: `${Math.max(scaledMinBounds().rightMinW, layoutConfig().rightPanelWidthPx)}px`,
+                      'min-width': `${Math.min(184, scaledMinBounds().rightMinW)}px`,
+                    }}
+                  >
+                    <RightDockPanel mode="dm" dmPeerHandle={thread().peerHandle} />
                   </div>
                 </Show>
-
-                {/* Embedded E2EE Chat Console */}
-                <div style={{ flex: '1 1 auto', 'min-height': 0, display: 'flex' }}>
-                  <ConsoleViewport />
-                </div>
               </div>
             )}
           </Show>
@@ -1154,7 +1235,7 @@ export const HomeHubView: Component = () => {
                 gap: '8px',
               }}
             >
-              <strong style={{ color: 'var(--nt98-ui-text-bright)', 'font-size': '13px' }}>
+              <strong style={{ color: 'var(--nt98-ui-text-bright)', 'font-size': '0.82rem' }}>
                 👤 My Profile &amp; Identity Card
               </strong>
               <span class="nt98-badge nt98-badge-green">Stored Encrypted Locally</span>
@@ -1316,7 +1397,7 @@ export const HomeHubView: Component = () => {
 
               <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'flex-wrap': 'wrap' }}>
                 <button type="submit" class="win98-btn win98-btn-primary">
-                  [Save Profile]
+                  Save Profile
                 </button>
                 <button
                   type="button"
@@ -1324,8 +1405,8 @@ export const HomeHubView: Component = () => {
                   onClick={() => void handleCopyFriendLink()}
                 >
                   {copiedLinkToast()
-                    ? '[✓ Copied Friend Invite Link]'
-                    : '[Copy My Friend Invite Link]'}
+                    ? '✓ Copied Friend Invite Link'
+                    : 'Copy My Friend Invite Link'}
                 </button>
                 <Show when={profileSavedToast()}>
                   <span style={{ color: 'var(--nt98-status-accent)', 'font-size': '11px' }}>
@@ -1366,7 +1447,7 @@ export const HomeHubView: Component = () => {
               </div>
               <div style={{ display: 'flex', gap: '6px', 'flex-wrap': 'wrap', 'margin-top': '2px' }}>
                 <button type="button" class="win98-btn" onClick={handleExportBackup}>
-                  [Export Identity Backup JSON]
+                  Export Identity Backup JSON
                 </button>
               </div>
             </div>

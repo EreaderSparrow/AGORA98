@@ -1,8 +1,9 @@
-import { type Component, Show } from 'solid-js';
+import { type Component, type JSX, Show } from 'solid-js';
 import {
   abortTransferAndVanish,
   acceptIncomingP2pTransfer,
   fastForwardTransfer100Pct,
+  isMobileViewport,
   jumpTransferTo98Pct,
 } from '../state/consoleStore';
 import type { EphemeralTransferDescriptor } from '../types/nt98';
@@ -33,14 +34,29 @@ export const EphemeralTransferWidget: Component<Props> = (props) => {
 
   const isRealFile = () => Boolean(props.transfer.origin && props.transfer.origin !== 'sim');
 
+  const mobileBtnStyle = (): JSX.CSSProperties | undefined =>
+    isMobileViewport()
+      ? { 'min-height': '44px', 'font-size': '13px', flex: '1 1 auto' }
+      : undefined;
+
   return (
     <div
       class="nt98-p2p-widget"
       role="region"
       aria-label={`Ephemeral P2P Swarm ${props.transfer.file_name}`}
+      style={{ 'max-width': '100%', 'min-width': '0', overflow: 'hidden' }}
     >
       <div class="nt98-p2p-top">
-        <div style={{ display: 'flex', 'align-items': 'center', gap: '6px', 'flex-wrap': 'wrap' }}>
+        <div
+          style={{
+            display: 'flex',
+            'align-items': 'center',
+            gap: '6px',
+            'flex-wrap': 'wrap',
+            'min-width': '0',
+            'max-width': '100%',
+          }}
+        >
           <span class={`nt98-badge ${isRealFile() ? 'nt98-badge-green' : 'nt98-badge-amber'}`}>
             {props.transfer.origin === 'live-offer'
               ? 'INCOMING E2EE P2P OFFER // 0B CACHE'
@@ -52,23 +68,39 @@ export const EphemeralTransferWidget: Component<Props> = (props) => {
                     ? 'REAL FILE WEBCRYPTO LOOPBACK // AUTO-VANISH'
                     : 'EPHEMERAL 128GB BENCH // AUTO-VANISH @ 100%'}
           </span>
-          <strong style={{ color: 'var(--nt98-text-bright)', 'font-size': '12px' }}>
+          <strong
+            style={{
+              color: 'var(--nt98-ui-text-bright, #efefef)',
+              'font-size': '12px',
+              'min-width': '0',
+              'overflow-wrap': 'anywhere',
+              'word-break': 'break-word',
+            }}
+          >
             {props.transfer.file_name}
           </strong>
-          <span style={{ color: 'var(--nt98-accent-green)', 'font-size': '11px' }}>
+          <span style={{ color: 'var(--nt98-status-accent, #00ff66)', 'font-size': '11px' }}>
             ({formatByteSize(props.transfer.transferred_bytes)} / {formatByteSize(props.transfer.total_bytes)})
           </span>
         </div>
 
-        <div style={{ display: 'flex', gap: '4px', 'flex-wrap': 'wrap' }}>
+        <div
+          style={{
+            display: 'flex',
+            gap: isMobileViewport() ? '8px' : '4px',
+            'flex-wrap': 'wrap',
+            width: isMobileViewport() ? '100%' : undefined,
+          }}
+        >
           <Show when={props.transfer.can_accept}>
             <button
               type="button"
               class="win98-btn win98-btn-green"
+              style={mobileBtnStyle()}
               onClick={() => void acceptIncomingP2pTransfer(props.transfer.transfer_id)}
               title="Decrypt & stream directly to disk (or browser save) — vanishes automatically at 100%"
             >
-              [ACCEPT &amp; SAVE STREAM]
+              Accept &amp; Save Stream
             </button>
           </Show>
 
@@ -76,10 +108,11 @@ export const EphemeralTransferWidget: Component<Props> = (props) => {
             <button
               type="button"
               class="win98-btn"
+              style={mobileBtnStyle()}
               onClick={() => void fastForwardTransfer100Pct(props.transfer.transfer_id)}
               title="Run immediate local WebCrypto loopback verification & auto-vanish without waiting for remote accept"
             >
-              [VERIFY LOOPBACK NOW]
+              Verify Loopback Now
             </button>
           </Show>
 
@@ -87,37 +120,42 @@ export const EphemeralTransferWidget: Component<Props> = (props) => {
             <button
               type="button"
               class="win98-btn"
+              style={mobileBtnStyle()}
               onClick={() => void jumpTransferTo98Pct(props.transfer.transfer_id)}
               title="Jump to 97.5% to watch automatic vanish as transfer crosses 100%"
             >
-              [JUMP 98%]
+              Jump 98%
             </button>
             <button
               type="button"
               class="win98-btn win98-btn-green"
+              style={mobileBtnStyle()}
               onClick={() => void fastForwardTransfer100Pct(props.transfer.transfer_id)}
               title="Complete 100% now — widget vanishes immediately with zero leftover link"
             >
-              [FAST-FORWARD 100%]
+              Fast-Forward 100%
             </button>
           </Show>
 
           <button
             type="button"
             class="win98-btn win98-btn-danger"
+            style={mobileBtnStyle()}
             onClick={() => void abortTransferAndVanish(props.transfer.transfer_id)}
             title="Abort seed & purge relay RAM — widget vanishes in 0ms across all connected tabs"
           >
-            [ABORT SEED]
+            Abort Seed
           </button>
         </div>
       </div>
 
-      <div class="nt98-p2p-ascii-bar">{renderAsciiBar(ratio())}</div>
+      <div class="nt98-p2p-ascii-bar">
+        {renderAsciiBar(ratio(), isMobileViewport() ? 16 : 28)}
+      </div>
 
       <Show when={props.transfer.status_note}>
         {(note) => (
-          <div style={{ 'font-size': '11px', color: 'var(--nt98-accent-amber)' }}>
+          <div style={{ 'font-size': '11px', color: 'var(--nt98-status-warn, #ffb000)' }}>
             &gt; {note()}
           </div>
         )}
@@ -126,7 +164,7 @@ export const EphemeralTransferWidget: Component<Props> = (props) => {
       <div class="nt98-p2p-meta-grid">
         <span>
           IO:{' '}
-          <strong style={{ color: 'var(--nt98-accent-green)' }}>
+          <strong style={{ color: 'var(--nt98-status-accent, #00ff66)' }}>
             {isRealFile()
               ? 'file.slice -> AES-256-GCM -> /v1/blind/p2p-chunk'
               : 'pread -> iroh QUIC -> pwrite'}
@@ -134,20 +172,20 @@ export const EphemeralTransferWidget: Component<Props> = (props) => {
         </span>
         <span>
           App/DB Cache:{' '}
-          <strong style={{ color: 'var(--nt98-accent-green)' }}>
+          <strong style={{ color: 'var(--nt98-status-accent, #00ff66)' }}>
             {props.transfer.zero_app_cache ? '0 B (Zero IndexedDB / Disk Cache)' : 'N/A'}
           </strong>
         </span>
         <span>
           Rate:{' '}
-          <strong style={{ color: 'var(--nt98-accent-amber)' }}>
+          <strong style={{ color: 'var(--nt98-status-warn, #ffb000)' }}>
             {props.transfer.throughput_mbps.toFixed(1)} MB/s
           </strong>{' '}
           ({props.transfer.active_peers} peers)
         </span>
         <span>
           Bao/SHA-256 Leaf:{' '}
-          <code style={{ color: 'var(--nt98-text-silver)' }}>
+          <code style={{ color: 'var(--nt98-ui-text, #c0c0c0)' }}>
             {props.transfer.blake3_bao_root_hex.slice(0, 20)}…
           </code>
         </span>
@@ -156,7 +194,15 @@ export const EphemeralTransferWidget: Component<Props> = (props) => {
         </span>
       </div>
 
-      <div style={{ 'font-size': '10px', color: 'var(--nt98-text-dim)' }}>
+      <div
+        style={{
+          'font-size': '10px',
+          color: 'var(--nt98-ui-dim, #5e5e5e)',
+          'min-width': '0',
+          'overflow-wrap': 'anywhere',
+          'word-break': 'break-word',
+        }}
+      >
         Direct Source/Sink: {props.transfer.direct_os_path} (Chunk:{' '}
         {Math.round(props.transfer.chunk_size_bytes / 1024)} KiB verified slice
         {props.transfer.total_chunks

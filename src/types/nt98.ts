@@ -481,7 +481,7 @@ export interface MlsExporterPreviewSet {
 }
 
 /* 8. Phase 8–10 (v0.5.0) — Profile, Preferences, Hardware Devices, Auto-Updater & Local Relay */
-export const APP_VERSION = '0.5.0';
+export const APP_VERSION = '0.5.1';
 export const GITHUB_REPO_SLUG = 'EreaderSparrow/AGORA98';
 export const GITHUB_LATEST_RELEASE_URL = 'https://github.com/EreaderSparrow/AGORA98/releases/latest';
 

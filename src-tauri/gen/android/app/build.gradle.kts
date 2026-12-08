@@ -23,8 +23,8 @@ android {
         applicationId = "io.nt98.console"
         minSdk = 29
         targetSdk = 35
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "5").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "0.5.0")
+        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "6").toInt()
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "0.5.1")
     }
     buildTypes {
         getByName("debug") {

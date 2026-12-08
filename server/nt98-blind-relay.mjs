@@ -17,7 +17,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-export const RELAY_VERSION = '1.0.0';
+export const RELAY_VERSION = '1.2.0';
+export const DEFAULT_ICE_STUN_SERVERS = Object.freeze([
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.l.google.com:19302' },
+]);
 export const FORBIDDEN_KEYS = Object.freeze(['plaintext', 'message', 'username', 'handle', 'live_text']);
 export const ENVELOPE_KINDS = Object.freeze([
   'keystroke_dg', 'mls_app_msg', 'mls_commit', 'viewport_receipt', 'sframe_media',
@@ -326,6 +330,46 @@ export function createBlindRelayServer(opts = {}) {
     };
   }
 
+  async function handleIceServers(req, res) {
+    const defaultStun = DEFAULT_ICE_STUN_SERVERS.map((s) => ({ ...s }));
+    const tokenId = String(opts.cfTurnTokenId ?? process.env.CF_TURN_TOKEN_ID ?? process.env.CF_TURN_KEY_ID ?? '').trim();
+    const apiToken = String(opts.cfTurnApiToken ?? process.env.CF_TURN_API_TOKEN ?? '').trim();
+    const fetchFn = opts.fetchImpl ?? globalThis.fetch;
+    if (!tokenId || !apiToken || typeof fetchFn !== 'function') {
+      return json(req, res, 200, { ok: true, turn_enabled: false, ttl: 86400, iceServers: defaultStun });
+    }
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 4000);
+    timer.unref?.();
+    try {
+      const resp = await fetchFn(
+        `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(tokenId)}/credentials/generate-ice-servers`,
+        {
+          method: 'POST',
+          headers: { authorization: `Bearer ${apiToken}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ ttl: 86400 }),
+          signal: ctl.signal,
+        },
+      );
+      if (!resp.ok) {
+        return json(req, res, 200, { ok: true, turn_enabled: false, ttl: 86400, iceServers: defaultStun });
+      }
+      const data = await resp.json();
+      const cfIce = data?.iceServers;
+      const list = Array.isArray(cfIce) ? cfIce : cfIce ? [cfIce] : [];
+      return json(req, res, 200, {
+        ok: true,
+        turn_enabled: list.length > 0,
+        ttl: 86400,
+        iceServers: list.length > 0 ? [...defaultStun, ...list] : defaultStun,
+      });
+    } catch {
+      return json(req, res, 200, { ok: true, turn_enabled: false, ttl: 86400, iceServers: defaultStun });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function serveFile(req, res, file, { cache = 'no-store', head = false } = {}) {
     const data = await readFile(file);
     res.writeHead(200, securityHeaders(req, { 'content-type': MIME[path.extname(file).toLowerCase()] ?? 'application/octet-stream', 'cache-control': cache, 'content-length': data.length }));
@@ -357,6 +401,10 @@ export function createBlindRelayServer(opts = {}) {
     const p = url.pathname; const m = req.method;
     if (m === 'OPTIONS') { res.writeHead(204, securityHeaders(req)); return res.end(); }
     if (m === 'GET' && p === '/health') return json(req, res, 200, health());
+    if ((m === 'GET' || m === 'POST') && p === '/v1/blind/ice-servers') {
+      if (!allowRequest(req)) return rejectRateLimited(req, res);
+      return handleIceServers(req, res);
+    }
     if (m === 'GET' && p === '/v1/blind/inspect') return json(req, res, 200, inspect());
     if (m === 'GET' && p === '/v1/blind/stream') return handleStream(req, res, url);
     if (m === 'POST' && p === '/v1/blind/publish') {

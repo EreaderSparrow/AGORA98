@@ -1,10 +1,23 @@
 /* ==========================================================================
-   AGORA98 / NT98 v0.4.0 — Refined Pitch-Black Win98 Silver & Gunmetal Tokens
+   AGORA98 / NT98 v0.5.0 — Refined Pitch-Black Win98 Silver & Gunmetal Tokens
    Zero-Compositor-Overhead Palette (90% Sleek Monochrome + 10% High-Signal)
+   Global UI Scale (`--nt98-ui-scale: 1`, 0.80..1.50)
    ========================================================================== */
 
 :root {
   /* Canonical Base Tokens (Preserved for INTERFACE_CONTRACTS & Spec Tests) */
+  --nt98-bg-abyss: #000000;
+  --nt98-bg-panel: #0d0d0d;
+  --nt98-phosphor: #00ff66;
+  --nt98-amber: #ffb000;
+  --nt98-silver: #c0c0c0;
+  --nt98-bevel-hi: #3a3a3a;
+  --nt98-bevel-lo: #0a0a0a;
+
+  /* Global UI Scale Factor (0.80 .. 1.50) */
+  --nt98-ui-scale: 1;
+
+  /* Phase 1-9 Base Token Aliases (Preserved for Spec Tests) */
   --nt98-bg-void: #000000;
   --nt98-bg-surface: #0d0d0d;
   --nt98-bg-raised: #141414;
@@ -12,7 +25,7 @@
   --nt98-bg-selected: #1c211e;
   --nt98-bg-selected-amber: #241b0a;
 
-  /* v0.4.0 Refined Pitch-Black Win98 Silver & Gunmetal Charcoal Surfaces */
+  /* Refined Pitch-Black Win98 Silver & Gunmetal Charcoal Surfaces */
   --nt98-ui-bg: #060606;
   --nt98-ui-panel: #0c0c0c;
   --nt98-ui-gunmetal: #161616;
@@ -67,16 +80,16 @@
   --nt98-titlebar-active: linear-gradient(90deg, #1c1c1c 0%, #101010 60%, #080808 100%);
   --nt98-titlebar-inactive: linear-gradient(90deg, #141414 0%, #090909 100%);
 
-  /* Typography Stack & User-Configurable Font Sizes */
+  /* Scale-Aware Typography Stack & User-Configurable Font Sizes */
   --nt98-font-stack: 'JetBrains Mono', 'Consolas', 'Terminus', 'Fixedsys Excelsior 3.01', 'PxPlus IBM VGA8', monospace;
-  --nt98-chat-font-size: 13px;
-  --nt98-preview-font-size: 19px;
+  --nt98-chat-font-size: 0.85rem;
+  --nt98-preview-font-size: 1.15rem;
   --nt98-font-historic-size: var(--nt98-chat-font-size);
-  --nt98-font-chrome-size: 12px;
+  --nt98-font-chrome-size: 0.75rem;
   --nt98-font-live-size: var(--nt98-preview-font-size);
 
   /* Geometry & Scrollbar Metrics */
-  --nt98-scrollbar-size: 15px;
+  --nt98-scrollbar-size: calc(15px * var(--nt98-ui-scale, 1));
   --nt98-commit-duration: 210ms;
   --nt98-commit-easing: cubic-bezier(0.16, 1, 0.3, 1);
 
@@ -84,6 +97,7 @@
   --nt98-z-dropdown: 160;
   --nt98-z-popover: 180;
   --nt98-z-flight: 200;
+  --nt98-z-magnetic: 260;
   --nt98-z-modal: 420;
   --nt98-z-tooltip: 800;
   --nt98-z-suspended: 900;

@@ -32,15 +32,29 @@ import {
 import { checkAppUpdate, setupLocalPrivateRelay } from './autoUpdater';
 
 export function isTauriRuntime(): boolean {
-  return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__);
+  return typeof window !== 'undefined' && Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+}
+
+export function isAndroidPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = (navigator.userAgent || '').toLowerCase();
+  return ua.includes('android');
+}
+
+export function isMacOsPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = (navigator.userAgent || '').toLowerCase();
+  const plat = (navigator.platform || '').toLowerCase();
+  if (ua.includes('android')) return false;
+  return ua.includes('mac') || plat.includes('mac');
 }
 
 function detectHostPlatform(): SupportedPlatformTarget {
+  if (isAndroidPlatform()) return 'android';
   if (typeof navigator === 'undefined') return 'linux';
-  const ua = navigator.userAgent.toLowerCase();
-  if (ua.includes('android')) return 'android';
+  const ua = (navigator.userAgent || '').toLowerCase();
   if (ua.includes('win')) return 'windows';
-  if (ua.includes('mac')) return 'macos';
+  if (isMacOsPlatform()) return 'macos';
   return 'linux';
 }
 
@@ -106,6 +120,8 @@ const decoder = new TextDecoder();
 
 class BrowserProtocolSimulator {
   public traySuspended = false;
+  public closeToTrayEnabled = false;
+  public alwaysOnTop = false;
   public localMonotonicSeq = 0;
   public channelEpochs = new Map<string, number>([
     ['general-console', 14],
@@ -862,4 +878,109 @@ export async function ipcOneClickSetupLocalRelay(): Promise<LocalRelaySetupStatu
     }
   }
   return setupLocalPrivateRelay();
+}
+
+/* ==========================================================================
+   Phase 10 (v0.5.0) Tauri v2 IPC & Multi-Window Controls
+   ========================================================================== */
+
+export async function ipcSetCloseToTrayEnabled(enabled: boolean): Promise<boolean> {
+  const next = Boolean(enabled);
+  protocolSim.closeToTrayEnabled = next;
+  if (isTauriRuntime()) {
+    try {
+      const rustVal = await invoke<boolean>('set_close_to_tray_enabled', { enabled: next });
+      protocolSim.closeToTrayEnabled = Boolean(rustVal);
+      return protocolSim.closeToTrayEnabled;
+    } catch {
+      // Fallback to simulator preference
+    }
+  }
+  return protocolSim.closeToTrayEnabled;
+}
+
+export async function ipcGetCloseToTrayEnabled(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    try {
+      const rustVal = await invoke<boolean>('get_close_to_tray_enabled');
+      protocolSim.closeToTrayEnabled = Boolean(rustVal);
+      return protocolSim.closeToTrayEnabled;
+    } catch {
+      // Fallback to simulator preference (default false)
+    }
+  }
+  return protocolSim.closeToTrayEnabled;
+}
+
+export async function ipcQuitApplication(): Promise<void> {
+  if (isTauriRuntime()) {
+    try {
+      await invoke<void>('quit_application');
+      return;
+    } catch {
+      try {
+        const { getCurrentWindow } = await import('@tauri-apps/api/window');
+        await getCurrentWindow().close();
+        return;
+      } catch {
+        // Fall through
+      }
+    }
+  }
+  if (typeof window !== 'undefined' && typeof window.close === 'function') {
+    try {
+      window.close();
+    } catch {
+      // Browser top-level tabs may ignore programmatic window.close()
+    }
+  }
+}
+
+export async function ipcMinimizeWindow(): Promise<void> {
+  if (isTauriRuntime()) {
+    try {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      await getCurrentWindow().minimize();
+    } catch {
+      // Ignore if capability/window unavailable
+    }
+  }
+}
+
+export async function ipcToggleMaximizeWindow(): Promise<void> {
+  if (isTauriRuntime()) {
+    try {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      await getCurrentWindow().toggleMaximize();
+      return;
+    } catch {
+      // Fall through to browser fullscreen fallback
+    }
+  }
+  if (typeof document !== 'undefined') {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen?.();
+      } else {
+        await document.documentElement?.requestFullscreen?.();
+      }
+    } catch {
+      // Ignore fullscreen gesture restriction
+    }
+  }
+}
+
+export async function ipcSetAlwaysOnTop(pinned: boolean): Promise<boolean> {
+  const next = Boolean(pinned);
+  protocolSim.alwaysOnTop = next;
+  if (isTauriRuntime()) {
+    try {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      await getCurrentWindow().setAlwaysOnTop(next);
+      return next;
+    } catch {
+      // Fallback to tracked pin state
+    }
+  }
+  return protocolSim.alwaysOnTop;
 }

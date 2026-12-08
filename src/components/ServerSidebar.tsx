@@ -26,10 +26,11 @@ import {
   liveVoiceStats,
   localCameraStream,
   localHandle,
+  offlineServerMembers,
+  onlineServerMembers,
   openGettingStartedModal,
   openOrCreateDm,
   openSettingsModal,
-  presenceRoster,
   refreshHardwareDevices,
   relayStatus,
   remoteVoicePeers,
@@ -71,7 +72,9 @@ export const ServerSidebar: Component = () => {
   const [confirmLeave, setConfirmLeave] = createSignal(false);
   const [dmPickerOpen, setDmPickerOpen] = createSignal(false);
 
-  const otherMembers = createMemo(() => presenceRoster().filter((m) => m.handle !== localHandle()));
+  const otherMembers = createMemo(() =>
+    [...onlineServerMembers(), ...offlineServerMembers()].filter((m) => m.handle !== localHandle()),
+  );
 
   const submitCreate = () => {
     const kind = createKind();
@@ -124,9 +127,23 @@ export const ServerSidebar: Component = () => {
 
   return (
     <aside class="nt98-sidebar win98-outset-thin" aria-label="Servers and Channels">
-      {/* Servers List */}
+      {/* Servers List + Magnetic Drag Grip */}
       <div class="nt98-chan-header-tools" style={{ 'justify-content': 'space-between' }}>
-        <div class="nt98-sidebar-section-label">Servers</div>
+        <div style={{ display: 'inline-flex', 'align-items': 'center', gap: '4px', 'min-width': 0 }}>
+          <span
+            class="nt98-drag-handle"
+            data-magnetic-tile="nav"
+            data-magnetic-title="Servers & Channels"
+            role="button"
+            tabIndex={0}
+            aria-label="Drag Servers panel to snap"
+            data-tip-title="Magnetic Tile Grip"
+            data-tip="Drag (24px+) to snap the Servers sidebar to another magnetic dock zone."
+          >
+            ⠿
+          </span>
+          <div class="nt98-sidebar-section-label">Servers</div>
+        </div>
         <button
           type="button"
           class="win98-btn nt98-chan-add-btn"
@@ -155,8 +172,8 @@ export const ServerSidebar: Component = () => {
         </For>
       </div>
 
-      {/* Prominent Create & Join Server Buttons */}
-      <div class="nt98-server-actions-row">
+      {/* Prominent Create & Join Server Buttons (container-query responsive, never clips mid-word!) */}
+      <div class="nt98-server-actions-row nt98-toolbar-row">
         <button
           type="button"
           class="win98-btn win98-btn-primary"
@@ -164,7 +181,8 @@ export const ServerSidebar: Component = () => {
           data-tip-title="Create Server"
           data-tip="Create a new private encrypted server with #general and Voice Lounge in 1 click."
         >
-          + Create Server
+          <span class="nt98-btn-label-full">+ Create Server</span>
+          <span class="nt98-btn-label-short">+ Create</span>
         </button>
         <button
           type="button"
@@ -173,7 +191,8 @@ export const ServerSidebar: Component = () => {
           data-tip-title="Join Server"
           data-tip="Paste a friend's agora98:// invite link to join their server."
         >
-          → Join Server
+          <span class="nt98-btn-label-full">→ Join Server</span>
+          <span class="nt98-btn-label-short">→ Join</span>
         </button>
       </div>
 
@@ -188,7 +207,15 @@ export const ServerSidebar: Component = () => {
               gap: '6px',
             }}
           >
-            <strong style={{ color: 'var(--nt98-ui-text-bright)', 'font-size': '12px' }}>
+            <strong
+              style={{
+                color: 'var(--nt98-ui-text-bright)',
+                'font-size': '0.78rem',
+                overflow: 'hidden',
+                'text-overflow': 'ellipsis',
+                'white-space': 'nowrap',
+              }}
+            >
               {activeServer().name}
             </strong>
             <span
@@ -204,15 +231,14 @@ export const ServerSidebar: Component = () => {
           <div
             style={{
               color: 'var(--nt98-ui-muted)',
-              'font-size': '10px',
+              'font-size': '0.66rem',
               'margin-top': '2px',
               overflow: 'hidden',
               'text-overflow': 'ellipsis',
               'white-space': 'nowrap',
             }}
           >
-            End-to-End Encrypted · {activeServer().textChannels.length} channels ·{' '}
-            {presenceRoster().filter((m) => m.online).length} online
+            E2EE · {activeServer().textChannels.length} ch · {onlineServerMembers().length} online
           </div>
           <div class="nt98-chan-leave-row">
             <Show
@@ -221,19 +247,20 @@ export const ServerSidebar: Component = () => {
                 <button
                   type="button"
                   class="win98-btn"
-                  style={{ padding: '1px 6px', 'font-size': '10px' }}
+                  style={{ padding: '1px 6px', 'font-size': '0.66rem' }}
                   onClick={() => setConfirmLeave(true)}
                   data-tip-title="Leave or Delete Server"
                   data-tip="Remove this server from this device and erase its local encryption key and chat history. You can rejoin later with an invite link."
                 >
-                  [Leave Server]
+                  <span class="nt98-btn-label-full">[Leave Server]</span>
+                  <span class="nt98-btn-label-short">[Leave]</span>
                 </button>
               }
             >
               <button
                 type="button"
                 class="win98-btn win98-btn-danger"
-                style={{ padding: '1px 6px', 'font-size': '10px' }}
+                style={{ padding: '1px 6px', 'font-size': '0.66rem' }}
                 onClick={() => {
                   setConfirmLeave(false);
                   deleteOrLeaveServer(activeServer().id);
@@ -246,7 +273,7 @@ export const ServerSidebar: Component = () => {
               <button
                 type="button"
                 class="win98-btn"
-                style={{ padding: '1px 6px', 'font-size': '10px' }}
+                style={{ padding: '1px 6px', 'font-size': '0.66rem' }}
                 onClick={() => setConfirmLeave(false)}
                 data-tip-title="Cancel"
                 data-tip="Keep this server."
@@ -342,7 +369,7 @@ export const ServerSidebar: Component = () => {
                     data-tip-title={`#${ch.name}`}
                     data-tip={ch.topic}
                   >
-                    <span># {ch.name}</span>
+                    <span class="nt98-ellipsis"># {ch.name}</span>
                   </button>
                   <Show when={idx() > 0}>
                     <Show
@@ -455,16 +482,21 @@ export const ServerSidebar: Component = () => {
                             : 'Click to join encrypted 48 kHz voice chat in this room.'
                         }
                       >
-                        <span>🔊 {room.name}</span>
+                        <span class="nt98-ellipsis">🔊 {room.name}</span>
                         <span
                           style={{
-                            'font-size': '10px',
+                            'font-size': '0.66rem',
+                            'flex-shrink': 0,
                             color: isConnected()
                               ? 'var(--nt98-status-accent)'
                               : 'var(--nt98-ui-muted)',
                           }}
                         >
-                          {isConnected() ? 'LIVE' : occupants().length > 0 ? `${occupants().length} in room` : 'Join'}
+                          {isConnected()
+                            ? 'LIVE'
+                            : occupants().length > 0
+                              ? `${occupants().length}`
+                              : 'Join'}
                         </span>
                       </button>
                       <Show when={idx() > 0}>
@@ -506,18 +538,25 @@ export const ServerSidebar: Component = () => {
                             const speaking = () =>
                               isSelf()
                                 ? liveVoiceStats().gateOpen && !deviceState().micMuted
-                                : m.speaking || remoteVoiceList().some((p) => p.handle === m.handle && p.rms > 0.02);
+                                : m.speaking ||
+                                  remoteVoiceList().some((p) => p.handle === m.handle && p.rms > 0.02);
                             return (
                               <div class={`nt98-voice-peer ${speaking() ? 'is-speaking' : ''}`}>
-                                <span>
+                                <span class="nt98-ellipsis">
                                   <span
                                     class={`nt98-dot ${m.micMuted ? 'is-danger' : 'is-online'}`}
                                     style={{ 'margin-right': '5px' }}
                                   />
                                   {isSelf() ? userProfile().displayName : `@${m.handle}`}
                                 </span>
-                                <span style={{ 'font-size': '10px', color: 'var(--nt98-ui-muted)' }}>
-                                  {m.micMuted ? 'Muted' : m.speakerDeafened ? 'Deaf' : speaking() ? 'Speaking' : 'Ready'}
+                                <span style={{ 'font-size': '0.66rem', color: 'var(--nt98-ui-muted)', 'flex-shrink': 0 }}>
+                                  {m.micMuted
+                                    ? 'Muted'
+                                    : m.speakerDeafened
+                                      ? 'Deaf'
+                                      : speaking()
+                                        ? 'Speaking'
+                                        : 'Ready'}
                                   {m.cameraOn ? ' 📹' : ''}
                                   {m.screenOn ? ' 🖥' : ''}
                                 </span>
@@ -546,7 +585,8 @@ export const ServerSidebar: Component = () => {
                   data-tip-title="New Direct Message"
                   data-tip="Start a private end-to-end encrypted 1-on-1 chat (with its own P2P File Share)."
                 >
-                  [+ New DM]
+                  <span class="nt98-btn-label-full">[+ New DM]</span>
+                  <span class="nt98-btn-label-short">[+ DM]</span>
                 </button>
               </span>
             </div>
@@ -600,7 +640,7 @@ export const ServerSidebar: Component = () => {
                     data-tip-title={`DM @${th.peerHandle}`}
                     data-tip="Private end-to-end encrypted conversation with its own P2P File Share."
                   >
-                    <span>
+                    <span class="nt98-ellipsis">
                       <span
                         class="nt98-rightdock-avatar"
                         style={{ 'background-color': th.peerColor, 'margin-right': '6px' }}
@@ -623,8 +663,8 @@ export const ServerSidebar: Component = () => {
         <div class="nt98-tree-box win98-inset nt98-sidebar-empty">
           <strong>No servers yet</strong>
           <span>
-            Create your own private encrypted server, or join a friend's with an invite link. Nothing
-            is pre-installed — you only ever see servers you created or joined.
+            Create your own private encrypted server, or join a friend&apos;s with an invite link.
+            Nothing is pre-installed — you only ever see servers you created or joined.
           </span>
         </div>
       </Show>
@@ -645,7 +685,7 @@ export const ServerSidebar: Component = () => {
               <button
                 type="button"
                 class="win98-btn"
-                style={{ padding: '1px 5px', 'font-size': '10px' }}
+                style={{ padding: '1px 5px', 'font-size': '0.66rem' }}
                 onClick={() => {
                   setOpenPopover(null);
                   openSettingsModal('audio-video');
@@ -674,15 +714,7 @@ export const ServerSidebar: Component = () => {
                       setOpenPopover(null);
                     }}
                   >
-                    <span
-                      style={{
-                        overflow: 'hidden',
-                        'text-overflow': 'ellipsis',
-                        'white-space': 'nowrap',
-                      }}
-                    >
-                      {mic.label}
-                    </span>
+                    <span class="nt98-ellipsis">{mic.label}</span>
                     <Show when={deviceState().micDeviceId === mic.deviceId}>
                       <span style={{ color: 'var(--nt98-status-accent)' }}>✓</span>
                     </Show>
@@ -710,15 +742,7 @@ export const ServerSidebar: Component = () => {
                       setOpenPopover(null);
                     }}
                   >
-                    <span
-                      style={{
-                        overflow: 'hidden',
-                        'text-overflow': 'ellipsis',
-                        'white-space': 'nowrap',
-                      }}
-                    >
-                      {spk.label}
-                    </span>
+                    <span class="nt98-ellipsis">{spk.label}</span>
                     <Show when={deviceState().speakerDeviceId === spk.deviceId}>
                       <span style={{ color: 'var(--nt98-status-accent)' }}>✓</span>
                     </Show>
@@ -746,15 +770,7 @@ export const ServerSidebar: Component = () => {
                       setOpenPopover(null);
                     }}
                   >
-                    <span
-                      style={{
-                        overflow: 'hidden',
-                        'text-overflow': 'ellipsis',
-                        'white-space': 'nowrap',
-                      }}
-                    >
-                      {cam.label}
-                    </span>
+                    <span class="nt98-ellipsis">{cam.label}</span>
                     <Show when={deviceState().cameraDeviceId === cam.deviceId}>
                       <span style={{ color: 'var(--nt98-status-accent)' }}>✓</span>
                     </Show>
@@ -775,7 +791,7 @@ export const ServerSidebar: Component = () => {
               <button
                 type="button"
                 class="win98-btn"
-                style={{ 'font-size': '10px', padding: '2px 6px' }}
+                style={{ 'font-size': '0.66rem', padding: '2px 6px' }}
                 onClick={() => void refreshHardwareDevices(true)}
               >
                 Grant Permission &amp; Refresh
@@ -783,7 +799,7 @@ export const ServerSidebar: Component = () => {
               <button
                 type="button"
                 class="win98-btn"
-                style={{ 'font-size': '10px', padding: '2px 6px' }}
+                style={{ 'font-size': '0.66rem', padding: '2px 6px' }}
                 onClick={() => setOpenPopover(null)}
               >
                 Close
@@ -828,7 +844,6 @@ export const ServerSidebar: Component = () => {
 
         {/* Mic + ▾ | Speaker + ▾ | Camera + ▾ | ⚙ Settings */}
         <div class="nt98-user-dock-controls">
-          {/* Mic Split Button */}
           <div class="nt98-split-btn">
             <button
               type="button"
@@ -844,9 +859,7 @@ export const ServerSidebar: Component = () => {
             </button>
             <button
               type="button"
-              class={`win98-btn nt98-split-btn-caret ${
-                openPopover() === 'mic' ? 'is-active' : ''
-              }`}
+              class={`win98-btn nt98-split-btn-caret ${openPopover() === 'mic' ? 'is-active' : ''}`}
               onClick={() => togglePopover('mic')}
               aria-label="Choose Microphone Device"
               data-tip-title="Choose Microphone"
@@ -856,7 +869,6 @@ export const ServerSidebar: Component = () => {
             </button>
           </div>
 
-          {/* Speaker Split Button */}
           <div class="nt98-split-btn">
             <button
               type="button"
@@ -865,9 +877,7 @@ export const ServerSidebar: Component = () => {
               }`}
               onClick={toggleSpeakerDeafen}
               aria-label={deviceState().speakerDeafened ? 'Undeafen Audio' : 'Deafen Audio'}
-              data-tip-title={
-                deviceState().speakerDeafened ? 'Audio Deafened' : 'Speakers Active'
-              }
+              data-tip-title={deviceState().speakerDeafened ? 'Audio Deafened' : 'Speakers Active'}
               data-tip="Click to silence or restore all incoming voice audio."
             >
               {deviceState().speakerDeafened ? 'Spk✕' : 'Spk'}
@@ -886,7 +896,6 @@ export const ServerSidebar: Component = () => {
             </button>
           </div>
 
-          {/* Camera Split Button */}
           <div class="nt98-split-btn">
             <button
               type="button"
@@ -914,7 +923,6 @@ export const ServerSidebar: Component = () => {
             </button>
           </div>
 
-          {/* Settings Gear Button */}
           <button
             type="button"
             class="win98-btn"
@@ -922,7 +930,7 @@ export const ServerSidebar: Component = () => {
             onClick={() => openSettingsModal('audio-video')}
             aria-label="Open Settings"
             data-tip-title="Settings"
-            data-tip="Configure profile, microphone, speakers, camera, screen share, theme, network, and updates."
+            data-tip="Configure profile, microphone, speakers, camera, screen share, theme, UI scale, network, and updates."
           >
             ⚙
           </button>

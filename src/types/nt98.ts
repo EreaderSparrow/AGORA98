@@ -480,8 +480,8 @@ export interface MlsExporterPreviewSet {
   blindRoutingTagHex: string;
 }
 
-/* 8. Phase 8 (v0.3.0) — Profile, Preferences, Hardware Devices, Auto-Updater & Local Relay */
-export const APP_VERSION = '0.4.0';
+/* 8. Phase 8–10 (v0.5.0) — Profile, Preferences, Hardware Devices, Auto-Updater & Local Relay */
+export const APP_VERSION = '0.5.0';
 export const GITHUB_REPO_SLUG = 'EreaderSparrow/AGORA98';
 export const GITHUB_LATEST_RELEASE_URL = 'https://github.com/EreaderSparrow/AGORA98/releases/latest';
 
@@ -496,6 +496,14 @@ export type SettingsTabId =
   | 'gaming'
   | 'updates';
 
+export type ActiveNavMode = 'home' | 'server';
+export type HomeSubView = 'friends' | 'dms' | 'profile';
+export type UserPresenceStatus = 'online' | 'idle' | 'dnd' | 'invisible';
+export type MobileTabId = 'friends' | 'dms' | 'servers' | 'call' | 'profile';
+export type MagneticSnapZone = 'left' | 'right' | 'top' | 'bottom' | 'center' | 'popout';
+export type DesktopTileId = 'nav' | 'stage' | 'chat' | 'members' | 'files';
+export type PopoutPanelKind = 'stage' | 'tile' | 'chat' | 'files';
+
 export interface UserProfile {
   displayName: string;
   handle: string;
@@ -505,6 +513,8 @@ export interface UserProfile {
   publicKeyHex: string;
   secretSeedHex: string;
   createdAtMs: number;
+  bio?: string;
+  presenceStatus?: UserPresenceStatus;
 }
 
 export interface UserPreferences {
@@ -517,6 +527,8 @@ export interface UserPreferences {
   autoCheckUpdates: boolean;    // default true
   reduceAnimations: boolean;    // default false
   demoBotEnabled: boolean;      // default false (no fake bot messages unless user enables!)
+  uiScale: number;              // default 1.0 (0.80..1.50)
+  closeToTray: boolean;         // default false (cleanly exits on main close unless enabled)
 }
 
 export interface MediaDeviceOption {
@@ -628,4 +640,53 @@ export interface RemoteMediaTrackEntry {
   kind: 'voice' | 'camera' | 'screen';
   stream: MediaStream;
   updatedAtMs: number;
+}
+
+// ─── Phase 10 (v0.5.0): Social Hub, Persistent Server Members, TURN & OS Pop-Outs ───
+export interface ServerMemberRecord {
+  handle: string;
+  displayName: string;
+  avatarColor: string;
+  role: ServerRoleLabel;
+  online: boolean;
+  presenceStatus?: UserPresenceStatus;
+  statusText?: string;
+  voiceRoomId: string | null;
+  micMuted: boolean;
+  speakerDeafened: boolean;
+  cameraOn: boolean;
+  screenOn: boolean;
+  speaking: boolean;
+  firstSeenMs: number;
+  lastSeenMs: number;
+}
+
+export interface FriendRecord {
+  handle: string;
+  displayName: string;
+  avatarColor: string;
+  statusText: string;
+  online: boolean;
+  presenceStatus: UserPresenceStatus;
+  dmChannelId: string;
+  dmSecretB64Url: string;
+  relayUrl: string;
+  addedAtMs: number;
+  lastSeenMs: number;
+}
+
+export interface PopoutWindowSpec {
+  windowLabel: string;     // e.g. `popout-stage-main` or `popout-tile-cypher-camera`
+  kind: PopoutPanelKind;
+  targetId: string;        // e.g. `'main'` or tileId `'cypher:camera'` or channelId
+  title: string;
+  pinnedOnTop: boolean;
+  ghostBarEnabled: boolean;
+}
+
+export interface IceServersResponse {
+  ok: boolean;
+  turn_enabled: boolean;
+  ttl: number;
+  iceServers: RTCIceServer[];
 }

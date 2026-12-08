@@ -6,12 +6,17 @@ import {
   onCleanup,
   onMount,
 } from 'solid-js';
+import { parsePopoutQuery } from './bridge/popoutWindowManager';
 import { ConsoleViewport, RightDockPanel } from './components/ConsoleViewport';
 import { CryptoInspectorModal } from './components/CryptoInspectorModal';
 import { GettingStartedModal } from './components/GettingStartedModal';
+import { GuildRail } from './components/GuildRail';
+import { HomeHubView } from './components/HomeHubView';
 import { LiveVoiceScreenDeck, mediaStageHasContent } from './components/LiveVoiceScreenDeck';
 import { RemoteVoiceAudioSinks } from './components/MediaStreamVideo';
 import { MenuBar } from './components/MenuBar';
+import { MobileAppShell } from './components/MobileAppShell';
+import { PopoutShell } from './components/PopoutShell';
 import { ProfileSetupModal } from './components/ProfileSetupModal';
 import { RelaySettingsModal } from './components/RelaySettingsModal';
 import { ServerSidebar } from './components/ServerSidebar';
@@ -21,15 +26,31 @@ import { TitleBar } from './components/TitleBar';
 import { UncappedScreenShareModal } from './components/UncappedScreenShareModal';
 import { Win98Tooltip } from './components/Win98Tooltip';
 import {
+  activeChannel,
+  activeMagneticDragTile,
+  activeNavMode,
+  commitMagneticTileDrop,
   crispPixelMode,
+  dockBackOsWindow,
   hasAnyServer,
+  hoveredMagneticZone,
   initConsoleRuntime,
+  isMobileViewport,
+  isPanelPoppedOut,
   layoutConfig,
   openGettingStartedModal,
+  popOutPanelToOsWindow,
+  poppedOutWindows,
+  scaledMinBounds,
+  setActiveMagneticDragTile,
+  setHoveredMagneticZone,
+  setUiScale,
   traySuspended,
+  uiScale,
   updateLayoutConfig,
   userPrefs,
 } from './state/consoleStore';
+import type { DesktopTileId, MagneticSnapZone, PopoutPanelKind } from './types/nt98';
 
 /* ==========================================================================
    Photoshop-style PointerEvent splitter (col-resize / row-resize)
@@ -39,7 +60,7 @@ interface PanelSplitterProps {
   /** 'x' = vertical bar dragged left/right (col-resize); 'y' = horizontal bar dragged up/down (row-resize) */
   axis: 'x' | 'y';
   value: () => number;
-  min: number;
+  min: () => number;
   max: number;
   /** Drag direction growing the panel is negative (panel sits right of / below the bar) */
   invert?: boolean;
@@ -72,7 +93,8 @@ const PanelSplitter: Component<PanelSplitterProps> = (props) => {
     const compute = (ev: PointerEvent) => {
       const pos = props.axis === 'x' ? ev.clientX : ev.clientY;
       const delta = (pos - startPos) * (props.invert ? -1 : 1);
-      pending = Math.max(props.min, Math.min(props.max, Math.round(startValue + delta)));
+      const minVal = props.min();
+      pending = Math.max(minVal, Math.min(props.max, Math.round(startValue + delta)));
     };
 
     const onMove = (ev: PointerEvent) => {
@@ -116,7 +138,7 @@ const PanelSplitter: Component<PanelSplitterProps> = (props) => {
       aria-orientation={props.axis === 'x' ? 'vertical' : 'horizontal'}
       style={props.order !== undefined ? { order: props.order } : undefined}
       onPointerDown={onPointerDown}
-      onDblClick={() => props.onChange(props.defaultValue)}
+      onDblClick={() => props.onChange(Math.max(props.min(), props.defaultValue))}
       data-tip-title={props.tipTitle}
       data-tip={`${props.tip} Double-click to reset.`}
     />
@@ -124,39 +146,205 @@ const PanelSplitter: Component<PanelSplitterProps> = (props) => {
 };
 
 /* ==========================================================================
-   App Shell
+   Magnetic Drop Zone Hit-Testing (24px Drag Threshold)
    ========================================================================== */
 
-export const App: Component = () => {
+const MAGNETIC_DRAG_THRESHOLD_PX = 24;
+
+function resolveZoneForPointer(clientX: number, clientY: number, rect: DOMRect): MagneticSnapZone {
+  const relX = (clientX - rect.left) / Math.max(1, rect.width);
+  const relY = (clientY - rect.top) / Math.max(1, rect.height);
+
+  // Top-right corner pop-out target or dragging outside workspace bounds
+  if (
+    clientX < rect.left - 18 ||
+    clientX > rect.right + 18 ||
+    clientY < rect.top - 18 ||
+    clientY > rect.bottom + 18 ||
+    (relX > 0.72 && relY < 0.22)
+  ) {
+    return 'popout';
+  }
+  if (relX < 0.22) return 'left';
+  if (relX > 0.78) return 'right';
+  if (relY < 0.26) return 'top';
+  if (relY > 0.74) return 'bottom';
+  return 'center';
+}
+
+function popoutSpecForTile(
+  tile: DesktopTileId,
+  customTitle?: string,
+): { kind: PopoutPanelKind; targetId: string; title: string } {
+  if (tile === 'stage') {
+    return {
+      kind: 'stage',
+      targetId: 'main',
+      title: customTitle || 'AGORA98 Voice & Video Stage',
+    };
+  }
+  if (tile === 'files') {
+    return {
+      kind: 'files',
+      targetId: activeChannel()?.id || 'files',
+      title: customTitle || 'AGORA98 P2P File Share',
+    };
+  }
+  return {
+    kind: 'chat',
+    targetId: activeChannel()?.id || 'general',
+    title: customTitle || `AGORA98 #${activeChannel()?.name || 'chat'}`,
+  };
+}
+
+/* ==========================================================================
+   Main Desktop & Mobile Console Shell
+   ========================================================================== */
+
+const MainConsoleApp: Component = () => {
+  let workspaceRef: HTMLDivElement | undefined;
+  const [draggedTitle, setDraggedTitle] = createSignal('');
+
   onMount(() => {
     const dispose = initConsoleRuntime();
-    onCleanup(dispose);
+
+    // Global UI Scale Zoom Shortcuts: Ctrl/Cmd + (+/=), (-), (0)
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (e.key === '=' || e.key === '+') {
+        e.preventDefault();
+        setUiScale(Math.round((uiScale() + 0.1) * 100) / 100);
+      } else if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        setUiScale(Math.round((uiScale() - 0.1) * 100) / 100);
+      } else if (e.key === '0') {
+        e.preventDefault();
+        setUiScale(1.0);
+      }
+    };
+
+    window.addEventListener('keydown', onGlobalKeyDown);
+    onCleanup(() => {
+      window.removeEventListener('keydown', onGlobalKeyDown);
+      dispose();
+    });
   });
 
+  // Delegated 24px-threshold Magnetic Tile Drag from any `⠿` `[data-magnetic-tile]` grip
+  const handleWorkspacePointerDown = (e: PointerEvent) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    const grip = target?.closest('[data-magnetic-tile]') as HTMLElement | null;
+    if (!grip) return;
+    const tile = grip.dataset.magneticTile as DesktopTileId | undefined;
+    if (!tile) return;
+
+    const title = grip.dataset.magneticTitle || tile;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let activated = false;
+
+    const onMove = (ev: PointerEvent) => {
+      const dist = Math.hypot(ev.clientX - startX, ev.clientY - startY);
+      if (!activated) {
+        if (dist < MAGNETIC_DRAG_THRESHOLD_PX) return;
+        activated = true;
+        setDraggedTitle(title);
+        setActiveMagneticDragTile(tile);
+        document.body.classList.add('nt98-magnetic-dragging');
+      }
+      const rect = workspaceRef?.getBoundingClientRect();
+      if (rect) {
+        setHoveredMagneticZone(resolveZoneForPointer(ev.clientX, ev.clientY, rect));
+      }
+    };
+
+    const cleanupDrag = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('keydown', onEsc);
+      document.body.classList.remove('nt98-magnetic-dragging');
+      setActiveMagneticDragTile(null);
+      setHoveredMagneticZone(null);
+    };
+
+    const onUp = () => {
+      if (activated) {
+        const zone = hoveredMagneticZone();
+        if (zone === 'popout') {
+          const spec = popoutSpecForTile(tile, title);
+          void popOutPanelToOsWindow(spec.kind, spec.targetId, spec.title);
+        } else if (zone) {
+          commitMagneticTileDrop(tile, zone);
+        }
+      }
+      cleanupDrag();
+    };
+
+    const onCancel = () => {
+      cleanupDrag();
+    };
+
+    const onEsc = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') cleanupDrag();
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('keydown', onEsc);
+  };
+
   const cfg = layoutConfig;
+  const bounds = scaledMinBounds;
   const dock = () => cfg().mediaStageDock;
-  const stageDocked = () => dock() !== 'floating' && mediaStageHasContent();
-  const stageVertical = () => dock() === 'left' || dock() === 'right'; // stage sized by width
+  const stagePopped = () => isPanelPoppedOut('stage', 'main');
+  const stagePoppedWin = () => poppedOutWindows().find((w) => w.kind === 'stage');
+  const chatPopped = () => isPanelPoppedOut('chat');
+  const chatPoppedWin = () => poppedOutWindows().find((w) => w.kind === 'chat');
+  const stageDocked = () => dock() !== 'floating' && (mediaStageHasContent() || stagePopped());
+  const stageVertical = () => dock() === 'left' || dock() === 'right';
   const stageFirst = () => dock() === 'top' || dock() === 'left';
 
   const stageStyle = (): JSX.CSSProperties => {
     const order = stageFirst() ? 0 : 2;
+    if (stagePopped()) {
+      return stageVertical()
+        ? { width: `${Math.max(220, bounds().sidebarMinW)}px`, order }
+        : { height: 'auto', order };
+    }
     return stageVertical()
-      ? { width: `${cfg().mediaStageWidthPx}px`, order }
-      : { height: `${cfg().mediaStageHeightPx}px`, order };
+      ? {
+          width: `${Math.max(bounds().centerMinW, cfg().mediaStageWidthPx)}px`,
+          'min-width': `${bounds().centerMinW}px`,
+          order,
+        }
+      : {
+          height: `${Math.max(bounds().stageVoiceMinH, cfg().mediaStageHeightPx)}px`,
+          'min-height': `${bounds().stageVoiceMinH}px`,
+          order,
+        };
   };
 
   const EmptyServersPanel: Component = () => (
     <section class="nt98-empty-servers win98-inset" aria-label="No servers yet">
       <div class="nt98-empty-servers-box win98-outset">
-        <strong style={{ color: 'var(--nt98-ui-text-bright)', 'font-size': '15px' }}>
+        <strong style={{ color: 'var(--nt98-ui-text-bright)', 'font-size': '0.95rem' }}>
           No servers yet
         </strong>
         <span style={{ color: 'var(--nt98-ui-muted)' }}>
           Create your own private end-to-end encrypted server, or paste a friend&apos;s agora98://
           invite link to join theirs. Nothing is stored in the cloud.
         </span>
-        <div style={{ display: 'flex', gap: '6px', 'flex-wrap': 'wrap', 'justify-content': 'center' }}>
+        <div
+          style={{
+            display: 'flex',
+            gap: '6px',
+            'flex-wrap': 'wrap',
+            'justify-content': 'center',
+          }}
+        >
           <button
             type="button"
             class="win98-btn win98-btn-primary"
@@ -180,126 +368,286 @@ export const App: Component = () => {
     </section>
   );
 
+  const rootStyle = (): JSX.CSSProperties => ({
+    '--nt98-ui-scale': String(uiScale()),
+    '--nt98-chat-font-size': `calc(${userPrefs().chatFontSizePx}px * var(--nt98-ui-scale, 1))`,
+    '--nt98-preview-font-size': `calc(${userPrefs().previewFontSizePx}px * var(--nt98-ui-scale, 1))`,
+  });
+
+  const rootClass = () =>
+    `nt98-shell win98-window-frame ${
+      crispPixelMode() ? 'nt98-crisp-pixel' : 'nt98-smoothed-font'
+    } ${traySuspended() ? 'nt98-tray-suspended' : ''} ${
+      userPrefs().reduceAnimations ? 'nt98-reduce-motion' : ''
+    }`;
+
   return (
     <main
       data-theme={userPrefs().themePreset}
       data-accent={userPrefs().accentIntensity}
-      style={{
-        '--nt98-chat-font-size': `${userPrefs().chatFontSizePx}px`,
-        '--nt98-preview-font-size': `${userPrefs().previewFontSizePx}px`,
-      }}
-      class={`nt98-shell win98-window-frame ${
-        crispPixelMode() ? 'nt98-crisp-pixel' : 'nt98-smoothed-font'
-      } ${traySuspended() ? 'nt98-tray-suspended' : ''} ${
-        userPrefs().reduceAnimations ? 'nt98-reduce-motion' : ''
-      }`}
+      style={rootStyle()}
+      class={rootClass()}
     >
-      <TitleBar />
-      <MenuBar />
+      <Show
+        when={!isMobileViewport()}
+        fallback={<MobileAppShell />}
+      >
+        <TitleBar />
+        <MenuBar />
 
-      <div class="nt98-workspace nt98-dock-workspace" data-preset={cfg().preset}>
-        {/* LEFT: Servers & Channels sidebar (drag-resizable / collapsible) */}
-        <Show
-          when={!cfg().leftSidebarCollapsed}
-          fallback={
-            <button
-              type="button"
-              class="win98-btn nt98-dock-expander is-left"
-              onClick={() => updateLayoutConfig({ leftSidebarCollapsed: false })}
-              data-tip-title="Show Servers Sidebar"
-              data-tip="Expand the servers, channels and voice rooms sidebar."
-            >
-              »
-            </button>
-          }
-        >
-          <div class="nt98-dock-left" style={{ width: `${cfg().leftSidebarWidthPx}px` }}>
-            <ServerSidebar />
-          </div>
-          <PanelSplitter
-            axis="x"
-            value={() => cfg().leftSidebarWidthPx}
-            min={180}
-            max={420}
-            defaultValue={248}
-            onChange={(v) => updateLayoutConfig({ leftSidebarWidthPx: v, preset: 'custom' })}
-            tipTitle="Resize Sidebar"
-            tip="Drag left or right to resize the servers and channels sidebar."
-          />
-        </Show>
+        <div class="nt98-desktop-body">
+          {/* Far-Left Guild & Home Rail */}
+          <GuildRail />
 
-        {/* CENTER: Media Stage dock + Chat console */}
-        <Show when={hasAnyServer()} fallback={<EmptyServersPanel />}>
-          <div class="nt98-dock-center" data-dock={dock()}>
-            <Show when={stageDocked()}>
-              <div class="nt98-dock-stage" style={stageStyle()}>
-                <LiveVoiceScreenDeck />
-              </div>
-              <PanelSplitter
-                axis={stageVertical() ? 'x' : 'y'}
-                value={() => (stageVertical() ? cfg().mediaStageWidthPx : cfg().mediaStageHeightPx)}
-                min={stageVertical() ? 280 : 150}
-                max={stageVertical() ? 860 : 640}
-                invert={!stageFirst()}
-                defaultValue={stageVertical() ? 460 : 280}
-                order={1}
-                onChange={(v) =>
-                  updateLayoutConfig(
-                    stageVertical()
-                      ? { mediaStageWidthPx: v, preset: 'custom' }
-                      : { mediaStageHeightPx: v, preset: 'custom' },
-                  )
-                }
-                tipTitle="Resize Media Stage"
-                tip="Drag to resize the voice, camera and screen-share stage."
-              />
-            </Show>
-            <div class="nt98-dock-chat" style={{ order: stageDocked() && !stageFirst() ? 0 : 3 }}>
-              <ConsoleViewport />
-            </div>
-          </div>
-
-          {/* Floating media stage window (rendered over the entire app) */}
-          <Show when={dock() === 'floating' && mediaStageHasContent()}>
-            <LiveVoiceScreenDeck />
-          </Show>
-
-          {/* RIGHT: Members / P2P File Share dock panel */}
+          {/* Home Social Hub OR Magnetic Server Tiling Workspace */}
           <Show
-            when={cfg().rightPanelOpen}
+            when={activeNavMode() === 'server'}
             fallback={
-              <button
-                type="button"
-                class="win98-btn nt98-dock-expander is-right"
-                onClick={() => updateLayoutConfig({ rightPanelOpen: true })}
-                data-tip-title="Show Right Panel"
-                data-tip="Open the Members and P2P File Share panel."
-              >
-                «
-              </button>
+              <div class="nt98-home-workspace">
+                <HomeHubView />
+              </div>
             }
           >
-            <PanelSplitter
-              axis="x"
-              invert
-              value={() => cfg().rightPanelWidthPx}
-              min={220}
-              max={520}
-              defaultValue={268}
-              onChange={(v) => updateLayoutConfig({ rightPanelWidthPx: v, preset: 'custom' })}
-              tipTitle="Resize Right Panel"
-              tip="Drag left or right to resize the Members and P2P File Share panel."
-            />
-            <div class="nt98-dock-right" style={{ width: `${cfg().rightPanelWidthPx}px` }}>
-              <RightDockPanel />
+            <div
+              ref={workspaceRef}
+              class="nt98-workspace nt98-dock-workspace"
+              data-preset={cfg().preset}
+              onPointerDown={handleWorkspacePointerDown}
+            >
+              {/* LEFT: Servers & Channels sidebar (drag-resizable / collapsible / scale-aware min) */}
+              <Show
+                when={!cfg().leftSidebarCollapsed}
+                fallback={
+                  <button
+                    type="button"
+                    class="win98-btn nt98-dock-expander is-left"
+                    onClick={() => updateLayoutConfig({ leftSidebarCollapsed: false })}
+                    data-tip-title="Show Servers Sidebar"
+                    data-tip="Expand the servers, channels and voice rooms sidebar."
+                  >
+                    »
+                  </button>
+                }
+              >
+                <div
+                  class="nt98-dock-left"
+                  style={{
+                    width: `${Math.max(bounds().sidebarMinW, cfg().leftSidebarWidthPx)}px`,
+                    'min-width': `${bounds().sidebarMinW}px`,
+                  }}
+                >
+                  <ServerSidebar />
+                </div>
+                <PanelSplitter
+                  axis="x"
+                  value={() => Math.max(bounds().sidebarMinW, cfg().leftSidebarWidthPx)}
+                  min={() => bounds().sidebarMinW}
+                  max={480}
+                  defaultValue={248}
+                  onChange={(v) => updateLayoutConfig({ leftSidebarWidthPx: v, preset: 'custom' })}
+                  tipTitle="Resize Sidebar"
+                  tip="Drag left or right to resize the servers and channels sidebar."
+                />
+              </Show>
+
+              {/* CENTER: Media Stage dock + Chat console */}
+              <Show when={hasAnyServer()} fallback={<EmptyServersPanel />}>
+                <div
+                  class="nt98-dock-center"
+                  data-dock={dock()}
+                  style={{ 'min-width': `${bounds().centerMinW}px` }}
+                >
+                  <Show when={stageDocked()}>
+                    <div class="nt98-dock-stage" style={stageStyle()}>
+                      <Show
+                        when={!stagePopped()}
+                        fallback={
+                          <div class="nt98-popped-out-banner win98-inset">
+                            <span>⧉ Media Stage is popped out to its own OS window.</span>
+                            <button
+                              type="button"
+                              class="win98-btn win98-btn-primary"
+                              onClick={() => {
+                                const w = stagePoppedWin();
+                                if (w) void dockBackOsWindow(w.windowLabel);
+                              }}
+                            >
+                              [⧉ Popped Out to OS Window — Click to Dock Back]
+                            </button>
+                          </div>
+                        }
+                      >
+                        <LiveVoiceScreenDeck />
+                      </Show>
+                    </div>
+                    <Show when={!stagePopped()}>
+                      <PanelSplitter
+                        axis={stageVertical() ? 'x' : 'y'}
+                        value={() =>
+                          stageVertical() ? cfg().mediaStageWidthPx : cfg().mediaStageHeightPx
+                        }
+                        min={() =>
+                          stageVertical() ? bounds().centerMinW : bounds().stageVoiceMinH
+                        }
+                        max={stageVertical() ? 920 : 680}
+                        invert={!stageFirst()}
+                        defaultValue={stageVertical() ? 460 : 280}
+                        order={1}
+                        onChange={(v) =>
+                          updateLayoutConfig(
+                            stageVertical()
+                              ? { mediaStageWidthPx: v, preset: 'custom' }
+                              : { mediaStageHeightPx: v, preset: 'custom' },
+                          )
+                        }
+                        tipTitle="Resize Media Stage"
+                        tip="Drag to resize the voice, camera and screen-share stage."
+                      />
+                    </Show>
+                  </Show>
+
+                  <div
+                    class="nt98-dock-chat"
+                    style={{
+                      order: stageDocked() && !stageFirst() ? 0 : 3,
+                      'min-width': `${bounds().centerMinW}px`,
+                    }}
+                  >
+                    <Show
+                      when={!chatPopped()}
+                      fallback={
+                        <div class="nt98-popped-out-banner nt98-popped-out-banner-full win98-inset">
+                          <strong>⧉ Chat Console is popped out in an OS window</strong>
+                          <span>
+                            Messages, live typing previews, and read receipts are active in your
+                            detached window.
+                          </span>
+                          <button
+                            type="button"
+                            class="win98-btn win98-btn-primary"
+                            onClick={() => {
+                              const w = chatPoppedWin();
+                              if (w) void dockBackOsWindow(w.windowLabel);
+                            }}
+                          >
+                            [⧉ Popped Out to OS Window — Click to Dock Back]
+                          </button>
+                        </div>
+                      }
+                    >
+                      <ConsoleViewport />
+                    </Show>
+                  </div>
+                </div>
+
+                {/* Floating media stage window (rendered over the entire app when not OS popped out) */}
+                <Show when={dock() === 'floating' && mediaStageHasContent() && !stagePopped()}>
+                  <LiveVoiceScreenDeck />
+                </Show>
+
+                {/* RIGHT: Persistent Members & P2P File Share dock panel */}
+                <Show
+                  when={cfg().rightPanelOpen}
+                  fallback={
+                    <button
+                      type="button"
+                      class="win98-btn nt98-dock-expander is-right"
+                      onClick={() => updateLayoutConfig({ rightPanelOpen: true })}
+                      data-tip-title="Show Right Panel"
+                      data-tip="Open the Members and P2P File Share panel."
+                    >
+                      «
+                    </button>
+                  }
+                >
+                  <PanelSplitter
+                    axis="x"
+                    invert
+                    value={() => Math.max(bounds().rightMinW, cfg().rightPanelWidthPx)}
+                    min={() => bounds().rightMinW}
+                    max={560}
+                    defaultValue={268}
+                    onChange={(v) => updateLayoutConfig({ rightPanelWidthPx: v, preset: 'custom' })}
+                    tipTitle="Resize Right Panel"
+                    tip="Drag left or right to resize the Members and P2P File Share panel."
+                  />
+                  <div
+                    class="nt98-dock-right"
+                    style={{
+                      width: `${Math.max(bounds().rightMinW, cfg().rightPanelWidthPx)}px`,
+                      'min-width': `${bounds().rightMinW}px`,
+                    }}
+                  >
+                    <RightDockPanel />
+                  </div>
+                </Show>
+              </Show>
+
+              {/* Magnetic Drop Zone Overlay (active while dragging a tile grip >= 24px) */}
+              <Show when={activeMagneticDragTile()}>
+                <div class="nt98-magnetic-drop-overlay" aria-live="polite">
+                  <div class="nt98-magnetic-banner win98-outset">
+                    Dragging <strong>{draggedTitle()}</strong> — drop on a glowing zone to snap or
+                    pop out (Esc to cancel)
+                  </div>
+
+                  <div
+                    class={`nt98-magnetic-zone is-left ${
+                      hoveredMagneticZone() === 'left' ? 'is-hovered' : ''
+                    }`}
+                  >
+                    <span>◧ Left Column</span>
+                  </div>
+
+                  <div
+                    class={`nt98-magnetic-zone is-right ${
+                      hoveredMagneticZone() === 'right' ? 'is-hovered' : ''
+                    }`}
+                  >
+                    <span>◨ Right Column</span>
+                  </div>
+
+                  <div
+                    class={`nt98-magnetic-zone is-top ${
+                      hoveredMagneticZone() === 'top' ? 'is-hovered' : ''
+                    }`}
+                  >
+                    <span>⬒ Top Stage</span>
+                  </div>
+
+                  <div
+                    class={`nt98-magnetic-zone is-bottom ${
+                      hoveredMagneticZone() === 'bottom' ? 'is-hovered' : ''
+                    }`}
+                  >
+                    <span>⬓ Bottom Deck</span>
+                  </div>
+
+                  <div
+                    class={`nt98-magnetic-zone is-center ${
+                      hoveredMagneticZone() === 'center' ? 'is-hovered' : ''
+                    }`}
+                  >
+                    <span>⊞ Center Swap</span>
+                  </div>
+
+                  <div
+                    class={`nt98-magnetic-zone is-popout ${
+                      hoveredMagneticZone() === 'popout' ? 'is-hovered' : ''
+                    }`}
+                  >
+                    <span>⧉ Pop Out OS Window</span>
+                  </div>
+                </div>
+              </Show>
             </div>
           </Show>
-        </Show>
-      </div>
+        </div>
 
-      <StatusBar />
+        <StatusBar />
+      </Show>
 
-      {/* Managed hidden <audio> sinks for incoming WebRTC voice */}
+      {/* Managed hidden <audio> sinks for incoming WebRTC voice (always mounted on desktop & mobile) */}
       <RemoteVoiceAudioSinks />
 
       {/* Modals & Onboarding */}
@@ -314,6 +662,20 @@ export const App: Component = () => {
       <Win98Tooltip />
     </main>
   );
+};
+
+/* ==========================================================================
+   Top-Level App Router (`?popout=...` -> PopoutShell, else MainConsoleApp)
+   ========================================================================== */
+
+export const App: Component = () => {
+  const popout = parsePopoutQuery();
+  if (popout && popout.isPopout) {
+    return (
+      <PopoutShell kind={popout.kind} targetId={popout.targetId} title={popout.title} />
+    );
+  }
+  return <MainConsoleApp />;
 };
 
 export default App;

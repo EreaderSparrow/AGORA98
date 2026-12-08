@@ -54,6 +54,7 @@ pub struct Nt98AppState {
     pub p2p: EphemeralP2pManager,
     pub media: UncappedMediaEngine,
     tray_suspended: AtomicBool,
+    close_to_tray_enabled: AtomicBool,
     blind_relay_connected: AtomicBool,
     fullscreen_auto_suspended: AtomicBool,
     android_fgs_running: AtomicBool,
@@ -121,6 +122,7 @@ impl Nt98AppState {
             p2p: EphemeralP2pManager::new(),
             media: UncappedMediaEngine::new(),
             tray_suspended: AtomicBool::new(false),
+            close_to_tray_enabled: AtomicBool::new(false),
             blind_relay_connected: AtomicBool::new(true),
             fullscreen_auto_suspended: AtomicBool::new(false),
             android_fgs_running: AtomicBool::new(false),
@@ -138,6 +140,17 @@ impl Nt98AppState {
     pub fn set_tray_suspended(&self, suspended: bool) -> RuntimeTelemetryDto {
         self.tray_suspended.store(suspended, Ordering::Release);
         self.runtime_telemetry()
+    }
+
+    #[inline]
+    pub fn is_close_to_tray_enabled(&self) -> bool {
+        self.close_to_tray_enabled.load(Ordering::Acquire)
+    }
+
+    /// Configures whether closing the main OS window hides to the system tray (`true`)
+    /// or cleanly exits AGORA98 (`false`, default).
+    pub fn set_close_to_tray_enabled(&self, enabled: bool) {
+        self.close_to_tray_enabled.store(enabled, Ordering::Release);
     }
 
     #[inline]
@@ -310,5 +323,15 @@ mod phase5_tests {
         let s = st.phase5_platform_status();
         assert!(s.android_foreground_service_running && s.android_screen_off);
         assert!(s.android_foreground_service_pss_mb < s.android_foreground_service_pss_budget_mb);
+    }
+
+    #[test]
+    fn close_to_tray_defaults_false_and_toggles() {
+        let st = Nt98AppState::new().unwrap();
+        assert!(!st.is_close_to_tray_enabled());
+        st.set_close_to_tray_enabled(true);
+        assert!(st.is_close_to_tray_enabled());
+        st.set_close_to_tray_enabled(false);
+        assert!(!st.is_close_to_tray_enabled());
     }
 }

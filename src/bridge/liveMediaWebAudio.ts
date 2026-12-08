@@ -31,6 +31,23 @@ import {
   hkdfBytes,
   utf8,
 } from './liveRelayClient';
+import { isAnyWebRtcPeerMeshActive, type WebRtcPeerMesh } from './webrtcPeerMesh';
+
+export type WebRtcRelayMeshHandle = Pick<
+  WebRtcPeerMesh,
+  'setRelayBaseUrl' | 'turnEnabled' | 'isPeerMeshActive'
+>;
+
+/**
+ * Synchronizes `relayBaseUrl` into `webrtcMesh.setRelayBaseUrl(...)` and informs
+ * media fallback controllers whether WebRTC PeerMesh / Cloudflare TURN is active.
+ */
+export function syncWebRtcMediaRelayUrl(
+  webrtcMesh: Pick<WebRtcPeerMesh, 'setRelayBaseUrl'> | null | undefined,
+  relayBaseUrl: string | null,
+): void {
+  webrtcMesh?.setRelayBaseUrl(relayBaseUrl);
+}
 
 /* --------------------------------------------------------------------------
    SFrame 3-epoch key ring
@@ -1021,6 +1038,8 @@ export interface ScreenStartConfig {
   height: number;
   fps: number;
   targetBitrateKbps: number;
+  relayBaseUrl?: string | null;
+  webrtcMesh?: WebRtcRelayMeshHandle | null;
 }
 
 export interface ScreenEngineEvents {
@@ -1047,9 +1066,9 @@ export class ScreenShareEngine {
   private video: HTMLVideoElement | null = null;
   private canvas: HTMLCanvasElement | null = null;
   private recorder: MediaRecorder | null = null;
-  private statsTimer: number | null = null;
-  private thumbTimer: number | null = null;
-  private loopTimer: number | null = null;
+  private statsTimer: ReturnType<typeof setInterval> | null = null;
+  private thumbTimer: ReturnType<typeof setInterval> | null = null;
+  private loopTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = true;
   private frameIndex = 0;
   private framesAtLastStat = 0;
@@ -1060,18 +1079,74 @@ export class ScreenShareEngine {
   private cfg: ScreenStartConfig | null = null;
   private frameTimes: number[] = [];
   private thumbCanvas: HTMLCanvasElement | null = null;
+  private suppressRelayFallback = false;
+  private webrtcMesh: WebRtcRelayMeshHandle | null = null;
 
-  constructor(ev: ScreenEngineEvents) {
+  constructor(ev: ScreenEngineEvents, opts?: { webrtcMesh?: WebRtcRelayMeshHandle | null; relayBaseUrl?: string | null }) {
     this.ev = ev;
+    if (opts?.webrtcMesh) {
+      this.webrtcMesh = opts.webrtcMesh;
+      if (opts.relayBaseUrl !== undefined) {
+        this.webrtcMesh.setRelayBaseUrl(opts.relayBaseUrl);
+      }
+    }
   }
 
   get active(): boolean {
     return !this.stopped;
   }
 
+  bindWebRtcMesh(mesh: WebRtcRelayMeshHandle | null, relayBaseUrl?: string | null): void {
+    this.webrtcMesh = mesh;
+    if (mesh && relayBaseUrl !== undefined) {
+      mesh.setRelayBaseUrl(relayBaseUrl);
+    }
+    this.syncThumbLoopState();
+  }
+
+  setRelayBaseUrl(relayBaseUrl: string | null): void {
+    this.webrtcMesh?.setRelayBaseUrl(relayBaseUrl);
+    this.syncThumbLoopState();
+  }
+
+  setSuppressRelayFallback(suppress: boolean): void {
+    this.suppressRelayFallback = Boolean(suppress);
+    this.syncThumbLoopState();
+  }
+
+  /**
+   * True whenever WebRTC PeerMesh is active (`turnEnabled()` or any peer connection
+   * is `'new' | 'connecting' | 'connected'`), disabling the 2fps HTTP JPEG thumbnail fallback loop.
+   */
+  isThumbFallbackDisabled(): boolean {
+    if (this.suppressRelayFallback) return true;
+    if (this.webrtcMesh) {
+      if (this.webrtcMesh.turnEnabled() || this.webrtcMesh.isPeerMeshActive()) return true;
+    }
+    return isAnyWebRtcPeerMeshActive();
+  }
+
+  private syncThumbLoopState(): void {
+    if (this.stopped) return;
+    if (this.isThumbFallbackDisabled()) {
+      if (this.thumbTimer !== null) {
+        globalThis.clearInterval(this.thumbTimer);
+        this.thumbTimer = null;
+      }
+    } else if (this.thumbTimer === null) {
+      this.thumbTimer = globalThis.setInterval(() => this.captureThumb(), 500);
+    }
+  }
+
   /** Must be called directly from the click handler so getDisplayMedia keeps transient activation. */
   async start(cfg: ScreenStartConfig): Promise<ScreenStartResult> {
     this.cfg = cfg;
+    if (cfg.webrtcMesh !== undefined) {
+      this.webrtcMesh = cfg.webrtcMesh;
+    }
+    if (cfg.relayBaseUrl !== undefined) {
+      this.webrtcMesh?.setRelayBaseUrl(cfg.relayBaseUrl);
+    }
     this.stopped = false;
     this.frameIndex = 0;
     this.framesAtLastStat = 0;
@@ -1080,7 +1155,9 @@ export class ScreenShareEngine {
     let stream: MediaStream | null = null;
 
     try {
-      if (!navigator.mediaDevices?.getDisplayMedia) throw new Error('getDisplayMedia unavailable');
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
+        throw new Error('getDisplayMedia unavailable');
+      }
       stream = await navigator.mediaDevices.getDisplayMedia({
         video: {
           width: { ideal: cfg.width },
@@ -1112,13 +1189,24 @@ export class ScreenShareEngine {
     const height = this.canvas?.height ?? st.height ?? cfg.height;
     const codecLabel = this.startRecorder(stream, cfg);
     this.lastStatAt = performance.now();
-    this.statsTimer = window.setInterval(() => this.tickStats(width, height), 1000);
-    this.thumbTimer = window.setInterval(() => this.captureThumb(), 500);
+    this.statsTimer = globalThis.setInterval(() => {
+      this.syncThumbLoopState();
+      this.tickStats(width, height);
+    }, 1000);
+    // Only run the 2fps HTTP JPEG fallback loop when WebRTC PeerMesh / TURN is NOT active!
+    this.syncThumbLoopState();
     return { stream, source: this.source as 'DISPLAY' | 'CANVAS-FALLBACK', note, width, height, codecLabel };
   }
 
   async applyConfig(cfg: ScreenStartConfig): Promise<void> {
     this.cfg = cfg;
+    if (cfg.webrtcMesh !== undefined) {
+      this.webrtcMesh = cfg.webrtcMesh;
+    }
+    if (cfg.relayBaseUrl !== undefined) {
+      this.webrtcMesh?.setRelayBaseUrl(cfg.relayBaseUrl);
+    }
+    this.syncThumbLoopState();
     const t = this.stream?.getVideoTracks()[0];
     if (t && this.source === 'DISPLAY') {
       try {
@@ -1253,7 +1341,7 @@ export class ScreenShareEngine {
         h * 0.3,
       );
       this.noteFrame(w, h, now);
-      this.loopTimer = window.setTimeout(loop, Math.max(0, interval - (performance.now() - now)));
+      this.loopTimer = globalThis.setTimeout(loop, Math.max(0, interval - (performance.now() - now)));
     };
     loop();
     return stream;
@@ -1303,6 +1391,13 @@ export class ScreenShareEngine {
   }
 
   private captureThumb(): void {
+    if (this.stopped || this.isThumbFallbackDisabled()) {
+      if (this.thumbTimer !== null && this.isThumbFallbackDisabled()) {
+        globalThis.clearInterval(this.thumbTimer);
+        this.thumbTimer = null;
+      }
+      return;
+    }
     const srcEl: CanvasImageSource | null = this.canvas ?? (this.video && this.video.videoWidth > 0 ? this.video : null);
     if (!srcEl) return;
     if (!this.thumbCanvas) {
@@ -1315,8 +1410,12 @@ export class ScreenShareEngine {
     g.drawImage(srcEl, 0, 0, 256, 144);
     this.thumbCanvas.toBlob(
       (b) => {
-        if (!b || this.stopped) return;
-        void b.arrayBuffer().then((ab) => this.ev.onThumb(new Uint8Array(ab)));
+        if (!b || this.stopped || this.isThumbFallbackDisabled()) return;
+        void b.arrayBuffer().then((ab) => {
+          if (!this.stopped && !this.isThumbFallbackDisabled()) {
+            this.ev.onThumb(new Uint8Array(ab));
+          }
+        });
       },
       'image/jpeg',
       0.55,
@@ -1325,9 +1424,9 @@ export class ScreenShareEngine {
 
   stop(): void {
     this.stopped = true;
-    if (this.statsTimer !== null) window.clearInterval(this.statsTimer);
-    if (this.thumbTimer !== null) window.clearInterval(this.thumbTimer);
-    if (this.loopTimer !== null) window.clearTimeout(this.loopTimer);
+    if (this.statsTimer !== null) globalThis.clearInterval(this.statsTimer);
+    if (this.thumbTimer !== null) globalThis.clearInterval(this.thumbTimer);
+    if (this.loopTimer !== null) globalThis.clearTimeout(this.loopTimer);
     this.statsTimer = this.thumbTimer = this.loopTimer = null;
     try {
       if (this.recorder && this.recorder.state !== 'inactive') this.recorder.stop();

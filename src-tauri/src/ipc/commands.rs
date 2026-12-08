@@ -65,7 +65,7 @@ pub mod direct {
     use crate::net::keystroke_datagram::KeystrokeTransportStats;
     use crate::state::{CommittedMessageDto, Nt98AppState, RuntimeTelemetryDto};
 
-    pub const APP_VERSION: &str = "0.4.0";
+    pub const APP_VERSION: &str = "0.5.0";
     pub const GITHUB_LATEST_RELEASE_URL: &str =
         "https://github.com/EreaderSparrow/AGORA98/releases/latest";
     pub const GITHUB_RELEASES_API_URL: &str =
@@ -444,7 +444,7 @@ pub mod direct {
                 "-H",
                 "Accept: application/vnd.github+json",
                 "-H",
-                "User-Agent: AGORA98/0.4.0",
+                "User-Agent: AGORA98/0.5.0",
                 GITHUB_RELEASES_API_URL,
             ])
             .output();
@@ -757,6 +757,22 @@ pub mod direct {
             }),
         }
     }
+
+    /// 16. Configures whether clicking the main OS window close button minimizes to the
+    /// gaming system tray (`true`) or exits AGORA98 immediately (`false`, the default).
+    pub fn set_close_to_tray_enabled(state: &Nt98AppState, enabled: bool) -> bool {
+        state.set_close_to_tray_enabled(enabled);
+        state.is_close_to_tray_enabled()
+    }
+
+    /// 17. Queries whether close-to-tray mode is currently enabled (`false` by default).
+    pub fn get_close_to_tray_enabled(state: &Nt98AppState) -> bool {
+        state.is_close_to_tray_enabled()
+    }
+
+    /// 18. Cleanly requests application shutdown (pure-Rust counterpart; `tauri_adapters::quit_application`
+    /// calls `app_handle.exit(0)`).
+    pub fn quit_application() {}
 }
 
 #[cfg(not(feature = "tauri-shell"))]
@@ -892,6 +908,22 @@ pub mod tauri_adapters {
     pub fn one_click_setup_local_relay() -> Nt98Result<LocalRelaySetupStatus> {
         direct::one_click_setup_local_relay()
     }
+
+    #[tauri::command]
+    pub fn set_close_to_tray_enabled(state: State<'_, Nt98AppState>, enabled: bool) -> bool {
+        direct::set_close_to_tray_enabled(&state, enabled)
+    }
+
+    #[tauri::command]
+    pub fn get_close_to_tray_enabled(state: State<'_, Nt98AppState>) -> bool {
+        direct::get_close_to_tray_enabled(&state)
+    }
+
+    #[tauri::command]
+    pub fn quit_application(app_handle: AppHandle) {
+        direct::quit_application();
+        app_handle.exit(0);
+    }
 }
 
 #[cfg(feature = "tauri-shell")]
@@ -999,5 +1031,16 @@ mod tests {
         let json = serde_json::to_value(&status).unwrap();
         assert!(json.get("supportedInTauri").is_some());
         assert!(json.get("localEndpoint").is_some());
+    }
+
+    #[test]
+    fn close_to_tray_and_quit_ipc_commands() {
+        let st = Nt98AppState::new().unwrap();
+        assert!(!get_close_to_tray_enabled(&st));
+        assert!(set_close_to_tray_enabled(&st, true));
+        assert!(get_close_to_tray_enabled(&st));
+        assert!(!set_close_to_tray_enabled(&st, false));
+        assert!(!get_close_to_tray_enabled(&st));
+        quit_application();
     }
 }

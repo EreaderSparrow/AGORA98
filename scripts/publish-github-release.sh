@@ -12,9 +12,9 @@ cd "${ROOT_DIR}"
 DRY_RUN=false
 VISIBILITY="public"
 REPO=""
-TAG="v0.4.0"
+TAG="v0.5.0"
 SKIP_WAIT=false
-RELEASE_TITLE="NT98 v0.4.0 — Pitch-Black Zero-Trust E2EE Console"
+RELEASE_TITLE="AGORA98 (NT98) v0.5.0 — Cross-Network TURN Video, Social Hub, Magnetic WM, OS Pop-Outs & Android Mobile UI"
 
 usage() {
   cat <<'EOF'
@@ -25,7 +25,7 @@ Options:
   --public              Create repository as public (default)
   --private             Create repository as private
   --repo <owner/name>   Target GitHub repository (default: EreaderSparrow/AGORA98)
-  --tag <tag>           Release tag (default: v0.4.0)
+  --tag <tag>           Release tag (default: v0.5.0)
   --skip-wait           Do not wait for .github/workflows/release.yml completion
   -h, --help            Show this help message
 EOF

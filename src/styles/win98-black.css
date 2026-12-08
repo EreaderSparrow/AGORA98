@@ -18,6 +18,10 @@
   box-sizing: border-box;
 }
 
+html {
+  font-size: calc(16px * var(--nt98-ui-scale, 1));
+}
+
 html,
 body,
 #root {
@@ -28,7 +32,7 @@ body,
   background-color: var(--nt98-ui-bg);
   color: var(--nt98-ui-text);
   font-family: var(--nt98-font-stack);
-  font-size: var(--nt98-chat-font-size);
+  font-size: var(--nt98-chat-font-size, 0.85rem);
   line-height: 1.42;
   overflow: hidden;
   user-select: text;
@@ -110,16 +114,16 @@ body,
     inset -1px -1px 0px var(--nt98-ui-bevel-hi);
 }
 
-/* Tactile Win98 Beveled Buttons (90% Neutral Gunmetal & Silver) */
+/* Tactile Win98 Beveled Buttons (90% Neutral Gunmetal & Silver, scale-aware rem) */
 .win98-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 0.3rem;
   font-family: var(--nt98-font-stack);
-  font-size: 11px;
-  line-height: 1.1;
-  padding: 4px 9px;
+  font-size: 0.72rem;
+  line-height: 1.15;
+  padding: 0.25rem 0.55rem;
   color: var(--nt98-ui-text);
   background-color: var(--nt98-ui-control);
   border: 0;
@@ -287,12 +291,13 @@ body,
   background-color: var(--nt98-ui-panel);
 }
 
-/* Titlebar — Sleek Gunmetal Charcoal */
+/* Titlebar — Sleek Gunmetal Charcoal (scale-aware) */
 .nt98-titlebar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 26px;
+  min-height: 1.75rem;
+  height: 1.75rem;
   padding: 2px 4px 2px 7px;
   background: var(--nt98-titlebar-active);
   color: var(--nt98-ui-text-bright);
@@ -1067,14 +1072,14 @@ body.nt98-resizing-row * {
   background-color: var(--nt98-status-warn-bg);
 }
 
-/* Upper Historic Console Log (13px crisp neutral silver text on pitch black) */
+/* Upper Historic Console Log (scale-aware 0.85rem crisp silver text on pitch black) */
 .nt98-historic-log {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 8px 11px;
+  padding: 0.5rem 0.7rem;
   background-color: var(--nt98-ui-bg);
-  font-size: var(--nt98-chat-font-size, 13px);
+  font-size: var(--nt98-chat-font-size, 0.85rem);
   line-height: 1.46;
   color: var(--nt98-ui-text);
   contain: content;
@@ -1183,15 +1188,20 @@ body.nt98-resizing-row * {
   color: var(--nt98-ui-text);
 }
 
-/* Signature Mechanic #5: Single-Checkmark Read Receipt (`✓ HH:MM:SS`)
-   STRICT RULE: Empty when unread — strictly ONE `✓` + timestamp once seen! */
+/* Signature Mechanic #5 (v0.5.0): Strictly single phosphor green `✓` on the right (NO second timestamp!) */
 .nt98-receipt-slot {
   position: relative;
   flex-shrink: 0;
-  min-width: 78px;
+  min-width: 22px;
   text-align: right;
-  font-size: 11px;
+  font-size: 0.78rem;
   user-select: none;
+}
+
+.nt98-receipt {
+  color: var(--nt98-status-accent);
+  font-weight: 700;
+  line-height: 1;
 }
 
 .nt98-single-check {
@@ -1290,9 +1300,9 @@ body.nt98-resizing-row * {
   gap: 4px;
 }
 
-/* Mandatory 19px (user-configurable 17..22px) Live Typing Line */
+/* Scale-aware 1.15rem glowing live typing line */
 .nt98-live-stream-line {
-  font-size: var(--nt98-preview-font-size, 19px);
+  font-size: var(--nt98-preview-font-size, 1.15rem);
   line-height: 1.3;
   font-weight: 700;
   color: var(--nt98-ui-text-bright);
@@ -1869,7 +1879,7 @@ body.nt98-resizing-row * {
   height: 118px;
   background-color: var(--nt98-bg-void);
   border: 1px solid var(--nt98-ui-bevel-hi);
-  object-fit: cover;
+  object-fit: contain;
   display: block;
 }
 
@@ -2756,4 +2766,739 @@ body.nt98-resizing-row * {
 .nt98-filehub-actions .win98-btn {
   font-size: 10px;
   padding: 2px 6px;
+}
+
+
+/* ==========================================================================
+   PHASE 10 (v0.5.0) — Global UI Scale, @container Responsive Reflow,
+   macOS Traffic Lights, Magnetic Tiling WM, GuildRail, HomeHubView,
+   Uncropped Media Stage, Ghost-Bar PopoutShell & MobileAppShell
+   STRICT INVARIANTS: 0px border-radius everywhere, 0 blur/backdrop-filter
+   ========================================================================== */
+
+.nt98-ellipsis {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- macOS Native Overlay Traffic Lights & Browser SVG Traffic Lights ---- */
+.nt98-titlebar.is-macos-tauri {
+  padding-left: 78px;
+}
+
+.nt98-macos-lights {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-right: 8px;
+  flex-shrink: 0;
+}
+
+.nt98-macos-light-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.nt98-macos-light-btn:hover {
+  opacity: 0.85;
+}
+
+/* ---- Scale-Aware Chrome Bars ---- */
+.nt98-menubar {
+  min-height: 1.6rem;
+  height: auto;
+}
+
+.nt98-menu-trigger {
+  font-size: 0.72rem;
+  padding: 0.2rem 0.5rem;
+}
+
+.nt98-statusbar {
+  min-height: 1.6rem;
+  height: auto;
+}
+
+.nt98-status-cell {
+  font-size: 0.7rem;
+  padding: 0.15rem 0.5rem;
+}
+
+.nt98-channel-item {
+  font-size: 0.78rem;
+  padding: 0.32rem 0.42rem;
+}
+
+.nt98-console-input {
+  font-size: 0.85rem;
+}
+
+/* ---- Desktop Body: Far-Left GuildRail + HomeHubView OR Server Workspace ---- */
+.nt98-desktop-body {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  gap: 2px;
+}
+
+.nt98-home-workspace {
+  display: flex;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* ---- Container Queries (`@container`) — Zero Mid-Word Button Clipping! ---- */
+.nt98-sidebar,
+.nt98-stage-panel,
+.nt98-right-dock,
+.nt98-toolbar-row {
+  container-type: inline-size;
+}
+
+.nt98-btn-label-full {
+  display: inline;
+}
+
+.nt98-btn-label-short {
+  display: none;
+}
+
+.nt98-toolbar-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.nt98-server-actions-row.nt98-toolbar-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+}
+
+.nt98-server-actions-row .win98-btn {
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@container (max-width: 340px) {
+  .nt98-btn-label-full {
+    display: none;
+  }
+
+  .nt98-btn-label-short {
+    display: inline;
+  }
+
+  .nt98-toolbar-row,
+  .nt98-chan-header-actions,
+  .nt98-stage-actions {
+    flex-wrap: wrap;
+    gap: 3px;
+  }
+
+  .nt98-tile-placement-btn {
+    display: none;
+  }
+}
+
+@container (max-width: 260px) {
+  .nt98-server-actions-row.nt98-toolbar-row {
+    grid-template-columns: 1fr;
+  }
+
+  .nt98-user-dock-controls {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .nt98-rightdock-tabs {
+    flex-wrap: wrap;
+  }
+
+  .nt98-btn-label-full {
+    display: none;
+  }
+
+  .nt98-btn-label-short {
+    display: inline;
+  }
+}
+
+/* ---- Magnetic Tiling Window Manager & Drop Zone Overlay ---- */
+.nt98-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 3px;
+  font-size: 0.85rem;
+  line-height: 1;
+  color: var(--nt98-ui-muted);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  flex-shrink: 0;
+}
+
+.nt98-drag-handle:hover {
+  color: var(--nt98-status-accent);
+  background-color: var(--nt98-status-accent-bg);
+}
+
+body.nt98-magnetic-dragging,
+body.nt98-magnetic-dragging * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+
+.nt98-magnetic-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: var(--nt98-z-magnetic, 260);
+  pointer-events: none;
+  background-color: rgba(0, 0, 0, 0.56);
+}
+
+.nt98-magnetic-banner {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 5px 12px;
+  font-size: 0.74rem;
+  color: var(--nt98-ui-text-bright);
+  background-color: var(--nt98-ui-gunmetal);
+  border: 1px solid var(--nt98-status-accent);
+  white-space: nowrap;
+  z-index: 4;
+}
+
+.nt98-magnetic-zone {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  color: var(--nt98-status-accent);
+  background-color: rgba(12, 31, 19, 0.45);
+  border: 2px dashed var(--nt98-status-accent-dim);
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.nt98-magnetic-zone.is-left {
+  top: 40px;
+  bottom: 10px;
+  left: 10px;
+  width: 20%;
+}
+
+.nt98-magnetic-zone.is-right {
+  top: 74px;
+  bottom: 10px;
+  right: 10px;
+  width: 20%;
+}
+
+.nt98-magnetic-zone.is-top {
+  top: 40px;
+  left: 22%;
+  right: 28%;
+  height: 22%;
+}
+
+.nt98-magnetic-zone.is-bottom {
+  bottom: 10px;
+  left: 22%;
+  right: 22%;
+  height: 22%;
+}
+
+.nt98-magnetic-zone.is-center {
+  top: 30%;
+  bottom: 26%;
+  left: 26%;
+  right: 26%;
+}
+
+.nt98-magnetic-zone.is-popout {
+  top: 10px;
+  right: 10px;
+  width: 25%;
+  height: 54px;
+  color: var(--nt98-amber, #ffb000);
+  background-color: rgba(36, 27, 10, 0.65);
+  border-color: var(--nt98-status-warn-dim);
+  z-index: 3;
+}
+
+.nt98-magnetic-zone.is-hovered {
+  background-color: rgba(0, 255, 102, 0.22);
+  border: 2px solid var(--nt98-phosphor, #00ff66);
+  color: #ffffff;
+  box-shadow: inset 0 0 0 1px var(--nt98-phosphor, #00ff66);
+}
+
+.nt98-magnetic-zone.is-popout.is-hovered {
+  background-color: rgba(255, 176, 0, 0.25);
+  border: 2px solid var(--nt98-amber, #ffb000);
+  color: #ffffff;
+}
+
+/* ---- Docked Banner When Panel Is Popped Out to Its Own OS Window ---- */
+.nt98-popped-out-banner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px 14px;
+  text-align: center;
+  font-size: 0.75rem;
+  color: var(--nt98-ui-muted);
+  background-color: var(--nt98-bg-abyss, #000000);
+  border: 1px dashed var(--nt98-status-accent-dim);
+  width: 100%;
+  min-height: 82px;
+}
+
+.nt98-popped-out-banner-full {
+  flex: 1 1 auto;
+  height: 100%;
+}
+
+/* ---- Persistent ONLINE / OFFLINE Server Member Directory ---- */
+.nt98-member-group-header {
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  color: var(--nt98-status-accent);
+  padding: 4px 4px 3px;
+  margin-top: 2px;
+  margin-bottom: 3px;
+  border-bottom: 1px solid #1e1e1e;
+}
+
+.nt98-member-group-header.is-offline-group {
+  color: var(--nt98-ui-muted);
+  margin-top: 10px;
+}
+
+.nt98-member-avatar-monogram {
+  display: inline-grid;
+  place-items: center;
+  width: 1.45rem;
+  height: 1.45rem;
+  font-size: 0.64rem;
+  font-weight: 700;
+  color: #050505;
+  border: 1px solid var(--nt98-ui-bevel-hi);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.nt98-member-presence-dot {
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+.nt98-member-identity {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+.nt98-member-handle-sub {
+  font-size: 0.64rem;
+  color: var(--nt98-ui-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nt98-member-quick-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+/* ---- Uncropped 16:9 Stage Video Frame & Single Auto-Fading Stage Toolbar ---- */
+.nt98-stage-video-frame {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: #000000;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  max-height: 100%;
+  overflow: hidden;
+}
+
+.nt98-stage-focused-wrap {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+.nt98-stage-tile.is-focused {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+}
+
+.nt98-stage-tile.is-focused .nt98-stage-video-frame {
+  aspect-ratio: auto;
+  flex: 1 1 auto;
+  height: 100%;
+}
+
+.nt98-stage-floating-toolbar {
+  position: absolute;
+  left: 50%;
+  bottom: 8px;
+  transform: translateX(-50%);
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px 7px;
+  max-width: calc(100% - 16px);
+  background-color: rgba(14, 14, 14, 0.94);
+  border: 1px solid var(--nt98-ui-bevel-hi);
+  opacity: 1;
+  transition: opacity 160ms ease;
+}
+
+.nt98-stage-floating-toolbar.is-idle {
+  opacity: 0.08;
+}
+
+.nt98-stage-floating-toolbar:hover,
+.nt98-stage-floating-toolbar:focus-within {
+  opacity: 1;
+}
+
+/* ---- Native OS Pop-Out Window Shell & Ghost Bar ---- */
+.nt98-popout-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100vw;
+  height: 100vh;
+  background-color: var(--nt98-bg-abyss, #000000);
+  color: var(--nt98-ui-text);
+  overflow: hidden;
+}
+
+.nt98-popout-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 1.75rem;
+  padding: 2px 5px;
+  background: var(--nt98-titlebar-active);
+  border-bottom: 1px solid var(--nt98-ui-bevel-lo);
+  user-select: none;
+  flex-shrink: 0;
+  z-index: 15;
+}
+
+.nt98-popout-topbar.is-ghost {
+  opacity: 0.04;
+  transition: opacity 140ms ease;
+}
+
+.nt98-popout-shell:hover .nt98-popout-topbar.is-ghost,
+.nt98-popout-topbar:hover {
+  opacity: 1;
+}
+
+.nt98-popout-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.nt98-popout-title {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--nt98-ui-text-bright);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nt98-popout-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.nt98-popout-btn {
+  padding: 2px 6px;
+  font-size: 0.68rem;
+}
+
+.nt98-popout-body {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  background-color: var(--nt98-bg-abyss, #000000);
+  overflow: hidden;
+}
+
+.nt98-popout-media-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  background-color: #000000;
+}
+
+.nt98-popout-video-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 4px;
+  flex: 1 1 0;
+  min-height: 0;
+  padding: 4px;
+  background-color: #000000;
+}
+
+.nt98-popout-video-grid.is-single {
+  grid-template-columns: 1fr;
+  padding: 0;
+}
+
+.nt98-popout-video-cell {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background-color: #000000;
+  overflow: hidden;
+}
+
+.nt98-popout-tile-tag {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  padding: 1px 5px;
+  font-size: 0.66rem;
+  background-color: rgba(0, 0, 0, 0.8);
+  border: 1px solid var(--nt98-ui-bevel-hi);
+  color: var(--nt98-ui-text);
+  pointer-events: none;
+}
+
+.nt98-popout-media-controls {
+  position: absolute;
+  left: 50%;
+  bottom: 8px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  background-color: rgba(12, 12, 12, 0.92);
+  opacity: 0.1;
+  transition: opacity 140ms ease;
+}
+
+.nt98-popout-media-wrap:hover .nt98-popout-media-controls,
+.nt98-popout-media-controls:hover {
+  opacity: 1;
+}
+
+.nt98-popout-chat-wrap {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  gap: 3px;
+  padding: 3px;
+  background-color: var(--nt98-ui-panel);
+}
+
+.nt98-popout-files-wrap {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  gap: 6px;
+  padding: 8px;
+  overflow-y: auto;
+  background-color: var(--nt98-ui-bg);
+}
+
+.nt98-popout-waiting {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: 1 1 0;
+  padding: 18px;
+  text-align: center;
+  font-size: 0.78rem;
+  color: var(--nt98-ui-muted);
+}
+
+.nt98-popout-waiting strong {
+  color: var(--nt98-ui-text-bright);
+}
+
+/* ---- GuildRail & HomeHubView Helpers ---- */
+.nt98-guild-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: calc(52px * var(--nt98-ui-scale, 1));
+  min-width: calc(52px * var(--nt98-ui-scale, 1));
+  background-color: #070707;
+  border-right: 1px solid var(--nt98-ui-bevel-lo);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.nt98-home-hub {
+  display: flex;
+  flex-direction: row;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  background-color: var(--nt98-ui-bg);
+}
+
+.nt98-home-sidebar {
+  display: flex;
+  flex-direction: column;
+  width: calc(236px * var(--nt98-ui-scale, 1));
+  min-width: 196px;
+  background-color: var(--nt98-ui-panel);
+  border-right: 1px solid var(--nt98-ui-bevel-mid);
+  padding: 6px;
+  gap: 6px;
+  overflow-y: auto;
+}
+
+.nt98-home-content,
+.nt98-home-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  padding: 10px 12px;
+  gap: 10px;
+  overflow-y: auto;
+}
+
+.nt98-friend-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  background-color: var(--nt98-ui-panel);
+  border: 1px solid var(--nt98-ui-bevel-mid);
+}
+
+.nt98-friend-row:hover {
+  background-color: var(--nt98-ui-gunmetal);
+  border-color: var(--nt98-ui-bevel-hi);
+}
+
+/* ---- MobileAppShell Layout Helpers (Android / Narrow Viewports < 820px) ---- */
+.nt98-mobile-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+  background-color: var(--nt98-bg-abyss, #000000);
+  color: var(--nt98-ui-text);
+  overflow: hidden;
+}
+
+.nt98-mobile-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 44px;
+  padding: 4px 10px;
+  background: var(--nt98-titlebar-active);
+  border-bottom: 1px solid var(--nt98-ui-bevel-hi);
+  flex-shrink: 0;
+}
+
+.nt98-mobile-content {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.nt98-mobile-tabbar {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 2px;
+  padding: 4px;
+  background-color: var(--nt98-ui-panel);
+  border-top: 1px solid var(--nt98-ui-bevel-hi);
+  flex-shrink: 0;
+}
+
+.nt98-mobile-tab-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 46px;
+  min-width: 44px;
+  padding: 4px 2px;
+  font-size: 0.7rem;
+  gap: 2px;
 }

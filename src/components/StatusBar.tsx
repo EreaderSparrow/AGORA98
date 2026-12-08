@@ -1,11 +1,13 @@
 import type { Component } from 'solid-js';
 import {
   hoverStatusHint,
+  offlineServerMembers,
+  onlineServerMembers,
   openSettingsModal,
-  presenceRoster,
   relayStatus,
   runtimeTelemetry,
   setRelayModalOpen,
+  uiScale,
   updateCheckState,
   webrtcStats,
 } from '../state/consoleStore';
@@ -16,14 +18,14 @@ export const StatusBar: Component = () => {
     const st = relayStatus();
     if (st.mode === 'LIVE') {
       const p2p = webrtcStats().connectedPeers;
-      return p2p > 0
-        ? `Cloud Relay Connected · ${p2p} P2P`
-        : 'Cloud Relay Connected';
+      return p2p > 0 ? `Cloud Relay Connected · ${p2p} P2P` : 'Cloud Relay Connected';
     }
     return 'Offline / Local Mode';
   };
 
-  const onlineCount = () => presenceRoster().filter((m) => m.online).length;
+  const onlineCount = () => onlineServerMembers().length;
+  const totalCount = () => onlineServerMembers().length + offlineServerMembers().length;
+  const scalePct = () => Math.round(uiScale() * 100);
 
   return (
     <footer class="nt98-statusbar" aria-label="Status Bar">
@@ -64,17 +66,18 @@ export const StatusBar: Component = () => {
       {/* 2b. Live Presence Count */}
       <div
         class="nt98-status-cell win98-inset-panel"
-        data-tip-title="Members Online"
-        data-tip="How many people in this server are currently online (synced live with everyone else's presence heartbeat)."
+        data-tip-title="Server Members"
+        data-tip={`${onlineCount()} online · ${offlineServerMembers().length} offline (${totalCount()} known members in this server's persistent directory).`}
       >
         <span class={`nt98-dot ${onlineCount() > 0 ? 'is-online' : ''}`} aria-hidden="true" />
         <span>
           {onlineCount()} online
+          {totalCount() > onlineCount() ? ` / ${totalCount()}` : ''}
           {webrtcStats().connectedPeers > 0 ? ` · ${webrtcStats().connectedPeers} P2P` : ''}
         </span>
       </div>
 
-      {/* 3. Lightweight RAM / CPU Readout */}
+      {/* 3. Lightweight RAM / CPU & UI Scale Readout */}
       <div
         class="nt98-status-cell win98-inset-panel nt98-status-clickable"
         role="button"
@@ -87,11 +90,12 @@ export const StatusBar: Component = () => {
           }
         }}
         data-tip-title="Performance Footprint"
-        data-tip="AGORA98 stays ultra-lightweight while gaming. Click to open Gaming & Performance settings."
+        data-tip={`AGORA98 stays ultra-lightweight while gaming (UI Scale: ${scalePct()}%). Click to open Gaming & Performance settings.`}
       >
         <span>
           RAM {runtimeTelemetry().rss_memory_mb.toFixed(1)} MB · CPU{' '}
           {runtimeTelemetry().background_cpu_pct.toFixed(2)}%
+          {scalePct() !== 100 ? ` · ${scalePct()}%` : ''}
         </span>
       </div>
 

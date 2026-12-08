@@ -162,10 +162,39 @@ describe('UI spec audit: 0px geometry, zero blur/backdrop-filter, single ✓ onl
       });
     }
   });
-  test('receipt copy: UI sources carry the single "✓ HH:MM:SS" form and no "sending…" status text', () => {
+  test('receipt copy: UI sources render strictly single "✓" without duplicate right-hand timestamp and no "sending…" status text', () => {
     const proto = rd('prototype/nt98-live-demo.html');
-    assert.match(proto, /✓ /);
-    assert.doesNotMatch(stripBlock(proto), /['">]\s*Sending\.{0,3}\s*['"<]/i);
+    const viewport = rd('src/components/ConsoleViewport.tsx');
+    const mobile = rd('src/components/MobileAppShell.tsx');
+
+    // 1. Standalone prototype: single ✓ without duplicate right-hand timestamp, preserves left [HH:MM:SS] & hover tooltip
+    assert.match(proto, /badge\.textContent\s*=\s*['"](?:\\u2713|✓)['"]/);
+    assert.doesNotMatch(proto, /badge\.textContent\s*=\s*['"](?:\\u2713|✓)\s+['"]\s*\+\s*msg\.receipt\.displayTime/);
+    assert.match(proto, /tsSpan\.textContent\s*=\s*'\['\s*\+\s*msg\.ts\s*\+\s*'\]'/);
+    assert.match(proto, /showReceiptTooltip/);
+
+    // 2. Desktop ConsoleViewport.tsx: single ✓ without right-hand timestamp next to ✓, preserves left timestamp & hover tooltip
+    assert.match(viewport, /class="nt98-single-check"/);
+    assert.match(viewport, /✓/);
+    assert.match(viewport, /\[\{msg\.timestampHms\}\]/);
+    assert.match(viewport, /class="nt98-receipt-tooltip"/);
+    assert.doesNotMatch(viewport, /<span>\s*\{seenHms\(\)\}\s*<\/span>/);
+
+    // 3. Mobile MobileAppShell.tsx: single ✓ without right-hand timestamp next to ✓, preserves left timestamp & seen-by tooltip
+    assert.match(mobile, /class="nt98-single-check"/);
+    assert.match(mobile, /✓/);
+    assert.match(mobile, /\[\{msg\.timestampHms\}\]/);
+    assert.match(mobile, /class="nt98-receipt-tooltip"/);
+    assert.doesNotMatch(mobile, /<span>\s*\{seenHms\(\)\}\s*<\/span>/);
+
+    // 4. Zero "Sending..." clutter in any receipt/chat UI source
+    for (const [name, src] of [
+      ['prototype/nt98-live-demo.html', proto],
+      ['src/components/ConsoleViewport.tsx', viewport],
+      ['src/components/MobileAppShell.tsx', mobile],
+    ]) {
+      assert.doesNotMatch(stripBlock(src), /['">]\s*Sending\.{0,3}\s*['"<]/i, `${name} contains Sending... clutter`);
+    }
   });
   test('typography + palette tokens from INTERFACE_CONTRACTS §7 are present', () => {
     const tokens = rd('src/styles/tokens.css');

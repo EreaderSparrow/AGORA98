@@ -278,6 +278,153 @@ export function parseAgoraInviteUri(input: string): AgoraInviteParsed {
   };
 }
 
+/**
+ * Encode a zero-knowledge Agora98 Friend & E2EE DM invite URI:
+ *   `agora98://friend?r=<relay>&h=<handle>&n=<displayName>&c=<color>#k=<43char-256bit-b64url>`
+ * The 256-bit shared DM secret `#k=` stays strictly in the URI fragment so it is NEVER transmitted over HTTP.
+ */
+export function encodeFriendInviteUri(params: {
+  relayUrl: string;
+  handle: string;
+  displayName: string;
+  avatarColor: string;
+  dmSecretB64Url: string;
+}): string {
+  const secretBytes = b64urlDecode(params.dmSecretB64Url);
+  if (secretBytes.length < 16) {
+    throw new Error(`Friend DM secret too short (${secretBytes.length} bytes; minimum 16 bytes, canonical 32 bytes)`);
+  }
+  const canonicalSecret = b64urlEncode(secretBytes);
+  const handle = sanitizeHandle(String(params.handle ?? ''));
+  if (!handle) {
+    throw new Error('handle is required in Agora98 friend invite URI');
+  }
+  const relayUrl = String(params.relayUrl ?? '').trim().replace(/\/+$/, '');
+  const displayName = String(params.displayName ?? '').trim() || handle;
+  const avatarColor = String(params.avatarColor ?? '').trim() || '#00ff66';
+  return `agora98://friend?r=${encodeURIComponent(relayUrl)}&h=${encodeURIComponent(handle)}&n=${encodeURIComponent(displayName)}&c=${encodeURIComponent(avatarColor)}#k=${canonicalSecret}`;
+}
+
+/**
+ * Parse and validate an Agora98 Friend Invite URI (`agora98://friend?r=...&h=...&n=...&c=...#k=...`
+ * or web-wrapped `https://.../#agora98-friend=...`).
+ */
+export function parseFriendInviteUri(input: string): {
+  relayUrl: string;
+  handle: string;
+  displayName: string;
+  avatarColor: string;
+  dmSecretB64Url: string;
+} {
+  const raw = String(input ?? '').trim();
+  if (!raw) {
+    throw new Error('Friend invite URI cannot be empty');
+  }
+
+  const unwrapNestedFriend = (fragmentBody: string): string | null => {
+    if (!fragmentBody.startsWith('agora98-friend=')) return null;
+    const innerRaw = fragmentBody.slice('agora98-friend='.length).trim();
+    if (!innerRaw) throw new Error('Empty #agora98-friend invite payload');
+    if (/^(?:agora98|https?):\/\//i.test(innerRaw) || innerRaw.startsWith('?') || innerRaw.startsWith('#')) {
+      return innerRaw;
+    }
+    try {
+      const decoded = decodeURIComponent(innerRaw);
+      if (/^(?:agora98|https?):\/\//i.test(decoded) || decoded.startsWith('?') || decoded.startsWith('#')) {
+        return decoded;
+      }
+    } catch {
+      /* fall through */
+    }
+    return `?${innerRaw}`;
+  };
+
+  if (raw.startsWith('#agora98-friend=') || raw.startsWith('agora98-friend=')) {
+    const nested = unwrapNestedFriend(raw.replace(/^#/, ''));
+    if (nested) return parseFriendInviteUri(nested);
+  }
+
+  let u: URL;
+  try {
+    u = raw.startsWith('?') || raw.startsWith('#') ? new URL(raw, 'agora98://friend') : new URL(raw);
+  } catch {
+    throw new Error('Malformed Agora98 friend invite URI');
+  }
+
+  const rawHash = u.hash.replace(/^#/, '');
+  const nestedFromHash = unwrapNestedFriend(rawHash);
+  if (nestedFromHash) {
+    return parseFriendInviteUri(nestedFromHash);
+  }
+
+  const q = u.searchParams;
+  const h = new URLSearchParams(rawHash);
+  const nestedParam = h.get('agora98-friend') ?? q.get('agora98-friend');
+  if (nestedParam && nestedParam !== raw) {
+    return parseFriendInviteUri(nestedParam);
+  }
+
+  if (u.protocol !== 'agora98:' && u.protocol !== 'https:' && u.protocol !== 'http:') {
+    throw new Error(`Unsupported friend invite URI protocol: ${u.protocol}`);
+  }
+  if (u.protocol === 'agora98:') {
+    const action = (u.hostname || u.pathname.replace(/^\/+/, '')).toLowerCase();
+    if (action !== 'friend') {
+      throw new Error(`Unsupported agora98:// friend invite target "${action}" (expected "friend")`);
+    }
+  }
+
+  const secretCandidate = h.get('k') ?? h.get('key') ?? q.get('k') ?? q.get('key');
+  if (!secretCandidate) {
+    throw new Error('Friend invite URI is missing the #k= 256-bit DM secret');
+  }
+
+  let secretBytes: Uint8Array;
+  try {
+    secretBytes = b64urlDecode(secretCandidate);
+  } catch (err) {
+    throw new Error(`Malformed DM key in friend invite URI: ${(err as Error).message}`);
+  }
+  if (secretBytes.length < 16) {
+    throw new Error(`Friend invite DM key too short (${secretBytes.length} bytes; minimum 16 bytes, canonical 32 bytes)`);
+  }
+
+  const rawHandle = q.get('h') ?? q.get('handle') ?? h.get('h') ?? h.get('handle') ?? '';
+  const handle = sanitizeHandle(rawHandle);
+  if (!handle) {
+    throw new Error('Friend invite URI is missing peer handle (h=)');
+  }
+
+  const relayParam = q.get('r') ?? q.get('relay') ?? h.get('r') ?? h.get('relay');
+  const relayUrl = (
+    relayParam !== null ? relayParam : u.protocol === 'https:' || u.protocol === 'http:' ? u.origin : ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  if (relayUrl) {
+    let ru: URL;
+    try {
+      ru = new URL(relayUrl);
+    } catch {
+      throw new Error('Invalid relay endpoint URL in friend invite URI');
+    }
+    if (ru.protocol !== 'https:' && ru.protocol !== 'http:') {
+      throw new Error('Relay endpoint URL must use https:// or http://');
+    }
+  }
+
+  const displayName = (q.get('n') ?? q.get('name') ?? h.get('n') ?? handle).trim() || handle;
+  const avatarColor = (q.get('c') ?? q.get('color') ?? h.get('c') ?? '#00ff66').trim() || '#00ff66';
+
+  return {
+    relayUrl,
+    handle,
+    displayName,
+    avatarColor,
+    dmSecretB64Url: b64urlEncode(secretBytes),
+  };
+}
+
 export function formatHmsLocal(ms: number): string {
   const d = new Date(ms);
   const z = (n: number) => String(n).padStart(2, '0');
@@ -1241,7 +1388,18 @@ export type WorkspaceControlPayload =
       ts: number;
     }
   | { _ctrl: 'history_request'; channelId: string; requester: string; sinceTs: number }
-  | { _ctrl: 'history_sync'; channelId: string; messages: WorkspaceHistoryEntry[] };
+  | { _ctrl: 'history_sync'; channelId: string; messages: WorkspaceHistoryEntry[] }
+  | {
+      _ctrl: 'member_roster_sync';
+      workspaceId: string;
+      members: Array<{
+        handle: string;
+        displayName: string;
+        avatarColor: string;
+        role?: ServerRoleLabel;
+        lastSeenMs: number;
+      }>;
+    };
 
 const WS_CTRL_KINDS = new Set([
   'presence_announce',
@@ -1250,6 +1408,7 @@ const WS_CTRL_KINDS = new Set([
   'channel_crud',
   'history_request',
   'history_sync',
+  'member_roster_sync',
 ]);
 const WS_CRUD_OPS = new Set(['add_text', 'del_text', 'add_voice', 'del_voice']);
 
@@ -1282,6 +1441,16 @@ export function isWorkspaceControlPayload(x: unknown): x is WorkspaceControlPayl
       return str(o.channelId) && str(o.requester) && typeof o.sinceTs === 'number';
     case 'history_sync':
       return str(o.channelId) && Array.isArray(o.messages);
+    case 'member_roster_sync':
+      return (
+        str(o.workspaceId) &&
+        Array.isArray(o.members) &&
+        o.members.every((entry) => {
+          if (!entry || typeof entry !== 'object') return false;
+          const rec = entry as Record<string, unknown>;
+          return str(rec.handle) && str(rec.displayName) && str(rec.avatarColor) && typeof rec.lastSeenMs === 'number';
+        })
+      );
     default:
       return false;
   }
@@ -1376,6 +1545,7 @@ export interface PeerDirectTransport {
   readonly supported: boolean;
   connectedPeerCount(): number;
   allKnownPeersConnected(): boolean;
+  setRelayBaseUrl?(url: string | null): void;
   sendKeystrokeDirect(groupId: string, wire: Uint8Array): number;
   sendSframeDirect(groupId: string, epoch: number, packets: Uint8Array[]): number;
   sendP2pChunkDirect(
@@ -1516,6 +1686,7 @@ export class LiveRelayClient {
 
   attachDirectTransport(t: PeerDirectTransport | null): void {
     this.directTransport = t;
+    t?.setRelayBaseUrl?.(this.base);
     this.emitStatus({ webrtcPeers: t ? t.connectedPeerCount() : 0 });
   }
 
@@ -1748,6 +1919,7 @@ export class LiveRelayClient {
       this.es = null;
       this.subSig = '';
       this.base = null;
+      this.directTransport?.setRelayBaseUrl?.(null);
       this.directTransport?.onRelayDisconnected();
       this.emitStatus({
         mode: 'SIM',
@@ -1780,6 +1952,7 @@ export class LiveRelayClient {
     this.es = null;
     this.subSig = '';
     this.base = null;
+    this.directTransport?.setRelayBaseUrl?.(trimmed || DEFAULT_PUBLIC_RELAY_URL || DEFAULT_RELAY_URL);
     this.directTransport?.onRelayDisconnected();
     this.emitStatus({ connecting: true, lastError: null });
 
@@ -2014,11 +2187,13 @@ export class LiveRelayClient {
       return;
     }
     this.base = foundUrl;
+    this.directTransport?.setRelayBaseUrl?.(foundUrl);
     await this.discoverEpochs();
     this.subSig = '';
     const ok = await this.refreshSubscription(true);
     if (!ok) {
       this.base = null;
+      this.directTransport?.setRelayBaseUrl?.(null);
       this.emitStatus({ mode: 'SIM', connecting: false, tls: false, lastError: 'SSE subscribe failed' });
       return;
     }
@@ -2469,6 +2644,10 @@ export class LiveRelayClient {
       const msgs = payload.messages.slice();
       while (msgs.length > 0 && utf8(JSON.stringify(msgs)).length > WS_CTRL_MAX_JSON_BYTES) msgs.shift();
       body = { ...payload, messages: msgs };
+    } else if (payload._ctrl === 'member_roster_sync') {
+      const members = payload.members.slice().sort((a, b) => a.lastSeenMs - b.lastSeenMs);
+      while (members.length > 0 && utf8(JSON.stringify(members)).length > WS_CTRL_MAX_JSON_BYTES) members.shift();
+      body = { ...payload, members };
     }
     try {
       const epoch = this.getEpoch(groupId);

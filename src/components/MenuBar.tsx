@@ -1,12 +1,15 @@
 import {
   type Component,
+  For,
   type JSX,
   Show,
   createSignal,
   onCleanup,
   onMount,
 } from 'solid-js';
+import { ipcMinimizeWindow, ipcQuitApplication } from '../bridge/tauriIpc';
 import {
+  activeChannel,
   applyLayoutPreset,
   connectedVoiceRoomId,
   deviceState,
@@ -19,6 +22,7 @@ import {
   openGettingStartedModal,
   openSecondPeerTab,
   openSettingsModal,
+  popOutPanelToOsWindow,
   refreshRelayInspect,
   resetWorkspaceLayout,
   rotateCurrentChannelEpoch,
@@ -30,6 +34,7 @@ import {
   setRightPanelTab,
   setScreenShareModalOpen,
   setSidetoneEnabled,
+  setUiScale,
   sidetoneEnabled,
   startNew100GbSeed,
   startVideoCall,
@@ -43,6 +48,7 @@ import {
   toggleUdpChaosMode,
   traySuspended,
   udpChaosEnabled,
+  uiScale,
   updateLayoutConfig,
   userPrefs,
 } from '../state/consoleStore';
@@ -122,6 +128,15 @@ const DOCK_MODES: Array<{ mode: MediaStageDockMode; label: string }> = [
   { mode: 'floating', label: 'Float Media Stage Window' },
 ];
 
+const UI_SCALE_PRESETS: Array<{ value: number; label: string }> = [
+  { value: 0.8, label: 'UI Scale: 80%' },
+  { value: 0.9, label: 'UI Scale: 90%' },
+  { value: 1.0, label: 'UI Scale: 100% (Default)' },
+  { value: 1.15, label: 'UI Scale: 115%' },
+  { value: 1.25, label: 'UI Scale: 125%' },
+  { value: 1.4, label: 'UI Scale: 140%' },
+];
+
 export const MenuBar: Component = () => {
   const [openMenu, setOpenMenu] = createSignal<MenuKey>(null);
   let menubarRef: HTMLElement | undefined;
@@ -145,6 +160,13 @@ export const MenuBar: Component = () => {
   const openRealFilePicker = () => {
     menuFileInputRef?.click();
   };
+
+  const stepUiScale = (delta: number) => {
+    const next = Math.round((uiScale() + delta) * 100) / 100;
+    setUiScale(next);
+  };
+
+  const currentScalePct = () => Math.round(uiScale() * 100);
 
   onMount(() => {
     const onDocumentMouseDown = (e: MouseEvent) => {
@@ -213,7 +235,7 @@ export const MenuBar: Component = () => {
                 </>
               }
               tipTitle="File Menu"
-              tip="Send files, open the P2P File Share panel, edit your profile, open Settings, or switch to low-power Gaming Tray mode."
+              tip="Send files, open the P2P File Share panel, edit your profile, open Settings, minimize to Gaming Tray, or exit AGORA98."
             />
             <Show when={openMenu() === 'file'}>
               <div class="nt98-menu-dropdown" role="menu">
@@ -246,17 +268,37 @@ export const MenuBar: Component = () => {
                   sub="Audio, video, appearance, network & updates"
                   hint="Ctrl+,"
                   tipTitle="Settings"
-                  tip="Configure microphone, speakers, camera, theme, fonts, network, and updates."
+                  tip="Configure microphone, speakers, camera, theme, fonts, UI scale, network, and updates."
                   onSelect={() => closeAndRun(() => openSettingsModal('audio-video'))}
                 />
                 <div class="nt98-menu-sep" />
                 <MenuItem
-                  title={traySuspended() ? 'Resume Window from Tray' : 'Gaming Tray Mode (0% GPU)'}
-                  sub="Freeze UI animations while gaming"
-                  hint={traySuspended() ? 'ON' : 'OFF'}
-                  tipTitle="Gaming Tray Mode"
-                  tip="Pauses UI rendering for 0.0% GPU usage while keeping voice and chat connected."
-                  onSelect={() => closeAndRun(() => void toggleTraySuspension())}
+                  title={
+                    traySuspended()
+                      ? 'Resume Window from System Tray'
+                      : 'Minimize to System Tray (0% GPU Gaming Mode)'
+                  }
+                  sub="Freeze UI animations & minimize while gaming"
+                  hint={traySuspended() ? 'ON' : '0% GPU'}
+                  tipTitle="Minimize to System Tray (0% GPU Gaming Mode)"
+                  tip="Pauses UI rendering for 0.0% GPU usage and minimizes the window while keeping voice and encrypted messages connected."
+                  onSelect={() =>
+                    closeAndRun(() => {
+                      const enteringTray = !traySuspended();
+                      void toggleTraySuspension();
+                      if (enteringTray) {
+                        void ipcMinimizeWindow();
+                      }
+                    })
+                  }
+                />
+                <MenuItem
+                  title="Exit AGORA98"
+                  sub="Quit the application cleanly"
+                  hint="Quit"
+                  tipTitle="Exit AGORA98"
+                  tip="Close AGORA98 completely and release all background resources."
+                  onSelect={() => closeAndRun(() => void ipcQuitApplication())}
                 />
               </div>
             </Show>
@@ -272,10 +314,48 @@ export const MenuBar: Component = () => {
                 </>
               }
               tipTitle="View Menu"
-              tip="Photoshop-style workspace: pick a layout preset, dock the media stage, show or hide panels, and save your custom layout."
+              tip="Magnetic tiling workspace, UI Scale zoom controls (80%-150%), dock positions, panel visibility, and OS pop-out windows."
             />
             <Show when={openMenu() === 'view'}>
               <div class="nt98-menu-dropdown nt98-menu-dropdown-wide" role="menu">
+                <MenuItem
+                  title="Zoom In"
+                  sub={`Increase global UI scale (currently ${currentScalePct()}%)`}
+                  hint="Ctrl/Cmd +"
+                  tipTitle="Zoom In"
+                  tip="Scale the entire AGORA98 console up by 10% (up to 150%)."
+                  onSelect={() => closeAndRun(() => stepUiScale(0.1))}
+                />
+                <MenuItem
+                  title="Zoom Out"
+                  sub={`Decrease global UI scale (currently ${currentScalePct()}%)`}
+                  hint="Ctrl/Cmd -"
+                  tipTitle="Zoom Out"
+                  tip="Scale the entire AGORA98 console down by 10% (down to 80%)."
+                  onSelect={() => closeAndRun(() => stepUiScale(-0.1))}
+                />
+                <MenuItem
+                  title="Reset Zoom"
+                  sub="Restore global UI scale to 100%"
+                  hint="Ctrl/Cmd 0"
+                  tipTitle="Reset Zoom"
+                  tip="Reset the global UI scale to 100% default."
+                  onSelect={() => closeAndRun(() => setUiScale(1.0))}
+                />
+                <div class="nt98-menu-sep" />
+                <For each={UI_SCALE_PRESETS}>
+                  {(preset) => (
+                    <MenuItem
+                      title={preset.label}
+                      hint={Math.abs(uiScale() - preset.value) < 0.01 ? 'Active' : ''}
+                      checked={Math.abs(uiScale() - preset.value) < 0.01}
+                      tipTitle={preset.label}
+                      tip={`Set global UI scale to ${Math.round(preset.value * 100)}%.`}
+                      onSelect={() => closeAndRun(() => setUiScale(preset.value))}
+                    />
+                  )}
+                </For>
+                <div class="nt98-menu-sep" />
                 {LAYOUT_PRESETS.map((p) => (
                   <MenuItem
                     title={p.title}
@@ -341,7 +421,7 @@ export const MenuBar: Component = () => {
                   hint="Tab"
                   checked={layoutConfig().rightPanelOpen && layoutConfig().rightPanelTab === 'members'}
                   tipTitle="Members Tab"
-                  tip="Show the online members list on the right."
+                  tip="Show the online & offline server members list on the right."
                   onSelect={() =>
                     closeAndRun(() => {
                       updateLayoutConfig({ rightPanelOpen: true, preset: 'custom' });
@@ -385,6 +465,53 @@ export const MenuBar: Component = () => {
                     }
                   />
                 ))}
+                <div class="nt98-menu-sep" />
+                <MenuItem
+                  title="⧉ Pop Out Media Stage to OS Window"
+                  sub="Separate always-on-top window with Ghost Bar"
+                  hint="Pop Out"
+                  tipTitle="Pop Out Media Stage"
+                  tip="Detach the Voice & Video Stage into its own OS window that can pin above games."
+                  onSelect={() =>
+                    closeAndRun(
+                      () => void popOutPanelToOsWindow('stage', 'main', 'AGORA98 Voice & Video Stage'),
+                    )
+                  }
+                />
+                <MenuItem
+                  title="⧉ Pop Out Chat Console to OS Window"
+                  sub="Separate chat & live keystroke window"
+                  hint="Pop Out"
+                  tipTitle="Pop Out Chat"
+                  tip="Detach the active channel chat into its own OS window."
+                  onSelect={() =>
+                    closeAndRun(
+                      () =>
+                        void popOutPanelToOsWindow(
+                          'chat',
+                          activeChannel()?.id || 'general',
+                          `AGORA98 #${activeChannel()?.name || 'chat'}`,
+                        ),
+                    )
+                  }
+                />
+                <MenuItem
+                  title="⧉ Pop Out P2P File Share to OS Window"
+                  sub="Separate zero-cache transfer deck"
+                  hint="Pop Out"
+                  tipTitle="Pop Out File Share"
+                  tip="Detach the P2P File Share transfer deck into its own OS window."
+                  onSelect={() =>
+                    closeAndRun(
+                      () =>
+                        void popOutPanelToOsWindow(
+                          'files',
+                          activeChannel()?.id || 'files',
+                          'AGORA98 P2P File Share',
+                        ),
+                    )
+                  }
+                />
               </div>
             </Show>
           </div>
@@ -437,7 +564,7 @@ export const MenuBar: Component = () => {
                       : 'Hidden'
                   }
                   tipTitle="Toggle Member List"
-                  tip="Show or hide the list of online members on the right side of the chat window."
+                  tip="Show or hide the list of online and offline members on the right side of the chat window."
                   onSelect={() =>
                     closeAndRun(() => {
                       const showing =
@@ -550,7 +677,7 @@ export const MenuBar: Component = () => {
             </Show>
           </div>
 
-          {/* TOOLS (All Developer & Protocol Diagnostics tucked cleanly here!) */}
+          {/* TOOLS */}
           <div style={{ position: 'relative' }}>
             <Trigger
               k="tools"
@@ -663,10 +790,10 @@ export const MenuBar: Component = () => {
                 />
                 <MenuItem
                   title="Appearance & Theme..."
-                  sub="Theme presets, accent level, fonts & workspace layout"
+                  sub="Theme presets, accent level, UI scale & workspace layout"
                   hint="Theme"
                   tipTitle="Appearance & Fonts"
-                  tip="Switch between Balanced, Monochrome, Amber, or Cyan themes and adjust text sizes."
+                  tip="Switch between Balanced, Monochrome, Amber, or Cyan themes and adjust global UI scale."
                   onSelect={() => closeAndRun(() => openSettingsModal('appearance'))}
                 />
                 <MenuItem
@@ -697,6 +824,18 @@ export const MenuBar: Component = () => {
         </div>
 
         <div class="nt98-menubar-right">
+          <Show when={currentScalePct() !== 100}>
+            <button
+              type="button"
+              class="win98-btn"
+              style={{ padding: '1px 6px', 'font-size': '0.68rem' }}
+              onClick={() => setUiScale(1.0)}
+              data-tip-title={`UI Scale: ${currentScalePct()}%`}
+              data-tip="Click to reset UI scale to 100% (or use Ctrl/Cmd +/-/0)."
+            >
+              Scale {currentScalePct()}%
+            </button>
+          </Show>
           <Show when={userPrefs().demoBotEnabled}>
             <span
               class="nt98-badge nt98-badge-amber"

@@ -1,9 +1,19 @@
 import { type Component, Show } from 'solid-js';
 import {
+  ipcMinimizeWindow,
+  ipcQuitApplication,
+  ipcToggleMaximizeWindow,
+  isMacOsPlatform,
+  isTauriRuntime,
+} from '../bridge/tauriIpc';
+import {
   activeChannel,
   activeDmId,
+  activeNavMode,
   activeServer,
+  closeToTrayEnabled,
   dmThreads,
+  homeSubView,
   openGettingStartedModal,
   openSettingsModal,
   toggleTraySuspension,
@@ -13,23 +23,96 @@ import {
 import { APP_VERSION } from '../types/nt98';
 
 export const TitleBar: Component = () => {
+  const isMac = isMacOsPlatform();
+  const isTauri = isTauriRuntime();
+  const isMacNativeTauri = isMac && isTauri;
+  const isMacBrowser = isMac && !isTauri;
+
   const dmPeer = () => {
     const id = activeDmId();
     return id ? dmThreads().find((t) => t.id === id) : undefined;
   };
 
-  const toggleMaximize = () => {
-    if (typeof document === 'undefined') return;
-    if (!document.fullscreenElement) {
-      void document.documentElement.requestFullscreen?.().catch(() => undefined);
-    } else {
-      void document.exitFullscreen?.().catch(() => undefined);
+  const homeLabel = () => {
+    const sub = homeSubView();
+    if (sub === 'friends') return 'Home / Friends';
+    if (sub === 'dms') return 'Home / Direct Messages';
+    return 'Home / Profile';
+  };
+
+  const handleMinimize = () => {
+    void ipcMinimizeWindow();
+  };
+
+  const handleMaximize = () => {
+    void ipcToggleMaximizeWindow();
+  };
+
+  const handleClose = () => {
+    if (closeToTrayEnabled()) {
+      if (!traySuspended()) {
+        void toggleTraySuspension();
+      }
+      void ipcMinimizeWindow();
+      return;
     }
+    void ipcQuitApplication();
   };
 
   return (
-    <header class="nt98-titlebar" data-tauri-drag-region>
+    <header
+      class={`nt98-titlebar ${isMacNativeTauri ? 'is-macos-tauri' : ''} ${
+        isMacBrowser ? 'is-macos-browser' : ''
+      }`}
+      data-tauri-drag-region
+    >
       <div class="nt98-titlebar-left" data-tauri-drag-region>
+        {/* macOS Browser: crisp inline SVG traffic lights (zero CSS border-radius!) */}
+        <Show when={isMacBrowser}>
+          <div class="nt98-macos-lights" role="group" aria-label="Window Controls">
+            <button
+              type="button"
+              class="nt98-macos-light-btn"
+              onClick={handleClose}
+              aria-label={closeToTrayEnabled() ? 'Minimize to Tray' : 'Quit AGORA98'}
+              data-tip-title={closeToTrayEnabled() ? 'Hide to Tray' : 'Quit AGORA98'}
+              data-tip={
+                closeToTrayEnabled()
+                  ? 'Minimizes AGORA98 to background Gaming Tray mode (Close-to-Tray enabled).'
+                  : 'Exit AGORA98 cleanly and close the application.'
+              }
+            >
+              <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                <circle cx="6" cy="6" r="5.5" fill="#ff5f57" stroke="#e0443e" stroke-width="0.7" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="nt98-macos-light-btn"
+              onClick={handleMinimize}
+              aria-label="Minimize Window"
+              data-tip-title="Minimize Window"
+              data-tip="Minimize the AGORA98 window."
+            >
+              <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                <circle cx="6" cy="6" r="5.5" fill="#febc2e" stroke="#d89e24" stroke-width="0.7" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="nt98-macos-light-btn"
+              onClick={handleMaximize}
+              aria-label="Toggle Fullscreen"
+              data-tip-title="Toggle Fullscreen"
+              data-tip="Expand AGORA98 to fill your screen or return to windowed mode."
+            >
+              <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                <circle cx="6" cy="6" r="5.5" fill="#28c840" stroke="#1aab29" stroke-width="0.7" />
+              </svg>
+            </button>
+          </div>
+        </Show>
+
         <span class="nt98-pixel-icon" aria-hidden="true">
           98
         </span>
@@ -38,15 +121,22 @@ export const TitleBar: Component = () => {
         </span>
         <span class="nt98-titlebar-channel" data-tauri-drag-region>
           <Show
-            when={dmPeer()}
+            when={activeNavMode() === 'home'}
             fallback={
-              <>
-                — {activeServer().name || 'No server'}
-                {activeChannel()?.name ? ` / #${activeChannel().name}` : ''}
-              </>
+              <Show
+                when={dmPeer()}
+                fallback={
+                  <>
+                    — {activeServer().name || 'No server'}
+                    {activeChannel()?.name ? ` / #${activeChannel().name}` : ''}
+                  </>
+                }
+              >
+                {(t) => <>— Direct Message @{t().peerHandle}</>}
+              </Show>
             }
           >
-            {(t) => <>— Direct Message @{t().peerHandle}</>}
+            <>— {homeLabel()}</>
           </Show>
         </span>
       </div>
@@ -84,38 +174,45 @@ export const TitleBar: Component = () => {
           ? Quick Guide
         </button>
 
-        <button
-          type="button"
-          class="win98-btn nt98-caption-btn"
-          onClick={() => void toggleTraySuspension()}
-          aria-label="Minimize to Gaming Tray"
-          data-tip-title={traySuspended() ? 'Restore Window' : 'Minimize to Gaming Tray'}
-          data-tip="Pauses UI rendering to 0.0% GPU while keeping voice and encrypted messages active."
-        >
-          _
-        </button>
+        {/* Windows / Linux: classic right-side Win98 _ □ × buttons (hidden on macOS) */}
+        <Show when={!isMac}>
+          <button
+            type="button"
+            class="win98-btn nt98-caption-btn"
+            onClick={handleMinimize}
+            aria-label="Minimize Window"
+            data-tip-title="Minimize Window"
+            data-tip="Minimize the AGORA98 window to your taskbar."
+          >
+            _
+          </button>
 
-        <button
-          type="button"
-          class="win98-btn nt98-caption-btn"
-          onClick={toggleMaximize}
-          aria-label="Maximize Window"
-          data-tip-title="Toggle Fullscreen"
-          data-tip="Expand AGORA98 to fill your screen or return to windowed mode."
-        >
-          □
-        </button>
+          <button
+            type="button"
+            class="win98-btn nt98-caption-btn"
+            onClick={handleMaximize}
+            aria-label="Maximize Window"
+            data-tip-title="Maximize / Restore Window"
+            data-tip="Expand AGORA98 to fill your screen or return to windowed mode."
+          >
+            □
+          </button>
 
-        <button
-          type="button"
-          class="win98-btn nt98-caption-btn win98-btn-danger"
-          onClick={() => void toggleTraySuspension()}
-          aria-label="Hide to Tray"
-          data-tip-title="Hide to System Tray"
-          data-tip="Minimizes AGORA98 to background low-memory mode without disconnecting."
-        >
-          ×
-        </button>
+          <button
+            type="button"
+            class="win98-btn nt98-caption-btn win98-btn-danger"
+            onClick={handleClose}
+            aria-label={closeToTrayEnabled() ? 'Hide to System Tray' : 'Exit AGORA98'}
+            data-tip-title={closeToTrayEnabled() ? 'Hide to System Tray' : 'Exit AGORA98'}
+            data-tip={
+              closeToTrayEnabled()
+                ? 'Minimizes AGORA98 to background Gaming Tray mode without disconnecting (change in Settings -> Gaming).'
+                : 'Exit AGORA98 cleanly and quit the application.'
+            }
+          >
+            ×
+          </button>
+        </Show>
       </div>
     </header>
   );

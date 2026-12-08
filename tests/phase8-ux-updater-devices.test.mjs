@@ -49,23 +49,23 @@ function createMemoryStorage() {
   };
 }
 
-describe('Phase-8 release version parity (v0.4.0)', () => {
-  test('APP_VERSION === "0.4.0" matches package.json, tauri.conf.json, Cargo.toml & Android build.gradle.kts', () => {
-    assert.equal(types.APP_VERSION, '0.4.0');
+describe('Phase-8 release version parity (v0.5.0)', () => {
+  test('APP_VERSION === "0.5.0" matches package.json, tauri.conf.json, Cargo.toml & Android build.gradle.kts', () => {
+    assert.equal(types.APP_VERSION, '0.5.0');
 
     const pkg = JSON.parse(rd('package.json'));
-    assert.equal(pkg.version, '0.4.0');
+    assert.equal(pkg.version, '0.5.0');
 
     const tauriConf = JSON.parse(rd('src-tauri/tauri.conf.json'));
-    assert.equal(tauriConf.version, '0.4.0');
+    assert.equal(tauriConf.version, '0.5.0');
 
-    assert.match(rd('src-tauri/Cargo.toml'), /^version\s*=\s*"0\.4\.0"/m);
-    assert.match(rd('crates/nt98-relayd/Cargo.toml'), /^version\s*=\s*"0\.4\.0"/m);
-    assert.match(rd('crates/nt98-sfud/Cargo.toml'), /^version\s*=\s*"0\.4\.0"/m);
+    assert.match(rd('src-tauri/Cargo.toml'), /^version\s*=\s*"0\.5\.0"/m);
+    assert.match(rd('crates/nt98-relayd/Cargo.toml'), /^version\s*=\s*"0\.5\.0"/m);
+    assert.match(rd('crates/nt98-sfud/Cargo.toml'), /^version\s*=\s*"0\.5\.0"/m);
 
     const gradle = rd('src-tauri/gen/android/app/build.gradle.kts');
-    assert.match(gradle, /versionCode\s*=.*"4"/);
-    assert.match(gradle, /versionName\s*=.*"0\.4\.0"/);
+    assert.match(gradle, /versionCode\s*=.*"5"/);
+    assert.match(gradle, /versionName\s*=.*"0\.5\.0"/);
   });
 });
 

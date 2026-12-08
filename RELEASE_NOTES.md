@@ -1,95 +1,97 @@
-# NT98 (`AGORA98`) v0.4.0 — macOS TCC Fix, `<40ms` WebRTC Media Mesh, Encrypted History, Channel/DM CRUD, P2P File Hub & Modular Docking
+# AGORA98 (`NT98`) v0.5.0 — Cross-Network TURN Video, Social Hub, Magnetic WM, OS Pop-Outs & Android Mobile UI
 
-**Repository:** [https://github.com/EreaderSparrow/AGORA98](https://github.com/EreaderSparrow/AGORA98) · **Release:** [`v0.4.0`](https://github.com/EreaderSparrow/AGORA98/releases/tag/v0.4.0) · **Live Global Blind Relay:** [`https://relay.agora98.workers.dev`](https://relay.agora98.workers.dev/health)
+**Repository:** [https://github.com/EreaderSparrow/AGORA98](https://github.com/EreaderSparrow/AGORA98) · **Release:** [`v0.5.0`](https://github.com/EreaderSparrow/AGORA98/releases/tag/v0.5.0) · **Live Global Blind Relay + Anycast TURN:** [`https://relay.agora98.workers.dev`](https://relay.agora98.workers.dev/health)
 
-**NT98 (`AGORA98` / `nt98-console`)** is a zero-trust, end-to-end encrypted (E2EE) voice, uncapped screen-share, and real-time console chat platform engineered in **Tauri v2 (Rust) + SolidJS** with a strict `0px` right-angle **Windows 98 Pitch-Black** aesthetic.
-
----
-
-## What's New in `v0.4.0`
-
-- **macOS Microphone, Camera & Screen Recording TCC Fix (`src-tauri/Info.plist`, `src-tauri/Entitlements.plist`, `tauri.conf.json`):**
-  - Embeds `NSMicrophoneUsageDescription`, `NSCameraUsageDescription`, and `NSScreenCaptureUsageDescription` in `NT98.app/Contents/Info.plist`.
-  - Signs `NT98.app` with `Entitlements.plist` granting `com.apple.security.device.audio-input`, `com.apple.security.device.camera`, `com.apple.security.cs.allow-jit`, and network client/server entitlements so macOS TCC prompts cleanly for mic, camera, and screen access on Apple Silicon and Intel MacBooks.
-- **Ultra-Low-Latency (`<40ms`) 48kHz Stereo Opus + Real Camera/Screen WebRTC Tracks + `[🔊 Hear Myself]` Sidetone (`webrtcPeerMesh.ts`, `liveMediaWebAudio.ts`, `MediaStreamVideo.tsx`):**
-  - `mungeOpusSdp` configures every Opus SDP payload with `stereo=1;sprop-stereo=1;maxaveragebitrate=256000;useinbandfec=1;minptime=10` for crisp low-latency 48kHz stereo voice over DTLS-SRTP media tracks.
-  - Real `MediaStream` camera and screen-share video tracks bind reactively via `MediaStreamVideo.tsx` (`srcObject` + explicit `play()`), ensuring smooth playback on macOS WKWebView, Windows WebView2, Linux WebKitGTK, and Android WebView.
-  - Added `[🔊 Hear Myself]` real-time local mic sidetone toggle directly in the Voice & Media deck and Settings audio testbench.
-- **Bidirectional Voice & Member Presence Sync (`ws-ctrl:<workspaceId>`):**
-  - Every joined workspace subscribes to an encrypted workspace-wide control plane (`ws-ctrl:<workspaceId>`, fixed epoch 1, sealed inside standard `mls_app_msg` AES-256-GCM envelopes) carrying `presence_announce`, `presence_request`, and `presence_bye`.
-  - Online status, active voice room membership, mute/deafen flags, camera/screen badges, and speaking state stay synchronized across macOS, Windows, Linux, and Android with `0%` plaintext exposed to the blind relay.
-- **Persistent Encrypted Chat History + Channel & DM CRUD (`liveRelayClient.ts`, `consoleStore.ts`):**
-  - Per-channel chat history persists locally encrypted at rest with AES-256-GCM (`encryptHistorySnapshot` / `decryptHistorySnapshot`, HKDF-bound to workspace secret + channel ID AAD), automatically stripping ephemeral P2P file entries to uphold the zero-cache file policy.
-  - Late-joining peers automatically catch up via encrypted `history_request` / `history_sync` (last 50 messages deduplicated by `id`), and workspace-wide `channel_crud` (`add_text`, `add_voice`, `del_text`, `del_voice`) + Direct Message threads sync live across all members.
-- **Dedicated `📁 P2P File Share` Hub (`P2pFileHubPanel.tsx`):**
-  - Dedicated drag-and-drop peer-to-peer file hub accessible from the sidebar, DM header, and `File -> 📁 P2P File Share Panel...` with live BLAKE3 Bao chunk progress, one-click accept, and zero-cache instant auto-vanish on completion or abort.
-- **Photoshop-Style Modular Workspace Docking (`MenuBar.tsx`, `SettingsModal.tsx`, `ConsoleViewport.tsx`, `LiveVoiceScreenDeck.tsx`):**
-  - New `View` menu with 4 canonical layout presets (`Classic Discord`, `Streamer / Stage Split`, `Pro Studio All-Panels`, `Compact Focus`) plus `Save Custom Layout` & `Reset Layout`, mirrored in `Settings -> Appearance`.
-  - Drag-resizable panel splitters, dockable/collapsible media stage, and floating/resizable Camera & Screen windows.
-
-### Core Architecture Highlights
-- **Out-of-the-Box 24/7 Global Blind Relay (`https://relay.agora98.workers.dev`):** Zero-disk Cloudflare Edge Durable Object (`persistent_db_bytes: 0`, `client_ips_logged: 0`, `zero_plaintext_verified: true`) plus encrypted WebRTC P2P DataChannel & Media mesh (`webrtcPeerMesh.ts`).
-- **Gaming-Grade Footprint:** `< 45 MB` active RAM (`~18.6 MB` tray-suspended), `< 0.5%` active voice+chat CPU, `0.0%` minimized GPU, and `0 B` internal file cache.
-- **5 Signature Console Mechanics:** Split `13px` Historic Console Log + `19px` glowing phosphor-green (`#00ff66`) Live Preview Deck, unreliable/unordered `KeystrokeDatagramV1` live typing & backspacing with 3 animated retro dots (`...`), GPU-composited upward commit transition, cryptographic viewport-render **single-checkmark (`✓ HH:MM:SS`)** receipts, and instant auto-vanish 100GB+ **BLAKE3 Bao** P2P swarms.
-- **Supported Platforms (Strict Non-iOS Mandate):** Windows 10/11 (`x64`), Linux (`amd64` / `x86_64` & `arm64`), macOS 13+ (Apple Silicon `aarch64` & Intel `x64`), and Android 10+ (`arm64-v8a` + `x86_64`).
+**AGORA98 (`NT98` / `nt98-console`)** is a zero-trust, end-to-end encrypted (E2EE) voice, high-FPS screen-share, and real-time console chat platform engineered in **Tauri v2 (Rust) + SolidJS** with a strict `0px` right-angle **Windows 98 Pitch-Black** aesthetic.
 
 ---
 
-## Download & Quick-Install Guide (`v0.4.0`)
+## What's New in `v0.5.0` (All 11 Real-User Upgrades)
+
+1. **Cloudflare Realtime Anycast TURN Cross-Network Video & Encrypted `track_meta` (`deploy/cloudflare-worker/src/index.mjs`, `server/nt98-blind-relay.mjs`, `webrtcPeerMesh.ts`, `liveMediaWebAudio.ts`):**
+   - `GET /v1/blind/ice-servers` issues ephemeral short-lived Cloudflare Realtime Anycast `turn:` (UDP/TCP 3478) + `turns:` (TLS 5349/443) credentials (`turn_enabled: true`, 30-minute client cache via `fetchRelayIceServers`, zero user identifiers or IPs stored) with instant offline STUN fallback (`stun:stun.cloudflare.com:3478`, `stun:stun.l.google.com:19302`).
+   - Tunes `RTCPeerConnection` with `iceCandidatePoolSize: 4`, `degradationPreference = 'maintain-framerate'`, `maxBitrate` (`3 Mbps` camera / `20 Mbps` screen share), automatic `pc.restartIce()` recovery on network handoff, instant `ontrack` auto-classification (`classifyUntaggedRemoteTrack`), and encrypted `webrtc_signal` `track_meta` / `track_meta_request` rebinding while automatically suppressing the 2 fps SFrame JPEG relay fallback whenever WebRTC + TURN is active.
+2. **Persistent Server Member Directory (`ONLINE — N` / `OFFLINE — M`) & Startup Message Backfill (`consoleStore.ts`, `ConsoleViewport.tsx`):**
+   - Persists per-server member rosters encrypted locally at rest (`nt98.members.v5`, AES-256-GCM), backfills every historical message sender (e.g. `@eridanivii`, `@silverhawk`) on startup, and synchronizes rosters across peers via encrypted `_ctrl: 'member_roster_sync'` control envelopes over `ws-ctrl:<workspaceId>` with `0%` cleartext exposed to the blind relay.
+   - Right-hand Members drawer and mobile Members sheet render distinct **`ONLINE — N`** and **`OFFLINE — M`** sections with monogram avatars, SVG presence dots, role badges, and 1-click `[💬]` DM, `[+👤]` Add Friend, and `[📞]` Call actions.
+3. **Far-Left Guild/Home Rail + Friends, Direct Messages & Rich Profile Hub (`GuildRail.tsx`, `HomeHubView.tsx`, `liveRelayClient.ts`):**
+   - Dedicated far-left `[98]` Home & Server monogram rail (`GuildRail.tsx`) with unread DM / online friend badges, active voice indicators, `[+]` quick Create/Join Server, and `[⚙]` Settings access.
+   - Full `HomeHubView.tsx` social hub with **Friends** (`Online` / `All` / `Add Friend`), **Direct Messages**, **Rich Profile Card** (`displayName`, `@handle`, `statusText`, `bio`, `presenceStatus`: `online | idle | dnd | invisible`, avatar color swatches, and 1-click JSON identity backup), plus zero-knowledge `agora98://friend?r=...&h=...&n=...&c=...#k=<256bit>` friend & E2EE DM invite links (`encodeFriendInviteUri` / `parseFriendInviteUri`, keeping `#k=` strictly in the URL fragment).
+4. **Clean Single Phosphor-Green `✓` Read Receipt Without Duplicate Right Timestamp (`ConsoleViewport.tsx`, `MobileAppShell.tsx`, `PopoutShell.tsx`, `prototype/nt98-live-demo.html`):**
+   - Message rows keep `[HH:MM:SS]` strictly on the left and render a clean single phosphor-green **`✓`** on the right once cryptographically decrypted and observed (`IntersectionObserver >= 0.85`), eliminating duplicate right-hand timestamps while showing full `Seen by @handle at HH:MM:SS` details on hover/tap.
+5. **Native macOS Overlay Traffic Lights & Clean Exit-on-Close Default (`src-tauri/tauri.macos.conf.json`, `src-tauri/src/state.rs`, `src-tauri/src/lib.rs`, `TitleBar.tsx`):**
+   - `tauri.macos.conf.json` enables native macOS window controls (`decorations: true`, `titleBarStyle: "Overlay"`, `hiddenTitle: true`, `trafficLightPosition: { x: 12, y: 14 }`), reserving `78px` left padding in `TitleBar.tsx` on native macOS Tauri and rendering crisp inline `<svg><circle/></svg>` traffic lights (`0px` CSS `border-radius` preserved!) in macOS browsers while hiding redundant Windows `[_][□][×]` buttons on macOS.
+   - Closing the main window (`[×]` or red traffic light) now **cleanly exits AGORA98 by default** (`close_to_tray_enabled = false`), with opt-in **Close to Background Gaming Tray** in `Settings -> Gaming`, while detached OS pop-out windows close independently without quitting the main app.
+6. **Global `UI Scale (80%–150%)`, Scale-Aware Minimum Bounds & `@container` Responsive Reflow (`consoleStore.ts`, `win98-black.css`, `SettingsModal.tsx`):**
+   - Root `html { font-size: calc(16px * var(--nt98-ui-scale, 1)); }`, `Ctrl/Cmd` + `+` / `-` / `0` zoom shortcuts, `computeScaledMinBounds(scale)` across `0.80x–1.50x`, and CSS Container Queries (`@container (max-width: 340px)` / `260px`) automatically switch action buttons from full labels to compact labels with zero mid-word clipping.
+7. **Uncropped `16:9` `object-fit: contain` Video Stage & Auto-Fading Floating Stage Controls (`MediaStreamVideo.tsx`, `LiveVoiceScreenDeck.tsx`, `win98-black.css`):**
+   - `MediaStreamVideo.tsx` defaults to `fit = 'contain'` on pitch-black `#000000` so `16:9`, `4:3`, and ultrawide camera/screen streams are never cropped, paired with a single auto-fading stage toolbar (`[Fit]`/`[Fill]`, Mute, Deafen, Camera, Screen Share, Pop-Out, Hang Up).
+8. **Magnetic Tiling Window Manager (`App.tsx`, `consoleStore.ts`, `win98-black.css`):**
+   - Grabbing any panel's `⠿` `[data-magnetic-tile]` grip (`24px` drag threshold, `Esc` to cancel) reveals 6 glowing Win98 snap zones (**Left Column**, **Right Column**, **Top Stage**, **Bottom Deck**, **Center Swap**, and **Pop Out OS Window**) for instant 1-gesture workspace reconfiguration.
+9. **True Multi-Window OS Pop-Outs with `📌 Pin On Top`, `👻 Ghost Bar` & 60fps Loopback WebRTC (`popoutWindowManager.ts`, `PopoutShell.tsx`, `src-tauri/capabilities/default.json`):**
+   - Detach the Media Stage, individual video tiles, Chat Console, or P2P File Share into real frameless OS windows (`WebviewWindow` on Tauri v2, browser popup, or inline fallback) synchronized over `BroadcastChannel('agora98-popout-v1')` + zero-ICE local loopback `RTCPeerConnection` 60fps media streaming.
+   - Includes **`[📌 Pin On Top]`** (`alwaysOnTop` over games), **`[👻 Ghost Bar]`** (fades the pop-out titlebar to `opacity: 0.04` until hovered), and **`[↙ Dock Back]`**.
+10. **Dedicated 5-Tab Native Android Mobile App Shell (`MobileAppShell.tsx`, `index.html`, `AndroidManifest.xml`):**
+    - Purpose-built single-column mobile experience (`< 820px` and Android runtime) with `viewport-fit=cover`, `android:windowSoftInputMode="adjustResize"`, safe-area insets, `48px+` thumb targets, `16px` inputs (zero WebView auto-zoom), slide-up Members & P2P Files bottom sheets, floating mini-call bar, and 5 bottom navigation tabs: **`Friends`**, **`DMs`**, **`Servers`**, **`Call`**, and **`Profile`**.
+11. **Complete 23-Asset Multi-OS Release Matrix + Startup SHA-256 Auto-Updater (`autoUpdater.ts`, `.github/workflows/release.yml`):**
+    - Pre-built native installers, portable bundles, signed Android Universal APK, and standalone zero-knowledge Rust daemons (`nt98-relayd` & `nt98-sfud`) across Windows, macOS, Linux, and Android (iOS/iPadOS strictly excluded by `compile_error!`).
+
+---
+
+## Download & Quick-Install Guide (`v0.5.0` — All 23 Release Assets)
 
 ### Windows 10 / 11 (`x64`)
-- **Recommended NSIS Setup Installer:** [`NT98_0.4.0_windows_x64-setup.exe`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.4.0/NT98_0.4.0_windows_x64-setup.exe) — Wizard installer with automatic Edge WebView2 bootstrapper.
-- **Enterprise / MSI Installer:** [`NT98_0.4.0_windows_x64.msi`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.4.0/NT98_0.4.0_windows_x64.msi) — Standard Windows Installer package (`msiexec /i NT98_0.4.0_windows_x64.msi`).
-- **Standalone Portable GUI Binary:** [`NT98_0.4.0_windows_x64-portable.exe`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.4.0/NT98_0.4.0_windows_x64-portable.exe) — Zero-install native desktop executable.
+- **Recommended NSIS Setup Installer:** [`NT98_0.5.0_windows_x64-setup.exe`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/NT98_0.5.0_windows_x64-setup.exe) — Wizard installer with automatic Edge WebView2 bootstrapper.
+- **Enterprise / MSI Installer:** [`NT98_0.5.0_windows_x64.msi`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/NT98_0.5.0_windows_x64.msi) — Standard Windows Installer package (`msiexec /i NT98_0.5.0_windows_x64.msi`).
+- **Standalone Portable GUI Binary:** [`NT98_0.5.0_windows_x64-portable.exe`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/NT98_0.5.0_windows_x64-portable.exe) — Zero-install native desktop executable.
 
 ### macOS 13+ (Apple Silicon `aarch64` & Intel `x64`)
-- **Apple Silicon (M1 / M2 / M3 / M4):** [`NT98_0.4.0_macos_aarch64.dmg`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.4.0/NT98_0.4.0_macos_aarch64.dmg)
-- **Intel (`x86_64`):** [`NT98_0.4.0_macos_x64.dmg`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.4.0/NT98_0.4.0_macos_x64.dmg)
-- **Apple Silicon `.app` Archive:** [`NT98_0.4.0_macos_aarch64.app.tar.gz`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.4.0/NT98_0.4.0_macos_aarch64.app.tar.gz)
+- **Apple Silicon (M1 / M2 / M3 / M4):** [`NT98_0.5.0_macos_aarch64.dmg`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/NT98_0.5.0_macos_aarch64.dmg)
+- **Intel (`x86_64`):** [`NT98_0.5.0_macos_x64.dmg`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/NT98_0.5.0_macos_x64.dmg)
+- **Apple Silicon `.app` Archive:** [`NT98_0.5.0_macos_aarch64.app.tar.gz`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/NT98_0.5.0_macos_aarch64.app.tar.gz)
 1. Open the `.dmg` and drag **NT98.app** into **Applications**.
-2. Because this `v0.4.0` community build is ad-hoc signed (`-`) with embedded mic/camera/screen entitlements, clear the macOS quarantine attribute once before first launch:
+2. Because this `v0.5.0` community build is ad-hoc signed (`-`) with embedded mic/camera/screen entitlements, clear the macOS quarantine attribute once before first launch:
    ```bash
    xattr -cr /Applications/NT98.app
    ```
 
 ### Linux (Debian / Ubuntu / Fedora / Arch — `x86_64` & `arm64`)
-- **Universal AppImage (`amd64`):** [`NT98_0.4.0_linux_amd64.AppImage`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.4.0/NT98_0.4.0_linux_amd64.AppImage)
+- **Universal AppImage (`amd64`):** [`NT98_0.5.0_linux_amd64.AppImage`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/NT98_0.5.0_linux_amd64.AppImage)
   ```bash
-  chmod +x NT98_0.4.0_linux_amd64.AppImage
-  ./NT98_0.4.0_linux_amd64.AppImage
+  chmod +x NT98_0.5.0_linux_amd64.AppImage
+  ./NT98_0.5.0_linux_amd64.AppImage
   ```
-- **Debian / Ubuntu / Mint (`.deb`):** [`NT98_0.4.0_linux_amd64.deb`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.4.0/NT98_0.4.0_linux_amd64.deb)
+- **Debian / Ubuntu / Mint (`.deb`):** [`NT98_0.5.0_linux_amd64.deb`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/NT98_0.5.0_linux_amd64.deb)
   ```bash
-  sudo apt install ./NT98_0.4.0_linux_amd64.deb
+  sudo apt install ./NT98_0.5.0_linux_amd64.deb
   ```
-- **Fedora / RHEL / openSUSE (`.rpm`):** [`NT98_0.4.0_linux_x86_64.rpm`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.4.0/NT98_0.4.0_linux_x86_64.rpm)
+- **Fedora / RHEL / openSUSE (`.rpm`):** [`NT98_0.5.0_linux_x86_64.rpm`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/NT98_0.5.0_linux_x86_64.rpm)
   ```bash
-  sudo dnf install ./NT98_0.4.0_linux_x86_64.rpm
+  sudo dnf install ./NT98_0.5.0_linux_x86_64.rpm
   ```
-- **Portable Bundles (`glibc 2.31+`, `x64` & `arm64`):** [`NT98_0.4.0_linux_x64_portable.tar.gz`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.4.0/NT98_0.4.0_linux_x64_portable.tar.gz) · [`NT98_0.4.0_linux_arm64_portable.tar.gz`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.4.0/NT98_0.4.0_linux_arm64_portable.tar.gz)
+- **Portable Bundles (`glibc 2.31+`, `x64` & `arm64`):** [`NT98_0.5.0_linux_x64_portable.tar.gz`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/NT98_0.5.0_linux_x64_portable.tar.gz) · [`NT98_0.5.0_linux_arm64_portable.tar.gz`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/NT98_0.5.0_linux_arm64_portable.tar.gz)
   ```bash
-  tar -xzf NT98_0.4.0_linux_x64_portable.tar.gz
-  cd NT98_0.4.0_linux_x64_portable && ./start-nt98-linux.sh
+  tar -xzf NT98_0.5.0_linux_x64_portable.tar.gz
+  cd NT98_0.5.0_linux_x64_portable && ./start-nt98-linux.sh
   ```
 
 ### Android 10+ (API 29+ — `arm64-v8a` & `x86_64`)
-- **Signed Universal APK (v2 + v3 Signature Schemes):** [`NT98_0.4.0_android_universal.apk`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.4.0/NT98_0.4.0_android_universal.apk)
-- **Sideload on device:** Tap the downloaded `.apk` and allow installation from your browser or file manager.
-- **Or install via ADB:**
+- **Signed Universal APK (v2 + v3 Signature Schemes, `versionCode 5`):** [`NT98_0.5.0_android_universal.apk`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/NT98_0.5.0_android_universal.apk)
+- **Sideload on device:** Tap the downloaded `.apk` and allow installation from your browser or file manager, or install via ADB:
   ```bash
-  adb install -r NT98_0.4.0_android_universal.apk
+  adb install -r NT98_0.5.0_android_universal.apk
   ```
 
 ### Self-Hostable Blind Relay (`nt98-relayd`) & Blind Media SFU (`nt98-sfud`)
-Run your own zero-knowledge community infrastructure (standalone binaries or `$0/mo` cloud stacks via `./scripts/deploy-free-relay.sh`) — neither daemon ever holds MLS group keys, usernames, client IPs, plaintext messages, or disk caches:
+Run your own zero-knowledge community infrastructure (standalone single-file binaries or `$0/mo` cloud stacks via `./scripts/deploy-free-relay.sh`) — neither daemon ever holds MLS group keys, usernames, client IPs, plaintext messages, or disk caches:
 - **Blind Relay (`nt98-relayd`):**
-  - Linux: `nt98-relayd-linux-x64`, `nt98-relayd-linux-arm64`
-  - macOS: `nt98-relayd-macos-arm64`, `nt98-relayd-macos-x64`
-  - Windows: `nt98-relayd-windows-x64.exe`
+  - Linux: [`nt98-relayd-linux-x64`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/nt98-relayd-linux-x64) · [`nt98-relayd-linux-arm64`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/nt98-relayd-linux-arm64)
+  - macOS: [`nt98-relayd-macos-arm64`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/nt98-relayd-macos-arm64) · [`nt98-relayd-macos-x64`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/nt98-relayd-macos-x64)
+  - Windows: [`nt98-relayd-windows-x64.exe`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/nt98-relayd-windows-x64.exe)
 - **Blind Media SFU (`nt98-sfud`):**
-  - Linux: `nt98-sfud-linux-x64`, `nt98-sfud-linux-arm64`
-  - macOS: `nt98-sfud-macos-arm64`, `nt98-sfud-macos-x64`
-  - Windows: `nt98-sfud-windows-x64.exe`
+  - Linux: [`nt98-sfud-linux-x64`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/nt98-sfud-linux-x64) · [`nt98-sfud-linux-arm64`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/nt98-sfud-linux-arm64)
+  - macOS: [`nt98-sfud-macos-arm64`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/nt98-sfud-macos-arm64) · [`nt98-sfud-macos-x64`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/nt98-sfud-macos-x64)
+  - Windows: [`nt98-sfud-windows-x64.exe`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/nt98-sfud-windows-x64.exe)
 
 ```bash
 chmod +x nt98-relayd-linux-x64 nt98-sfud-linux-x64
@@ -100,31 +102,17 @@ chmod +x nt98-relayd-linux-x64 nt98-sfud-linux-x64
 
 ---
 
-## SHA-256 Checksums (`SHA256SUMS.txt`)
+## SHA-256 Checksum Verification (`SHA256SUMS.txt`)
 
-Verify any downloaded `v0.4.0` installer or daemon binary against the attached [`SHA256SUMS.txt`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.4.0/SHA256SUMS.txt) manifest (`shasum -a 256 -c SHA256SUMS.txt` or `sha256sum -c SHA256SUMS.txt`):
+Every `v0.5.0` desktop installer, portable archive, signed Android APK, and standalone daemon binary (22 binary artifacts total) is listed in the attached [`SHA256SUMS.txt`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.0/SHA256SUMS.txt) manifest (and verified automatically by the built-in startup updater in `src/bridge/autoUpdater.ts`):
 
-```text
-c6408024aaff0e6eec0d732b7adde20e693a737a307140e1d0bf4b957382e108  NT98_0.4.0_android_universal.apk
-2c84408c2bf0ac96c1defe06a40753bff09825dd93cd5fe570e9a4cfc99256a9  NT98_0.4.0_linux_amd64.AppImage
-5909a06148656dad90b0faaf21efd746e09a30f95a593b4d6a10d4f34b3259c8  NT98_0.4.0_linux_amd64.deb
-448686fb34ef0ca4c4b9ea949d4a15ff4617811a349ff0842d6c284065f103a2  NT98_0.4.0_linux_arm64_portable.tar.gz
-a1ea7f35561c135edb37a5015d97fe4cb4133c5cad0a3df2336da68ece3764e6  NT98_0.4.0_linux_x64_portable.tar.gz
-5c4d55b3658c363477d4c35ef9a98d62cea49b32ebbb9c86a697ab6eff3738b1  NT98_0.4.0_linux_x86_64.rpm
-82a6b1dc7a925206f82437cb531a65935d953c20f2bda4338a80b7db55f22708  NT98_0.4.0_macos_aarch64.app.tar.gz
-5abc68440b789a8ec7da68cafbee6f205f935a5f384adba1ae54fc370f4587e4  NT98_0.4.0_macos_aarch64.dmg
-bf75ca174b8b963b79d45f373c339308cd085c764e7d625fac80789374615b9c  NT98_0.4.0_macos_x64.dmg
-7da47181d8f24e94fa2d914aa16682e322ca0d2103269db4790aa43e3f7ce360  NT98_0.4.0_windows_x64-portable.exe
-a1570d4b97d0bbc682e12d472f51c91e01a09758ffbec3ad94ae0dcb01d1fdc8  NT98_0.4.0_windows_x64-setup.exe
-89aad6700c1ec237f932c997ae4a0eba2f3aa792b4bf005e217d1a2d6a89ce0d  NT98_0.4.0_windows_x64.msi
-eb8bf2cd1888e66cf95a81c6bbb7b2d281c71dbf7cc38355f1d81657c410f197  nt98-relayd-linux-arm64
-6fd8d03f6dccb744a649abc087589834c1766e355f0f60f889a2abdbf3f3ec51  nt98-relayd-linux-x64
-7fe39e5aa5b82d60d81663e50b5f48b46a2a0c0d0395d5ecba25b465841ec73d  nt98-relayd-macos-arm64
-ad5de578619d647d6a45cd742389ae2935559e0df9ca348497275f15fb00ef32  nt98-relayd-macos-x64
-c265c596e385d41b1eecec4ed4f5f67d858bedb9b9a0673348ce5e2fd4ac621a  nt98-relayd-windows-x64.exe
-7c798ec68e697cdcd408483307cf680b1fbdfce086e7c4ffa81f6567d98f7055  nt98-sfud-linux-arm64
-7105065dc7089736fba53e114c5d4c06918dbb6b6e8108b469946bf1354dca2e  nt98-sfud-linux-x64
-1f4767d26093d2fe4828b0f6d663e248a0dc09874e22cbda36746d0a54c0bbdf  nt98-sfud-macos-arm64
-5ee90e1a17076f08e2717964be8c3a1fc6dcb383c63f9c553fa93a0e0c95a410  nt98-sfud-macos-x64
-623fe99fa8daf6427c579239360ec61584fcf50574ca061b2a93eb02333204c5  nt98-sfud-windows-x64.exe
+```bash
+# macOS / BSD
+shasum -a 256 -c SHA256SUMS.txt
+
+# Linux
+sha256sum -c SHA256SUMS.txt
+
+# Windows PowerShell
+Get-FileHash .\NT98_0.5.0_windows_x64-setup.exe -Algorithm SHA256
 ```

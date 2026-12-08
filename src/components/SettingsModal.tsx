@@ -19,6 +19,7 @@ import {
   applyLayoutPreset,
   availableSpeakers,
   closeSettingsModal,
+  closeToTrayEnabled,
   connectToRelayEndpoint,
   deviceState,
   exportIdentityBackupJson,
@@ -26,8 +27,12 @@ import {
   importIdentityBackupJson,
   lastRelayProbe,
   layoutConfig,
+  myFriendInviteUri,
   resetWorkspaceLayout,
+  scaledMinBounds,
+  setCloseToTrayPreference,
   setSidetoneEnabled,
+  setUiScale,
   sidetoneEnabled,
   openSettingsModal,
   refreshHardwareDevices,
@@ -44,6 +49,7 @@ import {
   toggleInteractiveDemoBot,
   toggleTraySuspension,
   traySuspended,
+  uiScale,
   updateCheckState,
   updateChecking,
   updateDeviceState,
@@ -59,6 +65,7 @@ import {
   type LocalRelaySetupStatus,
   type SettingsTabId,
   type ThemePresetId,
+  type UserPresenceStatus,
   type VideoCodecHw,
   type WorkspaceLayoutPresetId,
 } from '../types/nt98';
@@ -121,6 +128,20 @@ const PROFILE_SWATCHES = [
   { hex: '#c792ea', name: 'Violet' },
   { hex: '#ff7a7a', name: 'Coral' },
 ] as const;
+
+const PRESENCE_STATUS_OPTIONS: ReadonlyArray<{
+  id: UserPresenceStatus;
+  label: string;
+  color: string;
+  tip: string;
+}> = [
+  { id: 'online', label: 'Online', color: '#00ff66', tip: 'Show as active and available for chats and calls.' },
+  { id: 'idle', label: 'Idle', color: '#ffb000', tip: 'Show as away / idle.' },
+  { id: 'dnd', label: 'Do Not Disturb', color: '#ff4d4d', tip: 'Show Do Not Disturb status to friends and servers.' },
+  { id: 'invisible', label: 'Invisible', color: '#6b6b6b', tip: 'Appear offline while still reading encrypted channels.' },
+] as const;
+
+const UI_SCALE_PRESETS = [0.8, 0.9, 1.0, 1.15, 1.25, 1.5] as const;
 
 const VOICE_BITRATE_PRESETS = [
   { kbps: 64, label: '64 kbps', sub: 'Low Data' },
@@ -215,6 +236,8 @@ export const SettingsModal: Component = () => {
   const [profName, setProfName] = createSignal<string>('');
   const [profHandle, setProfHandle] = createSignal<string>('');
   const [profStatus, setProfStatus] = createSignal<string>('');
+  const [profBio, setProfBio] = createSignal<string>('');
+  const [profPresence, setProfPresence] = createSignal<UserPresenceStatus>('online');
   const [profColor, setProfColor] = createSignal<string>('#2bd968');
   const [profileNotice, setProfileNotice] = createSignal<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [copiedIdTag, setCopiedIdTag] = createSignal<string | null>(null);
@@ -300,6 +323,8 @@ export const SettingsModal: Component = () => {
       setProfName(p.displayName);
       setProfHandle(p.handle);
       setProfStatus(p.statusText);
+      setProfBio(p.bio ?? '');
+      setProfPresence(p.presenceStatus ?? 'online');
       setProfColor(p.avatarColor);
       setProfileNotice(null);
       const cfg = getConfiguredRelayEndpoint();
@@ -365,6 +390,8 @@ export const SettingsModal: Component = () => {
       handle: clean,
       statusText: profStatus().trim() || 'Online',
       avatarColor: profColor(),
+      bio: profBio().trim(),
+      presenceStatus: profPresence(),
     });
     setProfHandle(clean);
     setProfileNotice({
@@ -415,6 +442,8 @@ export const SettingsModal: Component = () => {
     setProfName(p.displayName);
     setProfHandle(p.handle);
     setProfStatus(p.statusText);
+    setProfBio(p.bio ?? '');
+    setProfPresence(p.presenceStatus ?? 'online');
     setProfColor(p.avatarColor);
     setImportJsonText('');
     setImportPanelOpen(false);
@@ -807,6 +836,60 @@ export const SettingsModal: Component = () => {
                       />
                     </div>
 
+                    <div style={{ display: 'flex', 'flex-direction': 'column', gap: '4px' }}>
+                      <label
+                        for="nt98-set-bio"
+                        style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}
+                      >
+                        About Me (Bio)
+                      </label>
+                      <textarea
+                        id="nt98-set-bio"
+                        class="nt98-text-input win98-inset"
+                        rows={3}
+                        maxLength={240}
+                        style={{
+                          width: '100%',
+                          color: 'var(--nt98-ui-text, #dedede)',
+                          padding: '6px 8px',
+                          'font-family': 'inherit',
+                          'font-size': '12px',
+                        }}
+                        value={profBio()}
+                        onInput={(e) => setProfBio(e.currentTarget.value)}
+                        placeholder="Tell friends about yourself (stored encrypted locally)..."
+                        data-tip-title="About Me (Bio)"
+                        data-tip="Personal bio displayed on your Home Profile card and shared with friends."
+                      />
+                    </div>
+
+                    <div style={{ display: 'flex', 'flex-direction': 'column', gap: '5px' }}>
+                      <span style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
+                        Presence Status
+                      </span>
+                      <div class="nt98-chip-row">
+                        <For each={PRESENCE_STATUS_OPTIONS}>
+                          {(opt) => {
+                            const selected = () => profPresence() === opt.id;
+                            return (
+                              <button
+                                type="button"
+                                class={`win98-btn ${selected() ? 'win98-btn-green is-active' : ''}`}
+                                onClick={() => setProfPresence(opt.id)}
+                                data-tip-title={`Presence: ${opt.label}`}
+                                data-tip={opt.tip}
+                              >
+                                <svg viewBox="0 0 10 10" width="9" height="9" aria-hidden="true">
+                                  <circle cx="5" cy="5" r="4.5" fill={opt.color} stroke="#000000" stroke-width="0.8" />
+                                </svg>
+                                <span>{opt.label}</span>
+                              </button>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </div>
+
                     <div style={{ display: 'flex', 'flex-direction': 'column', gap: '5px' }}>
                       <span style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
                         Name Color Swatch
@@ -851,9 +934,21 @@ export const SettingsModal: Component = () => {
                         class="win98-btn win98-btn-green"
                         style={{ padding: '6px 12px', 'font-weight': '700' }}
                         data-tip-title="Save Profile"
-                        data-tip="Apply and save your updated Display Name, @username, status, and color."
+                        data-tip="Apply and save your updated Display Name, @username, status, bio, presence, and color."
                       >
                         [Save Profile Changes]
+                      </button>
+                      <button
+                        type="button"
+                        class="win98-btn"
+                        style={{ padding: '6px 12px' }}
+                        onClick={() => void handleCopyIdentityField('friend-uri', myFriendInviteUri())}
+                        data-tip-title="Copy My Friend Invite Link"
+                        data-tip="Copy your encrypted agora98://friend?... invite link so friends can add you directly."
+                      >
+                        {copiedIdTag() === 'friend-uri'
+                          ? '[✓ Copied Friend Invite Link]'
+                          : '[Copy My Friend Invite Link]'}
                       </button>
                       <Show when={profileNotice()}>
                         {(n) => (
@@ -1439,7 +1534,7 @@ export const SettingsModal: Component = () => {
                             height: '158px',
                             'background-color': '#000000',
                             border: '1px solid var(--nt98-ui-bevel-hi, #383838)',
-                            'object-fit': 'cover',
+                            'object-fit': 'contain',
                             display: 'block',
                           }}
                         />
@@ -1713,6 +1808,74 @@ export const SettingsModal: Component = () => {
                     TAB 4: APPEARANCE
                    ====================================================== */}
                 <Match when={settingsActiveTab() === 'appearance'}>
+                  {/* Global UI Scale (80% – 150%) + Scale-Aware Panel Minimums */}
+                  <div
+                    class="nt98-fieldset"
+                    style={{
+                      'background-color': 'var(--nt98-ui-panel, #0c0c0c)',
+                      'border-color': 'var(--nt98-ui-bevel-hi, #383838)',
+                      display: 'flex',
+                      'flex-direction': 'column',
+                      gap: '8px',
+                    }}
+                  >
+                    <div
+                      class="nt98-fieldset-title"
+                      style={{ color: 'var(--nt98-ui-text, #dedede)', margin: 0 }}
+                    >
+                      Global UI Scale (80% – 150%)
+                    </div>
+
+                    <div class="nt98-slider-row">
+                      <span style={{ color: 'var(--nt98-ui-text, #dedede)' }}>UI Zoom Scale:</span>
+                      <input
+                        type="range"
+                        class="nt98-range"
+                        min={80}
+                        max={150}
+                        step={5}
+                        value={Math.round(uiScale() * 100)}
+                        onInput={(e) => setUiScale(Number(e.currentTarget.value) / 100)}
+                        data-tip-title="Global UI Scale"
+                        data-tip="Proportionally scale all AGORA98 panels, text, controls, and minimum panel bounds between 80% and 150%."
+                      />
+                      <strong style={{ 'text-align': 'right', color: 'var(--nt98-status-accent, #2bd968)' }}>
+                        {Math.round(uiScale() * 100)}%
+                      </strong>
+                    </div>
+
+                    <div class="nt98-chip-row">
+                      <For each={UI_SCALE_PRESETS}>
+                        {(preset) => (
+                          <button
+                            type="button"
+                            class={`win98-btn ${Math.abs(uiScale() - preset) < 0.01 ? 'win98-btn-green is-active' : ''}`}
+                            onClick={() => setUiScale(preset)}
+                            data-tip-title={`Set UI Scale to ${Math.round(preset * 100)}%`}
+                            data-tip={`Apply ${Math.round(preset * 100)}% global UI scale and recalculate scale-aware panel minimums.`}
+                          >
+                            {Math.round(preset * 100)}%
+                          </button>
+                        )}
+                      </For>
+                    </div>
+
+                    <div
+                      class="win98-inset"
+                      style={{
+                        padding: '6px 8px',
+                        'background-color': 'var(--nt98-ui-bg, #060606)',
+                        'font-size': '11px',
+                        color: 'var(--nt98-ui-muted, #8a8a8a)',
+                      }}
+                    >
+                      Scale-Aware Panel Minimums:{' '}
+                      <code style={{ color: 'var(--nt98-ui-text, #dedede)' }}>
+                        Sidebar ≥ {scaledMinBounds().sidebarMinW}px · Center ≥ {scaledMinBounds().centerMinW}px · Right ≥ {scaledMinBounds().rightMinW}px · Video Stage ≥ {scaledMinBounds().stageVideoMinH}px
+                      </code>
+                    </div>
+                  </div>
+
                   <div
                     class="nt98-fieldset"
                     style={{
@@ -2259,6 +2422,45 @@ export const SettingsModal: Component = () => {
                       >
                         Reduce Animations: {userPrefs().reduceAnimations ? 'ON' : 'OFF'}
                       </button>
+                    </div>
+
+                    {/* Close Button Behavior Toggle — DEFAULT OFF */}
+                    <div
+                      class="win98-inset"
+                      style={{
+                        padding: '10px',
+                        'background-color': 'var(--nt98-ui-bg, #060606)',
+                        display: 'flex',
+                        'flex-direction': 'column',
+                        gap: '6px',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          'align-items': 'center',
+                          'justify-content': 'space-between',
+                          gap: '8px',
+                          'flex-wrap': 'wrap',
+                        }}
+                      >
+                        <strong style={{ 'font-size': '12px', color: 'var(--nt98-ui-text, #dedede)' }}>
+                          Close [×] Minimizes to System Tray (0% GPU Gaming Mode) — DEFAULT OFF
+                        </strong>
+                        <button
+                          type="button"
+                          class={`win98-btn ${closeToTrayEnabled() ? 'win98-btn-green is-active' : ''}`}
+                          aria-pressed={closeToTrayEnabled()}
+                          onClick={() => void setCloseToTrayPreference(!closeToTrayEnabled())}
+                          data-tip-title="Close Button Behavior"
+                          data-tip="Toggle whether clicking the window Close [×] or macOS Red button exits AGORA98 immediately (OFF) or hides to the system tray (ON)."
+                        >
+                          {closeToTrayEnabled() ? '[ON — Minimize to Tray]' : '[OFF — Quit App Immediately]'}
+                        </button>
+                      </div>
+                      <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)', 'line-height': '1.4' }}>
+                        When <strong>OFF (default)</strong>, clicking <code>×</code> or the macOS Red traffic light exits AGORA98 immediately. When <strong>ON</strong>, clicking <code>×</code> suspends the WebView to the system tray (0% GPU) while keeping encrypted voice rooms alive.
+                      </div>
                     </div>
                   </div>
 

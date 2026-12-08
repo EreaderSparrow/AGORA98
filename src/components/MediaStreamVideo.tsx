@@ -1,7 +1,9 @@
 /* ==========================================================================
-   AGORA98 / NT98 v0.4.0 — Bulletproof MediaStream <video> + remote <audio> sinks
+   AGORA98 / NT98 v0.5.0 — Bulletproof MediaStream <video> + remote <audio> sinks
    - `MediaStreamVideo`: reactive srcObject binding that ALWAYS renders on macOS
      WKWebView and Windows WebView2 (createEffect + onloadedmetadata + play()).
+   - Defaults to `fit = 'contain'` on pitch-black `#000000` so 16:9 / 4:3 /
+     ultrawide camera and screen streams NEVER get clipped vertically.
    - `RemoteVoiceAudioSinks`: hidden managed <audio autoplay playsinline> elements
      for incoming WebRTC `'voice'` RemoteMediaTrackEntry streams.
    ========================================================================== */
@@ -14,6 +16,7 @@ export interface MediaStreamVideoProps {
   stream: MediaStream | null | undefined;
   muted?: boolean;
   mirror?: boolean;
+  fit?: 'contain' | 'cover';
   class?: string;
 }
 
@@ -61,11 +64,17 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
     });
   });
 
+  const fitMode = () => props.fit ?? 'contain';
+
   return (
     <video
       ref={videoEl}
-      class={`nt98-stream-video ${props.class ?? ''}`}
-      style={props.mirror ? { transform: 'scaleX(-1)' } : undefined}
+      class={`nt98-stream-video ${fitMode() === 'cover' ? 'is-cover' : 'is-contain'} ${props.class ?? ''}`}
+      style={{
+        'object-fit': fitMode(),
+        'background-color': '#000000',
+        ...(props.mirror ? { transform: 'scaleX(-1)' } : {}),
+      }}
       autoplay
       playsinline
       muted

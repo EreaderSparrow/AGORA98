@@ -37,15 +37,18 @@ import {
   type P2pControlMsg,
   type SwarmKeys,
   type WorkspaceControlPayload,
+  b64urlEncode,
   consumeStartupInviteFromLocation,
   decryptHistorySnapshot,
   encodeAgoraInviteUri,
+  encodeFriendInviteUri,
   encryptHistorySnapshot,
   generateWorkspaceSecretB64Url,
   loadPersistedNetworkConfig,
   openPeerWindow,
   openSwarmChunk,
   parseAgoraInviteUri,
+  parseFriendInviteUri,
   permissionsOf,
   randomBytes,
   resolveLocalHandle,
@@ -60,6 +63,7 @@ import {
   verifyCommitAuthorization,
   workspaceSecretFingerprintHex,
 } from '../bridge/liveRelayClient';
+import { type PopoutSyncSnapshot, popoutManager } from '../bridge/popoutWindowManager';
 import {
   deriveSimulatedMlsExporters,
   formatHms,
@@ -72,9 +76,11 @@ import {
   ipcListEphemeralTransfers,
   ipcRotateChannelMlsEpoch,
   ipcSendKeystrokeDatagram,
+  ipcSetCloseToTrayEnabled,
   ipcSetTraySuspensionMode,
   ipcStartEphemeralP2pOffer,
   ipcStopUncappedScreenshare,
+  isAndroidPlatform,
   protocolSim,
   simAdvanceTransfersTick,
   simCompleteTransferAndVanishNow,
@@ -83,27 +89,35 @@ import {
 import { WebRtcPeerMesh } from '../bridge/webrtcPeerMesh';
 import {
   APP_VERSION,
+  type ActiveNavMode,
   type AppUpdateCheckResult,
   type CommitFlightGhost,
   type ConsoleHistoricMessage,
+  type DesktopTileId,
   type DeviceSelectionState,
   type DirectMessageThread,
-  type FloatingRect,
   type EphemeralTransferDescriptor,
+  type FloatingRect,
+  type FriendRecord,
+  type HomeSubView,
   type KeystrokeTransportStats,
   type KeystrokeWireDissection,
   type LiveRelayStatus,
   type LiveScreenStats,
   type LiveTyperStream,
   type LiveVoiceStats,
+  type MagneticSnapZone,
   type MediaDeviceOption,
   type MediaStageDockMode,
   type MediaTelemetrySnapshot,
   type MemberSeenEntry,
   type MlsExporterPreviewSet,
+  type MobileTabId,
   type Nt98Server,
   type Nt98TextChannel,
   type PlatformMediaCapabilities,
+  type PopoutPanelKind,
+  type PopoutWindowSpec,
   type PresenceMemberState,
   type RbacLogEntry,
   type RbacMemberRow,
@@ -114,9 +128,12 @@ import {
   type RemoteVoicePeer,
   type RightPanelTabId,
   type RuntimeTelemetryDto,
+  type ServerMemberRecord,
+  type ServerRoleLabel,
   type SettingsTabId,
   type UncappedScreenShareConfig,
   type UserPreferences,
+  type UserPresenceStatus,
   type UserProfile,
   type VideoTileLayout,
   type WebRtcMeshStats,
@@ -130,6 +147,44 @@ import {
 
 const PROFILE_STORAGE_KEY = 'nt98.profile.v3';
 const PREFS_STORAGE_KEY = 'nt98.prefs.v3';
+const FRIEND_SECRET_STORAGE_KEY = 'nt98.friend_secret.v5';
+const FRIENDS_STORAGE_KEY = 'nt98.friends.v5';
+const MEMBERS_STORAGE_KEY = 'nt98.members.v5';
+
+export function clampUiScale(scale: number): number {
+  const n = Number(scale);
+  if (!Number.isFinite(n)) return 1.0;
+  return Math.max(0.80, Math.min(1.50, Math.round(n * 100) / 100));
+}
+
+export function computeScaledMinBounds(scale: number): {
+  sidebarMinW: number;
+  centerMinW: number;
+  rightMinW: number;
+  stageVideoMinH: number;
+  stageVoiceMinH: number;
+  tileMinW: number;
+  tileMinH: number;
+} {
+  const s = clampUiScale(scale);
+  return {
+    sidebarMinW: Math.round(230 * s),
+    centerMinW: Math.round(360 * s),
+    rightMinW: Math.round(250 * s),
+    stageVideoMinH: Math.round(280 * s),
+    stageVoiceMinH: Math.round(92 * s),
+    tileMinW: Math.round(240 * s),
+    tileMinH: Math.round(170 * s),
+  };
+}
+
+const VALID_PRESENCE_STATUSES = new Set<UserPresenceStatus>(['online', 'idle', 'dnd', 'invisible']);
+
+function normalizePresenceStatus(v: unknown): UserPresenceStatus {
+  return typeof v === 'string' && VALID_PRESENCE_STATUSES.has(v as UserPresenceStatus)
+    ? (v as UserPresenceStatus)
+    : 'online';
+}
 
 const DEFAULT_USER_PREFS: UserPreferences = {
   themePreset: 'balanced',
@@ -141,6 +196,8 @@ const DEFAULT_USER_PREFS: UserPreferences = {
   autoCheckUpdates: true,
   reduceAnimations: false,
   demoBotEnabled: false,
+  uiScale: 1.0,
+  closeToTray: false,
 };
 
 function hasQueryHandleParam(): boolean {
@@ -162,6 +219,8 @@ function generateFreshProfile(initialHandle: string): UserProfile {
     displayName,
     handle: cleanHandle,
     statusText: 'Online',
+    bio: '',
+    presenceStatus: 'online',
     avatarColor: '#2bd968',
     userId,
     publicKeyHex: pubHex,
@@ -173,16 +232,22 @@ function generateFreshProfile(initialHandle: string): UserProfile {
 function loadInitialProfileState(fallbackHandle: string): {
   profile: UserProfile;
   completed: boolean;
+  friendSecretB64Url: string;
 } {
   if (typeof localStorage !== 'undefined') {
     try {
       const raw = localStorage.getItem(PROFILE_STORAGE_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw) as Partial<UserProfile>;
+        const parsed = JSON.parse(raw) as Partial<UserProfile> & { friendSecretB64Url?: string };
         if (parsed && typeof parsed.handle === 'string' && parsed.handle.trim().length > 0) {
           const fresh = generateFreshProfile(parsed.handle);
+          const friendSec =
+            typeof parsed.friendSecretB64Url === 'string' && parsed.friendSecretB64Url.length >= 22
+              ? parsed.friendSecretB64Url
+              : generateWorkspaceSecretB64Url();
           return {
             completed: true,
+            friendSecretB64Url: friendSec,
             profile: {
               displayName:
                 typeof parsed.displayName === 'string' && parsed.displayName.trim()
@@ -190,6 +255,8 @@ function loadInitialProfileState(fallbackHandle: string): {
                   : fresh.displayName,
               handle: sanitizeHandle(parsed.handle) || fresh.handle,
               statusText: typeof parsed.statusText === 'string' ? parsed.statusText : 'Online',
+              bio: typeof parsed.bio === 'string' ? parsed.bio : '',
+              presenceStatus: normalizePresenceStatus(parsed.presenceStatus),
               avatarColor: typeof parsed.avatarColor === 'string' ? parsed.avatarColor : '#2bd968',
               userId: typeof parsed.userId === 'string' ? parsed.userId : fresh.userId,
               publicKeyHex:
@@ -213,13 +280,20 @@ function loadInitialProfileState(fallbackHandle: string): {
   return {
     profile: generateFreshProfile(fallbackHandle),
     completed: queryOverride,
+    friendSecretB64Url: generateWorkspaceSecretB64Url(),
   };
 }
 
-function persistUserProfile(profile: UserProfile): void {
+function persistUserProfile(profile: UserProfile, friendSecretB64Url?: string): void {
   if (typeof localStorage === 'undefined') return;
   try {
-    localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(profile));
+    localStorage.setItem(
+      PROFILE_STORAGE_KEY,
+      JSON.stringify({
+        ...profile,
+        friendSecretB64Url: friendSecretB64Url ?? INITIAL_PROFILE_STATE.friendSecretB64Url,
+      }),
+    );
   } catch {
     /* ignore quota errors */
   }
@@ -239,6 +313,8 @@ function loadInitialPreferences(): UserPreferences {
             17,
             Math.min(22, Number(parsed.previewFontSizePx ?? 19) || 19),
           ),
+          uiScale: clampUiScale(parsed.uiScale ?? 1.0),
+          closeToTray: Boolean(parsed.closeToTray),
         };
       }
     } catch {
@@ -262,6 +338,7 @@ function applyPreferencesToDocument(prefs: UserPreferences): void {
   const root = document.documentElement;
   root.setAttribute('data-theme', prefs.themePreset);
   root.setAttribute('data-accent', prefs.accentIntensity);
+  root.style.setProperty('--nt98-ui-scale', String(clampUiScale(prefs.uiScale)));
   root.style.setProperty('--nt98-chat-font-size', `${prefs.chatFontSizePx}px`);
   root.style.setProperty('--nt98-preview-font-size', `${prefs.previewFontSizePx}px`);
 }
@@ -902,7 +979,8 @@ export const rbacMembers = createMemo<RbacMemberRow[]>(() => {
 });
 
 /* ==========================================================================
-   PHASE 9 — Photoshop-Style Modular Docking Layout (`nt98.layout.v4`)
+   PHASE 9 & 10 — Photoshop-Style Modular Docking Layout (`nt98.layout.v4`)
+   + Scale-Aware Minimum Bounds, Magnetic Drag-Drop, OS Pop-Outs & Mobile Breakpoint
    ========================================================================== */
 
 const DEFAULT_STAGE_FLOATING: FloatingRect = { x: 140, y: 110, width: 440, height: 320 };
@@ -940,9 +1018,21 @@ function normalizeRect(raw: Partial<FloatingRect> | undefined, fb: FloatingRect)
   };
 }
 
-function normalizeLayout(raw: Partial<WorkspaceLayoutConfig> | undefined): WorkspaceLayoutConfig {
+function currentUiScaleSafe(): number {
+  try {
+    return clampUiScale(userPrefs().uiScale);
+  } catch {
+    return clampUiScale(INITIAL_PREFS.uiScale);
+  }
+}
+
+function normalizeLayout(
+  raw: Partial<WorkspaceLayoutConfig> | undefined,
+  scale = currentUiScaleSafe(),
+): WorkspaceLayoutConfig {
   const d = defaultLayoutConfig();
   const r = raw ?? {};
+  const bounds = computeScaledMinBounds(scale);
   const docks: MediaStageDockMode[] = ['top', 'bottom', 'left', 'right', 'floating'];
   const tabs: RightPanelTabId[] = ['members', 'files', 'split'];
   const presets: WorkspaceLayoutPresetId[] = ['discord', 'streamer', 'studio', 'compact', 'custom'];
@@ -954,7 +1044,7 @@ function normalizeLayout(raw: Partial<WorkspaceLayoutConfig> | undefined): Works
       tiles[id] = {
         tileId: id,
         placement: placements.includes(t.placement) ? t.placement : 'grid',
-        heightPx: clampNum(t.heightPx, 90, 520, 180),
+        heightPx: clampNum(t.heightPx, 90, 560, 180),
         floatingRect: normalizeRect(t.floatingRect, DEFAULT_TILE_RECT),
       };
     }
@@ -963,9 +1053,19 @@ function normalizeLayout(raw: Partial<WorkspaceLayoutConfig> | undefined): Works
     preset: presets.includes(r.preset as WorkspaceLayoutPresetId)
       ? (r.preset as WorkspaceLayoutPresetId)
       : d.preset,
-    leftSidebarWidthPx: clampNum(r.leftSidebarWidthPx, 180, 420, d.leftSidebarWidthPx),
+    leftSidebarWidthPx: clampNum(
+      r.leftSidebarWidthPx,
+      bounds.sidebarMinW,
+      Math.max(460, bounds.sidebarMinW + 180),
+      Math.max(d.leftSidebarWidthPx, bounds.sidebarMinW),
+    ),
     leftSidebarCollapsed: Boolean(r.leftSidebarCollapsed),
-    rightPanelWidthPx: clampNum(r.rightPanelWidthPx, 220, 520, d.rightPanelWidthPx),
+    rightPanelWidthPx: clampNum(
+      r.rightPanelWidthPx,
+      bounds.rightMinW,
+      Math.max(560, bounds.rightMinW + 200),
+      Math.max(d.rightPanelWidthPx, bounds.rightMinW),
+    ),
     rightPanelOpen: r.rightPanelOpen === undefined ? d.rightPanelOpen : Boolean(r.rightPanelOpen),
     rightPanelTab: tabs.includes(r.rightPanelTab as RightPanelTabId)
       ? (r.rightPanelTab as RightPanelTabId)
@@ -973,10 +1073,20 @@ function normalizeLayout(raw: Partial<WorkspaceLayoutConfig> | undefined): Works
     mediaStageDock: docks.includes(r.mediaStageDock as MediaStageDockMode)
       ? (r.mediaStageDock as MediaStageDockMode)
       : d.mediaStageDock,
-    mediaStageHeightPx: clampNum(r.mediaStageHeightPx, 150, 640, d.mediaStageHeightPx),
-    mediaStageWidthPx: clampNum(r.mediaStageWidthPx, 280, 860, d.mediaStageWidthPx),
+    mediaStageHeightPx: clampNum(
+      r.mediaStageHeightPx,
+      bounds.stageVoiceMinH,
+      Math.max(680, bounds.stageVideoMinH + 260),
+      Math.max(d.mediaStageHeightPx, bounds.stageVoiceMinH),
+    ),
+    mediaStageWidthPx: clampNum(
+      r.mediaStageWidthPx,
+      bounds.tileMinW,
+      Math.max(920, bounds.tileMinW + 500),
+      Math.max(d.mediaStageWidthPx, bounds.tileMinW),
+    ),
     mediaStageFloating: normalizeRect(r.mediaStageFloating, d.mediaStageFloating),
-    previewDeckHeightPx: clampNum(r.previewDeckHeightPx, 72, 240, d.previewDeckHeightPx),
+    previewDeckHeightPx: clampNum(r.previewDeckHeightPx, 72, 260, d.previewDeckHeightPx),
     tileLayouts: tiles,
   };
 }
@@ -1045,7 +1155,7 @@ function layoutForPreset(id: WorkspaceLayoutPresetId): WorkspaceLayoutConfig {
       return normalizeLayout({
         ...base,
         preset: 'streamer',
-        leftSidebarWidthPx: 220,
+        leftSidebarWidthPx: 230,
         mediaStageDock: 'left',
         mediaStageWidthPx: 600,
         rightPanelOpen: false,
@@ -1083,7 +1193,7 @@ function layoutForPreset(id: WorkspaceLayoutPresetId): WorkspaceLayoutConfig {
     case 'custom':
       return customLayoutSaved ? normalizeLayout({ ...customLayoutSaved, preset: 'custom' }) : layoutConfig();
     default:
-      return base;
+      return normalizeLayout(base);
   }
 }
 
@@ -1107,7 +1217,7 @@ export function saveCustomLayoutPreset(): void {
 }
 
 export function resetWorkspaceLayout(): void {
-  setLayoutAndPersist(defaultLayoutConfig());
+  setLayoutAndPersist(normalizeLayout(defaultLayoutConfig()));
 }
 
 export function updateVideoTileLayout(tileId: string, patch: Partial<VideoTileLayout>): void {
@@ -1152,6 +1262,845 @@ function setMemberListOpen(next: boolean | ((prev: boolean) => boolean)): void {
       rightPanelTab: value && cur.rightPanelTab === 'files' ? 'members' : cur.rightPanelTab,
     }),
   );
+}
+
+/* ==========================================================================
+   PHASE 10 — UI Scale, Magnetic Snap Reflow, Close-to-Tray, Pop-Outs & Mobile
+   ========================================================================== */
+
+export const uiScale = createMemo<number>(() => clampUiScale(userPrefs().uiScale));
+export const scaledMinBounds = createMemo(() => computeScaledMinBounds(uiScale()));
+
+function hasActiveVideoContent(): boolean {
+  return Boolean(
+    localCameraStream() !== null ||
+      (liveScreenStream() !== null && liveScreenStats().active) ||
+      remoteMediaStreams().some((e) => e.kind === 'camera' || e.kind === 'screen') ||
+      Object.keys(remoteScreenPeers()).length > 0,
+  );
+}
+
+function ensureVideoStageHeight(): void {
+  if (!hasActiveVideoContent()) return;
+  const s = uiScale();
+  const minThreshold = Math.round(310 * s);
+  const cur = layoutConfig();
+  if (cur.mediaStageHeightPx < minThreshold) {
+    setLayoutAndPersist(
+      normalizeLayout({
+        ...cur,
+        mediaStageHeightPx: Math.round(320 * s),
+      }, s),
+    );
+  }
+}
+
+export function setUiScale(scale: number): void {
+  const s = clampUiScale(scale);
+  updateUserPrefs({ uiScale: s });
+  const b = computeScaledMinBounds(s);
+  const cur = layoutConfig();
+  const minStageH = hasActiveVideoContent() ? b.stageVideoMinH : b.stageVoiceMinH;
+  setLayoutAndPersist(
+    normalizeLayout(
+      {
+        ...cur,
+        leftSidebarWidthPx: Math.max(b.sidebarMinW, cur.leftSidebarWidthPx),
+        rightPanelWidthPx: Math.max(b.rightMinW, cur.rightPanelWidthPx),
+        mediaStageHeightPx: Math.max(minStageH, cur.mediaStageHeightPx),
+        mediaStageWidthPx: Math.max(b.tileMinW, cur.mediaStageWidthPx),
+      },
+      s,
+    ),
+  );
+}
+
+export const closeToTrayEnabled = createMemo<boolean>(() => Boolean(userPrefs().closeToTray));
+
+export async function setCloseToTrayPreference(enabled: boolean): Promise<void> {
+  const flag = Boolean(enabled);
+  updateUserPrefs({ closeToTray: flag });
+  await ipcSetCloseToTrayEnabled(flag);
+}
+
+const [activeMagneticDragTile, setActiveMagneticDragTile] = createSignal<DesktopTileId | null>(null);
+const [hoveredMagneticZone, setHoveredMagneticZone] = createSignal<MagneticSnapZone | null>(null);
+
+const [poppedOutWindows, setPoppedOutWindows] = createSignal<PopoutWindowSpec[]>([]);
+
+function buildPopoutSnapshot(): PopoutSyncSnapshot {
+  const ch = activeChannel();
+  const p = userPrefs();
+  const dev = deviceState();
+  return {
+    activeChannelName: ch.id.startsWith('dm:') ? ch.name : `#${ch.name}`,
+    messages: activeChannelMessages(),
+    liveTypers: combinedLiveStreams(),
+    transfers: ephemeralTransfers(),
+    callActive: callActive(),
+    micMuted: dev.micMuted,
+    speakerDeafened: dev.speakerDeafened,
+    cameraActive: localCameraStream() !== null,
+    screenActive: liveScreenStats().active,
+    uiScale: uiScale(),
+    themePreset: p.themePreset,
+    accentIntensity: p.accentIntensity,
+  };
+}
+
+function pushActiveMediaStreamsToPopouts(): void {
+  if (poppedOutWindows().length === 0) return;
+  popoutManager.streamMediaToPopouts('self:camera', localCameraStream());
+  popoutManager.streamMediaToPopouts(
+    'self:screen',
+    liveScreenStats().active ? liveScreenStream() : null,
+  );
+  for (const entry of remoteMediaStreams()) {
+    if (entry.kind !== 'voice') {
+      popoutManager.streamMediaToPopouts(entry.tileId, entry.stream);
+    }
+  }
+}
+
+export async function popOutPanelToOsWindow(
+  kind: PopoutPanelKind,
+  targetId: string,
+  title: string,
+): Promise<void> {
+  const res = await popoutManager.openPopout({ kind, targetId, title });
+  if (res.mode === 'inline-fallback') {
+    if (kind === 'stage') {
+      updateLayoutConfig({ mediaStageDock: 'floating', preset: 'custom' });
+    }
+    setHoverStatusHint('Browser popup blocked — floated panel inside workspace instead.');
+    return;
+  }
+  const spec: PopoutWindowSpec = {
+    windowLabel: res.windowLabel,
+    kind,
+    targetId,
+    title,
+    pinnedOnTop: false,
+    ghostBarEnabled: false,
+  };
+  setPoppedOutWindows((prev) => [...prev.filter((w) => w.windowLabel !== spec.windowLabel), spec]);
+  popoutManager.broadcastSnapshot(buildPopoutSnapshot());
+  pushActiveMediaStreamsToPopouts();
+}
+
+export async function dockBackOsWindow(windowLabel: string): Promise<void> {
+  await popoutManager.closeAndDockBack(windowLabel);
+  setPoppedOutWindows((prev) => prev.filter((w) => w.windowLabel !== windowLabel));
+}
+
+export function isPanelPoppedOut(kind: PopoutPanelKind, targetId?: string): boolean {
+  return poppedOutWindows().some(
+    (w) => w.kind === kind && (targetId === undefined || w.targetId === targetId),
+  );
+}
+
+export function commitMagneticTileDrop(tile: DesktopTileId, zone: MagneticSnapZone): void {
+  try {
+    if (zone === 'popout') {
+      const ch = activeChannel();
+      const specMap: Record<DesktopTileId, { kind: PopoutPanelKind; targetId: string; title: string }> = {
+        stage: { kind: 'stage', targetId: 'main', title: 'Media Stage' },
+        chat: {
+          kind: 'chat',
+          targetId: ch.id || 'main',
+          title: ch.id.startsWith('dm:') ? ch.name : `#${ch.name}`,
+        },
+        files: { kind: 'files', targetId: ch.id || 'main', title: 'P2P File Share' },
+        members: { kind: 'tile', targetId: 'members', title: 'Server Members' },
+        nav: { kind: 'tile', targetId: 'nav', title: 'Channels & Rooms' },
+      };
+      const target = specMap[tile];
+      void popOutPanelToOsWindow(target.kind, target.targetId, target.title);
+      return;
+    }
+
+    const s = uiScale();
+    if (tile === 'stage') {
+      if (zone === 'top' || zone === 'bottom' || zone === 'left' || zone === 'right') {
+        updateLayoutConfig({
+          mediaStageDock: zone,
+          mediaStageHeightPx:
+            zone === 'top' || zone === 'bottom'
+              ? Math.max(layoutConfig().mediaStageHeightPx, Math.round(300 * s))
+              : layoutConfig().mediaStageHeightPx,
+          preset: 'custom',
+        });
+      } else if (zone === 'center') {
+        updateLayoutConfig({
+          mediaStageDock: 'top',
+          mediaStageHeightPx: Math.max(layoutConfig().mediaStageHeightPx, Math.round(360 * s)),
+          preset: 'custom',
+        });
+      }
+      return;
+    }
+
+    if (tile === 'nav') {
+      updateLayoutConfig({
+        leftSidebarCollapsed: false,
+        preset: 'custom',
+      });
+      return;
+    }
+
+    if (tile === 'members' || tile === 'files') {
+      updateLayoutConfig({
+        rightPanelOpen: true,
+        rightPanelTab: zone === 'center' ? 'split' : tile === 'files' ? 'files' : 'members',
+        preset: 'custom',
+      });
+      return;
+    }
+
+    if (tile === 'chat') {
+      const dockFlip: Record<Exclude<MagneticSnapZone, 'popout'>, MediaStageDockMode> = {
+        top: 'bottom',
+        bottom: 'top',
+        left: 'right',
+        right: 'left',
+        center: 'top',
+      };
+      updateLayoutConfig({
+        mediaStageDock: dockFlip[zone],
+        preset: 'custom',
+      });
+    }
+  } finally {
+    setActiveMagneticDragTile(null);
+    setHoveredMagneticZone(null);
+  }
+}
+
+const [viewportWidth, setViewportWidth] = createSignal<number>(
+  typeof window !== 'undefined' ? window.innerWidth : 1280,
+);
+export const isMobileViewport = createMemo<boolean>(
+  () => isAndroidPlatform() || viewportWidth() < 820,
+);
+const [mobileActiveTab, setMobileActiveTab] = createSignal<MobileTabId>('friends');
+
+/* ==========================================================================
+   PHASE 10 — Navigation Modes, Persistent Server Member Directory & Friends
+   ========================================================================== */
+
+const [activeNavMode, setActiveNavMode] = createSignal<ActiveNavMode>(
+  INITIAL_SERVERS.length === 0 && !STARTUP_INVITE ? 'home' : 'server',
+);
+const [homeSubView, setHomeSubView] = createSignal<HomeSubView>('friends');
+
+export function selectHomeFriends(): void {
+  batch(() => {
+    setActiveNavMode('home');
+    setHomeSubView('friends');
+  });
+}
+
+export function selectHomeDms(): void {
+  batch(() => {
+    setActiveNavMode('home');
+    setHomeSubView('dms');
+  });
+}
+
+export function selectHomeProfile(): void {
+  batch(() => {
+    setActiveNavMode('home');
+    setHomeSubView('profile');
+  });
+}
+
+const [memberDirectoryByServer, setMemberDirectoryByServer] = createSignal<
+  Record<string, Record<string, ServerMemberRecord>>
+>({});
+
+const memberDirSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+let allMembersSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function persistAllMemberDirectoriesSoon(): void {
+  if (!PERSIST_ENABLED || typeof localStorage === 'undefined') return;
+  if (allMembersSaveTimer !== null) clearTimeout(allMembersSaveTimer);
+  allMembersSaveTimer = setTimeout(() => {
+    allMembersSaveTimer = null;
+    const seed = userProfile().secretSeedHex;
+    if (!seed) return;
+    void encryptHistorySnapshot(seed, MEMBERS_STORAGE_KEY, [memberDirectoryByServer()])
+      .then((blob) => {
+        localStorage.setItem(MEMBERS_STORAGE_KEY, blob);
+      })
+      .catch(() => undefined);
+  }, 240);
+}
+
+function scheduleServerDirectorySave(serverId: string): void {
+  if (!PERSIST_ENABLED || typeof localStorage === 'undefined' || !serverId) return;
+  persistAllMemberDirectoriesSoon();
+  const prev = memberDirSaveTimers.get(serverId);
+  if (prev) clearTimeout(prev);
+  memberDirSaveTimers.set(
+    serverId,
+    setTimeout(() => {
+      memberDirSaveTimers.delete(serverId);
+      const secret = workspaceSecretForHistory(serverId);
+      if (!secret) return;
+      const list = Object.values(memberDirectoryByServer()[serverId] ?? {});
+      const key = `${MEMBERS_STORAGE_KEY}:${serverId}`;
+      if (list.length === 0) {
+        localStorage.removeItem(key);
+        return;
+      }
+      void encryptHistorySnapshot(secret, `members:${serverId}`, list)
+        .then((blob) => {
+          localStorage.setItem(key, blob);
+        })
+        .catch(() => undefined);
+    }, 260),
+  );
+}
+
+function upsertServerMember(
+  serverId: string | null | undefined,
+  raw: {
+    handle: string;
+    displayName?: string;
+    avatarColor?: string;
+    role?: ServerRoleLabel;
+    lastSeenMs?: number;
+    presenceStatus?: UserPresenceStatus;
+    statusText?: string;
+  },
+): void {
+  if (!serverId) return;
+  const cleanHandle = sanitizeHandle(raw.handle);
+  if (!cleanHandle || cleanHandle === 'agora98') return;
+  const now = typeof raw.lastSeenMs === 'number' && raw.lastSeenMs > 0 ? raw.lastSeenMs : Date.now();
+  let changed = false;
+  setMemberDirectoryByServer((prev) => {
+    const srvMap = prev[serverId] ?? {};
+    const existing = srvMap[cleanHandle];
+    const nextDisplayName =
+      raw.displayName && raw.displayName.trim() && raw.displayName !== cleanHandle
+        ? raw.displayName.trim()
+        : existing?.displayName || raw.displayName?.trim() || cleanHandle;
+    const nextColor = raw.avatarColor || existing?.avatarColor || '#2bd968';
+    const nextRole = raw.role ?? existing?.role ?? roleLabelOf(cleanHandle);
+    const nextLastSeen = Math.max(existing?.lastSeenMs ?? 0, now);
+    const nextFirstSeen = existing ? Math.min(existing.firstSeenMs, now) : now;
+    const nextStatus = raw.presenceStatus ?? existing?.presenceStatus;
+    const nextStatusText = raw.statusText ?? existing?.statusText;
+
+    if (
+      existing &&
+      existing.displayName === nextDisplayName &&
+      existing.avatarColor === nextColor &&
+      existing.role === nextRole &&
+      existing.lastSeenMs === nextLastSeen &&
+      existing.presenceStatus === nextStatus &&
+      existing.statusText === nextStatusText
+    ) {
+      return prev;
+    }
+
+    changed = true;
+    const record: ServerMemberRecord = {
+      handle: cleanHandle,
+      displayName: nextDisplayName,
+      avatarColor: nextColor,
+      role: nextRole,
+      online: existing?.online ?? false,
+      presenceStatus: nextStatus,
+      statusText: nextStatusText,
+      voiceRoomId: existing?.voiceRoomId ?? null,
+      micMuted: existing?.micMuted ?? false,
+      speakerDeafened: existing?.speakerDeafened ?? false,
+      cameraOn: existing?.cameraOn ?? false,
+      screenOn: existing?.screenOn ?? false,
+      speaking: existing?.speaking ?? false,
+      firstSeenMs: nextFirstSeen,
+      lastSeenMs: nextLastSeen,
+    };
+    return {
+      ...prev,
+      [serverId]: {
+        ...srvMap,
+        [cleanHandle]: record,
+      },
+    };
+  });
+  if (changed) {
+    scheduleServerDirectorySave(serverId);
+  }
+}
+
+function backfillMembersFromChannelMessages(
+  channelId: string,
+  msgs: ConsoleHistoricMessage[],
+): void {
+  const srvId = serverIdOfChannel(channelId);
+  if (!srvId || !servers().some((s) => s.id === srvId)) return;
+  for (const m of msgs) {
+    if (!m.senderHandle || m.senderHandle === 'agora98' || m.id.startsWith('welcome')) continue;
+    upsertServerMember(srvId, {
+      handle: m.senderHandle,
+      lastSeenMs: m.committedAtMs || Date.now(),
+    });
+  }
+}
+
+function backfillAllWorkspacesFromLoadedMessages(): void {
+  const prof = userProfile();
+  for (const srv of servers()) {
+    if (!srv.id) continue;
+    upsertServerMember(srv.id, {
+      handle: prof.handle,
+      displayName: prof.displayName,
+      avatarColor: prof.avatarColor,
+      role: roleLabelOf(prof.handle),
+      presenceStatus: prof.presenceStatus ?? 'online',
+      statusText: prof.statusText,
+      lastSeenMs: Date.now(),
+    });
+    for (const ch of srv.textChannels) {
+      for (const h of ch.memberHandles) {
+        upsertServerMember(srv.id, { handle: h, lastSeenMs: Date.now() });
+      }
+      const msgs = messagesByChannel()[ch.id];
+      if (msgs && msgs.length > 0) {
+        backfillMembersFromChannelMessages(ch.id, msgs);
+      }
+    }
+  }
+  for (const [chId, msgs] of Object.entries(messagesByChannel())) {
+    if (msgs.length > 0) {
+      backfillMembersFromChannelMessages(chId, msgs);
+    }
+  }
+}
+
+async function loadPersistedMemberDirectories(): Promise<void> {
+  if (!PERSIST_ENABLED || typeof localStorage === 'undefined') return;
+  try {
+    const rawAll = localStorage.getItem(MEMBERS_STORAGE_KEY);
+    const seed = userProfile().secretSeedHex;
+    if (rawAll && seed) {
+      const arr = await decryptHistorySnapshot<Record<string, Record<string, ServerMemberRecord>>>(
+        seed,
+        MEMBERS_STORAGE_KEY,
+        rawAll,
+      );
+      const map = Array.isArray(arr) ? arr[0] : undefined;
+      if (map && typeof map === 'object') {
+        for (const [srvId, members] of Object.entries(map)) {
+          if (!members || typeof members !== 'object') continue;
+          for (const rec of Object.values(members)) {
+            if (rec && typeof rec.handle === 'string') {
+              upsertServerMember(srvId, rec);
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    /* ignore corrupt blob */
+  }
+  for (const srv of servers()) {
+    if (!srv.id) continue;
+    const secret = workspaceSecretForHistory(srv.id);
+    if (!secret) continue;
+    try {
+      const rawSrv = localStorage.getItem(`${MEMBERS_STORAGE_KEY}:${srv.id}`);
+      if (!rawSrv) continue;
+      const list = await decryptHistorySnapshot<ServerMemberRecord>(
+        secret,
+        `members:${srv.id}`,
+        rawSrv,
+      );
+      for (const rec of Array.isArray(list) ? list : []) {
+        if (rec && typeof rec.handle === 'string') {
+          upsertServerMember(srv.id, rec);
+        }
+      }
+    } catch {
+      /* ignore corrupt blob */
+    }
+  }
+  backfillAllWorkspacesFromLoadedMessages();
+}
+
+const lastRosterSyncAt = new Map<string, number>();
+
+function broadcastMemberRosterSync(serverId: string, force = false): void {
+  if (!relayClient.isLive() || !serverId) return;
+  const now = Date.now();
+  if (!force && now - (lastRosterSyncAt.get(serverId) ?? 0) < 10_000) return;
+  lastRosterSyncAt.set(serverId, now);
+  const dir = memberDirectoryByServer()[serverId] ?? {};
+  const prof = userProfile();
+  const membersMap = new Map<
+    string,
+    { handle: string; displayName: string; avatarColor: string; role?: ServerRoleLabel; lastSeenMs: number }
+  >();
+  for (const rec of Object.values(dir)) {
+    membersMap.set(rec.handle, {
+      handle: rec.handle,
+      displayName: rec.displayName,
+      avatarColor: rec.avatarColor,
+      role: rec.role,
+      lastSeenMs: rec.lastSeenMs,
+    });
+  }
+  membersMap.set(localHandle(), {
+    handle: localHandle(),
+    displayName: prof.displayName,
+    avatarColor: prof.avatarColor,
+    role: roleLabelOf(localHandle()),
+    lastSeenMs: now,
+  });
+  void relayClient.sendControlMessage(ctrlGroupOf(serverId), {
+    _ctrl: 'member_roster_sync',
+    workspaceId: serverId,
+    members: [...membersMap.values()],
+  } as WorkspaceControlPayload);
+}
+
+const [friendsRaw, setFriendsRaw] = createSignal<FriendRecord[]>([]);
+let friendsSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function persistFriendsSoon(): void {
+  if (!PERSIST_ENABLED || typeof localStorage === 'undefined') return;
+  if (friendsSaveTimer !== null) clearTimeout(friendsSaveTimer);
+  friendsSaveTimer = setTimeout(() => {
+    friendsSaveTimer = null;
+    const seed = userProfile().secretSeedHex;
+    if (!seed) return;
+    void encryptHistorySnapshot(seed, FRIENDS_STORAGE_KEY, friendsRaw())
+      .then((blob) => {
+        localStorage.setItem(FRIENDS_STORAGE_KEY, blob);
+      })
+      .catch(() => undefined);
+  }, 150);
+}
+
+async function loadPersistedFriends(): Promise<void> {
+  if (!PERSIST_ENABLED || typeof localStorage === 'undefined') return;
+  try {
+    const raw = localStorage.getItem(FRIENDS_STORAGE_KEY);
+    const seed = userProfile().secretSeedHex;
+    if (!raw || !seed) return;
+    const arr = await decryptHistorySnapshot<FriendRecord>(seed, FRIENDS_STORAGE_KEY, raw);
+    if (!Array.isArray(arr)) return;
+    const cleaned = arr.filter((f) => f && typeof f.handle === 'string' && f.dmChannelId);
+    setFriendsRaw(cleaned);
+    for (const f of cleaned) {
+      if (f.dmSecretB64Url && f.dmChannelId) {
+        const carrier = dmServerOf[f.dmChannelId] ?? f.dmChannelId;
+        dmServerOf[f.dmChannelId] = carrier;
+        if (carrier === f.dmChannelId) {
+          relayClient.setWorkspaceSecret(carrier, f.dmSecretB64Url, {
+            name: `DM @${f.handle}`,
+            relayUrl: f.relayUrl || undefined,
+          });
+        }
+        relayClient.registerGroup(f.dmChannelId, dmEpochs()[f.dmChannelId] ?? 1, carrier);
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function findOnlinePresenceForHandle(handle: string): PresenceMemberState | null {
+  const now = presenceClock();
+  const clean = sanitizeHandle(handle);
+  for (const srvMap of Object.values(presenceByServer())) {
+    const entry = srvMap[clean];
+    if (entry && entry.online && now - entry.lastSeenMs < PRESENCE_STALE_MS) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+export const friendsList = createMemo<FriendRecord[]>(() => {
+  const list = friendsRaw();
+  return list
+    .map((f) => {
+      const live = findOnlinePresenceForHandle(f.handle);
+      if (!live) return { ...f, online: false };
+      return {
+        ...f,
+        displayName: live.displayName || f.displayName,
+        avatarColor: live.avatarColor || f.avatarColor,
+        online: true,
+        presenceStatus: 'online' as UserPresenceStatus,
+        lastSeenMs: Math.max(f.lastSeenMs, live.lastSeenMs),
+      };
+    })
+    .sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return a.displayName.localeCompare(b.displayName);
+    });
+});
+
+export const myFriendInviteUri = createMemo<string>(() => {
+  const prof = userProfile();
+  const cfgUrl = relayClient.getConfiguredRelayUrl();
+  const relayUrl =
+    relayStatus().baseUrl ??
+    (cfgUrl && cfgUrl !== 'offline' ? cfgUrl : DEFAULT_PUBLIC_RELAY_URL || CLOUD_DEFAULT_RELAY_URL);
+  return encodeFriendInviteUri({
+    relayUrl,
+    handle: prof.handle,
+    displayName: prof.displayName,
+    avatarColor: prof.avatarColor || '#2bd968',
+    dmSecretB64Url: INITIAL_PROFILE_STATE.friendSecretB64Url,
+  });
+});
+
+function findSharedMemberInfo(handle: string): {
+  serverId: string;
+  displayName: string;
+  avatarColor: string;
+} | null {
+  const clean = sanitizeHandle(handle);
+  if (!clean) return null;
+  const activeId = activeServer().id;
+  const orderedIds = activeId
+    ? [activeId, ...servers().map((s) => s.id).filter((id) => id && id !== activeId)]
+    : servers().map((s) => s.id).filter(Boolean);
+
+  for (const srvId of orderedIds) {
+    const live = presenceByServer()[srvId]?.[clean];
+    if (live) {
+      return {
+        serverId: srvId,
+        displayName: live.displayName || clean,
+        avatarColor: live.avatarColor || '#2bd968',
+      };
+    }
+    const dir = memberDirectoryByServer()[srvId]?.[clean];
+    if (dir) {
+      return {
+        serverId: srvId,
+        displayName: dir.displayName || clean,
+        avatarColor: dir.avatarColor || '#2bd968',
+      };
+    }
+  }
+  return null;
+}
+
+export async function addFriendByInviteOrHandle(
+  input: string,
+  displayName?: string,
+): Promise<{ ok: boolean; friend?: FriendRecord; error?: string }> {
+  const trimmed = String(input ?? '').trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Enter a friend invite link (agora98://friend?...) or @handle.' };
+  }
+
+  const me = localHandle();
+  const looksLikeUri =
+    /^(?:agora98|https?):\/\//i.test(trimmed) ||
+    trimmed.includes('#k=') ||
+    trimmed.includes('agora98-friend=') ||
+    trimmed.startsWith('?');
+
+  if (looksLikeUri) {
+    try {
+      const parsed = parseFriendInviteUri(trimmed);
+      const peer = sanitizeHandle(parsed.handle);
+      if (!peer) return { ok: false, error: 'Friend invite link is missing a valid handle.' };
+      if (peer === me) return { ok: false, error: 'You cannot add yourself as a friend.' };
+
+      const dmId = `dm:${[me, peer].sort().join(':')}`;
+      const carrier = dmId;
+      dmServerOf[dmId] = carrier;
+      relayClient.setWorkspaceSecret(carrier, parsed.dmSecretB64Url, {
+        name: `DM @${peer}`,
+        relayUrl: parsed.relayUrl,
+      });
+      relayClient.registerGroup(dmId, dmEpochs()[dmId] ?? 1, carrier);
+
+      const finalDisplay = (displayName ?? '').trim() || parsed.displayName || peer;
+      const finalColor = parsed.avatarColor || '#2bd968';
+      const now = Date.now();
+      const live = findOnlinePresenceForHandle(peer);
+      const friend: FriendRecord = {
+        handle: peer,
+        displayName: finalDisplay,
+        avatarColor: finalColor,
+        statusText: 'Friend (E2EE)',
+        online: Boolean(live),
+        presenceStatus: 'online',
+        dmChannelId: dmId,
+        dmSecretB64Url: parsed.dmSecretB64Url,
+        relayUrl: parsed.relayUrl,
+        addedAtMs: now,
+        lastSeenMs: live?.lastSeenMs ?? now,
+      };
+
+      setFriendsRaw((prev) => {
+        const existing = prev.find((f) => f.handle === peer);
+        if (existing) {
+          return prev.map((f) =>
+            f.handle === peer
+              ? { ...friend, addedAtMs: existing.addedAtMs }
+              : f,
+          );
+        }
+        return [...prev, friend];
+      });
+      persistFriendsSoon();
+      ensureDmThread(dmId, peer, carrier, finalDisplay, finalColor);
+
+      if (parsed.relayUrl && relayStatus().mode !== 'LIVE') {
+        await connectToRelayEndpoint(parsed.relayUrl).catch(() => undefined);
+      }
+
+      // Announce presence on the friend DM control group so the friend sees us when online
+      if (relayClient.isLive()) {
+        void relayClient.sendControlMessage(ctrlGroupOf(carrier), {
+          _ctrl: 'presence_announce',
+          workspaceId: carrier,
+          member: selfPresenceFor(carrier),
+        });
+        requestChannelHistory(carrier, dmId, true);
+      }
+
+      return { ok: true, friend };
+    } catch (err) {
+      return {
+        ok: false,
+        error: (err as Error)?.message ?? 'Invalid friend invite link.',
+      };
+    }
+  }
+
+  // Lookup by @handle inside shared servers
+  const peer = sanitizeHandle(trimmed);
+  if (!peer) {
+    return { ok: false, error: 'Invalid handle. Enter @username or paste an agora98://friend link.' };
+  }
+  if (peer === me) {
+    return { ok: false, error: 'You cannot add yourself as a friend.' };
+  }
+
+  const shared = findSharedMemberInfo(peer);
+  if (!shared) {
+    return {
+      ok: false,
+      error: `Could not find @${peer} in any shared server. Paste their agora98://friend invite link instead.`,
+    };
+  }
+
+  const dmId = `dm:${[me, peer].sort().join(':')}`;
+  const carrier = dmServerOf[dmId] ?? shared.serverId;
+  dmServerOf[dmId] = carrier;
+  const dmSecretB64Url =
+    carrier === dmId
+      ? b64urlEncode(randomBytes(32))
+      : relayClient.getWorkspaceSecretB64Url(carrier);
+  const cfgUrl = relayClient.getConfiguredRelayUrl();
+  const relayUrl =
+    relayStatus().baseUrl ??
+    (cfgUrl && cfgUrl !== 'offline' ? cfgUrl : DEFAULT_PUBLIC_RELAY_URL || CLOUD_DEFAULT_RELAY_URL);
+
+  const now = Date.now();
+  const live = findOnlinePresenceForHandle(peer);
+  const finalDisplay = (displayName ?? '').trim() || shared.displayName || peer;
+  const friend: FriendRecord = {
+    handle: peer,
+    displayName: finalDisplay,
+    avatarColor: shared.avatarColor || '#2bd968',
+    statusText: 'Shared Server Friend',
+    online: Boolean(live),
+    presenceStatus: 'online',
+    dmChannelId: dmId,
+    dmSecretB64Url,
+    relayUrl,
+    addedAtMs: now,
+    lastSeenMs: live?.lastSeenMs ?? now,
+  };
+
+  setFriendsRaw((prev) => {
+    const existing = prev.find((f) => f.handle === peer);
+    if (existing) {
+      return prev.map((f) => (f.handle === peer ? { ...friend, addedAtMs: existing.addedAtMs } : f));
+    }
+    return [...prev, friend];
+  });
+  persistFriendsSoon();
+  ensureDmThread(dmId, peer, carrier, friend.displayName, friend.avatarColor);
+  return { ok: true, friend };
+}
+
+export function removeFriend(handle: string): void {
+  const clean = sanitizeHandle(handle);
+  if (!clean) return;
+  setFriendsRaw((prev) => prev.filter((f) => f.handle !== clean));
+  persistFriendsSoon();
+}
+
+export function openFriendDm(handle: string): void {
+  const me = localHandle();
+  const peer = sanitizeHandle(handle);
+  if (!peer || peer === me) return;
+
+  const friend = friendsRaw().find((f) => f.handle === peer);
+  const shared = findSharedMemberInfo(peer);
+  const dmId = friend?.dmChannelId ?? `dm:${[me, peer].sort().join(':')}`;
+  const carrier =
+    dmServerOf[dmId] ?? (friend ? dmId : (shared?.serverId ?? (activeServer().id || dmId)));
+
+  if (friend?.dmSecretB64Url && carrier === dmId) {
+    relayClient.setWorkspaceSecret(carrier, friend.dmSecretB64Url, {
+      name: `DM @${peer}`,
+      relayUrl: friend.relayUrl || undefined,
+    });
+  }
+
+  ensureDmThread(
+    dmId,
+    peer,
+    carrier,
+    friend?.displayName ?? shared?.displayName,
+    friend?.avatarColor ?? shared?.avatarColor,
+  );
+  touchDmThread(dmId, { resetUnread: true });
+
+  batch(() => {
+    setActiveNavMode('home');
+    setHomeSubView('dms');
+    setActiveDmId(dmId);
+    setPeerLiveStreams({});
+  });
+
+  relayClient.setFocus({ active: dmId });
+  if (relayClient.isLive()) {
+    webrtcMesh.onRelayConnected(ctrlGroupOf(carrier));
+  }
+  void syncExportersAndSFrameRing(dmId, dmEpochs()[dmId] ?? 1);
+  void refreshChannelTransfers(dmId);
+  void loadChannelHistory(carrier, dmId);
+  requestChannelHistory(carrier, dmId, true);
+  sendHistorySync(carrier, dmId, (messagesByChannel()[dmId] ?? []).slice(-HISTORY_SYNC_COUNT));
+}
+
+export async function callFriend(handle: string, withVideo: boolean): Promise<void> {
+  const clean = sanitizeHandle(handle);
+  if (!clean || clean === localHandle()) return;
+  openFriendDm(clean);
+  const dmId = `dm:${[localHandle(), clean].sort().join(':')}`;
+  if (withVideo) {
+    await startVideoCall(dmId);
+  } else {
+    await startVoiceOnlyCall(dmId);
+  }
 }
 
 export function setSidetoneEnabled(on: boolean): void {
@@ -1216,6 +2165,7 @@ function broadcastPresence(serverId?: string, alsoRequest = false): void {
         workspaceId: id,
         requester: localHandle(),
       });
+      broadcastMemberRosterSync(id);
     }
   }
 }
@@ -1231,12 +2181,14 @@ function replyPresenceSoon(serverId: string): void {
 
 function handlePresenceAnnounce(serverId: string, member: PresenceMemberState): void {
   if (!member || typeof member.handle !== 'string' || !member.handle) return;
-  if (member.handle === localHandle()) return;
-  const known = presenceByServer()[serverId]?.[member.handle];
+  const cleanHandle = sanitizeHandle(member.handle);
+  if (!cleanHandle || cleanHandle === localHandle()) return;
+  const known = presenceByServer()[serverId]?.[cleanHandle];
   const wasOnline = Boolean(known && known.online && Date.now() - known.lastSeenMs < PRESENCE_STALE_MS);
+  const now = Date.now();
   const entry: PresenceMemberState = {
-    handle: member.handle,
-    displayName: member.displayName || member.handle,
+    handle: cleanHandle,
+    displayName: member.displayName || cleanHandle,
     avatarColor: member.avatarColor || '#2bd968',
     online: true,
     voiceRoomId: member.voiceRoomId ?? null,
@@ -1245,15 +2197,23 @@ function handlePresenceAnnounce(serverId: string, member: PresenceMemberState): 
     cameraOn: Boolean(member.cameraOn),
     screenOn: Boolean(member.screenOn),
     speaking: Boolean(member.speaking),
-    lastSeenMs: Date.now(),
+    lastSeenMs: now,
   };
   batch(() => {
     setPresenceByServer((prev) => ({
       ...prev,
-      [serverId]: { ...(prev[serverId] ?? {}), [member.handle]: entry },
+      [serverId]: { ...(prev[serverId] ?? {}), [cleanHandle]: entry },
     }));
-    setOnlineHandles((prev) => (prev.includes(member.handle) ? prev : [...prev, member.handle]));
+    setOnlineHandles((prev) => (prev.includes(cleanHandle) ? prev : [...prev, cleanHandle]));
   });
+  if (servers().some((s) => s.id === serverId)) {
+    upsertServerMember(serverId, {
+      handle: cleanHandle,
+      displayName: entry.displayName,
+      avatarColor: entry.avatarColor,
+      lastSeenMs: now,
+    });
+  }
   if (!wasOnline) replyPresenceSoon(serverId);
 }
 
@@ -1271,21 +2231,142 @@ function handlePresenceBye(serverId: string, handle: string): void {
   setRemoteMediaStreamsRaw((prev) => prev.filter((e) => e.peerHandle !== handle));
 }
 
-export const presenceRoster = createMemo<PresenceMemberState[]>(() => {
+export const serverMembersDirectory = createMemo<ServerMemberRecord[]>(() => {
   const srvId = activeServer().id;
   const now = presenceClock();
-  const self = selfPresenceFor(srvId);
-  const remote = Object.values(presenceByServer()[srvId] ?? {})
-    .filter((m) => m.handle !== self.handle)
-    .map((m) => {
-      const fresh = m.online && now - m.lastSeenMs < PRESENCE_STALE_MS;
-      return fresh ? m : { ...m, online: false, voiceRoomId: null, speaking: false };
-    })
-    .sort((a, b) => {
-      if (a.online !== b.online) return a.online ? -1 : 1;
-      return a.displayName.localeCompare(b.displayName);
+  const selfPres = selfPresenceFor(srvId);
+  const prof = userProfile();
+  const persistedMap = memberDirectoryByServer()[srvId] ?? {};
+  const liveMap = presenceByServer()[srvId] ?? {};
+
+  const selfPersisted = persistedMap[selfPres.handle];
+  const selfRecord: ServerMemberRecord = {
+    handle: selfPres.handle,
+    displayName: prof.displayName || selfPres.displayName,
+    avatarColor: prof.avatarColor || '#2bd968',
+    role: roleLabelOf(selfPres.handle),
+    online: true,
+    presenceStatus: prof.presenceStatus ?? 'online',
+    statusText: prof.statusText,
+    voiceRoomId: selfPres.voiceRoomId,
+    micMuted: selfPres.micMuted,
+    speakerDeafened: selfPres.speakerDeafened,
+    cameraOn: selfPres.cameraOn,
+    screenOn: selfPres.screenOn,
+    speaking: selfPres.speaking,
+    firstSeenMs: selfPersisted?.firstSeenMs ?? prof.createdAtMs ?? now,
+    lastSeenMs: now,
+  };
+
+  if (!srvId) {
+    return [selfRecord];
+  }
+
+  const handles = new Set<string>([...Object.keys(persistedMap), ...Object.keys(liveMap)]);
+  handles.delete(selfPres.handle);
+
+  const remote: ServerMemberRecord[] = [];
+  for (const handle of handles) {
+    const clean = sanitizeHandle(handle);
+    if (!clean || clean === selfPres.handle || clean === 'agora98') continue;
+    const saved = persistedMap[clean];
+    const live = liveMap[clean];
+    const isFresh = Boolean(live && live.online && now - live.lastSeenMs < PRESENCE_STALE_MS);
+    const lastSeenMs = Math.max(saved?.lastSeenMs ?? 0, live?.lastSeenMs ?? 0);
+    remote.push({
+      handle: clean,
+      displayName: (isFresh ? live?.displayName : undefined) || saved?.displayName || live?.displayName || clean,
+      avatarColor: (isFresh ? live?.avatarColor : undefined) || saved?.avatarColor || live?.avatarColor || '#2bd968',
+      role: saved?.role ?? roleLabelOf(clean),
+      online: isFresh,
+      presenceStatus: isFresh ? 'online' : saved?.presenceStatus,
+      statusText: saved?.statusText,
+      voiceRoomId: isFresh ? (live?.voiceRoomId ?? null) : null,
+      micMuted: isFresh ? Boolean(live?.micMuted) : false,
+      speakerDeafened: isFresh ? Boolean(live?.speakerDeafened) : false,
+      cameraOn: isFresh ? Boolean(live?.cameraOn) : false,
+      screenOn: isFresh ? Boolean(live?.screenOn) : false,
+      speaking: isFresh ? Boolean(live?.speaking) : false,
+      firstSeenMs: saved?.firstSeenMs ?? (lastSeenMs || now),
+      lastSeenMs: lastSeenMs || now,
     });
-  return [self, ...remote];
+  }
+
+  remote.sort((a, b) => {
+    if (a.online !== b.online) return a.online ? -1 : 1;
+    return a.displayName.localeCompare(b.displayName);
+  });
+
+  return [selfRecord, ...remote];
+});
+
+export const onlineServerMembers = createMemo<ServerMemberRecord[]>(() =>
+  serverMembersDirectory().filter((m) => m.online),
+);
+
+export const offlineServerMembers = createMemo<ServerMemberRecord[]>(() =>
+  serverMembersDirectory().filter((m) => !m.online),
+);
+
+export const knownMembersAcrossServers = createMemo<ServerMemberRecord[]>(() => {
+  const me = localHandle();
+  const now = presenceClock();
+  const byHandle = new Map<string, ServerMemberRecord>();
+  const allDirs = memberDirectoryByServer();
+  const allPres = presenceByServer();
+  for (const srv of servers()) {
+    if (!srv.id) continue;
+    const dir = allDirs[srv.id] ?? {};
+    const pres = allPres[srv.id] ?? {};
+    for (const h of new Set([...Object.keys(dir), ...Object.keys(pres)])) {
+      const clean = sanitizeHandle(h);
+      if (!clean || clean === me || clean === 'agora98') continue;
+      const saved = dir[clean];
+      const live = pres[clean];
+      const isFresh = Boolean(live && live.online && now - live.lastSeenMs < PRESENCE_STALE_MS);
+      const prev = byHandle.get(clean);
+      const lastSeenMs = Math.max(prev?.lastSeenMs ?? 0, saved?.lastSeenMs ?? 0, live?.lastSeenMs ?? 0);
+      byHandle.set(clean, {
+        handle: clean,
+        displayName:
+          (isFresh ? live?.displayName : undefined) || saved?.displayName || prev?.displayName || clean,
+        avatarColor:
+          (isFresh ? live?.avatarColor : undefined) || saved?.avatarColor || prev?.avatarColor || '#2bd968',
+        role: saved?.role ?? prev?.role ?? roleLabelOf(clean),
+        online: Boolean(prev?.online || isFresh),
+        presenceStatus: isFresh ? 'online' : saved?.presenceStatus ?? prev?.presenceStatus,
+        statusText: saved?.statusText ?? prev?.statusText,
+        voiceRoomId: isFresh ? (live?.voiceRoomId ?? null) : (prev?.voiceRoomId ?? null),
+        micMuted: isFresh ? Boolean(live?.micMuted) : Boolean(prev?.micMuted),
+        speakerDeafened: isFresh ? Boolean(live?.speakerDeafened) : Boolean(prev?.speakerDeafened),
+        cameraOn: isFresh ? Boolean(live?.cameraOn) : Boolean(prev?.cameraOn),
+        screenOn: isFresh ? Boolean(live?.screenOn) : Boolean(prev?.screenOn),
+        speaking: isFresh ? Boolean(live?.speaking) : Boolean(prev?.speaking),
+        firstSeenMs: Math.min(prev?.firstSeenMs ?? now, saved?.firstSeenMs ?? now),
+        lastSeenMs: lastSeenMs || now,
+      });
+    }
+  }
+  return [...byHandle.values()].sort((a, b) => {
+    if (a.online !== b.online) return a.online ? -1 : 1;
+    return a.displayName.localeCompare(b.displayName);
+  });
+});
+
+export const presenceRoster = createMemo<PresenceMemberState[]>(() => {
+  return serverMembersDirectory().map((m) => ({
+    handle: m.handle,
+    displayName: m.displayName,
+    avatarColor: m.avatarColor,
+    online: m.online,
+    voiceRoomId: m.voiceRoomId,
+    micMuted: m.micMuted,
+    speakerDeafened: m.speakerDeafened,
+    cameraOn: m.cameraOn,
+    screenOn: m.screenOn,
+    speaking: m.speaking,
+    lastSeenMs: m.lastSeenMs,
+  }));
 });
 
 export function voiceRoomOccupants(voiceRoomId: string): PresenceMemberState[] {
@@ -1365,6 +2446,7 @@ async function persistChannelHistory(serverId: string, channelId: string): Promi
 
 function mergeChannelMessages(channelId: string, incoming: ConsoleHistoricMessage[]): number {
   if (incoming.length === 0) return 0;
+  backfillMembersFromChannelMessages(channelId, incoming);
   const existing = messagesByChannel()[channelId] ?? [];
   const ids = new Set(existing.map((m) => m.id));
   const fresh: ConsoleHistoricMessage[] = [];
@@ -1816,6 +2898,20 @@ export function deleteOrLeaveServer(serverId: string): void {
     delete copy[serverId];
     return copy;
   });
+  setMemberDirectoryByServer((prev) => {
+    if (!(serverId in prev)) return prev;
+    const copy = { ...prev };
+    delete copy[serverId];
+    return copy;
+  });
+  persistAllMemberDirectoriesSoon();
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.removeItem(`${MEMBERS_STORAGE_KEY}:${serverId}`);
+    } catch {
+      /* ignore */
+    }
+  }
   const remaining = servers().filter((s) => s.id !== serverId);
   const wasActive = activeServerId() === serverId;
   setServers(remaining);
@@ -1827,6 +2923,7 @@ export function deleteOrLeaveServer(serverId: string): void {
         setActiveServerId('');
         setActiveChannelId('');
         setActiveDmId(null);
+        setActiveNavMode('home');
         setPeerLiveStreams({});
       });
     }
@@ -1871,7 +2968,8 @@ function loadPersistedDms(): void {
         t.id.startsWith('dm:') &&
         t.id.slice(3).split(':').includes(me) &&
         parsed.serverOf?.[t.id] &&
-        INITIAL_SERVERS.some((s) => s.id === parsed.serverOf?.[t.id]),
+        (parsed.serverOf[t.id] === t.id ||
+          INITIAL_SERVERS.some((s) => s.id === parsed.serverOf?.[t.id])),
     );
     dmServerOf = { ...(parsed.serverOf ?? {}) };
     setDmEpochs(parsed.epochs ?? {});
@@ -1887,9 +2985,14 @@ function loadPersistedDms(): void {
 loadPersistedDms();
 
 export const dmThreads = createMemo<DirectMessageThread[]>(() => {
+  const all = dmThreadsAll();
+  if (activeNavMode() === 'home') {
+    return all.slice().sort((a, b) => b.lastMessageAtMs - a.lastMessageAtMs);
+  }
   const srvId = activeServer().id;
-  return dmThreadsAll()
-    .filter((t) => dmServerOf[t.id] === srvId)
+  const curDmId = activeDmId();
+  return all
+    .filter((t) => dmServerOf[t.id] === srvId || t.id === curDmId)
     .slice()
     .sort((a, b) => b.lastMessageAtMs - a.lastMessageAtMs);
 });
@@ -1899,17 +3002,19 @@ function ensureDmThread(
   peerHandle: string,
   serverId: string,
   peerDisplayName?: string,
+  peerColor?: string,
 ): DirectMessageThread {
   dmServerOf[dmId] = dmServerOf[dmId] ?? serverId;
   relayClient.registerGroup(dmId, dmEpochs()[dmId] ?? 1, dmServerOf[dmId]);
   const existing = dmThreadsAll().find((t) => t.id === dmId);
   if (existing) return existing;
   const known = presenceByServer()[serverId]?.[peerHandle];
+  const dirKnown = memberDirectoryByServer()[serverId]?.[peerHandle];
   const thread: DirectMessageThread = {
     id: dmId,
     peerHandle,
-    peerDisplayName: peerDisplayName || known?.displayName || peerHandle,
-    peerColor: known?.avatarColor || '#2bd968',
+    peerDisplayName: peerDisplayName || known?.displayName || dirKnown?.displayName || peerHandle,
+    peerColor: peerColor || known?.avatarColor || dirKnown?.avatarColor || '#2bd968',
     unreadCount: 0,
     lastMessageAtMs: Date.now(),
   };
@@ -1987,10 +3092,19 @@ function mediaServer(): Nt98Server {
   return activeServer();
 }
 
-/** SFrame media packets always ride the media server's primary text-channel group. */
+/** SFrame media packets always ride the media server's primary text-channel group (or active DM for 1:1 calls). */
 function mediaGroup(): { id: string; epoch: number } {
-  const ch = mediaServer().textChannels[0] ?? EMPTY_CHANNEL;
-  return { id: ch.id, epoch: ch.mlsEpoch };
+  const room = connectedVoiceRoomId();
+  if (room && room.startsWith('dm:')) {
+    return { id: room, epoch: dmEpochs()[room] ?? 1 };
+  }
+  const srv = mediaServer();
+  if (srv.id) {
+    const ch = srv.textChannels[0] ?? EMPTY_CHANNEL;
+    return { id: ch.id, epoch: ch.mlsEpoch };
+  }
+  const active = activeChannel();
+  return { id: active.id, epoch: active.mlsEpoch };
 }
 
 const attachedLocalMedia: Record<'voice' | 'camera' | 'screen', MediaStream | null> = {
@@ -2073,6 +3187,8 @@ export function saveUserProfile(input: {
   displayName: string;
   handle: string;
   statusText?: string;
+  bio?: string;
+  presenceStatus?: UserPresenceStatus;
   avatarColor?: string;
 }): void {
   const prev = userProfile();
@@ -2083,6 +3199,11 @@ export function saveUserProfile(input: {
     displayName: cleanDisplay,
     handle: cleanHandle,
     statusText: input.statusText !== undefined ? input.statusText.trim() || 'Online' : prev.statusText,
+    bio: input.bio !== undefined ? input.bio.trim() : (prev.bio ?? ''),
+    presenceStatus:
+      input.presenceStatus !== undefined
+        ? normalizePresenceStatus(input.presenceStatus)
+        : (prev.presenceStatus ?? 'online'),
     avatarColor: input.avatarColor ?? prev.avatarColor,
   };
 
@@ -2096,6 +3217,18 @@ export function saveUserProfile(input: {
 
   persistUserProfile(next);
   applyLocalHandle(cleanHandle);
+  for (const srv of servers()) {
+    if (srv.id) {
+      upsertServerMember(srv.id, {
+        handle: next.handle,
+        displayName: next.displayName,
+        avatarColor: next.avatarColor,
+        presenceStatus: next.presenceStatus,
+        statusText: next.statusText,
+        lastSeenMs: Date.now(),
+      });
+    }
+  }
 
   if (wasFirstRun) {
     openGettingStartedModal('create');
@@ -2138,6 +3271,8 @@ export function importIdentityBackupJson(rawJson: string): { ok: boolean; error?
           : cleanHandle,
       handle: cleanHandle,
       statusText: typeof p.statusText === 'string' ? p.statusText : 'Online',
+      bio: typeof p.bio === 'string' ? p.bio : (base.bio ?? ''),
+      presenceStatus: normalizePresenceStatus(p.presenceStatus ?? base.presenceStatus),
       avatarColor: typeof p.avatarColor === 'string' ? p.avatarColor : base.avatarColor,
       userId: typeof p.userId === 'string' && p.userId ? p.userId : base.userId,
       publicKeyHex:
@@ -2177,6 +3312,8 @@ export function updateUserPrefs(patch: Partial<UserPreferences>): void {
   };
   next.chatFontSizePx = Math.max(12, Math.min(16, Number(next.chatFontSizePx) || 13));
   next.previewFontSizePx = Math.max(17, Math.min(22, Number(next.previewFontSizePx) || 19));
+  next.uiScale = clampUiScale(next.uiScale);
+  next.closeToTray = Boolean(next.closeToTray);
   setUserPrefs(next);
   persistUserPreferences(next);
   applyPreferencesToDocument(next);
@@ -2789,10 +3926,19 @@ export function selectServer(serverId: string): void {
   if (!target) return;
   const firstCh = target.textChannels[0];
   batch(() => {
+    setActiveNavMode('server');
     setActiveServerId(serverId);
     setActiveDmId(null);
     if (firstCh) setActiveChannelId(firstCh.id);
     setPeerLiveStreams({});
+  });
+  const prof = userProfile();
+  upsertServerMember(serverId, {
+    handle: prof.handle,
+    displayName: prof.displayName,
+    avatarColor: prof.avatarColor,
+    role: roleLabelOf(prof.handle),
+    lastSeenMs: Date.now(),
   });
   void refreshActiveWorkspaceFingerprint(serverId);
   if (firstCh) {
@@ -2817,6 +3963,7 @@ export function selectChannel(channelId: string): void {
   const srv = servers().find((s) => s.textChannels.some((c) => c.id === channelId));
   const ch = srv?.textChannels.find((c) => c.id === channelId);
   batch(() => {
+    setActiveNavMode('server');
     if (srv && srv.id !== activeServerId()) setActiveServerId(srv.id);
     setActiveDmId(null);
     setActiveChannelId(channelId);
@@ -3460,6 +4607,15 @@ export async function commitLocalMessage(): Promise<void> {
 
 function appendHistoricMessage(channelId: string, msg: ConsoleHistoricMessage): boolean {
   if ((messagesByChannel()[channelId] ?? []).some((m) => m.id === msg.id)) return false;
+  if (msg.senderHandle && msg.senderHandle !== 'agora98' && !msg.id.startsWith('welcome')) {
+    const srvId = serverIdOfChannel(channelId);
+    if (srvId && servers().some((s) => s.id === srvId)) {
+      upsertServerMember(srvId, {
+        handle: msg.senderHandle,
+        lastSeenMs: msg.committedAtMs || Date.now(),
+      });
+    }
+  }
   setMessagesByChannel((prev) => {
     const existing = prev[channelId] ?? [];
     if (existing.some((m) => m.id === msg.id)) return prev;
@@ -4221,6 +5377,11 @@ relayClient.setHandlers({
     }));
     setLastWireDissection(k.dissection);
 
+    const ksSrvId = serverIdOfChannel(k.groupId);
+    if (ksSrvId && servers().some((s) => s.id === ksSrvId)) {
+      upsertServerMember(ksSrvId, { handle: k.handle, lastSeenMs: Date.now() });
+    }
+
     if (k.isCommitClear || k.text.length === 0) {
       setPeerLiveStreams((prev) => {
         const copy = { ...prev };
@@ -4255,12 +5416,20 @@ relayClient.setHandlers({
     setLastStaleDropBanner(`Dropped stale UDP #${s.seq} <= #${s.watermark}`);
   },
 
-  onPresence: ({ handle }) => {
+  onPresence: ({ handle, groupId }) => {
     setOnlineHandles((prev) => (prev.includes(handle) ? prev : [...prev, handle]));
+    const pSrvId = serverIdOfChannel(groupId);
+    if (pSrvId && servers().some((s) => s.id === pSrvId)) {
+      upsertServerMember(pSrvId, { handle, lastSeenMs: Date.now() });
+    }
   },
 
   onAppMessage: (m) => {
     setOnlineHandles((prev) => (prev.includes(m.from) ? prev : [...prev, m.from]));
+    const msgSrvId = serverIdOfChannel(m.groupId);
+    if (msgSrvId && servers().some((s) => s.id === msgSrvId)) {
+      upsertServerMember(msgSrvId, { handle: m.from, lastSeenMs: m.ts || Date.now() });
+    }
     setPeerLiveStreams((prev) => {
       if (!(m.leaf in prev)) return prev;
       const copy = { ...prev };
@@ -4309,28 +5478,67 @@ relayClient.setHandlers({
 
   onControlMessage: (groupId, payload) => {
     const srvId = serverIdOfCtrlGroup(groupId);
-    switch (payload?._ctrl) {
-      case 'presence_announce':
-        handlePresenceAnnounce(payload.workspaceId || srvId, payload.member);
+    const raw = payload as Record<string, unknown> | null | undefined;
+    switch (raw?._ctrl) {
+      case 'presence_announce': {
+        const ann = payload as Extract<WorkspaceControlPayload, { _ctrl: 'presence_announce' }>;
+        handlePresenceAnnounce(ann.workspaceId || srvId, ann.member);
         break;
-      case 'presence_request':
-        if (payload.requester !== localHandle()) {
-          replyPresenceSoon(payload.workspaceId || srvId);
-          resyncCustomChannelsToPeers(payload.workspaceId || srvId);
+      }
+      case 'presence_request': {
+        const req = payload as Extract<WorkspaceControlPayload, { _ctrl: 'presence_request' }>;
+        if (req.requester !== localHandle()) {
+          const targetWs = req.workspaceId || srvId;
+          replyPresenceSoon(targetWs);
+          broadcastMemberRosterSync(targetWs);
+          resyncCustomChannelsToPeers(targetWs);
         }
         break;
-      case 'presence_bye':
-        handlePresenceBye(payload.workspaceId || srvId, payload.handle);
+      }
+      case 'presence_bye': {
+        const bye = payload as Extract<WorkspaceControlPayload, { _ctrl: 'presence_bye' }>;
+        handlePresenceBye(bye.workspaceId || srvId, bye.handle);
         break;
+      }
       case 'channel_crud':
-        handleChannelCrud(payload);
+        handleChannelCrud(payload as Extract<WorkspaceControlPayload, { _ctrl: 'channel_crud' }>);
         break;
-      case 'history_request':
-        handleHistoryRequest(srvId, payload.channelId, payload.requester);
+      case 'history_request': {
+        const hreq = payload as Extract<WorkspaceControlPayload, { _ctrl: 'history_request' }>;
+        handleHistoryRequest(srvId, hreq.channelId, hreq.requester);
         break;
-      case 'history_sync':
-        handleHistorySync(srvId, payload.channelId, payload.messages);
+      }
+      case 'history_sync': {
+        const hsync = payload as Extract<WorkspaceControlPayload, { _ctrl: 'history_sync' }>;
+        handleHistorySync(srvId, hsync.channelId, hsync.messages);
         break;
+      }
+      case 'member_roster_sync': {
+        const targetWs = (typeof raw.workspaceId === 'string' && raw.workspaceId) || srvId;
+        const members = Array.isArray(raw.members) ? raw.members : [];
+        if (targetWs && servers().some((s) => s.id === targetWs)) {
+          for (const item of members) {
+            if (!item || typeof item !== 'object') continue;
+            const rec = item as {
+              handle?: unknown;
+              displayName?: unknown;
+              avatarColor?: unknown;
+              role?: unknown;
+              lastSeenMs?: unknown;
+            };
+            if (typeof rec.handle === 'string' && rec.handle.trim()) {
+              upsertServerMember(targetWs, {
+                handle: rec.handle,
+                displayName: typeof rec.displayName === 'string' ? rec.displayName : undefined,
+                avatarColor: typeof rec.avatarColor === 'string' ? rec.avatarColor : undefined,
+                role: typeof rec.role === 'string' ? (rec.role as ServerRoleLabel) : undefined,
+                lastSeenMs: typeof rec.lastSeenMs === 'number' ? rec.lastSeenMs : undefined,
+              });
+            }
+          }
+        }
+        break;
+      }
       default:
         break;
     }
@@ -4340,6 +5548,10 @@ relayClient.setHandlers({
     setOnlineHandles((prev) =>
       prev.includes(r.readerHandle) ? prev : [...prev, r.readerHandle],
     );
+    const rSrvId = serverIdOfChannel(r.groupId);
+    if (rSrvId && servers().some((s) => s.id === rSrvId)) {
+      upsertServerMember(rSrvId, { handle: r.readerHandle, lastSeenMs: r.renderedAtMs || Date.now() });
+    }
     const hms = formatHms(r.renderedAtMs);
     applySingleCheckReceipt(r.groupId, r.messageId, hms, [
       {
@@ -4448,6 +5660,10 @@ relayClient.setHandlers({
   onP2pControl: (groupId, msg: P2pControlMsg) => {
     const id = msg.transfer_id;
     if (msg.type === 'offer') {
+      const offerSrvId = serverIdOfChannel(groupId);
+      if (offerSrvId && servers().some((s) => s.id === offerSrvId)) {
+        upsertServerMember(offerSrvId, { handle: msg.from, lastSeenMs: Date.now() });
+      }
       if (inboundOffers.has(id) || outboundJobs.has(id)) return;
       const fileName = String(msg.file_name ?? 'unknown.bin');
       const totalBytes = Number(msg.total_bytes ?? 0);
@@ -4533,6 +5749,15 @@ export function initConsoleRuntime(): () => void {
   initialized = true;
 
   applyPreferencesToDocument(userPrefs());
+  void ipcSetCloseToTrayEnabled(closeToTrayEnabled());
+
+  if (PERSIST_ENABLED && typeof localStorage !== 'undefined' && userProfile().secretSeedHex) {
+    void encryptHistorySnapshot(userProfile().secretSeedHex, FRIEND_SECRET_STORAGE_KEY, [
+      INITIAL_PROFILE_STATE.friendSecretB64Url,
+    ])
+      .then((blob) => localStorage.setItem(FRIEND_SECRET_STORAGE_KEY, blob))
+      .catch(() => undefined);
+  }
 
   if (activeChannel().id) {
     relayClient.setFocus({ active: activeChannel().id });
@@ -4545,7 +5770,13 @@ export function initConsoleRuntime(): () => void {
     setActiveWorkspaceFingerprint('no server');
   }
   void refreshHardwareDevices(false);
+  backfillAllWorkspacesFromLoadedMessages();
+  void loadPersistedMemberDirectories();
+  void loadPersistedFriends();
   loadAllPersistedHistories();
+
+  const onWindowResize = () => setViewportWidth(window.innerWidth);
+  window.addEventListener('resize', onWindowResize);
 
   // Phase 9: bidirectional presence heartbeat, stale sweep & `presence_bye` on unload
   const presenceHeartbeat = window.setInterval(() => {
@@ -4592,6 +5823,106 @@ export function initConsoleRuntime(): () => void {
     );
     createEffect(on(signature, () => broadcastPresence(), { defer: true }));
     return dispose;
+  });
+
+  // Phase 10: auto-expand video stage when camera/screen/remote video activates + sync OS pop-outs
+  const streamedPopoutTileIds = new Set<string>();
+  const disposePhase10Root = createRoot((dispose) => {
+    createEffect(() => {
+      // Touch reactive media signals
+      localCameraStream();
+      liveScreenStream();
+      liveScreenStats().active;
+      remoteMediaStreams();
+      remoteScreenPeers();
+      ensureVideoStageHeight();
+    });
+
+    createEffect(() => {
+      if (poppedOutWindows().length === 0) return;
+      popoutManager.broadcastSnapshot(buildPopoutSnapshot());
+    });
+
+    createEffect(() => {
+      const activeWindows = poppedOutWindows();
+      if (activeWindows.length === 0) {
+        if (streamedPopoutTileIds.size > 0) {
+          for (const id of streamedPopoutTileIds) {
+            popoutManager.streamMediaToPopouts(id, null);
+          }
+          streamedPopoutTileIds.clear();
+        }
+        return;
+      }
+
+      const nextMap = new Map<string, MediaStream>();
+      const cam = localCameraStream();
+      if (cam) nextMap.set('self:camera', cam);
+      const scr = liveScreenStream();
+      if (scr && liveScreenStats().active) nextMap.set('self:screen', scr);
+      for (const entry of remoteMediaStreams()) {
+        if (entry.kind !== 'voice') {
+          nextMap.set(entry.tileId, entry.stream);
+        }
+      }
+
+      for (const prevId of [...streamedPopoutTileIds]) {
+        if (!nextMap.has(prevId)) {
+          popoutManager.streamMediaToPopouts(prevId, null);
+          streamedPopoutTileIds.delete(prevId);
+        }
+      }
+      for (const [tileId, stream] of nextMap.entries()) {
+        streamedPopoutTileIds.add(tileId);
+        popoutManager.streamMediaToPopouts(tileId, stream);
+      }
+    });
+
+    return dispose;
+  });
+
+  const disposePopoutActions = popoutManager.onPopoutAction((action) => {
+    switch (action.type) {
+      case 'dock-back':
+        void dockBackOsWindow(action.windowLabel);
+        break;
+      case 'send-msg': {
+        const text =
+          typeof action.payload === 'string'
+            ? action.payload
+            : typeof (action.payload as { text?: unknown } | undefined)?.text === 'string'
+              ? String((action.payload as { text: string }).text)
+              : '';
+        if (text.trim()) {
+          setLocalDraft(text);
+          void commitLocalMessage();
+        }
+        break;
+      }
+      case 'send-keystroke': {
+        const text = typeof action.payload === 'string' ? action.payload : '';
+        void handleLocalInputUpdate(text, text.length);
+        break;
+      }
+      case 'toggle-mic':
+        toggleMicMute();
+        break;
+      case 'toggle-deafen':
+        toggleSpeakerDeafen();
+        break;
+      case 'toggle-cam':
+        void toggleCameraActive();
+        break;
+      case 'hang-up':
+        hangUpCall();
+        break;
+      case 'request-sync':
+        popoutManager.broadcastSnapshot(buildPopoutSnapshot());
+        pushActiveMediaStreamsToPopouts();
+        break;
+      default:
+        break;
+    }
   });
 
   const disposeDeviceListener = deviceManager.onDevicesChanged(() => {
@@ -4686,9 +6017,12 @@ export function initConsoleRuntime(): () => void {
     onBeforeUnload();
     window.removeEventListener('beforeunload', onBeforeUnload);
     window.removeEventListener('pagehide', onBeforeUnload);
+    window.removeEventListener('resize', onWindowResize);
     window.clearInterval(presenceHeartbeat);
     window.clearInterval(presenceClockTimer);
     disposePresenceRoot();
+    disposePhase10Root();
+    disposePopoutActions();
     document.removeEventListener('visibilitychange', onVisibilityChange);
     disposeDeviceListener();
     window.clearTimeout(updateTimer);
@@ -4708,6 +6042,18 @@ export function initConsoleRuntime(): () => void {
 }
 
 export {
+  activeNavMode,
+  setActiveNavMode,
+  homeSubView,
+  setHomeSubView,
+  dmThreadsAll,
+  activeMagneticDragTile,
+  setActiveMagneticDragTile,
+  hoveredMagneticZone,
+  setHoveredMagneticZone,
+  poppedOutWindows,
+  mobileActiveTab,
+  setMobileActiveTab,
   layoutConfig,
   sidetoneEnabled,
   activeDmId,

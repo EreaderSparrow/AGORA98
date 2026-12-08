@@ -25,8 +25,9 @@ use tauri::{Emitter, Manager, WindowEvent};
 use crate::ipc::commands::tauri_adapters::{
     abort_ephemeral_p2p_transfer, acknowledge_viewport_render, check_app_update,
     commit_encrypted_message, configure_uncapped_screenshare, download_and_install_update,
-    get_platform_media_capabilities, get_runtime_telemetry, list_ephemeral_transfers,
-    one_click_setup_local_relay, rotate_channel_mls_epoch, send_keystroke_datagram,
+    get_close_to_tray_enabled, get_platform_media_capabilities, get_runtime_telemetry,
+    list_ephemeral_transfers, one_click_setup_local_relay, quit_application,
+    rotate_channel_mls_epoch, send_keystroke_datagram, set_close_to_tray_enabled,
     set_tray_suspension_mode, start_ephemeral_p2p_offer, stop_uncapped_screenshare,
 };
 #[cfg(feature = "tauri-shell")]
@@ -128,23 +129,38 @@ pub fn run() {
         .setup(|app| {
             #[cfg(not(target_os = "android"))]
             setup_desktop_gaming_tray(app)?;
+            #[cfg(target_os = "macos")]
+            if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.set_decorations(true);
+                let _ = main_win.set_title_bar_style(tauri::TitleBarStyle::Overlay);
+            }
             #[cfg(target_os = "android")]
             let _ = app;
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                // Minimize to gaming system tray instead of killing active voice rooms:
-                // hides the WebView surface so compositor GPU drops to 0.0%.
                 #[cfg(not(target_os = "android"))]
                 {
-                    api.prevent_close();
-                    let _ = window.hide();
-                    let app_handle = window.app_handle();
-                    if let Some(state) = app_handle.try_state::<Nt98AppState>() {
-                        state.set_tray_suspended(true);
+                    // Pop-out OS windows (`window.label() != "main"`) close normally without
+                    // hiding the main window to tray or terminating the application.
+                    if window.label() == "main" {
+                        let app_handle = window.app_handle();
+                        let close_to_tray = app_handle
+                            .try_state::<Nt98AppState>()
+                            .map(|s| s.is_close_to_tray_enabled())
+                            .unwrap_or(false);
+                        if close_to_tray {
+                            api.prevent_close();
+                            let _ = window.hide();
+                            if let Some(state) = app_handle.try_state::<Nt98AppState>() {
+                                state.set_tray_suspended(true);
+                            }
+                            let _ = app_handle.emit("nt98://tray-suspension-changed", true);
+                        } else {
+                            app_handle.exit(0);
+                        }
                     }
-                    let _ = app_handle.emit("nt98://tray-suspension-changed", true);
                 }
                 #[cfg(target_os = "android")]
                 let _ = (window, api);
@@ -166,6 +182,9 @@ pub fn run() {
             check_app_update,
             download_and_install_update,
             one_click_setup_local_relay,
+            set_close_to_tray_enabled,
+            get_close_to_tray_enabled,
+            quit_application,
         ])
         .run(tauri::generate_context!())
         .expect("Fatal error while running NT98 Tauri v2 application");

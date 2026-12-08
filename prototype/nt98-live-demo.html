@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AGORA98 (NT98) v0.4.0 — Zero-Trust E2EE Console Live Demo</title>
+  <title>AGORA98 (NT98) v0.5.0 — Zero-Trust E2EE Console Live Demo</title>
   <style>
     /* ==========================================================================
-       AGORA98 / NT98 v0.4.0 ("Win98 Refined Silver & Gunmetal Charcoal")
+       AGORA98 / NT98 v0.5.0 ("Win98 Refined Silver & Gunmetal Charcoal")
        Master Design Tokens & Strict Zero-Radius Geometry Contract
        100% Standalone Zero-Server Prototype (file:// ready, zero external deps)
        ========================================================================== */
@@ -2161,6 +2161,236 @@
     #p2p-drawer h3 { margin: 0; font-size: 13px; }
     #p2p-drawer .drawer-row { font-size: 11px; }
     .layout-compact .nt98-inspector { display: none; }
+
+    /* ==========================================================================
+       AGORA98 v0.5.0: Guild/Home Rail, Home Hub, UI Scale, Uncropped Stage,
+       Pop-Out Ghost Bar Window & Responsive <820px 5-Tab Mobile Shell
+       ========================================================================== */
+    :root { --nt98-ui-scale: 1; }
+    html { font-size: calc(13px * var(--nt98-ui-scale, 1)); }
+    body { font-size: 1rem; }
+
+    .v5-shell-body {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+      min-width: 0;
+      overflow: hidden;
+      background-color: #000000;
+    }
+
+    #v5-guild-rail {
+      width: calc(52px * var(--nt98-ui-scale, 1));
+      min-width: 46px;
+      background-color: #050505;
+      border-right: 1px solid #2b2b2b;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 6px 4px;
+      gap: 6px;
+      flex-shrink: 0;
+      overflow-y: auto;
+    }
+    .v5-rail-btn {
+      position: relative;
+      width: 38px;
+      height: 38px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--nt98-font-stack);
+      font-size: 11px;
+      font-weight: 700;
+      color: #c0c0c0;
+      background-color: #121212;
+      border: 1px solid #383838;
+      cursor: pointer;
+      padding: 0;
+    }
+    .v5-rail-btn:hover { background-color: #1b1b1b; color: #ffffff; }
+    .v5-rail-btn.active {
+      background-color: #041d0e;
+      color: #00ff66;
+      border-color: #00ff66;
+      box-shadow: inset 3px 0 0 #00ff66;
+    }
+    .v5-rail-divider { width: 28px; height: 1px; background-color: #2b2b2b; margin: 2px 0; }
+
+    /* Home Hub (Friends / DMs / Profile) */
+    #v5-home-hub {
+      display: none;
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      background-color: #060606;
+      grid-template-columns: 220px minmax(0, 1fr);
+      gap: 4px;
+      padding: 4px;
+    }
+    #v5-home-hub.active { display: grid; }
+    .v5-shell-body.mode-home #main-workspace { display: none; }
+    .v5-home-nav {
+      background-color: #0c0c0c;
+      border: 1px solid #2b2b2b;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .v5-home-content {
+      background-color: #080808;
+      border: 1px solid #2b2b2b;
+      padding: 12px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .v5-home-card {
+      background-color: #0d0d0d;
+      border: 1px solid #2b2b2b;
+      padding: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    /* Uncropped Video Stage (object-fit: contain default on #000000) */
+    #v5-video-stage {
+      display: none;
+      flex-direction: column;
+      background-color: #000000;
+      border: 1px solid #2f2f2f;
+      flex-shrink: 0;
+    }
+    #v5-video-stage.open { display: flex; }
+    .v5-stage-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 4px 8px;
+      background-color: #0c0c0c;
+      border-bottom: 1px solid #262626;
+      font-size: 11px;
+    }
+    .v5-stage-viewport {
+      width: 100%;
+      height: 176px;
+      background-color: #000000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      position: relative;
+    }
+    #v5-stage-canvas {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background-color: #000000;
+      display: block;
+    }
+    #v5-stage-canvas.fit-cover { object-fit: cover; }
+
+    /* Draggable Pop-Out Window with 📌 Pin & 👻 Ghost Bar */
+    #v5-popout-window {
+      display: none;
+      position: fixed;
+      top: 76px;
+      right: 36px;
+      width: 420px;
+      max-width: 94vw;
+      z-index: 9500;
+      background-color: #000000;
+      border: 2px solid #383838;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.85);
+      flex-direction: column;
+    }
+    #v5-popout-window.open { display: flex; }
+    #v5-popout-window.pinned { border-color: #00ff66; }
+    .v5-popout-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      padding: 4px 6px;
+      background-color: #101411;
+      border-bottom: 1px solid #2b2b2b;
+      cursor: move;
+      transition: opacity 150ms ease;
+    }
+    #v5-popout-window.ghost-active .v5-popout-bar { opacity: 0.04; }
+    #v5-popout-window.ghost-active:hover .v5-popout-bar,
+    #v5-popout-window.ghost-active .v5-popout-bar:focus-within { opacity: 1; }
+    #v5-popout-canvas {
+      width: 100%;
+      height: 236px;
+      object-fit: contain;
+      background-color: #000000;
+      display: block;
+    }
+
+    /* Native Mobile 5-Tab Bottom Navigation (< 820px or Mobile Preview) */
+    #v5-mobile-nav {
+      display: none;
+      grid-template-columns: repeat(5, 1fr);
+      background-color: #0d0d0d;
+      border-top: 2px solid #383838;
+      flex-shrink: 0;
+    }
+    .v5-mob-tab {
+      min-height: 52px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      font-family: var(--nt98-font-stack);
+      font-size: 11px;
+      color: #9a9a9a;
+      background-color: #0d0d0d;
+      border: none;
+      border-top: 2px solid transparent;
+      cursor: pointer;
+    }
+    .v5-mob-tab.active {
+      color: #00ff66;
+      background-color: #041d0e;
+      border-top-color: #00ff66;
+      font-weight: 700;
+    }
+
+    @media (max-width: 820px) {
+      #v5-guild-rail, .nt98-menubar, .nt98-livebar, .nt98-inspector, .nt98-statusbar, .nt98-splitter { display: none !important; }
+      .nt98-workspace { grid-template-columns: 1fr !important; }
+      .nt98-workspace .nt98-sidebar { display: none; }
+      body.v5-mob-pane-servers .nt98-workspace .nt98-sidebar { display: flex; }
+      body.v5-mob-pane-servers .nt98-workspace .nt98-center-console { display: none; }
+      #v5-home-hub.active { grid-template-columns: 1fr; }
+      #v5-mobile-nav { display: grid !important; }
+    }
+    body.v5-mobile-preview #v5-guild-rail,
+    body.v5-mobile-preview .nt98-menubar,
+    body.v5-mobile-preview .nt98-livebar,
+    body.v5-mobile-preview .nt98-inspector,
+    body.v5-mobile-preview .nt98-statusbar,
+    body.v5-mobile-preview .nt98-splitter { display: none !important; }
+    body.v5-mobile-preview #nt98-app-window {
+      width: 412px;
+      max-width: 100vw;
+      margin: 0 auto;
+      border-left: 2px solid #00ff66;
+      border-right: 2px solid #00ff66;
+    }
+    body.v5-mobile-preview .nt98-workspace { grid-template-columns: 1fr !important; }
+    body.v5-mobile-preview .nt98-workspace .nt98-sidebar { display: none; }
+    body.v5-mobile-preview.v5-mob-pane-servers .nt98-workspace .nt98-sidebar { display: flex; }
+    body.v5-mobile-preview.v5-mob-pane-servers .nt98-workspace .nt98-center-console { display: none; }
+    body.v5-mobile-preview #v5-home-hub.active { grid-template-columns: 1fr; }
+    body.v5-mobile-preview #v5-mobile-nav { display: grid !important; }
   </style>
 </head>
 <body>
@@ -2193,12 +2423,12 @@
             <rect x="8" y="11" width="4" height="1.5" fill="#2bd968"/>
           </svg>
           <span class="titlebar-text" id="window-title-label">
-            AGORA98 v0.4.0 — #core-rust @ NT98 CORE DEV
+            AGORA98 v0.5.0 — #core-rust @ NT98 CORE DEV
           </span>
         </div>
         <div style="display:flex; align-items:center;">
           <div class="titlebar-badges">
-            <span class="pixel-tag version-badge" data-tip-title="AGORA98 Release v0.4.0" data-tip="Refined Win98 Silver & Gunmetal theme, interactive dropdown menus, hardware Mic/Speaker/Camera pickers, custom profile, and 1-click Create/Join Server.">v0.4.0</span>
+            <span class="pixel-tag version-badge" data-tip-title="AGORA98 Release v0.5.0" data-tip="v0.5.0: Guild/Home Rail, Persistent Online/Offline Members, Single-✓ Receipts, UI Scale 80-150%, Uncropped Contain Stage, Pop-Out Ghost Bar & Native Mobile 5-Tab Shell.">v0.5.0</span>
             <span class="pixel-tag" data-tip-title="Supported Platforms" data-tip="Native desktop & mobile builds for Windows, macOS, Linux, and Android.">WIN | MAC | LINUX | ANDROID</span>
             <span class="pixel-tag pixel-tag-amber" id="titlebar-epoch-badge" data-tip-title="OpenMLS Group Epoch" data-tip="Current RFC 9420 MLS cryptographic epoch. Rotate in Tools to ratchet all channel keys.">MLS EPOCH #14</span>
           </div>
@@ -2285,7 +2515,7 @@
               <div class="menu-item" data-action="open-guide-create"><span>Quick Start Guide (Create / Join Server)...</span><span class="menu-shortcut">F1</span></div>
               <div class="menu-item" data-action="open-guide-updates"><span>Check for Updates (GitHub Releases)...</span><span class="menu-shortcut"></span></div>
               <div class="menu-sep"></div>
-              <div class="menu-item" data-action="open-guide-tour"><span>About AGORA98 v0.4.0 &amp; 5 Mechanics</span><span class="menu-shortcut"></span></div>
+              <div class="menu-item" data-action="open-guide-tour"><span>About AGORA98 v0.5.0 &amp; 5 Mechanics</span><span class="menu-shortcut"></span></div>
             </div>
           </div>
         </div>
@@ -2302,6 +2532,15 @@
         <button class="nt98-btn" id="btn-call-share" data-tip-title="Share Screen" data-tip="Configure and start a screen share.">[🖥 Share Screen]</button>
         <button class="nt98-btn nt98-btn-amber" id="btn-call-files" data-tip-title="File Share" data-tip="Open the P2P File Share drawer.">[📁 File Share]</button>
         <button class="nt98-btn" id="btn-sidetone" aria-pressed="false" data-tip-title="Hear Myself" data-tip="Hear your own processed microphone locally to check clarity. Keep OFF during normal calls to avoid echo.">[🔊 Hear Myself]: <span id="lbl-sidetone">OFF</span></button>
+        <div class="toolbar-divider"></div>
+        <label style="display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--nt98-text-silver);" data-tip-title="Global UI Scale (80%–150%)" data-tip="Proportionally scale the entire AGORA98 interface from 80% to 150%.">
+          <span>UI Scale:</span>
+          <input type="range" id="v5-ui-scale-slider" min="80" max="150" step="5" value="100" style="width:76px;accent-color:#00ff66;" />
+          <strong id="v5-ui-scale-val" style="color:#00ff66;min-width:34px;">100%</strong>
+        </label>
+        <button class="nt98-btn" id="btn-v5-stage" data-tip-title="Uncropped Video Stage" data-tip="Toggle the 16:9 object-fit:contain video stage with Fit/Fill and Pop Out controls.">[📹 Stage]</button>
+        <button class="nt98-btn nt98-btn-green" id="btn-v5-popout" data-tip-title="Pop Out OS Window Demo" data-tip="Launch a floating draggable pop-out window with Pin On Top and Ghost Bar auto-fade.">[⧉ Pop Out]</button>
+        <button class="nt98-btn" id="btn-v5-mobile-toggle" data-tip-title="Responsive Mobile Preview" data-tip="Preview the native Android 5-tab mobile layout (<820px) right inside this browser.">[📱 Mobile]</button>
       </div>
       <div class="nt98-toolbar">
         <button class="nt98-btn" id="btn-open-quick-guide" data-tip-title="Quick Start Guide" data-tip="1-click Create Server, Join Server via 256-bit invite URI, or check GitHub for AGORA98 updates.">
@@ -2356,7 +2595,33 @@
         <input type="file" id="real-file-input" multiple hidden />
       </div>
 
-      <!-- 4. Main 3-Column Console Workspace -->
+      <!-- 4. v0.5.0 Shell Body: Far-Left Guild/Home Rail + Home Hub / 3-Column Server Workspace -->
+      <div class="v5-shell-body" id="v5-shell-body">
+        <nav id="v5-guild-rail" aria-label="Guild and Home Rail">
+          <button type="button" class="v5-rail-btn" id="v5-rail-home" data-tip-title="AGORA98 Home Hub" data-tip="Switch to Home: Friends, Direct Messages, and Profile.">[98]</button>
+          <div class="v5-rail-divider"></div>
+          <button type="button" class="v5-rail-btn active" data-rail-server="nt98-core" data-tip-title="NT98 Core Dev" data-tip="Open NT98 Core Dev server.">NT</button>
+          <button type="button" class="v5-rail-btn" data-rail-server="scrim-4k" data-tip-title="4K240 Scrimmage" data-tip="Open 4K240 Scrimmage server.">4K</button>
+          <button type="button" class="v5-rail-btn" data-rail-server="mls-dms" data-tip-title="Direct MLS DMs" data-tip="Open Direct MLS DMs.">DM</button>
+          <div class="v5-rail-divider" style="margin-top:auto;"></div>
+          <button type="button" class="v5-rail-btn" id="v5-rail-add" data-tip-title="Create or Join Server" data-tip="Open 1-Click Create/Join Server wizard.">+</button>
+          <button type="button" class="v5-rail-btn" id="v5-rail-settings" data-tip-title="Devices &amp; Settings" data-tip="Open Hardware Audio/Video Settings.">⚙</button>
+        </nav>
+
+        <!-- v0.5.0 Home Hub (Friends / Direct Messages / Profile) -->
+        <section id="v5-home-hub" aria-label="AGORA98 Home Hub">
+          <div class="v5-home-nav">
+            <div style="font-size:11px;font-weight:700;color:#00ff66;padding-bottom:4px;border-bottom:1px solid #262626;">AGORA98 HOME HUB</div>
+            <button type="button" class="nt98-btn active" data-home-sub="friends" style="justify-content:flex-start;">🏠 Friends (Online 3 · All 5)</button>
+            <button type="button" class="nt98-btn" data-home-sub="dms" style="justify-content:flex-start;">💬 Direct Messages</button>
+            <button type="button" class="nt98-btn" data-home-sub="profile" style="justify-content:flex-start;">👤 My Profile &amp; Bio</button>
+            <div style="margin-top:auto;padding-top:8px;border-top:1px solid #222;">
+              <button type="button" class="nt98-btn nt98-btn-green" id="v5-copy-friend-uri" style="width:100%;">[Copy My Friend Link]</button>
+            </div>
+          </div>
+          <div class="v5-home-content" id="v5-home-content"></div>
+        </section>
+
       <main class="nt98-workspace" id="main-workspace"><div class="nt98-splitter" id="split-left" role="separator" aria-orientation="vertical" title="Drag to resize"></div><div class="nt98-splitter" id="split-right" role="separator" aria-orientation="vertical" title="Drag to resize"></div>
 
         <!-- LEFT SIDEBAR: Multi-Tenant Servers, Channels, SFrame Voice Room, Members & Profile Dock -->
@@ -2480,6 +2745,21 @@
             </div>
           </div>
 
+          <!-- v0.5.0 Uncropped 16:9 Video & Screen Stage (object-fit: contain default on #000000) -->
+          <div id="v5-video-stage">
+            <div class="v5-stage-bar">
+              <span style="color:#00ff66;font-weight:700;">📹 SFRAME E2EE VIDEO STAGE — @cypher (16:9 Uncropped)</span>
+              <div style="display:flex;gap:4px;">
+                <button type="button" class="nt98-btn" id="btn-v5-fit-toggle">[Fit: Contain]</button>
+                <button type="button" class="nt98-btn nt98-btn-green" id="btn-v5-stage-popout">[⧉ Pop Out]</button>
+                <button type="button" class="nt98-btn nt98-btn-danger" id="btn-v5-stage-close">×</button>
+              </div>
+            </div>
+            <div class="v5-stage-viewport">
+              <canvas id="v5-stage-canvas" width="640" height="360"></canvas>
+            </div>
+          </div>
+
           <!-- UPPER PANE: Historic Console Log (13px muted crisp `[14:32:09] <@user> message`) -->
           <div id="historic-console-log" class="bevel-inset" role="log" aria-live="polite"></div>
 
@@ -2517,7 +2797,7 @@
               type="button"
               class="nt98-btn"
               id="btn-hold-ack"
-              title="Hold recipient viewport render receipts so you can verify ZERO checkmarks are shown while unread, then flush to watch single `✓ HH:MM:SS` appear!"
+              title="Hold recipient viewport render receipts so you can verify ZERO checkmarks are shown while unread, then flush to watch single green ✓ appear (hover for seen-by timestamps)!"
             >
               Hold Read Ack: <span id="lbl-hold-ack">OFF</span>
             </button>
@@ -2616,11 +2896,21 @@
 
         </aside>
       </main>
+      </div><!-- /.v5-shell-body -->
+
+      <!-- v0.5.0 Native Mobile 5-Tab Bottom Navigation Bar (< 820px or Mobile Preview) -->
+      <nav id="v5-mobile-nav" aria-label="Mobile 5-Tab Navigation">
+        <button type="button" class="v5-mob-tab" data-mob-tab="friends"><span>🏠</span><span>Friends</span></button>
+        <button type="button" class="v5-mob-tab" data-mob-tab="dms"><span>💬</span><span>DMs</span></button>
+        <button type="button" class="v5-mob-tab active" data-mob-tab="servers"><span>🖥</span><span>Servers</span></button>
+        <button type="button" class="v5-mob-tab" data-mob-tab="call"><span>📞</span><span>Call</span></button>
+        <button type="button" class="v5-mob-tab" data-mob-tab="profile"><span>👤</span><span>Profile</span></button>
+      </nav>
 
       <!-- 5. Classic Windows 98 Beveled Status Bar -->
       <footer class="nt98-statusbar">
-        <div class="status-cell" id="sb-version-cell" data-tip-title="AGORA98 Version" data-tip="AGORA98 v0.4.0 standalone zero-server demo. Open Help -> Check for Updates to check GitHub Releases.">
-          <strong>AGORA98 v0.4.0</strong>
+        <div class="status-cell" id="sb-version-cell" data-tip-title="AGORA98 Version" data-tip="AGORA98 v0.5.0 standalone zero-server demo. Open Help -> Check for Updates to check GitHub Releases.">
+          <strong>AGORA98 v0.5.0</strong>
         </div>
         <div class="status-cell" id="sb-ram-cpu" data-tip-title="Gaming Resource Budget" data-tip="Target native footprint: <45 MB RSS, <0.5% CPU, 0.0% compositor GPU.">
           <span class="led-dot on-green"></span>
@@ -2633,7 +2923,7 @@
           P2P Cache: 0 B
         </div>
         <div class="status-cell flex-grow" id="sb-transient-notice" style="color: var(--nt98-ui-text);">
-          Ready — AGORA98 v0.4.0 Zero-Trust E2EE Console (Hover any control for help)
+          Ready — AGORA98 v0.5.0 Zero-Trust E2EE Console (Hover any control for help)
         </div>
       </footer>
     </div>
@@ -3078,7 +3368,7 @@
               <div style="font-size:11px; line-height:1.5; color:var(--nt98-ui-text);">
                 1. <strong>Live 19px Keystroke Preview Deck:</strong> Type in the input bar to stream live characters &amp; backspaces over unreliable datagrams.<br />
                 2. <strong>Upward Commit Flight:</strong> Press <code>Enter</code> to animate your 19px preview smoothly upward into the 13px historic log.<br />
-                3. <strong>Single-<code>✓ HH:MM:SS</code> Read Receipt:</strong> Zero checkmarks while unread; strictly one checkmark only after decryption &amp; viewport render.<br />
+                3. <strong>Single-<code>✓</code> Read Receipt:</strong> Zero checkmarks while unread; strictly one green checkmark once decrypted &amp; rendered (hover for seen-by timestamps).<br />
                 4. <strong>Zero-Cache 100GB+ P2P Swarm:</strong> Drop any real file onto the window to slice 64 KiB chunks with SHA-256 + AES-256-GCM.<br />
                 5. <strong>Uncapped 4K/240fps + 510k Opus:</strong> Zero artificial paywalls, plus optional live E2EE Cloud Blind Relay.
               </div>
@@ -3086,7 +3376,7 @@
             <fieldset class="win98-fieldset">
               <legend>Software Updates (GitHub Releases)</legend>
               <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
-                <span style="font-size:11px;">Installed Demo Version: <strong>v0.4.0</strong></span>
+                <span style="font-size:11px;">Installed Demo Version: <strong>v0.5.0</strong></span>
                 <div style="display:flex; gap:6px;">
                   <button type="button" class="nt98-btn" id="btn-guide-check-updates">Check for Updates</button>
                   <button type="button" class="nt98-btn" id="btn-guide-open-releases">Open Releases Page</button>
@@ -3286,10 +3576,12 @@
          2. MULTI-TENANT SERVERS, CHANNELS, PEERS & APPLICATION STATE
          ======================================================================== */
       const PEERS = {
-        0: { leaf: 0, handle: 'you', role: 'ROOT', roleClass: 'root', cssClass: 'self' },
-        1: { leaf: 1, handle: 'cypher', role: 'CORE', roleClass: 'amber', cssClass: 'peer-cypher' },
-        2: { leaf: 2, handle: 'kestrel', role: 'MEDIA', roleClass: '', cssClass: 'peer-kestrel' },
-        3: { leaf: 3, handle: 'nullptr', role: 'CRYPTO', roleClass: '', cssClass: 'peer-nullptr' }
+        0: { leaf: 0, handle: 'you', role: 'ROOT', roleClass: 'root', cssClass: 'self', online: true },
+        1: { leaf: 1, handle: 'cypher', role: 'CORE', roleClass: 'amber', cssClass: 'peer-cypher', online: true },
+        2: { leaf: 2, handle: 'kestrel', role: 'MEDIA', roleClass: '', cssClass: 'peer-kestrel', online: true },
+        3: { leaf: 3, handle: 'nullptr', role: 'CRYPTO', roleClass: '', cssClass: 'peer-nullptr', online: true },
+        4: { leaf: 4, handle: 'eridanivii', role: 'MEMBER', roleClass: '', cssClass: 'peer-kestrel', online: false },
+        5: { leaf: 5, handle: 'silverhawk', role: 'MOD', roleClass: 'amber', cssClass: 'peer-nullptr', online: false }
       };
 
       const SERVERS = {
@@ -3298,7 +3590,7 @@
           relay: 'Blind Relay: relay-eu1.nt98.net [Sealed-Sender]',
           voiceRoom: '🔊 Ops Voice [5ms]',
           isDm: false,
-          members: [0, 1, 2, 3],
+          members: [0, 1, 2, 3, 4, 5],
           channels: [
             {
               id: 'core-rust',
@@ -3725,26 +4017,51 @@
         // Voice peers
         renderVoiceOccupancy();
 
-        // Members
+        // Members (Persistent ONLINE — N / OFFLINE — M directory)
         const memContainer = document.getElementById('member-list-container');
         memContainer.innerHTML = '';
-        document.getElementById('member-count-lbl').textContent = srv.members.length + ' LEAVES';
-        srv.members.forEach(function (leafIdx) {
-          const p = PEERS[leafIdx];
-          const row = document.createElement('div');
-          row.className = 'member-row';
-          row.innerHTML =
-            '<span><span style="color:#555;">L' + p.leaf + '</span> @' + p.handle + '</span>' +
-            '<span class="role-chip ' + p.roleClass + '">' + p.role + '</span>';
-          memContainer.appendChild(row);
-        });
+        const allMembers = srv.members.map(function (leafIdx) { return PEERS[leafIdx]; }).filter(Boolean);
+        const onlineMembers = allMembers.filter(function (p) { return p.online !== false; });
+        const offlineMembers = allMembers.filter(function (p) { return p.online === false; });
+        document.getElementById('member-count-lbl').textContent =
+          onlineMembers.length + ' ON / ' + allMembers.length + ' TOTAL';
+
+        function appendMemberGroup(title, list, isOnlineGroup) {
+          const hdr = document.createElement('div');
+          hdr.className = 'v5-member-group-hdr';
+          hdr.style.fontSize = '10px';
+          hdr.style.fontWeight = '700';
+          hdr.style.letterSpacing = '0.5px';
+          hdr.style.padding = '3px 2px 1px 2px';
+          hdr.style.color = isOnlineGroup ? '#00ff66' : '#7a7a7a';
+          hdr.textContent = title + ' — ' + list.length;
+          memContainer.appendChild(hdr);
+          list.forEach(function (p) {
+            const row = document.createElement('div');
+            row.className = 'member-row' + (isOnlineGroup ? '' : ' is-offline-member');
+            if (!isOnlineGroup) row.style.opacity = '0.68';
+            const dotColor = isOnlineGroup ? '#00ff66' : '#5a5a5a';
+            row.innerHTML =
+              '<span style="display:inline-flex;align-items:center;gap:5px;">' +
+                '<svg viewBox="0 0 10 10" width="8" height="8" aria-hidden="true"><circle cx="5" cy="5" r="4.5" fill="' + dotColor + '" stroke="#000" stroke-width="0.8"/></svg>' +
+                '<span style="color:#555;">L' + p.leaf + '</span> @' + p.handle +
+              '</span>' +
+              '<span class="role-chip ' + p.roleClass + '">' + p.role + '</span>';
+            memContainer.appendChild(row);
+          });
+        }
+
+        appendMemberGroup('ONLINE', onlineMembers, true);
+        if (offlineMembers.length > 0) {
+          appendMemberGroup('OFFLINE', offlineMembers, false);
+        }
 
         // Header labels
         const chObj = getCurrentChannelObj();
         document.getElementById('active-channel-title').textContent = chObj.name;
         document.getElementById('active-channel-topic').textContent = chObj.topic;
         document.getElementById('window-title-label').textContent =
-          'AGORA98 v0.4.0 — ' + chObj.name + ' @ ' + srv.name;
+          'AGORA98 v0.5.0 — ' + chObj.name + ' @ ' + srv.name;
         document.getElementById('input-prompt-label').textContent =
           '[mls#' + state.mlsEpoch + ' @' + PEERS[0].handle + ']>';
       }
@@ -3754,6 +4071,8 @@
         const container = document.getElementById('voice-peers-container');
         container.innerHTML = '';
         const activeLeaves = srv.members.filter(function (l) {
+          const peer = PEERS[l];
+          if (!peer || peer.online === false) return false;
           return l !== 0 || state.inVoiceRoom;
         });
 
@@ -3783,13 +4102,15 @@
         if (!slot) return;
         slot.innerHTML = '';
 
-        // STRICT SINGLE-CHECKMARK CONTRACT:
-        // Show NOTHING while sending/unread. Show strictly ONE checkmark (`✓ HH:MM:SS`) once decrypted & rendered!
+        // STRICT SINGLE-CHECKMARK CONTRACT (v0.5.0):
+        // Show NOTHING while sending/unread. Show strictly ONE green `✓` WITHOUT duplicate right-hand timestamp!
+        // Hover/focus tooltip reveals exact seen-by handles & timestamps.
         if (msg.receipt && msg.receipt.readers && msg.receipt.readers.length > 0) {
           const badge = document.createElement('span');
           badge.className = 'single-check-receipt';
           badge.tabIndex = 0;
-          badge.textContent = '\u2713 ' + msg.receipt.displayTime;
+          badge.setAttribute('aria-label', 'Seen on screen');
+          badge.textContent = '\u2713';
 
           badge.addEventListener('mouseenter', function () {
             showReceiptTooltip(badge, msg);
@@ -6745,7 +7066,7 @@
       const H = window.NT98_HOOKS;
       if (!H) return;
 
-      const APP_VERSION = '0.3.0';
+      const APP_VERSION = '0.5.0';
       const GITHUB_RELEASES_URL = 'https://github.com/EreaderSparrow/AGORA98/releases/latest';
       const GITHUB_API_LATEST = 'https://api.github.com/repos/EreaderSparrow/AGORA98/releases/latest';
       const CLOUD_RELAY_URL = 'https://relay.agora98.workers.dev';
@@ -7479,6 +7800,390 @@
         custom.push(v);
         paintCustom();
       });
+    })();
+  </script>
+
+  <!-- v0.5.0 Floating Pop-Out Window Demo (📌 Pin On Top + 👻 Ghost Bar + ↙ Dock Back) -->
+  <div id="v5-popout-window" role="dialog" aria-label="Popped Out Video Stage">
+    <div class="v5-popout-bar" id="v5-popout-dragbar">
+      <span style="font-size:11px;font-weight:700;color:#00ff66;">⧉ POP-OUT STAGE — @cypher (SFrame E2EE)</span>
+      <div style="display:flex;gap:4px;">
+        <button type="button" class="nt98-btn" id="btn-v5-popout-pin">[📌 Pin]</button>
+        <button type="button" class="nt98-btn" id="btn-v5-popout-ghost">[👻 Ghost Bar]</button>
+        <button type="button" class="nt98-btn nt98-btn-danger" id="btn-v5-popout-dock">[↙ Dock Back]</button>
+      </div>
+    </div>
+    <canvas id="v5-popout-canvas" width="640" height="360"></canvas>
+  </div>
+
+  <script>
+    /* ==========================================================================
+       AGORA98 v0.5.0 Interactive Showcase Controller:
+       - Guild/Home Rail ([98] Home -> Friends / DMs / Profile + Server icons)
+       - Global UI Scale (80%–150%)
+       - Uncropped object-fit:contain Video Stage + [Fit/Fill]
+       - Floating Pop-Out Window ([📌 Pin] + [👻 Ghost Bar] auto-fade + [↙ Dock Back])
+       - Responsive <820px & Toggleable Mobile 5-Tab Navigation
+       ========================================================================== */
+    (function () {
+      var H = window.__NT98_DEMO_HOOKS__ || {};
+      var shellBody = document.getElementById('v5-shell-body');
+      var homeHub = document.getElementById('v5-home-hub');
+      var homeContent = document.getElementById('v5-home-content');
+      var railHomeBtn = document.getElementById('v5-rail-home');
+      var railServerBtns = document.querySelectorAll('[data-rail-server]');
+      var homeSubBtns = document.querySelectorAll('[data-home-sub]');
+      var activeHomeSub = 'friends';
+
+      var DEMO_FRIENDS = [
+        { handle: 'cypher', name: 'Cypher', status: 'Reviewing OpenMLS 0.6 commits', online: true, color: '#2bd968' },
+        { handle: 'kestrel', name: 'Kestrel', status: 'Testing 4K240 AV1 screen share', online: true, color: '#58d1eb' },
+        { handle: 'nullptr', name: 'Nullptr', status: 'SFrame RFC 9605 key ratchet', online: true, color: '#e6b450' },
+        { handle: 'eridanivii', name: 'Eridanivii', status: 'Offline · Last seen in #core-rust', online: false, color: '#c792ea' },
+        { handle: 'silverhawk', name: 'Silverhawk', status: 'Offline · Mod in NT98 Core Dev', online: false, color: '#dedede' }
+      ];
+
+      function dotSvg(color) {
+        return '<svg viewBox="0 0 10 10" width="9" height="9" aria-hidden="true"><circle cx="5" cy="5" r="4.5" fill="' + color + '" stroke="#000" stroke-width="0.8"/></svg>';
+      }
+
+      function renderHomeHub() {
+        if (!homeContent) return;
+        homeContent.innerHTML = '';
+        if (activeHomeSub === 'friends') {
+          var title = document.createElement('div');
+          title.style.cssText = 'font-size:13px;font-weight:700;color:#00ff66;';
+          title.textContent = 'FRIENDS — ONLINE 3 · OFFLINE 2 (Encrypted 256-bit Direct Links)';
+          homeContent.appendChild(title);
+
+          DEMO_FRIENDS.forEach(function (f) {
+            var card = document.createElement('div');
+            card.className = 'v5-home-card';
+            if (!f.online) card.style.opacity = '0.72';
+            card.innerHTML =
+              '<div style="display:flex;align-items:center;gap:10px;min-width:0;">' +
+                '<div style="width:30px;height:30px;background:' + f.color + ';color:#000;font-weight:700;display:flex;align-items:center;justify-content:center;flex-shrink:0;">' + f.name.slice(0, 2).toUpperCase() + '</div>' +
+                '<div>' +
+                  '<div style="font-weight:700;color:#f0f0f0;display:flex;align-items:center;gap:6px;">' + dotSvg(f.online ? '#00ff66' : '#5a5a5a') + ' ' + f.name + ' <span style="color:#8a8a8a;font-weight:400;">@' + f.handle + '</span></div>' +
+                  '<div style="font-size:11px;color:#8a8a8a;">' + f.status + '</div>' +
+                '</div>' +
+              '</div>' +
+              '<div style="display:flex;gap:6px;">' +
+                '<button type="button" class="nt98-btn nt98-btn-green" data-dm-peer="' + f.handle + '">[💬 DM]</button>' +
+                '<button type="button" class="nt98-btn" data-call-peer="' + f.handle + '">[📞 Call]</button>' +
+              '</div>';
+            homeContent.appendChild(card);
+          });
+
+          homeContent.querySelectorAll('[data-dm-peer]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+              setMode('server', 'mls-dms');
+              if (typeof H.flashStatusNotice === 'function') {
+                H.flashStatusNotice('Opened encrypted 1:1 DM with @' + btn.getAttribute('data-dm-peer'));
+              }
+            });
+          });
+          homeContent.querySelectorAll('[data-call-peer]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+              setMode('server', 'mls-dms');
+              openVideoStage();
+              if (typeof H.flashStatusNotice === 'function') {
+                H.flashStatusNotice('Started E2EE SFrame call with @' + btn.getAttribute('data-call-peer'));
+              }
+            });
+          });
+        } else if (activeHomeSub === 'dms') {
+          var dmTitle = document.createElement('div');
+          dmTitle.style.cssText = 'font-size:13px;font-weight:700;color:#00ff66;';
+          dmTitle.textContent = 'ENCRYPTED DIRECT MESSAGES (1:1 MLS 0x0003)';
+          homeContent.appendChild(dmTitle);
+          DEMO_FRIENDS.slice(0, 3).forEach(function (f) {
+            var card = document.createElement('div');
+            card.className = 'v5-home-card';
+            card.innerHTML =
+              '<div><strong>@' + f.handle + '</strong> <span style="color:#8a8a8a;font-size:11px;">· Zero-Cache E2EE Direct Thread</span></div>' +
+              '<button type="button" class="nt98-btn nt98-btn-green">[Open DM]</button>';
+            card.querySelector('button').addEventListener('click', function () {
+              setMode('server', 'mls-dms');
+            });
+            homeContent.appendChild(card);
+          });
+        } else {
+          var profTitle = document.createElement('div');
+          profTitle.style.cssText = 'font-size:13px;font-weight:700;color:#00ff66;';
+          profTitle.textContent = 'YOUR AGORA98 v0.5.0 PROFILE & PRESENCE';
+          homeContent.appendChild(profTitle);
+          var profCard = document.createElement('div');
+          profCard.className = 'v5-home-card';
+          profCard.style.flexDirection = 'column';
+          profCard.style.alignItems = 'flex-start';
+          profCard.innerHTML =
+            '<div><strong>Presence:</strong> ' + dotSvg('#00ff66') + ' Online · <strong>Bio:</strong> Building zero-trust retro comms on OpenMLS &amp; SFrame.</div>' +
+            '<div style="font-size:11px;color:#8a8a8a;">Friend Invite URI: <code>agora98://friend?r=https://relay.agora98.workers.dev&amp;h=operator#k=local256bitkey</code></div>' +
+            '<button type="button" class="nt98-btn nt98-btn-green" id="v5-home-edit-prof">[Edit Full Profile]</button>';
+          profCard.querySelector('#v5-home-edit-prof').addEventListener('click', function () {
+            var b = document.getElementById('btn-dock-edit-profile');
+            if (b) b.click();
+          });
+          homeContent.appendChild(profCard);
+        }
+      }
+
+      function setMode(mode, serverId) {
+        if (!shellBody || !homeHub) return;
+        var isHome = mode === 'home';
+        shellBody.classList.toggle('mode-home', isHome);
+        homeHub.classList.toggle('active', isHome);
+        if (railHomeBtn) railHomeBtn.classList.toggle('active', isHome);
+        railServerBtns.forEach(function (b) {
+          b.classList.toggle('active', !isHome && b.getAttribute('data-rail-server') === serverId);
+        });
+        if (isHome) {
+          renderHomeHub();
+        } else if (serverId && typeof H.switchServer === 'function') {
+          H.switchServer(serverId);
+        }
+      }
+
+      if (railHomeBtn) {
+        railHomeBtn.addEventListener('click', function () { setMode('home'); });
+      }
+      railServerBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          setMode('server', btn.getAttribute('data-rail-server'));
+        });
+      });
+      homeSubBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          activeHomeSub = btn.getAttribute('data-home-sub') || 'friends';
+          homeSubBtns.forEach(function (x) { x.classList.toggle('active', x === btn); });
+          renderHomeHub();
+        });
+      });
+      var railAdd = document.getElementById('v5-rail-add');
+      if (railAdd) railAdd.addEventListener('click', function () {
+        var b = document.getElementById('btn-open-quick-guide');
+        if (b) b.click();
+      });
+      var railSet = document.getElementById('v5-rail-settings');
+      if (railSet) railSet.addEventListener('click', function () {
+        var b = document.getElementById('btn-open-devices');
+        if (b) b.click();
+      });
+      var copyFriendBtn = document.getElementById('v5-copy-friend-uri');
+      if (copyFriendBtn) {
+        copyFriendBtn.addEventListener('click', function () {
+          var uri = 'agora98://friend?r=https://relay.agora98.workers.dev&h=operator#k=v5demo256bitfriendkey';
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(uri).catch(function () {});
+          }
+          copyFriendBtn.textContent = '[✓ Copied Friend Link]';
+          setTimeout(function () { copyFriendBtn.textContent = '[Copy My Friend Link]'; }, 2000);
+        });
+      }
+
+      // Global UI Scale (80%–150%)
+      var scaleSlider = document.getElementById('v5-ui-scale-slider');
+      var scaleVal = document.getElementById('v5-ui-scale-val');
+      if (scaleSlider && scaleVal) {
+        scaleSlider.addEventListener('input', function () {
+          var pct = Math.max(80, Math.min(150, Number(scaleSlider.value) || 100));
+          document.documentElement.style.setProperty('--nt98-ui-scale', String(pct / 100));
+          scaleVal.textContent = pct + '%';
+        });
+      }
+
+      // Uncropped Video Stage + Animated 16:9 Test Pattern + Pop-Out Ghost Bar Window
+      var stageEl = document.getElementById('v5-video-stage');
+      var stageCanvas = document.getElementById('v5-stage-canvas');
+      var popoutEl = document.getElementById('v5-popout-window');
+      var popoutCanvas = document.getElementById('v5-popout-canvas');
+      var fitToggleBtn = document.getElementById('btn-v5-fit-toggle');
+      var pinBtn = document.getElementById('btn-v5-popout-pin');
+      var ghostBtn = document.getElementById('btn-v5-popout-ghost');
+      var stageFrame = 0;
+      var stageTimer = null;
+
+      function drawVideoFrame(canvas) {
+        if (!canvas) return;
+        var ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        var w = canvas.width;
+        var h = canvas.height;
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, w, h);
+        ctx.strokeStyle = '#133d23';
+        ctx.lineWidth = 1;
+        for (var gx = 0; gx < w; gx += 40) {
+          ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, h); ctx.stroke();
+        }
+        for (var gy = 0; gy < h; gy += 40) {
+          ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke();
+        }
+        var x = 40 + ((stageFrame * 6) % (w - 160));
+        ctx.strokeStyle = '#00ff66';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(12, 12, w - 24, h - 24);
+        ctx.fillStyle = '#052613';
+        ctx.fillRect(x, 120, 120, 80);
+        ctx.strokeRect(x, 120, 120, 80);
+        ctx.fillStyle = '#00ff66';
+        ctx.font = 'bold 16px monospace';
+        ctx.fillText('AGORA98 v0.5.0 SFRAME E2EE — 16:9 UNCROPPED CONTAIN', 26, 44);
+        ctx.fillStyle = '#c0c0c0';
+        ctx.font = '13px monospace';
+        ctx.fillText('TURN/ICE Active · maintain-framerate · 60/240 FPS · Frame #' + stageFrame, 26, 70);
+        ctx.fillStyle = '#00ff66';
+        ctx.fillText('@cypher LIVE', x + 12, 164);
+      }
+
+      function ensureStageAnimation() {
+        var need = (stageEl && stageEl.classList.contains('open')) || (popoutEl && popoutEl.classList.contains('open'));
+        if (need && !stageTimer) {
+          stageTimer = setInterval(function () {
+            stageFrame += 1;
+            if (stageEl && stageEl.classList.contains('open')) drawVideoFrame(stageCanvas);
+            if (popoutEl && popoutEl.classList.contains('open')) drawVideoFrame(popoutCanvas);
+          }, 50);
+        } else if (!need && stageTimer) {
+          clearInterval(stageTimer);
+          stageTimer = null;
+        }
+      }
+
+      function openVideoStage() {
+        if (!stageEl) return;
+        stageEl.classList.add('open');
+        drawVideoFrame(stageCanvas);
+        ensureStageAnimation();
+      }
+
+      var btnStage = document.getElementById('btn-v5-stage');
+      if (btnStage) {
+        btnStage.addEventListener('click', function () {
+          if (!stageEl) return;
+          stageEl.classList.toggle('open');
+          ensureStageAnimation();
+        });
+      }
+      var btnStageClose = document.getElementById('btn-v5-stage-close');
+      if (btnStageClose) {
+        btnStageClose.addEventListener('click', function () {
+          if (stageEl) stageEl.classList.remove('open');
+          ensureStageAnimation();
+        });
+      }
+      if (fitToggleBtn && stageCanvas) {
+        fitToggleBtn.addEventListener('click', function () {
+          var isCover = stageCanvas.classList.toggle('fit-cover');
+          fitToggleBtn.textContent = isCover ? '[Fill: Cover]' : '[Fit: Contain]';
+        });
+      }
+
+      function openPopoutWindow() {
+        if (!popoutEl) return;
+        popoutEl.classList.add('open');
+        if (stageEl) stageEl.classList.remove('open');
+        drawVideoFrame(popoutCanvas);
+        ensureStageAnimation();
+      }
+      var btnPopout = document.getElementById('btn-v5-popout');
+      var btnStagePopout = document.getElementById('btn-v5-stage-popout');
+      var btnPopoutDock = document.getElementById('btn-v5-popout-dock');
+      if (btnPopout) btnPopout.addEventListener('click', openPopoutWindow);
+      if (btnStagePopout) btnStagePopout.addEventListener('click', openPopoutWindow);
+      if (btnPopoutDock) {
+        btnPopoutDock.addEventListener('click', function () {
+          if (popoutEl) popoutEl.classList.remove('open');
+          openVideoStage();
+        });
+      }
+      if (pinBtn && popoutEl) {
+        pinBtn.addEventListener('click', function () {
+          var pinned = popoutEl.classList.toggle('pinned');
+          pinBtn.classList.toggle('nt98-btn-green', pinned);
+          pinBtn.textContent = pinned ? '[📌 Pinned]' : '[📌 Pin]';
+          if (pinned && !popoutEl.classList.contains('ghost-active')) {
+            popoutEl.classList.add('ghost-active');
+            if (ghostBtn) {
+              ghostBtn.classList.add('nt98-btn-green');
+              ghostBtn.textContent = '[👻 Ghost: ON]';
+            }
+          }
+        });
+      }
+      if (ghostBtn && popoutEl) {
+        ghostBtn.addEventListener('click', function () {
+          var ghost = popoutEl.classList.toggle('ghost-active');
+          ghostBtn.classList.toggle('nt98-btn-green', ghost);
+          ghostBtn.textContent = ghost ? '[👻 Ghost: ON]' : '[👻 Ghost Bar]';
+        });
+      }
+
+      // Draggable Pop-Out Window Header
+      var dragBar = document.getElementById('v5-popout-dragbar');
+      if (dragBar && popoutEl) {
+        dragBar.addEventListener('mousedown', function (ev) {
+          if (ev.target && ev.target.tagName === 'BUTTON') return;
+          ev.preventDefault();
+          var rect = popoutEl.getBoundingClientRect();
+          var ox = ev.clientX - rect.left;
+          var oy = ev.clientY - rect.top;
+          popoutEl.style.right = 'auto';
+          function onMove(e) {
+            popoutEl.style.left = Math.max(4, Math.min(window.innerWidth - 120, e.clientX - ox)) + 'px';
+            popoutEl.style.top = Math.max(4, Math.min(window.innerHeight - 80, e.clientY - oy)) + 'px';
+          }
+          function onUp() {
+            document.removeEventListener('mousemove', onMove);
+            document.removeEventListener('mouseup', onUp);
+          }
+          document.addEventListener('mousemove', onMove);
+          document.addEventListener('mouseup', onUp);
+        });
+      }
+
+      // Responsive Mobile Preview Toggle & 5-Tab Bottom Navigation
+      var btnMob = document.getElementById('btn-v5-mobile-toggle');
+      if (btnMob) {
+        btnMob.addEventListener('click', function () {
+          var on = document.body.classList.toggle('v5-mobile-preview');
+          btnMob.classList.toggle('nt98-btn-green', on);
+          btnMob.textContent = on ? '[📱 Mobile: ON]' : '[📱 Mobile]';
+        });
+      }
+      var mobTabs = document.querySelectorAll('[data-mob-tab]');
+      mobTabs.forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          var id = tab.getAttribute('data-mob-tab');
+          mobTabs.forEach(function (t) { t.classList.toggle('active', t === tab); });
+          document.body.classList.remove('v5-mob-pane-servers');
+          if (id === 'friends') {
+            activeHomeSub = 'friends';
+            setMode('home');
+          } else if (id === 'dms') {
+            activeHomeSub = 'dms';
+            setMode('home');
+          } else if (id === 'profile') {
+            activeHomeSub = 'profile';
+            setMode('home');
+          } else if (id === 'servers') {
+            setMode('server', 'nt98-core');
+            document.body.classList.add('v5-mob-pane-servers');
+          } else if (id === 'call') {
+            setMode('server', 'nt98-core');
+            openVideoStage();
+          }
+        });
+      });
+
+      // Keep channel row taps exiting mobile server browser into mobile chat
+      var chContainer = document.getElementById('channel-list-container');
+      if (chContainer) {
+        chContainer.addEventListener('click', function () {
+          document.body.classList.remove('v5-mob-pane-servers');
+        });
+      }
     })();
   </script>
 </body>

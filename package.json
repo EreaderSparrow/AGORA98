@@ -22,6 +22,8 @@
     "test": "node --test tests/*.test.mjs",
     "test:security": "node --test tests/crypto-and-wire.test.mjs tests/non-ios-and-spec.test.mjs",
     "test:e2e": "node --test tests/live-e2e-relay.test.mjs",
+    "test:qa": "node scripts/nt98-virtual-qa-system.mjs",
+    "test:qa:fast": "node scripts/nt98-virtual-qa-system.mjs --fast",
     "bench": "node benchmarks/nt98-bench.mjs"
   },
   "dependencies": {

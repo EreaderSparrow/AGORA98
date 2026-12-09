@@ -173,6 +173,7 @@ const MainConsoleApp: Component = () => {
   let workspaceRef: HTMLDivElement | undefined;
   const [draggedTitle, setDraggedTitle] = createSignal('');
   const [autotestBanner, setAutotestBanner] = createSignal<string | null>(null);
+  const [qaBanner, setQaBanner] = createSignal<string | null>(null);
 
   onMount(() => {
     const dispose = initConsoleRuntime();
@@ -207,6 +208,37 @@ const MainConsoleApp: Component = () => {
             setAutotestBanner(
               `WEBRTC AUTOTEST LOAD ERROR: ${err instanceof Error ? err.message : String(err)}`,
             );
+          });
+      }
+
+      // Virtual QA & Pixel-Truth Inspector v1 (`?autotest=qa` or `window.__NT98_QA_ENABLE__`)
+      // Lazily imported: zero bytes parsed and zero work done in production startup.
+      const qaFlag = (window as unknown as { __NT98_QA_ENABLE__?: unknown }).__NT98_QA_ENABLE__;
+      if (searchParams.get('autotest') === 'qa' || Boolean(qaFlag)) {
+        setQaBanner('VIRTUAL QA v1: Loading pixel-truth inspector...');
+        void import('./bridge/virtualQaInspector')
+          .then((mod) => {
+            mod.installVirtualQaInspector();
+            const autoPromise = mod.maybeAutoRunVirtualQaFromLocation((msg) =>
+              setQaBanner(`VIRTUAL QA v1: ${msg}`),
+            );
+            if (!autoPromise) {
+              setQaBanner('VIRTUAL QA v1: Ready (window.__NT98_QA__.runFullInAppVirtualQaSuite())');
+              return;
+            }
+            void autoPromise
+              .then((report) => {
+                const s = report.summary;
+                setQaBanner(
+                  `VIRTUAL QA v1: ${report.ok ? 'PASS' : 'FAIL'} — ${s.pass} pass / ${s.fail} fail / ${s.skip} skip (${s.blockers} blockers) in ${report.durationMs}ms`,
+                );
+              })
+              .catch((err) => {
+                setQaBanner(`VIRTUAL QA v1 ERROR: ${err instanceof Error ? err.message : String(err)}`);
+              });
+          })
+          .catch((err) => {
+            setQaBanner(`VIRTUAL QA v1 LOAD ERROR: ${err instanceof Error ? err.message : String(err)}`);
           });
       }
     }
@@ -436,6 +468,28 @@ const MainConsoleApp: Component = () => {
               'background-color': 'var(--nt98-ui-bg)',
               'border-bottom': '1px solid var(--nt98-status-accent-dim)',
               'flex-shrink': 0,
+            }}
+          >
+            {msg()}
+          </div>
+        )}
+      </Show>
+      <Show when={qaBanner()}>
+        {(msg) => (
+          <div
+            class="win98-outset-thin"
+            data-testid="nt98-qa-autotest-banner"
+            role="status"
+            style={{
+              padding: '3px 8px',
+              'font-size': '11px',
+              color: 'var(--nt98-status-accent)',
+              'background-color': 'var(--nt98-ui-bg)',
+              'border-bottom': '1px solid var(--nt98-status-accent-dim)',
+              'flex-shrink': 0,
+              'white-space': 'nowrap',
+              overflow: 'hidden',
+              'text-overflow': 'ellipsis',
             }}
           >
             {msg()}

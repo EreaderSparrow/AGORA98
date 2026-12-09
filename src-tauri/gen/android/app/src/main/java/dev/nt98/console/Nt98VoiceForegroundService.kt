@@ -227,7 +227,8 @@ class Nt98VoiceForegroundService : Service() {
         const val EXTRA_CALL_TITLE = "call_title"
         private const val CHANNEL_ID = "nt98_voice"
         private const val NOTIFICATION_ID = 9801
-        private const val PSS_BUDGET_MB = 28f
+        // Shared process with Trichrome WebView (~115-135 MB baseline RSS/PSS); budget covers process-wide PSS.
+        private const val PSS_BUDGET_MB = 180f
 
         @Volatile
         var onUserDisconnectRequested: (() -> Unit)? = null

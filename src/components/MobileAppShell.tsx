@@ -19,6 +19,7 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  on,
   onCleanup,
   onMount,
 } from 'solid-js';
@@ -1148,11 +1149,17 @@ export const MobileAppShell: Component = () => {
   );
 
   // Close peer audio popover automatically if call stage sheet minimizes or ends
-  createEffect(() => {
-    if (!showCallStageSheet() && peerAudioMenu()) {
-      closePeerAudioMenu(false);
-    }
-  });
+  createEffect(
+    on(
+      showCallStageSheet,
+      (open) => {
+        if (!open && peerAudioMenu()) {
+          closePeerAudioMenu(false);
+        }
+      },
+      { defer: true },
+    ),
+  );
 
   const callTargetLabel = createMemo(() => {
     const sess = callSession();

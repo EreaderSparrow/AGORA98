@@ -5270,7 +5270,18 @@ export function exportIdentityBackupJson(): string {
 
 const VAULT_EXCLUDED_IMPORT_KEYS = new Set(['nt98.friend_secret.v5', 'nt98.handle']);
 
-export async function rehydrateStoreFromStorage(): Promise<boolean> {
+let rehydrateQueue: Promise<boolean> = Promise.resolve(false);
+
+export function rehydrateStoreFromStorage(): Promise<boolean> {
+  const next = rehydrateQueue.then(
+    () => rehydrateStoreFromStorageInternal(),
+    () => rehydrateStoreFromStorageInternal(),
+  );
+  rehydrateQueue = next;
+  return next;
+}
+
+async function rehydrateStoreFromStorageInternal(): Promise<boolean> {
   if (typeof localStorage === 'undefined') return false;
   const rawProfile = localStorage.getItem(PROFILE_STORAGE_KEY);
   if (!rawProfile) return false;

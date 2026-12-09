@@ -3408,6 +3408,7 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
     'LiveRelayClient.start() followed immediately by setRelayUrl() cancels stale start() connectCycle without overwriting LIVE -> SIM',
     'major',
     async () => {
+      const snap = snapshotStorage();
       const g = globalThis as unknown as { fetch: typeof fetch; EventSource?: typeof EventSource };
       const origFetch = g.fetch;
       const OrigEventSource = g.EventSource;
@@ -3535,6 +3536,7 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
         if (OrigEventSource !== undefined) {
           g.EventSource = OrigEventSource;
         }
+        restoreStorage(snap);
       }
       return failures;
     },

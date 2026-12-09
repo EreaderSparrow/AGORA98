@@ -2665,13 +2665,15 @@ export class LiveRelayClient {
       this.ensureControlGroup(wsId);
     }
 
-    // Evict derived roots & epoch keys for channels in this workspace
+    // Evict derived roots & epoch keys for channels in this workspace (including pre-registered inbox/ws-ctrl IDs)
+    const evictIds = new Set<string>([wsId, workspaceControlGroupId(wsId)]);
     for (const [groupId, g] of this.groups.entries()) {
-      if (g.workspaceId === wsId) {
-        this.roots.delete(groupId);
-        for (const kId of [...this.keyCache.keys()]) {
-          if (kId.startsWith(`${groupId}:`)) this.keyCache.delete(kId);
-        }
+      if (g.workspaceId === wsId) evictIds.add(groupId);
+    }
+    for (const groupId of evictIds) {
+      this.roots.delete(groupId);
+      for (const kId of [...this.keyCache.keys()]) {
+        if (kId.startsWith(`${groupId}:`)) this.keyCache.delete(kId);
       }
     }
 
@@ -2943,14 +2945,18 @@ export class LiveRelayClient {
   unregisterWorkspace(workspaceId: string): void {
     clearWorkspaceOwner(workspaceId);
     let changed = false;
+    const evictIds = new Set<string>([workspaceId, workspaceControlGroupId(workspaceId)]);
     for (const [groupId, g] of [...this.groups.entries()]) {
       if (g.workspaceId !== workspaceId && groupId !== workspaceId) continue;
       this.groups.delete(groupId);
+      evictIds.add(groupId);
+      changed = true;
+    }
+    for (const groupId of evictIds) {
       this.roots.delete(groupId);
       for (const kId of [...this.keyCache.keys()]) {
         if (kId.startsWith(`${groupId}:`)) this.keyCache.delete(kId);
       }
-      changed = true;
     }
     this.workspaceSecrets.delete(workspaceId);
     this.workspaceSecretB64.delete(workspaceId);
@@ -2970,8 +2976,19 @@ export class LiveRelayClient {
     void this.refreshSubscription();
   }
 
+  private resolveWorkspaceIdForGroup(groupId: string): string {
+    const mapped = this.groups.get(groupId)?.workspaceId;
+    if (mapped) return mapped;
+    if (isWorkspaceControlGroup(groupId)) {
+      const inner = groupId.slice(WS_CTRL_PREFIX.length);
+      if (inner) return inner;
+    }
+    if (isFriendInboxGroup(groupId) || groupId.startsWith('dm:')) return groupId;
+    return 'srv-nt98-core';
+  }
+
   private workspaceSecretBytesForGroup(groupId: string): Uint8Array {
-    const wsId = this.groups.get(groupId)?.workspaceId ?? 'srv-nt98-core';
+    const wsId = this.resolveWorkspaceIdForGroup(groupId);
     let secretBytes = this.workspaceSecrets.get(wsId);
     if (!secretBytes) {
       const b64 = this.getWorkspaceSecretB64Url(wsId);
@@ -2984,13 +3001,21 @@ export class LiveRelayClient {
   private async rootFor(groupId: string): Promise<Uint8Array> {
     let r = this.roots.get(groupId);
     if (!r) {
+      const expectedWs = this.groups.get(groupId)?.workspaceId;
+      const expectedSecB64 = expectedWs ? this.workspaceSecretB64.get(expectedWs) : undefined;
       if (this.querySecretOverride !== null) {
         r = await groupRootFor(groupId, this.querySecretOverride);
       } else {
         const wsSecret = this.workspaceSecretBytesForGroup(groupId);
         r = await exporter(wsSecret, 'nt98-workspace-group-root-v2', utf8(groupId), 32);
       }
-      this.roots.set(groupId, r);
+      if (
+        expectedWs !== undefined &&
+        this.groups.get(groupId)?.workspaceId === expectedWs &&
+        this.workspaceSecretB64.get(expectedWs) === expectedSecB64
+      ) {
+        this.roots.set(groupId, r);
+      }
     }
     return r;
   }
@@ -2999,11 +3024,19 @@ export class LiveRelayClient {
     const id = `${groupId}:${epoch}`;
     let k = this.keyCache.get(id);
     if (!k) {
+      const expectedWs = this.groups.get(groupId)?.workspaceId;
+      const expectedSecB64 = expectedWs ? this.workspaceSecretB64.get(expectedWs) : undefined;
       k = await deriveEpochKeys(await this.rootFor(groupId), epoch);
-      this.keyCache.set(id, k);
-      if (this.keyCache.size > 600) {
-        const first = this.keyCache.keys().next().value;
-        if (first) this.keyCache.delete(first);
+      if (
+        expectedWs !== undefined &&
+        this.groups.get(groupId)?.workspaceId === expectedWs &&
+        this.workspaceSecretB64.get(expectedWs) === expectedSecB64
+      ) {
+        this.keyCache.set(id, k);
+        if (this.keyCache.size > 600) {
+          const first = this.keyCache.keys().next().value;
+          if (first) this.keyCache.delete(first);
+        }
       }
     }
     return k;

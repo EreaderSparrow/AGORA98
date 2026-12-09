@@ -1870,6 +1870,8 @@ export interface InboundAppMessage {
   text: string;
   ts: number;
   epoch: number;
+  replayed?: boolean;
+  seq?: number;
 }
 
 export interface InboundReceipt {
@@ -2251,6 +2253,9 @@ export class LiveRelayClient {
   private base: string | null = null;
   private es: EventSource | null = null;
   private subSig = '';
+  private readonly createdAtMs = Date.now();
+  private lastMaxSeq = 0;
+  private initializedTags = new Set<string>();
   private refreshing = false;
   private refreshQueued = false;
   private healthTimer: ReturnType<typeof setInterval> | null = null;
@@ -2598,6 +2603,8 @@ export class LiveRelayClient {
       this.es?.close();
       this.es = null;
       this.subSig = '';
+      this.lastMaxSeq = 0;
+      this.initializedTags.clear();
       this.base = null;
       this.directTransport?.setRelayBaseUrl?.(null);
       this.directTransport?.onRelayDisconnected();
@@ -2631,6 +2638,8 @@ export class LiveRelayClient {
     this.es?.close();
     this.es = null;
     this.subSig = '';
+    this.lastMaxSeq = 0;
+    this.initializedTags.clear();
     this.base = null;
     this.directTransport?.setRelayBaseUrl?.(trimmed || DEFAULT_PUBLIC_RELAY_URL || DEFAULT_RELAY_URL);
     this.directTransport?.onRelayDisconnected();
@@ -2808,6 +2817,9 @@ export class LiveRelayClient {
     this.healthTimer = null;
     this.es?.close();
     this.es = null;
+    this.subSig = '';
+    this.lastMaxSeq = 0;
+    this.initializedTags.clear();
     this.directTransport?.onRelayDisconnected();
   }
 
@@ -2873,6 +2885,10 @@ export class LiveRelayClient {
         lastError: preProbed?.error ?? 'No Blind Relay reachable — autonomous peer simulator active',
       });
       return;
+    }
+    if (this.base !== foundUrl) {
+      this.lastMaxSeq = 0;
+      this.initializedTags.clear();
     }
     this.base = foundUrl;
     this.directTransport?.setRelayBaseUrl?.(foundUrl);
@@ -3001,13 +3017,22 @@ export class LiveRelayClient {
       want.push({ g, e }, { g, e: e + 1 });
       if (g === f.voice && e > 1) want.push({ g, e: e - 1 });
     }
-    // Friend-inbox & workspace/DM control groups next (active workspace first) so handshakes/calls/CRUD never drop
+    // Friend-inbox & server control groups first, then server channels, then accepted DM ctrl/chat groups
     const activeWs = f.active ? this.groups.get(f.active)?.workspaceId : undefined;
     const inboxGroups = [...this.groups.keys()].filter(isFriendInboxGroup);
     for (const g of inboxGroups) want.push({ g, e: this.getEpoch(g) });
-    const ctrlGroups = [...this.groups.keys()].filter(isWorkspaceControlGroup);
-    ctrlGroups.sort((a, b) => Number(this.groups.get(b)?.workspaceId === activeWs) - Number(this.groups.get(a)?.workspaceId === activeWs));
-    for (const g of ctrlGroups) want.push({ g, e: this.getEpoch(g) });
+    const allCtrlGroups = [...this.groups.keys()].filter(isWorkspaceControlGroup);
+    const serverCtrlGroups = allCtrlGroups.filter((g) => !g.slice(WS_CTRL_PREFIX.length).startsWith('dm:'));
+    const dmCtrlGroups = allCtrlGroups.filter((g) => g.slice(WS_CTRL_PREFIX.length).startsWith('dm:'));
+    serverCtrlGroups.sort((a, b) => Number(this.groups.get(b)?.workspaceId === activeWs) - Number(this.groups.get(a)?.workspaceId === activeWs));
+    for (const g of serverCtrlGroups) want.push({ g, e: this.getEpoch(g) });
+    for (const g of this.groups.keys()) {
+      if (!isControlPlaneGroup(g) && !g.startsWith('dm:')) {
+        want.push({ g, e: this.getEpoch(g) });
+      }
+    }
+    dmCtrlGroups.sort((a, b) => Number(this.groups.get(b)?.workspaceId === activeWs) - Number(this.groups.get(a)?.workspaceId === activeWs));
+    for (const g of dmCtrlGroups) want.push({ g, e: this.getEpoch(g) });
     for (const g of this.groups.keys()) want.push({ g, e: this.getEpoch(g) });
     const tags: string[] = [];
     const map = new Map<string, string>();
@@ -3038,7 +3063,13 @@ export class LiveRelayClient {
       const { tags, map } = await this.desiredTags();
       const sig = tags.slice().sort().join(',');
       if (!force && sig === this.subSig && this.es) return true;
-      const url = `${this.base}/v1/blind/stream?tags=${tags.join(',')}&client=${this.nonce}&replay=1`;
+      const allInitialized = tags.length > 0 && tags.every((t) => this.initializedTags.has(t));
+      const sinceSuffix = allInitialized && this.lastMaxSeq > 0 ? `&since=${this.lastMaxSeq}` : '';
+      const prevMap = this.tagMap;
+      const preReadyMap = new Map(prevMap);
+      for (const [tag, gId] of map) preReadyMap.set(tag, gId);
+      this.tagMap = preReadyMap;
+      const url = `${this.base}/v1/blind/stream?tags=${tags.join(',')}&client=${this.nonce}&replay=1${sinceSuffix}`;
       const next = new EventSource(url);
       next.addEventListener('envelope', (ev) => {
         void this.onEnvelopeRaw((ev as MessageEvent<string>).data);
@@ -3054,9 +3085,11 @@ export class LiveRelayClient {
         };
       });
       if (!ready) {
+        this.tagMap = prevMap;
         next.close();
         return false;
       }
+      for (const t of tags) this.initializedTags.add(t);
       const old = this.es;
       this.es = next;
       this.tagMap = map;
@@ -3247,7 +3280,7 @@ export class LiveRelayClient {
       ts: Date.now(),
       hello: true,
     });
-    await this.publishRaw(g, 'mls_app_msg', epoch, epoch, sealed);
+    await this.publishRaw(g, 'mls_app_msg', epoch, epoch, sealed, { no_replay: true });
   }
 
   private async ensureSigningBundle(): Promise<IdentityKeyBundle> {
@@ -3400,7 +3433,7 @@ export class LiveRelayClient {
         hello: true, // legacy clients: harmless presence ping, never a rendered message
         _ctrl: body,
       });
-      const r = await this.publishRaw(groupId, 'mls_app_msg', epoch, epoch, sealed, {}, opts);
+      const r = await this.publishRaw(groupId, 'mls_app_msg', epoch, epoch, sealed, { no_replay: true }, opts);
       return r.status === 200;
     } catch {
       return false;
@@ -3576,6 +3609,9 @@ export class LiveRelayClient {
   }
 
   private async dispatch(groupId: string, env: BlindWireEnvelope): Promise<void> {
+    if (typeof env.seq === 'number' && Number.isFinite(env.seq) && env.seq > this.lastMaxSeq) {
+      this.lastMaxSeq = env.seq;
+    }
     const h = this.handlers;
     if (env.kind === 'p2p_chunk_ready') {
       if (env.transfer_id !== undefined && env.chunk_index !== undefined) {
@@ -3625,24 +3661,31 @@ export class LiveRelayClient {
           this.leafHandles.set(m.leaf, sanitizeHandle(m.from));
         }
         if (m._ctrl !== undefined || isControlPlaneGroup(groupId)) {
-          if (env.sender_nonce === this.nonce) return; // own control echo
+          if (env.sender_nonce === this.nonce || env.replayed === true) return; // own echo or stale backlog ctrl
           if (isWorkspaceControlPayload(m._ctrl)) h.onControlMessage?.(groupId, m._ctrl);
           return;
         }
         if (m.hello) {
+          if (env.replayed === true) return;
           const cleanFrom = sanitizeHandle(m.from);
           h.onPresence?.({ handle: cleanFrom, wireLeaf: m.leaf, groupId });
           this.directTransport?.onPresenceHint(cleanFrom, m.leaf, groupId);
           return;
         }
+        const msgTs = Number(m.ts);
+        const isReplay =
+          env.replayed === true ||
+          (Number.isFinite(msgTs) && msgTs > 0 && msgTs < this.createdAtMs - 10_000);
         h.onAppMessage?.({
           groupId,
           id: String(m.id),
           from: sanitizeHandle(m.from),
           leaf: m.leaf,
           text: String(m.text),
-          ts: Number(m.ts),
+          ts: msgTs,
           epoch: env.epoch,
+          replayed: isReplay,
+          seq: env.seq,
         });
         return;
       }

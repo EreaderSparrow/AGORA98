@@ -60,7 +60,7 @@ function securityHeaders(req, extra = {}) {
   const hdrs = {
     'access-control-allow-origin': allowOrigin,
     'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
-    'access-control-allow-headers': 'content-type, authorization',
+    'access-control-allow-headers': 'content-type, authorization, last-event-id',
     'access-control-max-age': '600',
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
@@ -198,7 +198,7 @@ export function createBlindRelayServer(opts = {}) {
   }
 
   function fanout(env) {
-    const line = `event: envelope\ndata: ${JSON.stringify(env)}\n\n`;
+    const line = `id: ${env.seq}\nevent: envelope\ndata: ${JSON.stringify(env)}\n\n`;
     let delivered = 0;
     for (const s of state.subscribers) {
       if (s.tags.has(env.routing_tag_hex) && s.client !== env.sender_nonce) { s.res.write(line); delivered++; }
@@ -256,7 +256,7 @@ export function createBlindRelayServer(opts = {}) {
     state.counters.routed_envelopes++;
     if (b.kind === 'keystroke_dg') state.counters.routed_datagrams++;
     if (b.kind === 'sframe_media') state.counters.routed_sframe_packets++;
-    if (REPLAYABLE_KINDS.has(b.kind)) {
+    if (REPLAYABLE_KINDS.has(b.kind) && b.no_replay !== true) {
       let arr = state.tagReplay.get(b.routing_tag_hex);
       if (arr) {
         state.tagReplay.delete(b.routing_tag_hex);
@@ -310,6 +310,14 @@ export function createBlindRelayServer(opts = {}) {
     const tags = tagsParam.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
     if (!tags.length || tags.length > MAX_SSE_TAGS || !tags.every((t) => TAG_RE.test(t))) return bad(req, res, 400, 'INVALID_TAGS');
     const client = (url.searchParams.get('client') ?? '').slice(0, 128);
+    const excludeClient = client || (url.searchParams.get('exclude') ?? '').slice(0, 128);
+    const sinceQuery = Number(url.searchParams.get('since') ?? 0);
+    const lastEventId = Number(req.headers?.['last-event-id'] ?? 0);
+    const sinceSeq = Math.max(
+      0,
+      Number.isFinite(sinceQuery) && sinceQuery > 0 ? Math.floor(sinceQuery) : 0,
+      Number.isFinite(lastEventId) && lastEventId > 0 ? Math.floor(lastEventId) : 0,
+    );
     req.socket.setNoDelay(true); req.socket.setTimeout(0);
     res.writeHead(200, securityHeaders(req, { 'content-type': 'text/event-stream', connection: 'keep-alive', 'x-accel-buffering': 'no' }));
     const sub = { res, tags: new Set(tags), client };
@@ -321,12 +329,14 @@ export function createBlindRelayServer(opts = {}) {
         const list = state.tagReplay.get(tag);
         if (!list) continue;
         for (const env of list) {
-          if (env.sender_nonce !== client) backlog.push(env);
+          if (env.sender_nonce !== excludeClient && env.seq > sinceSeq) backlog.push(env);
         }
       }
       backlog.sort((a, b) => a.seq - b.seq);
       for (const env of backlog) {
-        if (!res.writableEnded) res.write(`event: envelope\ndata: ${JSON.stringify(env)}\n\n`);
+        if (!res.writableEnded) {
+          res.write(`id: ${env.seq}\nevent: envelope\ndata: ${JSON.stringify({ ...env, replayed: true })}\n\n`);
+        }
       }
     }
     const hb = setInterval(() => { if (!res.writableEnded) res.write(': keepalive\n\n'); }, keepaliveMs);

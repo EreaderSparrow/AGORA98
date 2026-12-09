@@ -58,6 +58,8 @@ pub const MAX_TAGS_PER_SUBSCRIBER: usize = 64;
 pub const SUBSCRIBER_QUEUE_DEPTH: usize = 64;
 pub const MAX_CONNECTIONS: usize = 1024;
 pub const RECENT_RING: usize = 64;
+pub const MAX_REPLAY_TAGS: usize = 256;
+pub const MAX_REPLAY_PER_TAG: usize = 48;
 pub const UDP_MAGIC: u8 = 0x98;
 pub const UDP_OP_SUBSCRIBE: u8 = 0x01;
 pub const UDP_OP_DATA: u8 = 0x02;
@@ -190,6 +192,15 @@ pub struct BlindEnvelope {
     pub total_chunks: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bao_hash_hex: Option<String>,
+    /// Monotonic relay sequence assigned on publish (emitted in SSE `data:` & `id:`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    /// True ONLY when delivered from the bounded volatile RAM `?replay=1` backlog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed: Option<bool>,
+    /// Ephemeral control/presence opt-out so `_ctrl` / `hello` envelopes never pollute `?replay=1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_replay: Option<bool>,
 }
 
 /// Recursively searches a JSON document for a forbidden cleartext key.
@@ -941,6 +952,7 @@ pub struct Relay {
     pub sse_keepalive: Duration,
     pub stats: Stats,
     recent: Mutex<VecDeque<RecentEnvelope>>,
+    tag_replay: Mutex<(VecDeque<RouteTag>, HashMap<RouteTag, VecDeque<BlindEnvelope>>)>,
     seq: AtomicU64,
     udp_subs: Mutex<HashMap<RouteTag, Vec<UdpSub>>>,
     started: Instant,
@@ -954,7 +966,10 @@ impl Default for Relay {
 
 fn sse_frame(env: &BlindEnvelope) -> Arc<str> {
     let json = serde_json::to_string(env).expect("envelope serializes");
-    Arc::from(format!("event: envelope\ndata: {json}\n\n"))
+    match env.seq {
+        Some(seq) => Arc::from(format!("id: {seq}\nevent: envelope\ndata: {json}\n\n")),
+        None => Arc::from(format!("event: envelope\ndata: {json}\n\n")),
+    }
 }
 
 impl Relay {
@@ -972,10 +987,51 @@ impl Relay {
             sse_keepalive,
             stats: Stats::default(),
             recent: Mutex::new(VecDeque::with_capacity(RECENT_RING)),
+            tag_replay: Mutex::new((VecDeque::new(), HashMap::new())),
             seq: AtomicU64::new(0),
             udp_subs: Mutex::new(HashMap::new()),
             started: Instant::now(),
         }
+    }
+
+    fn record_replay(&self, tag: RouteTag, env: BlindEnvelope) {
+        let mut g = self.tag_replay.lock();
+        let (order, map) = &mut *g;
+        if let Some(pos) = order.iter().position(|t| *t == tag) {
+            order.remove(pos);
+        } else {
+            while order.len() >= MAX_REPLAY_TAGS {
+                if let Some(evicted) = order.pop_front() {
+                    map.remove(&evicted);
+                }
+            }
+        }
+        order.push_back(tag);
+        let q = map.entry(tag).or_default();
+        if q.len() >= MAX_REPLAY_PER_TAG {
+            q.pop_front();
+        }
+        q.push_back(env);
+    }
+
+    fn replay_for_tags(&self, tags: &[RouteTag], exclude: &str, since_seq: u64) -> Vec<BlindEnvelope> {
+        let g = self.tag_replay.lock();
+        let mut out = Vec::new();
+        for tag in tags {
+            if let Some(list) = g.1.get(tag) {
+                for env in list {
+                    let s = env.seq.unwrap_or(0);
+                    if env.sender_nonce != exclude && s > since_seq {
+                        let mut item = env.clone();
+                        item.replayed = Some(true);
+                        item.no_replay = None;
+                        out.push(item);
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|e| e.seq.unwrap_or(0));
+        out
     }
 
     pub fn uptime_secs(&self) -> u64 {
@@ -1060,9 +1116,17 @@ impl Relay {
             }
         }
 
+        let store_replay = (env.kind == "mls_app_msg" || env.kind == "mls_commit") && env.no_replay != Some(true);
         let seq = self.record_recent(&tag, &env.kind, env.epoch, &payload);
-        let outcome = self.router.route(&tag, &env.sender_nonce, sse_frame(&env));
-        self.count_route(&env.kind, &outcome);
+        let mut wire = env;
+        wire.seq = Some(seq);
+        wire.replayed = None;
+        wire.no_replay = None;
+        if store_replay {
+            self.record_replay(tag, wire.clone());
+        }
+        let outcome = self.router.route(&tag, &wire.sender_nonce, sse_frame(&wire));
+        self.count_route(&wire.kind, &outcome);
         let delivered_to = if let RouteOutcome::Delivered(n) = outcome { n } else { 0 };
         Ok(PublishAck { seq, delivered_to, outcome })
     }
@@ -1100,6 +1164,9 @@ impl Relay {
             chunk_index: None,
             total_chunks: None,
             bao_hash_hex: None,
+            seq: Some(seq),
+            replayed: None,
+            no_replay: None,
         };
         let outcome = self.router.route(&env.routing_tag, "", sse_frame(&wire));
         self.count_route("sealed_welcome", &outcome);
@@ -1138,6 +1205,9 @@ impl Relay {
             chunk_index: Some(req.chunk_index),
             total_chunks: Some(req.total_chunks),
             bao_hash_hex: Some(req.bao_hash_hex),
+            seq: Some(seq),
+            replayed: None,
+            no_replay: None,
         };
         let outcome = self.router.route(&tag, &req.sender_nonce, sse_frame(&wire));
         self.count_route("p2p_chunk_ready", &outcome);
@@ -1377,6 +1447,7 @@ struct Request {
     query: String,
     origin: Option<String>,
     forwarded_ip: Option<String>,
+    last_event_id: Option<u64>,
     body: Vec<u8>,
 }
 
@@ -1484,6 +1555,7 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, RelayError> {
     let mut cf_ip: Option<String> = None;
     let mut xff_ip: Option<String> = None;
     let mut xri_ip: Option<String> = None;
+    let mut last_event_id: Option<u64> = None;
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
             let v = v.trim();
@@ -1493,6 +1565,8 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, RelayError> {
                 return Err(RelayError::BadRequest("CHUNKED_UNSUPPORTED"));
             } else if k.eq_ignore_ascii_case("origin") {
                 origin = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("last-event-id") && !v.is_empty() {
+                last_event_id = v.parse::<u64>().ok();
             } else if k.eq_ignore_ascii_case("cf-connecting-ip") && !v.is_empty() {
                 cf_ip = Some(v.to_string());
             } else if k.eq_ignore_ascii_case("x-forwarded-for") && !v.is_empty() {
@@ -1530,7 +1604,7 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, RelayError> {
     }
     body.truncate(content_length);
     let forwarded_ip = cf_ip.or(xff_ip).or(xri_ip);
-    Ok(Request { method, path: path.to_string(), query: query.to_string(), origin, forwarded_ip, body })
+    Ok(Request { method, path: path.to_string(), query: query.to_string(), origin, forwarded_ip, last_event_id, body })
 }
 
 async fn write_response(w: &mut (impl AsyncWriteExt + Unpin), code: u16, ctype: &str, origin: Option<&str>, body: &[u8]) -> std::io::Result<()> {
@@ -1538,7 +1612,7 @@ async fn write_response(w: &mut (impl AsyncWriteExt + Unpin), code: u16, ctype: 
     let vary = if ao == "*" { "" } else { "Vary: Origin\r\n" };
     let retry_after = if code == 429 { "Retry-After: 1\r\n" } else { "" };
     let head = format!(
-        "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: {ao}\r\n{vary}Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, authorization\r\n{retry_after}Connection: close\r\n\r\n",
+        "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: {ao}\r\n{vary}Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, authorization, last-event-id\r\n{retry_after}Connection: close\r\n\r\n",
         status_text(code),
         body.len()
     );
@@ -1641,7 +1715,7 @@ async fn handle_conn(relay: Arc<Relay>, mut stream: TcpStream, peer_ip: std::net
         ("GET" | "POST", "/v1/blind/ice-servers") => Ok((200, Relay::ice_servers_json())),
         ("GET", "/v1/blind/inspect") => Ok((200, relay.inspect_json())),
         ("GET", "/v1/blind/stream") => {
-            serve_sse(relay, stream, &req.query, origin, &mut shutdown).await;
+            serve_sse(relay, stream, &req.query, origin, req.last_event_id, &mut shutdown).await;
             return;
         }
         ("POST", "/v1/blind/publish") => parse_json_guarded(&req.body, &relay)
@@ -1693,6 +1767,7 @@ async fn handle_conn(relay: Arc<Relay>, mut stream: TcpStream, peer_ip: std::net
                 if let Some(tag) = query_param(&req.query, "tag").and_then(|t| parse_tag(&t)) {
                     let client = query_param(&req.query, "client").unwrap_or_default();
                     let meta = serde_json::to_vec(&serde_json::json!({"transfer_id": tid, "vanished": true})).unwrap();
+                    let seq = relay.record_recent(&tag, "p2p_vanish", 0, &meta);
                     let wire = BlindEnvelope {
                         routing_tag_hex: to_hex(&tag),
                         sender_nonce: client.clone(),
@@ -1704,8 +1779,10 @@ async fn handle_conn(relay: Arc<Relay>, mut stream: TcpStream, peer_ip: std::net
                         chunk_index: None,
                         total_chunks: None,
                         bao_hash_hex: None,
+                        seq: Some(seq),
+                        replayed: None,
+                        no_replay: None,
                     };
-                    relay.record_recent(&tag, "p2p_vanish", 0, &meta);
                     let outcome = relay.router.route(&tag, &client, sse_frame(&wire));
                     relay.count_route("p2p_vanish", &outcome);
                 }
@@ -1732,10 +1809,21 @@ async fn handle_conn(relay: Arc<Relay>, mut stream: TcpStream, peer_ip: std::net
     };
 }
 
-async fn serve_sse(relay: Arc<Relay>, stream: TcpStream, query: &str, origin: Option<&str>, shutdown: &mut watch::Receiver<bool>) {
+async fn serve_sse(
+    relay: Arc<Relay>,
+    stream: TcpStream,
+    query: &str,
+    origin: Option<&str>,
+    last_event_id: Option<u64>,
+    shutdown: &mut watch::Receiver<bool>,
+) {
     let (mut rd, mut wr) = stream.into_split();
     let tags: Option<Vec<RouteTag>> = query_param(query, "tags").map(|t| t.split(',').filter(|s| !s.is_empty()).map(parse_tag).collect::<Option<Vec<_>>>()).unwrap_or(None);
     let client = query_param(query, "client").unwrap_or_default();
+    let exclude = if client.is_empty() { query_param(query, "exclude").unwrap_or_default() } else { client.clone() };
+    let since_param = query_param(query, "since").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let since_seq = since_param.max(last_event_id.unwrap_or(0));
+    let want_replay = query_param(query, "replay").as_deref() == Some("1");
     let Some(tags) = tags else {
         let e = RelayError::BadRequest("BAD_TAGS");
         let _ = write_json(&mut wr, e.status(), origin, &e.to_json()).await;
@@ -1752,10 +1840,18 @@ async fn serve_sse(relay: Arc<Relay>, stream: TcpStream, query: &str, origin: Op
     let ao = allow_origin_header(origin);
     let vary = if ao == "*" { "" } else { "Vary: Origin\r\n" };
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: {ao}\r\n{vary}Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nX-Accel-Buffering: no\r\n\r\nevent: ready\ndata: {{\"ok\":true}}\n\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: {ao}\r\n{vary}Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, authorization, last-event-id\r\nX-Accel-Buffering: no\r\n\r\nevent: ready\ndata: {{\"ok\":true}}\n\n"
     );
     if wr.write_all(head.as_bytes()).await.is_err() {
         return;
+    }
+    if want_replay {
+        for env in relay.replay_for_tags(&tags, &exclude, since_seq) {
+            let frame = sse_frame(&env);
+            if wr.write_all(frame.as_bytes()).await.is_err() {
+                return;
+            }
+        }
     }
     let period = relay.sse_keepalive.max(Duration::from_millis(5));
     let mut hb = tokio::time::interval(period);
@@ -2254,6 +2350,9 @@ mod tests {
             chunk_index: None,
             total_chunks: None,
             bao_hash_hex: None,
+            seq: None,
+            replayed: None,
+            no_replay: None,
         }
     }
 
@@ -2687,6 +2786,66 @@ mod tests {
         assert_eq!(h.relay.p2p.bytes_used(), 0, "p2p_vanish with transfer_id purges in-RAM chunks");
 
         drop(rx);
+        h.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sse_replay_cursor_and_no_replay_exclusion() {
+        let h = spawn_server(ServerConfig {
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            udp_bind: None,
+            ..ServerConfig::default()
+        })
+        .await
+        .unwrap();
+        let a = h.http_addr;
+        let th = to_hex(&tag(0x77));
+
+        let m1 = envelope_json(&th, "alice", "mls_app_msg", 1, b"chat-msg-1");
+        let (st1, b1) = http_request(a, "POST", "/v1/blind/publish", &m1).await.unwrap();
+        assert_eq!(st1, 200);
+        let s1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        let seq1 = s1["seq"].as_u64().unwrap();
+
+        let ctrl = serde_json::to_vec(&serde_json::json!({
+            "routing_tag_hex": th,
+            "sender_nonce": "alice",
+            "kind": "mls_app_msg",
+            "epoch": 1,
+            "payload_b64": b64::encode(b"ephemeral-ctrl"),
+            "no_replay": true
+        }))
+        .unwrap();
+        let (stc, _) = http_request(a, "POST", "/v1/blind/publish", &ctrl).await.unwrap();
+        assert_eq!(stc, 200);
+
+        let m2 = envelope_json(&th, "alice", "mls_app_msg", 1, b"chat-msg-2");
+        let (st2, _) = http_request(a, "POST", "/v1/blind/publish", &m2).await.unwrap();
+        assert_eq!(st2, 200);
+
+        // 1. Late joiner without since receives both chat messages tagged replayed:true, NOT ephemeral-ctrl
+        let mut s_full = TcpStream::connect(a).await.unwrap();
+        let req_full = format!(
+            "GET /v1/blind/stream?tags={th}&client=bob&replay=1 HTTP/1.1\r\nHost: {a}\r\nAccept: text/event-stream\r\n\r\n"
+        );
+        s_full.write_all(req_full.as_bytes()).await.unwrap();
+        let txt_full = sse_read_until(&mut s_full, &b64::encode(b"chat-msg-2")).await.unwrap();
+        assert!(txt_full.contains(&b64::encode(b"chat-msg-1")));
+        assert!(txt_full.contains("\"replayed\":true"));
+        assert!(!txt_full.contains(&b64::encode(b"ephemeral-ctrl")));
+
+        // 2. Reconnect with ?since=seq1 skips chat-msg-1 and delivers only chat-msg-2
+        let mut s_since = TcpStream::connect(a).await.unwrap();
+        let req_since = format!(
+            "GET /v1/blind/stream?tags={th}&client=bob&replay=1&since={seq1} HTTP/1.1\r\nHost: {a}\r\nAccept: text/event-stream\r\n\r\n"
+        );
+        s_since.write_all(req_since.as_bytes()).await.unwrap();
+        let txt_since = sse_read_until(&mut s_since, &b64::encode(b"chat-msg-2")).await.unwrap();
+        assert!(!txt_since.contains(&b64::encode(b"chat-msg-1")));
+        assert!(txt_since.contains("\"replayed\":true"));
+
+        drop(s_full);
+        drop(s_since);
         h.shutdown().await;
     }
 }

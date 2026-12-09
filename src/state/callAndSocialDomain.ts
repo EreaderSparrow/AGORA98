@@ -131,23 +131,27 @@ export function isInternalNonServerWorkspaceId(wsId: string): boolean {
   );
 }
 
-function normalizeSeedBytes(secretSeedHex: string): Promise<Uint8Array> {
+const EMPTY_SALT = new Uint8Array(0);
+
+async function normalizeSeedBytes(secretSeedHex: string): Promise<Uint8Array> {
   const clean = String(secretSeedHex ?? '').trim().toLowerCase();
   if (/^[0-9a-f]{64}$/.test(clean)) {
-    return Promise.resolve(fromHex(clean));
+    return fromHex(clean);
   }
-  return sha256(utf8(`nt98-seed-normalize-v1:${clean || 'default'}`));
+  if (/^[0-9a-f]{32,128}$/.test(clean) && clean.length % 2 === 0) {
+    return sha256(utf8('nt98-identity-seed-norm-v1'), fromHex(clean));
+  }
+  return sha256(utf8('nt98-identity-seed-norm-v1'), utf8(clean || 'nt98-empty-seed'));
 }
 
 async function fallbackDeriveIdentityBundle(secretSeedHex: string): Promise<DeterministicIdentityBundle> {
   const seedBytes = await normalizeSeedBytes(secretSeedHex);
   const canonicalSeedHex = toHex(seedBytes);
-  const salt = utf8('nt98-identity-bundle-v1');
 
   const [edSeed, dhSeed, inboxBytes] = await Promise.all([
-    hkdfBytes(seedBytes, salt, utf8('ed25519-private-seed'), 32),
-    hkdfBytes(seedBytes, salt, utf8('x25519-private-seed'), 32),
-    hkdfBytes(seedBytes, salt, utf8('friend-inbox-secret'), 32),
+    hkdfBytes(seedBytes, EMPTY_SALT, utf8('nt98-identity-ed25519-v1'), 32),
+    hkdfBytes(seedBytes, EMPTY_SALT, utf8('nt98-identity-x25519-v1'), 32),
+    hkdfBytes(seedBytes, EMPTY_SALT, utf8('nt98-friend-inbox-v1'), 32),
   ]);
 
   let edPrivateKey: CryptoKey | null = null;
@@ -174,7 +178,7 @@ async function fallbackDeriveIdentityBundle(secretSeedHex: string): Promise<Dete
     /* WebCrypto Ed25519 unavailable in this engine: use deterministic HKDF public digest */
   }
   if (!publicKeyHex) {
-    publicKeyHex = toHex(await hkdfBytes(edSeed, salt, utf8('ed25519-pub-fallback'), 32));
+    publicKeyHex = toHex(await hkdfBytes(edSeed, EMPTY_SALT, utf8('nt98-ed25519-fallback-pub-v1'), 32));
   }
 
   let x25519PrivateKey: CryptoKey | null = null;
@@ -196,7 +200,7 @@ async function fallbackDeriveIdentityBundle(secretSeedHex: string): Promise<Dete
     /* WebCrypto X25519 unavailable in this engine: use deterministic HKDF public digest */
   }
   if (!dhPublicKeyHex) {
-    dhPublicKeyHex = toHex(await hkdfBytes(dhSeed, salt, utf8('x25519-pub-fallback'), 32));
+    dhPublicKeyHex = toHex(await hkdfBytes(dhSeed, EMPTY_SALT, utf8('nt98-x25519-fallback-pub-v1'), 32));
   }
 
   const inboxSecretB64Url = b64urlEncode(inboxBytes);
@@ -209,9 +213,22 @@ async function fallbackDeriveIdentityBundle(secretSeedHex: string): Promise<Dete
     if (!/^[0-9a-f]{64}$/.test(cleanPeerHex)) {
       throw new Error('Peer dhPublicKeyHex must be 64 hex chars (32 bytes)');
     }
+    if (typeof relayBridge.derivePairwiseEcdhSecretB64Url === 'function') {
+      try {
+        return await relayBridge.derivePairwiseEcdhSecretB64Url(
+          dhSeed,
+          dhPublicKeyHex,
+          cleanPeerHex,
+          contextLabel,
+        );
+      } catch {
+        /* fallback if primary curve ops fail cleanly */
+      }
+    }
     const peerPubBytes = fromHex(cleanPeerHex);
-    const sortedPubPair = [dhPublicKeyHex, cleanPeerHex].sort().join(':');
-    const info = utf8(`${contextLabel}:${sortedPubPair}`);
+    const sortedPubPair = [dhPublicKeyHex, cleanPeerHex].sort().join('|');
+    const salt = utf8(contextLabel);
+    const info = utf8(`${contextLabel}|${sortedPubPair}`);
 
     if (x25519PrivateKey) {
       try {
@@ -227,24 +244,19 @@ async function fallbackDeriveIdentityBundle(secretSeedHex: string): Promise<Dete
           x25519PrivateKey,
           256,
         );
-        const derived = await hkdfBytes(
-          new Uint8Array(sharedBits),
-          utf8('nt98-x25519-dm-salt-v1'),
-          info,
-          32,
-        );
-        return b64urlEncode(derived);
+        const sharedBytes = new Uint8Array(sharedBits);
+        let nonZero = 0;
+        for (let i = 0; i < sharedBytes.length; i++) nonZero |= sharedBytes[i];
+        if (nonZero !== 0) {
+          const derived = await hkdfBytes(sharedBytes, salt, info, 32);
+          return b64urlEncode(derived);
+        }
       } catch {
         /* fall through to deterministic symmetric fallback if peer pubkey was non-X25519 fallback */
       }
     }
 
-    const fallbackBytes = await hkdfBytes(
-      utf8(sortedPubPair),
-      utf8('nt98-dh-fallback-salt-v1'),
-      info,
-      32,
-    );
+    const fallbackBytes = await hkdfBytes(utf8(sortedPubPair), salt, info, 32);
     return b64urlEncode(fallbackBytes);
   };
 

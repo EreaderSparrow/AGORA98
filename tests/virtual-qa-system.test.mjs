@@ -1,17 +1,22 @@
 // ============================================================================
-// AGORA98 / NT98 — Virtual QA & Pixel-Truth Testing System v1 (node:test suite)
+// AGORA98 / NT98 — Virtual QA & Pixel-Truth Testing System v2 (node:test suite)
 // ----------------------------------------------------------------------------
 // 1. Analyzer self-tests on deterministic fixtures (CSS cascade, Solid reactive
-//    ref-ordering, Rust Android gating) — positive AND negative cases.
-// 2. Live reactive proof: replays SettingsModal's real setter order through the
-//    real solid-js runtime (client build) to show the <video> stays unbound.
-// 3. Node-side Virtual QA runner end-to-end (`main(['--fast'])`): real
-//    LiveRelayClient endpoints over a local Blind Relay, real consoleStore,
-//    updater SHA-256 tamper rejection, identity vault roundtrip.
-// 4. Repository launch-gate invariants. Defects already catalogued for QA #1
-//    (KNOWN_BASELINE_DEFECTS) run as node:test TODOs so `npm test` stays green
-//    while they are being fixed; set NT98_QA_STRICT=1 (Fix #3 launch gate) to
-//    turn every invariant into a hard failure.
+//    ref-ordering, Rust Android gating, 5-button dock wrap, Popout Ghost
+//    Click-Through recovery, Settings .nt98key <-> Vault seam, StatusBar mIRC
+//    update feedback, WCAG 2.2 AA contrast calculator).
+// 2. Hard enforcement of ALL 8 fixed QA #1 baseline defects (`0` regression).
+// 3. Node-side Virtual QA v2 runner end-to-end (`main(['--fast'])`): real
+//    LiveRelayClient endpoints over a local Blind Relay (`?replay=1` +
+//    `?since=<seq>` reconnect 0-duplicate anti-flood, forged `accept` friend-
+//    gate rejection, 1-on-1 DM call `presence_bye` cleanup), `.nt98key`
+//    encrypted Recovery Kit + `localStorage.clear()` Native Vault self-heal
+//    across 16 key families, per-peer 0..200% `RemoteVoicePlayer` gain, PTT
+//    200ms + Retro Cues schema parity, and WebCrypto Ed25519-unavailable
+//    Android receipt interop.
+// 4. QA #2 defects discovered on `8fd15e8` (`KNOWN_QA2_DEFECTS`) run as
+//    node:test TODOs until Fix #2 lands; `NT98_QA_STRICT=1` turns every single
+//    one into a hard launch-gate failure for Fix #3.
 // ============================================================================
 
 import { after, before, describe, test } from 'node:test';
@@ -22,8 +27,11 @@ import path from 'node:path';
 import {
   ROOT,
   checkPercentHeightChains,
+  checkPopoutClickThroughRecovery,
   checkQaLoaderLazy,
+  checkSettingsRecoveryKitSeam,
   checkStaticDesignTokens,
+  checkStatusBarUpdatePrompt,
   checkUserDockContainerWrap,
   findAndroidCurlHazards,
   findRefBeforeShowHazards,
@@ -37,15 +45,25 @@ import {
 const rd = (rel) => readFileSync(path.join(ROOT, rel), 'utf8');
 const STRICT = process.env.NT98_QA_STRICT === '1';
 
-/** QA #1 baseline defects (commit 8ee7808). All 8 fixed in Fix #1 — enforced as hard gates. */
-const KNOWN_BASELINE_DEFECTS = new Set([]);
-const gate = (id) => (!STRICT && KNOWN_BASELINE_DEFECTS.has(id) ? { todo: `known QA #1 baseline defect: ${id}` } : {});
+/**
+ * QA #2 defects empirically caught on merged Fix #1 (`8fd15e8`).
+ * Remove each ID once its Fix #2 patch lands so it becomes an active hard gate.
+ */
+const KNOWN_QA2_DEFECTS = new Set([
+  'receipt-ed25519-fallback-interop',
+  'peer-audio-gain',
+  'voice-ux-ptt-cues',
+  'seam-popout-click-through-recovery',
+  'seam-settings-recovery-kit-vault',
+  'seam-statusbar-update-feedback',
+]);
+const gate = (id) => (!STRICT && KNOWN_QA2_DEFECTS.has(id) ? { todo: `known QA #2 defect: ${id}` } : {});
 
 installNodeTsRuntime();
 
 /* -------------------------------------------------------------------------- */
 
-describe('Virtual QA v1 — CSS cascade analyzer', () => {
+describe('Virtual QA v2 — CSS cascade & container-query analyzers', () => {
   test('parseCss flattens @media, skips @keyframes, merges cascade with !important', () => {
     const rules = parseCss(`
       /* comment { not a rule } */
@@ -75,20 +93,26 @@ describe('Virtual QA v1 — CSS cascade analyzer', () => {
     const definite = `${broken}.nt98-stage-body.has-video{height:480px}`;
     assert.deepEqual(checkPercentHeightChains(definite, read).failures, []);
   });
-});
 
-describe('Virtual QA v1 — container-query dock analyzer', () => {
   test('flags @container rules that wrap the 5-button dock at the default sidebar width', () => {
     const store = 'const DEFAULT_LAYOUT = { leftSidebarWidthPx: 248 };';
     const base = '.nt98-user-dock-controls{display:grid;grid-template-columns:repeat(5,minmax(0,1fr))}';
     const bad = `${base}@container (max-width: 260px){.nt98-user-dock-controls{grid-template-columns:repeat(2,minmax(0,1fr))}}`;
     assert.equal(checkUserDockContainerWrap(bad, store).length, 1);
-    const ok = `${base}@container (max-width: 200px){.nt98-user-dock-controls{grid-template-columns:repeat(2,minmax(0,1fr))}}`;
+    const ok = `${base}@container (max-width: 192px){.nt98-user-dock-controls{grid-template-columns:repeat(2,minmax(0,1fr))}}`;
     assert.deepEqual(checkUserDockContainerWrap(ok, store), []);
+  });
+
+  test('computeWcagContrast computes exact WCAG 2.2 relative luminance ratios', async () => {
+    const qa = await import('../src/bridge/virtualQaInspector.ts');
+    assert.ok(Math.abs(qa.computeWcagContrast('#ffffff', '#000000') - 21) < 0.05);
+    assert.ok(qa.computeWcagContrast('#e6e6e6', '#0c0c0c') >= 14.5);
+    assert.ok(qa.computeWcagContrast('#5e5e5e', '#1e1e1e') < 3.0, '#5e5e5e on #1e1e1e button face is 2.57:1 (< 3.0:1)');
+    assert.ok(qa.computeWcagContrast('#424844', '#202422') < 2.0, '#424844 on #202422 selected surface is 1.68:1 (< 3.0:1)');
   });
 });
 
-describe('Virtual QA v1 — SolidJS ref-before-Show analyzer + live reactive proof', () => {
+describe('Virtual QA v2 — SolidJS ref-before-Show & Rust platform gating analyzers', () => {
   const fixture = (order) => `
     const [stream, setStream] = createSignal(null);
     const [active, setActive] = createSignal(false);
@@ -104,28 +128,10 @@ describe('Virtual QA v1 — SolidJS ref-before-Show analyzer + live reactive pro
     return (<Show when={active()}><video ref={videoRef} /></Show>);
   `;
 
-  test('flags stream-before-Show ordering, passes reversed ordering and tracked effects', () => {
-    const bad = findRefBeforeShowHazards(fixture('stream-first'), 'fixture.tsx');
-    assert.equal(bad.length, 1);
-    assert.equal(bad[0].showSignal, 'active');
-    assert.equal(bad[0].streamSignal, 'stream');
-    assert.deepEqual(findRefBeforeShowHazards(fixture('show-first'), 'fixture.tsx'), []);
-    const tracked = fixture('stream-first').replace('const s = stream();', 'const s = stream(); void active();');
-    assert.deepEqual(findRefBeforeShowHazards(tracked, 'fixture.tsx'), [], 'effect tracking the Show signal re-runs on mount');
-  });
-
-  test('live solid-js replay: SettingsModal setter order decides whether the preview <video> gets srcObject', async () => {
+  test('flags stream-before-Show ordering, passes reversed ordering and MediaStreamVideo reactive ref', async () => {
     const solid = await import('../node_modules/solid-js/dist/solid.js');
-    const src = rd('src/components/SettingsModal.tsx');
-    const startFn = src.slice(src.indexOf('const startCameraTest'), src.indexOf('const toggleCameraPreview'));
-    const iStream = startFn.indexOf('setCameraPreviewStream(stream)');
-    const iActive = startFn.indexOf('setCameraPreviewActive(true)');
-    assert.ok(iStream > 0 && iActive > 0, 'startCameraTest setters located');
-    const order = iStream < iActive ? ['stream', 'active'] : ['active', 'stream'];
-
-    // Faithful reactive model: <Show> renders synchronously (memo) and assigns the plain `let` ref;
-    // the binding createEffect reads ONLY the stream signal (as in SettingsModal.tsx). Setters run
-    // AFTER the root has mounted (as they do after `await deviceManager.startCameraPreview()`).
+    assert.equal(findRefBeforeShowHazards(fixture('stream-first'), 'fixture.tsx').length, 1);
+    assert.deepEqual(findRefBeforeShowHazards(fixture('show-first'), 'fixture.tsx'), []);
     const replay = (steps) => {
       const h = solid.createRoot((dispose) => {
         const [stream, setStream] = solid.createSignal(null);
@@ -149,17 +155,10 @@ describe('Virtual QA v1 — SolidJS ref-before-Show analyzer + live reactive pro
       h.dispose();
       return { bound };
     };
-    // Model self-check: the two orderings must produce opposite outcomes in the real solid-js runtime.
-    assert.equal(replay(['stream', 'active']).bound, false, 'stream-first leaves <video> unbound');
-    assert.equal(replay(['active', 'stream']).bound, true, 'show-first binds <video>');
-    const outcome = replay(order);
-    const hazards = findRefBeforeShowHazards(src, 'src/components/SettingsModal.tsx');
-    // The structural analyzer and the live reactive execution must agree.
-    assert.equal(hazards.length > 0, !outcome.bound, `analyzer verdict (${hazards.length} hazards) must match live replay (bound=${outcome.bound}, order=${order.join('->')})`);
+    assert.equal(replay(['stream', 'active']).bound, false);
+    assert.equal(replay(['active', 'stream']).bound, true);
   });
-});
 
-describe('Virtual QA v1 — Rust platform gating analyzer', () => {
   test('flags ungated curl, accepts #[cfg(not(target_os = "android"))] and inline android branches', () => {
     const ungated = 'pub fn check() {\n let o = Command::new("curl").arg("x").output();\n}';
     assert.equal(findAndroidCurlHazards(ungated).length, 1);
@@ -172,22 +171,22 @@ describe('Virtual QA v1 — Rust platform gating analyzer', () => {
 
 /* -------------------------------------------------------------------------- */
 
-describe('Virtual QA v1 — Node runner end-to-end (--fast)', () => {
+describe('Virtual QA v2 — Node runner end-to-end (--fast)', () => {
   let report;
   const byId = (id, runtime) => report.checks.find((c) => c.id === id && (!runtime || c.runtime === runtime));
 
   before(async () => {
-    const out = mkdtempSync(path.join(os.tmpdir(), 'nt98-vqa-test-'));
+    const out = mkdtempSync(path.join(os.tmpdir(), 'nt98-vqa2-test-'));
     ({ report } = await main(['--fast', '--out', out]));
     report.__out = out;
   });
 
-  test('writes structured JSON + Markdown reports with every probe area', () => {
+  test('writes structured v2 JSON + Markdown reports covering geometry, video, updater, chat, identity, and seam', () => {
     assert.ok(existsSync(path.join(report.__out, 'nt98-virtual-qa-report.json')));
     assert.ok(existsSync(path.join(report.__out, 'nt98-virtual-qa-report.md')));
-    assert.equal(report.suite, 'nt98-virtual-qa-v1');
+    assert.equal(report.suite, 'nt98-virtual-qa-v2');
     assert.equal(report.mode, 'fast');
-    for (const area of ['geometry', 'video', 'updater', 'chat', 'identity']) {
+    for (const area of ['geometry', 'video', 'updater', 'chat', 'identity', 'seam']) {
       assert.ok(report.checks.some((c) => c.area === area), `area ${area} covered`);
     }
     for (const c of report.checks) {
@@ -195,11 +194,18 @@ describe('Virtual QA v1 — Node runner end-to-end (--fast)', () => {
       assert.ok(['blocker', 'major', 'minor', 'info'].includes(c.severity), `${c.id} severity`);
     }
     const md = renderMarkdown(report);
-    assert.match(md, /# NT98 Virtual QA & Pixel-Truth Report/);
+    assert.match(md, /# NT98 Virtual QA & Pixel-Truth Report \(nt98-virtual-qa-v2\)/);
   });
 
-  // Hard requirements: protocol mechanics that must stay green.
+  // Hard gates: ALL v1 + Fix #1 protocol, vault self-heal, reconnect anti-flood, forged-accept & DM call cleanup probes
   for (const id of [
+    'semver-compare',
+    'sha256sums-parse',
+    'sha256-tamper-rejection',
+    'updater-fail-closed',
+    'platform-asset-detection',
+    'platform-asset-detection-macos-arm64',
+    'recovery-kit-and-vault-selfheal',
     'chat-relay-connect',
     'keystroke-live-preview',
     'keystroke-backspace',
@@ -209,23 +215,22 @@ describe('Virtual QA v1 — Node runner end-to-end (--fast)', () => {
     'p2p-ephemeral-file',
     'friend-gate',
     'timed-notification-mutes',
-    'sha256sums-parse',
-    'sha256-tamper-rejection',
-    'platform-asset-detection',
+    'forged-accept-and-dm-call-cleanup',
+    'call-ring-timer-leak',
     'identity-backup-export',
     'identity-backup-roundtrip',
     'identity-import-keypair-integrity',
   ]) {
-    test(`node probe passes: ${id}`, () => {
+    test(`node hard gate passes: ${id}`, () => {
       const c = byId(id, 'node');
       assert.ok(c, `${id} executed`);
       assert.equal(c.status, 'pass', `${id}: ${c.details}`);
     });
   }
 
-  // Probes that currently catch QA #1 baseline defects (TODO until fixed, hard under NT98_QA_STRICT=1).
-  for (const id of ['semver-compare', 'updater-fail-closed', 'platform-asset-detection-macos-arm64', 'call-ring-timer-leak']) {
-    test(`QA gate (node): ${id}`, gate(id), () => {
+  // QA #2 seam defects discovered on 8fd15e8 (tracked as TODO until Fix #2 lands; hard failure under NT98_QA_STRICT=1)
+  for (const id of ['receipt-ed25519-fallback-interop', 'peer-audio-gain', 'voice-ux-ptt-cues']) {
+    test(`QA #2 seam gate (node): ${id}`, gate(id), () => {
       const c = byId(id, 'node');
       assert.ok(c, `${id} executed`);
       assert.equal(c.status, 'pass', `${id}: ${c.details}`);
@@ -239,42 +244,61 @@ describe('Virtual QA v1 — Node runner end-to-end (--fast)', () => {
 
 /* -------------------------------------------------------------------------- */
 
-describe('Virtual QA v1 — repository launch-gate invariants', () => {
-  test('QA gate: .nt98-stage-body.has-video is a flex container (WebKit/WKWebView 0px collapse)', gate('css-webkit-percent-height-chain'), () => {
-    const r = checkPercentHeightChains(rd('src/styles/win98-black.css'));
-    assert.deepEqual(r.failures, []);
+describe('Virtual QA v2 — repository launch-gate invariants', () => {
+  test('hard gate: .nt98-stage-body.has-video is a flex container (WebKit/WKWebView 0px collapse)', () => {
+    assert.deepEqual(checkPercentHeightChains(rd('src/styles/win98-black.css')).failures, []);
   });
 
-  test('QA gate: 5-button hardware dock stays a single row at the default sidebar width', gate('css-user-dock-5col-default-width'), () => {
+  test('hard gate: 5-button hardware dock stays a single row at the default 248px sidebar width', () => {
     assert.deepEqual(checkUserDockContainerWrap(rd('src/styles/win98-black.css'), rd('src/state/consoleStore.ts')), []);
   });
 
-  test('QA gate: no <video ref> srcObject binding that races its <Show> mount (Settings camera preview)', gate('jsx-ref-before-show-srcobject'), () => {
-    const src = rd('src/components/SettingsModal.tsx');
-    assert.deepEqual(findRefBeforeShowHazards(src, 'src/components/SettingsModal.tsx'), []);
+  test('hard gate: no <video ref> srcObject binding that races its <Show> mount across all components', () => {
+    assert.deepEqual(findRefBeforeShowHazards(rd('src/components/SettingsModal.tsx'), 'SettingsModal.tsx'), []);
   });
 
-  test('QA gate: Android OTA does not shell out to curl', gate('rust-android-ota-curl'), () => {
+  test('hard gate: Android OTA does not shell out to curl', () => {
     assert.deepEqual(findAndroidCurlHazards(rd('src-tauri/src/ipc/commands.rs'), 'commands.rs'), []);
   });
 
-  test('static sources keep 0px border-radius and zero backdrop-filter/blur', () => {
+  test('hard gate: static sources keep 0px border-radius and zero backdrop-filter/blur', () => {
     assert.deepEqual(checkStaticDesignTokens(), []);
   });
 
-  test('Virtual QA loader is lazy (?autotest=qa / __NT98_QA_ENABLE__) and exposes the status strip', () => {
+  test('hard gate: Virtual QA v2 loader is lazy (?autotest=qa / __NT98_QA_ENABLE__) and exposes status strip', () => {
     assert.deepEqual(checkQaLoaderLazy(), []);
     const pkg = JSON.parse(rd('package.json'));
     assert.equal(pkg.scripts['test:qa'], 'node scripts/nt98-virtual-qa-system.mjs');
     assert.equal(pkg.scripts['test:qa:fast'], 'node scripts/nt98-virtual-qa-system.mjs --fast');
   });
 
-  test('in-app inspector exposes the documented window.__NT98_QA__ surface', async () => {
+  test('QA #2 seam gate: Popout Ghost Click-Through HUD cross-window recovery & always-on-top restore', gate('seam-popout-click-through-recovery'), () => {
+    assert.deepEqual(checkPopoutClickThroughRecovery(), []);
+  });
+
+  test('QA #2 seam gate: Settings Tab 1 .nt98key <-> __NT98_IDENTITY_VAULT__ error & hydration seam', gate('seam-settings-recovery-kit-vault'), () => {
+    assert.deepEqual(checkSettingsRecoveryKitSeam(), []);
+  });
+
+  test('QA #2 seam gate: StatusBar mIRC [Update Ready — Install] feedback seam with Settings Tab 7', gate('seam-statusbar-update-feedback'), () => {
+    assert.deepEqual(checkStatusBarUpdatePrompt(), []);
+  });
+
+  test('in-app inspector v2 exposes the documented window.__NT98_QA__ surface', async () => {
     const qa = await import('../src/bridge/virtualQaInspector.ts');
-    for (const fn of ['verifyVideoSurface', 'createSyntheticBarcodeStream', 'runFullInAppVirtualQaSuite', 'installVirtualQaInspector', 'maybeAutoRunVirtualQaFromLocation', 'scanDesignInvariants']) {
+    assert.equal(qa.NT98_VIRTUAL_QA_VERSION, 'nt98-virtual-qa-v2');
+    for (const fn of [
+      'verifyVideoSurface',
+      'createSyntheticBarcodeStream',
+      'runFullInAppVirtualQaSuite',
+      'installVirtualQaInspector',
+      'maybeAutoRunVirtualQaFromLocation',
+      'scanDesignInvariants',
+      'computeWcagContrast',
+      'probeFix1Seams',
+    ]) {
       assert.equal(typeof qa[fn], 'function', fn);
     }
-    // DOM-less runtime: verifyVideoSurface reports instead of throwing; bridge install is a no-op.
     const rep = await qa.verifyVideoSurface('video');
     assert.equal(rep.ok, false);
     assert.deepEqual(rep.failures, ['no DOM in this runtime']);

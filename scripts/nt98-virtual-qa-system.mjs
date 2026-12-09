@@ -342,13 +342,118 @@ export function checkUserDockContainerWrap(cssText, storeSrc) {
   return failures;
 }
 
+/**
+ * v2 Seam Analyzer — Xfire / Overlayed Popout Ghost Click-Through HUD Recovery:
+ *  1. In Tauri (`commands.rs:set_window_click_through`), calling with `ignore = false` (restoring clicks)
+ *     must NOT unconditionally force `win.set_always_on_top(true)`.
+ *  2. Once an OS pop-out window sets `set_ignore_cursor_events(true)` and loses focus to a game or the
+ *     main console, it CANNOT be clicked to refocus, so `PopoutShell`'s local `window` keydown listener
+ *     never receives `Cmd/Ctrl+Shift+G`. Either a global OS shortcut or main-window (`App.tsx` /
+ *     `popoutWindowManager.ts` `BroadcastChannel`) relay must forward `Cmd/Ctrl+Shift+G` / restore-clicks
+ *     to `'nt98:restore-popout-clicks'`.
+ */
+export function checkPopoutClickThroughRecovery(root = ROOT) {
+  const failures = [];
+  const cmdSrc = readFileSync(path.join(root, 'src-tauri/src/ipc/commands.rs'), 'utf8');
+  const fnIdx = cmdSrc.indexOf('pub fn set_window_click_through');
+  if (fnIdx >= 0) {
+    const fnSlice = cmdSrc.slice(fnIdx, fnIdx + 900);
+    if (/win\.set_ignore_cursor_events\(ignore\);\s*let\s+_\s*=\s*win\.set_always_on_top\(true\)/.test(fnSlice)) {
+      failures.push(
+        'src-tauri/src/ipc/commands.rs:set_window_click_through unconditionally calls win.set_always_on_top(true) even when ignore=false (locks popout always-on-top after restoring clicks)',
+      );
+    }
+  } else {
+    failures.push('src-tauri/src/ipc/commands.rs missing set_window_click_through');
+  }
+
+  const popoutSrc = readFileSync(path.join(root, 'src/components/PopoutShell.tsx'), 'utf8');
+  if (!popoutSrc.includes('data-testid="nt98-popout-click-through"')) {
+    failures.push('PopoutShell.tsx missing data-testid="nt98-popout-click-through"');
+  }
+  const appSrc = readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+  const mgrSrc = readFileSync(path.join(root, 'src/bridge/popoutWindowManager.ts'), 'utf8');
+  const stageSrc = readFileSync(path.join(root, 'src/components/LiveVoiceScreenDeck.tsx'), 'utf8');
+  const chatSrc = readFileSync(path.join(root, 'src/components/ConsoleViewport.tsx'), 'utf8');
+  const otherSources = `${appSrc}\n${mgrSrc}\n${stageSrc}\n${chatSrc}`;
+  const hasCrossWindowRestore =
+    otherSources.includes('nt98:restore-popout-clicks') ||
+    otherSources.includes('restore-click') ||
+    otherSources.includes('set_window_click_through');
+  if (!hasCrossWindowRestore) {
+    failures.push(
+      'PopoutShell.tsx listens for Cmd/Ctrl+Shift+G & "nt98:restore-popout-clicks" ONLY on its own window: once OS click-through (set_ignore_cursor_events(true)) is active and the popout loses focus, it cannot be clicked to refocus and neither App.tsx nor popoutWindowManager forwards Cmd/Ctrl+Shift+G or a Restore Clicks signal across BroadcastChannel',
+    );
+  }
+  return failures;
+}
+
+/**
+ * v2 Seam Analyzer — SettingsModal Tab 1 `.nt98key` <-> `__NT98_IDENTITY_VAULT__`:
+ *  1. When `vault.importEncrypted(raw, pass)` returns `{ ok: false }` (wrong passphrase, tampered AAD,
+ *     or PBKDF2 iterations < 100k), `SettingsModal` must stop and report `rec.error` instead of falling
+ *     through to `decryptRecoveryKitWebCrypto` (which re-runs 310k PBKDF2 a second time and accepts
+ *     `iter >= 1000` without canonical AAD verification).
+ *  2. When `vaultRestoredDirectly === true` (a pure vault snapshot `.nt98key` without `legacyBackupJson`),
+ *     live `consoleStore` signals must be re-hydrated (not left showing stale pre-import `userProfile()`).
+ */
+export function checkSettingsRecoveryKitSeam(root = ROOT) {
+  const failures = [];
+  const src = readFileSync(path.join(root, 'src/components/SettingsModal.tsx'), 'utf8');
+  const idx = src.indexOf('const handleImportBackup');
+  if (idx < 0) return ['SettingsModal.tsx missing handleImportBackup'];
+  const block = src.slice(idx, idx + 3800);
+  const handlesExplicitFailure = /rec\.ok\s*===\s*false|rec\.invalidPassphrase/.test(block);
+  if (!handlesExplicitFailure && block.includes('decryptRecoveryKitWebCrypto(envelope, pass)')) {
+    failures.push(
+      'SettingsModal.tsx:handleImportBackup ignores { ok: false, invalidPassphrase } from __NT98_IDENTITY_VAULT__.importEncrypted and falls through to decryptRecoveryKitWebCrypto (runs 310k PBKDF2 twice on wrong passphrase and bypasses identityVault 100k PBKDF2 floor & AAD check)',
+    );
+  }
+  if (
+    block.includes('vaultRestoredDirectly = true') &&
+    !/if\s*\(\s*vaultRestoredDirectly\s*\)/.test(block)
+  ) {
+    failures.push(
+      'SettingsModal.tsx:handleImportBackup sets vaultRestoredDirectly=true when .nt98key has no legacyBackupJson, skipping importIdentityBackupJson without re-hydrating live consoleStore signals (UI displays stale pre-import profile until reload)',
+    );
+  }
+  return failures;
+}
+
+/**
+ * v2 Seam Analyzer — StatusBar mIRC `[Update vX.Y.Z Ready — Install]` prompt:
+ *  Verifies `[data-testid="nt98-statusbar-update-install"]` exists and that clicking it does not
+ *  silently discard `installOrDownloadUpdate(info)` failure/SHA-256-mismatch verdicts.
+ */
+export function checkStatusBarUpdatePrompt(root = ROOT) {
+  const failures = [];
+  const src = readFileSync(path.join(root, 'src/components/StatusBar.tsx'), 'utf8');
+  if (!src.includes('data-testid="nt98-statusbar-update-install"')) {
+    failures.push('StatusBar.tsx missing data-testid="nt98-statusbar-update-install"');
+  }
+  if (/void\s+installOrDownloadUpdate\([^)]*\)\.catch\(/.test(src)) {
+    failures.push(
+      'StatusBar.tsx:handleInstallReadyUpdate fires `void installOrDownloadUpdate(info)` and discards its `{ ok, verifiedSha256, actionTaken }` return value — opening Settings Tab 7 with zero error/SHA-256 feedback if verification or download fails',
+    );
+  }
+  return failures;
+}
+
 export function runStaticProbes(root = ROOT) {
   const read = (rel) => readFileSync(path.join(root, rel), 'utf8');
   const checks = [];
-  const add = (id, title, severity, failures, metrics) =>
+  const add = (id, title, severity, failures, metrics, explicitArea) =>
     checks.push({
       id,
-      area: id.startsWith('rust') ? 'updater' : id.startsWith('css') || id.startsWith('design') ? 'geometry' : 'video',
+      area:
+        explicitArea ??
+        (id.startsWith('rust')
+          ? 'updater'
+          : id.startsWith('seam')
+            ? 'seam'
+            : id.startsWith('css') || id.startsWith('design')
+              ? 'geometry'
+              : 'video'),
       title,
       status: failures.length ? 'fail' : 'pass',
       severity: failures.length ? severity : 'info',
@@ -393,6 +498,9 @@ export function runStaticProbes(root = ROOT) {
 
   add('design-static-0px-no-blur', 'Static sources: 0px border-radius, zero backdrop-filter/blur', 'major', checkStaticDesignTokens(root));
   add('qa-loader-lazy', 'Virtual QA loader is lazy (?autotest=qa / __NT98_QA_ENABLE__) with status strip', 'major', checkQaLoaderLazy(root));
+  add('seam-popout-click-through-recovery', 'Popout Ghost Click-Through HUD: cross-window shortcut recovery & always-on-top restore', 'major', checkPopoutClickThroughRecovery(root), undefined, 'seam');
+  add('seam-settings-recovery-kit-vault', 'Settings Tab 1 .nt98key <-> __NT98_IDENTITY_VAULT__ error & hydration seam', 'major', checkSettingsRecoveryKitSeam(root), undefined, 'seam');
+  add('seam-statusbar-update-feedback', 'StatusBar mIRC [Update Ready — Install] feedback seam with Settings Tab 7', 'minor', checkStatusBarUpdatePrompt(root), undefined, 'seam');
   return checks;
 }
 
@@ -429,7 +537,11 @@ export function installNodeTsRuntime() {
   const sharedParentUrl = nm ? pathToFileURL(path.join(nm, '..', 'package.json')).href : null;
   registerHooks({
     resolve(specifier, context, nextResolve) {
-      if (specifier === 'solid-js' && solidClient && existsSync(solidClient)) {
+      if (
+        (specifier === 'solid-js' || specifier.endsWith('/node_modules/solid-js/dist/solid.js')) &&
+        solidClient &&
+        existsSync(solidClient)
+      ) {
         return { url: pathToFileURL(solidClient).href, shortCircuit: true };
       }
       if (specifier.startsWith('.') && !path.extname(specifier) && context.parentURL?.startsWith('file:')) {
@@ -495,12 +607,14 @@ export class NodeEventSource {
           const block = buf.slice(0, idx);
           buf = buf.slice(idx + 2);
           let ev = 'message';
+          let lastEventId = '';
           const data = [];
           for (const line of block.split('\n')) {
             if (line.startsWith('event:')) ev = line.slice(6).trim();
             else if (line.startsWith('data:')) data.push(line.slice(5).trim());
+            else if (line.startsWith('id:')) lastEventId = line.slice(3).trim();
           }
-          const payload = { type: ev, data: data.join('\n') };
+          const payload = { type: ev, data: data.join('\n'), lastEventId };
           this._enqueue(payload);
         }
       });
@@ -651,8 +765,8 @@ async function runNodeProbes(relayUrl) {
   const qa = await import('../src/bridge/virtualQaInspector.ts');
   const col = new qa.QaCollector();
   await qa.probeUpdater(col, { runtime: 'node' });
-  await qa.probeChatMechanics(col, { relayUrl, mutateSocial: false });
-  await qa.probeSocialStore(col, { allowSend: true });
+  await qa.probeFix1Seams(col);
+  await qa.probeChatMechanics(col, { relayUrl, mutateSocial: true });
   await probeCallRingTimerLeak(col);
   await qa.probeIdentityVault(col);
   await probeIdentityRoundtripNode(col);
@@ -854,7 +968,9 @@ async function runChromiumSuites({ relayUrl, log }) {
   const out = [];
   for (const variant of [
     { target: 'chromium-desktop', size: '1440,900', query: { mobile: '0' } },
-    { target: 'chromium-mobile', size: '412,915', query: { mobile: '1' } },
+    { target: 'chromium-desktop-960x600', size: '960,600', query: { mobile: '0', areas: 'geometry,video' } },
+    { target: 'chromium-mobile-375x667', size: '375,667', query: { mobile: '1' } },
+    { target: 'chromium-mobile-667x375', size: '667,375', query: { mobile: '1', areas: 'geometry,seam' } },
   ]) {
     const profile = mkdtempSync(path.join(os.tmpdir(), 'nt98-qa-chromium-'));
     const r = await runBrowserEngineSuite({
@@ -1051,6 +1167,8 @@ async function runAndroidWebViewSuite({ relayPort, realCapture, log }) {
     }
     const opts = JSON.stringify({ relayUrl: `http://127.0.0.1:${relayPort}`, forceSynthetic: !realCapture });
     const report = await cdp.evaluate(`window.__NT98_QA__.runFullInAppVirtualQaSuite(${opts})`, 240_000);
+    // Cleanly restore the live Android window to normal non-autotest URL so the user's test window stays uncluttered
+    await cdp.evaluate(`(() => { const u = new URL(location.href); if (u.searchParams.get('autotest') === 'qa') { u.search = ''; location.replace(u.toString()); } return true; })()`).catch(() => {});
     return { report };
   } catch (e) {
     return { error: e instanceof Error ? e.message : String(e) };
@@ -1139,7 +1257,7 @@ export async function main(argv = process.argv.slice(2)) {
   try {
     commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
   } catch {}
-  log(`NT98 Virtual QA v1 — ${args.fast ? 'FAST' : 'FULL'} mode @ ${commit}`);
+  log(`NT98 Virtual QA v2 — ${args.fast ? 'FAST' : 'FULL'} mode @ ${commit}`);
 
   const checks = [];
   const tagAll = (list, runtime) => list.map((c) => ({ ...c, runtime }));
@@ -1208,7 +1326,7 @@ export async function main(argv = process.argv.slice(2)) {
   const summary = summarize(checks);
   if (nodeTests && nodeTests.fail > 0) summary.nodeTestFailures = nodeTests.fail;
   const report = {
-    suite: 'nt98-virtual-qa-v1',
+    suite: 'nt98-virtual-qa-v2',
     mode: args.fast ? 'fast' : 'full',
     commit,
     node: process.version,

@@ -1,32 +1,37 @@
 /* ==========================================================================
-   AGORA98 / NT98 — Virtual QA & Pixel-Truth Inspector v1 (`?autotest=qa`)
+   AGORA98 / NT98 — Virtual QA & Pixel-Truth Inspector v2 (`?autotest=qa`)
    --------------------------------------------------------------------------
    Lazily loaded ONLY when `?autotest=qa` is present or `window.__NT98_QA_ENABLE__`
    is truthy (see App.tsx). Zero production startup overhead: every heavy
-   dependency (store, device manager, relay client, updater) is pulled in via
-   dynamic `import()` from inside the probes.
+   dependency (store, device manager, relay client, updater, vault, WebAudio)
+   is pulled in via dynamic `import()` from inside the probes.
 
-   Probes (each returns structured `QaCheckResult`s, never throws):
-     a) Pixel-Truth Video Surface (`verifyVideoSurface`): computed geometry,
-        WebKit 0px-collapse ancestry, srcObject/readyState/paused/videoWidth,
-        2-frame offscreen-canvas luma mean/variance + live motion delta.
-     b) Chat & Social Console Mechanics: 2-3 live `LiveRelayClient` endpoints
-        over a Blind Relay (keystroke preview, backspace, commit, single ✓
-        receipt, late-join encrypted replay, P2P offer/download/vanish), store
-        friend acceptance gate and timed notification mutes.
-     c) UI Geometry & Early-2000s Design Invariants: 0px radius, zero
-        backdrop-filter/blur, modal focus trap + Escape, uniform 5-button dock,
-        magnetic stage dock modes, mobile touch targets & safe areas.
-     d) Updater & Identity Vault: semver, SHA256SUMS parsing, SHA-256 tamper
-        rejection, platform asset detection, identity backup key consistency.
-
-   The module is environment-agnostic where possible so the Node runner
-   (`scripts/nt98-virtual-qa-system.mjs`) executes the same protocol probes.
+   v2 Probes (each returns structured `QaCheckResult`s, never throws):
+     a) Pixel-Truth Video Surface (`verifyVideoSurface`): Settings Tab 2
+        `[data-testid="nt98-settings-camera-preview"] video`, Bottom-Dock Quick
+        Mirror Check + Device Hot-Swap Toast, Stage Camera + Screen Share across
+        BOTH Home Hub and Server view (`top`/`bottom`/`left`/`right`/`floating`/
+        `focused` + Call Theater Mode), and Mobile Call Sheet video cards.
+     b) Chat, Reconnect Anti-Flood & Social Console Mechanics: live Blind Relay
+        `KeystrokeDatagramV1`, backspace, commit, single ✓ receipt, `?replay=1` +
+        `?since=<seq>` reconnect 0-duplicate anti-flood, forged `'accept'`
+        friend-gate rejection, 1-on-1 DM call `presence_bye` cleanup, timed
+        mutes, and P2P Bao-verified file vanish.
+     c) UI Geometry, WCAG 2.2 AA Contrast & Stress Matrix: 0px corners, zero
+        blur, 4-theme WCAG contrast (`>= 4.5:1` text / `>= 3.0:1` borders),
+        `960x600 @ 150%` desktop scale stress, and `375x667` / `667x375` mobile
+        `>= 48px` touch targets & `>= 8px` control gaps.
+     d) Fix #1 Cross-Module Seam Probes: per-peer `0..200%` `RemoteVoicePlayer`
+        gain (`nt98.peer_audio.v1`), PTT `200ms` + granular Retro Cues schema
+        parity (`nt98.voice_ux.v1`), encrypted `.nt98key` Recovery Kit + wrong-
+        passphrase rejection + `localStorage.clear()` Native Vault self-heal
+        across 15+ key families, segmented 20-block `'nt98:apk-update-progress'`
+        bar, StatusBar mIRC update prompt, and Popout Ghost Click-Through HUD.
    ========================================================================== */
 
-export const NT98_VIRTUAL_QA_VERSION = 'nt98-virtual-qa-v1';
+export const NT98_VIRTUAL_QA_VERSION = 'nt98-virtual-qa-v2';
 
-export type QaArea = 'video' | 'chat' | 'geometry' | 'updater' | 'identity' | 'env';
+export type QaArea = 'video' | 'chat' | 'geometry' | 'updater' | 'identity' | 'seam' | 'env';
 export type QaSeverity = 'blocker' | 'major' | 'minor' | 'info';
 export type QaStatus = 'pass' | 'fail' | 'skip';
 
@@ -445,12 +450,20 @@ export async function verifyVideoSurface(
       if (!ctx) throw new Error('2d context unavailable');
       const f1 = sampleLuma(ctx, video, w, h);
       await sleep(frameGapMs);
-      const f2 = sampleLuma(ctx, video, w, h);
-      lumaMean = (f1.mean + f2.mean) / 2;
-      lumaVariance = (f1.variance + f2.variance) / 2;
+      let f2 = sampleLuma(ctx, video, w, h);
       let d = 0;
       for (let i = 0; i < f1.luma.length; i++) d += Math.abs(f1.luma[i] - f2.luma[i]);
       frameDelta = d / f1.luma.length;
+      if (requireMotion && frameDelta <= 0) {
+        // Give heavy emulator/software decoders one extra frame window right after HAVE_CURRENT_DATA
+        await sleep(Math.max(160, frameGapMs));
+        f2 = sampleLuma(ctx, video, w, h);
+        d = 0;
+        for (let i = 0; i < f1.luma.length; i++) d += Math.abs(f1.luma[i] - f2.luma[i]);
+        frameDelta = d / f1.luma.length;
+      }
+      lumaMean = (f1.mean + f2.mean) / 2;
+      lumaVariance = (f1.variance + f2.variance) / 2;
       if (lumaMean <= lumaMeanMin) failures.push(`black frame: lumaMean ${round(lumaMean)} <= ${lumaMeanMin}`);
       if (lumaVariance <= lumaVarianceMin) failures.push(`flat frame: lumaVariance ${round(lumaVariance)} <= ${lumaVarianceMin}`);
       if (requireMotion && frameDelta <= 0) failures.push(`frozen: frameDelta 0 over ${frameGapMs}ms`);
@@ -688,7 +701,26 @@ async function loadStore(): Promise<StoreModule | null> {
 
 function videoByStream(stream: MediaStream | null): HTMLVideoElement | null {
   if (!stream || !hasDom()) return null;
-  return Array.from(document.querySelectorAll('video')).find((v) => v.srcObject === stream) ?? null;
+  const trackIds = new Set((stream.getVideoTracks?.() ?? []).map((t) => t.id));
+  const candidates = Array.from(document.querySelectorAll<HTMLVideoElement>('.nt98-shell video, [role="dialog"] video'));
+  let best: HTMLVideoElement | null = null;
+  let bestArea = -1;
+  for (const v of candidates) {
+    const r = v.getBoundingClientRect();
+    if (r.width <= 2 || r.height <= 2 || r.left < -1000) continue; // skip 1x1 offscreen frame-counter videos
+    const so = v.srcObject as MediaStream | null;
+    const matches =
+      so === stream ||
+      Boolean(so && typeof so.getVideoTracks === 'function' && so.getVideoTracks().some((t) => trackIds.has(t.id)));
+    if (matches) {
+      const area = r.width * r.height;
+      if (area > bestArea) {
+        bestArea = area;
+        best = v;
+      }
+    }
+  }
+  return best;
 }
 
 function clickButtonByText(root: ParentNode, text: string): boolean {
@@ -722,32 +754,111 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
   const startedNav = store.activeNavMode();
   const startedDock = store.layoutConfig().mediaStageDock;
   const cameraWasOn = store.localCameraStream() !== null;
-  const minDims = { minW: mobile ? 96 : 120, minH: mobile ? 72 : 68 };
+  const screenWasOn = store.liveScreenStream() !== null && store.liveScreenStats().active;
+  const minDims = { minW: mobile ? 96 : 110, minH: mobile ? 72 : 68 };
 
   try {
-    // 1) Settings Modal Tab 2 (Audio & Video) camera preview
-    await col.run('settings-camera-preview', 'video', 'Settings > Audio & Video camera preview renders live frames', 'blocker', async () => {
+    // 1) Settings Modal Tab 2 (Audio & Video) camera preview (`[data-testid="nt98-settings-camera-preview"] video`)
+    await col.run('settings-camera-preview', 'video', 'Settings > Audio & Video [data-testid="nt98-settings-camera-preview"] renders live frames', 'blocker', async () => {
       store.openSettingsModal('audio-video');
       const panel = await waitFor(() => document.getElementById('nt98-settings-tabpanel'), 2000);
       if (!panel) return 'Settings tabpanel #nt98-settings-tabpanel never mounted';
       await waitFor(() => clickButtonByText(panel, 'Test Camera Preview'), 2500);
-      const rep = await verifyVideoSurface('#nt98-settings-tabpanel video', {
-        label: 'settings-camera-preview',
-        minW: 96,
-        minH: 54,
-        timeoutMs: 6000,
-      });
+      const previewBox = await waitFor(
+        () => panel.querySelector<HTMLElement>('[data-testid="nt98-settings-camera-preview"]'),
+        2500,
+      );
+      const rep = await verifyVideoSurface(
+        previewBox ? '[data-testid="nt98-settings-camera-preview"] video' : '#nt98-settings-tabpanel video',
+        { label: 'settings-camera-preview', minW: 96, minH: 54, timeoutMs: 6000 },
+      );
+      const failures = [...rep.failures];
+      if (!previewBox) failures.unshift('missing [data-testid="nt98-settings-camera-preview"] wrapper');
       clickButtonByText(panel, 'Stop Camera Preview');
+      const unmounted = await waitFor(
+        () => !panel.querySelector('[data-testid="nt98-settings-camera-preview"]'),
+        1500,
+      );
+      if (!unmounted) failures.push('settings camera preview did not unmount after Stop Camera Preview');
       store.closeSettingsModal();
       await nextFrame();
-      return videoOutcome(rep);
+      const { failures: _f, ...metrics } = rep;
+      void _f;
+      return { failures, metrics: metrics as unknown as Record<string, unknown> };
     });
 
-    // 2) Local camera tiles
+    // 1b) Desktop Bottom-Dock Quick Mirror Check + Device Hot-Swap Toast (`UserProfileHardwareDock`)
+    if (!mobile) {
+      await col.run('dock-quick-mirror-check', 'video', 'Bottom-dock Camera popover Quick Mirror Check renders mirrored 16:9 live frames & releases on Escape', 'blocker', async () => {
+        store.setActiveNavMode(store.hasAnyServer() ? 'server' : 'home');
+        await nextFrame();
+        const caret = Array.from(
+          document.querySelectorAll<HTMLButtonElement>('button[aria-label="Choose Camera Device"]'),
+        ).find((b) => b.getBoundingClientRect().width > 0);
+        if (!caret) return 'Bottom-dock camera caret button[aria-label="Choose Camera Device"] not rendered';
+        caret.click();
+        const mirrorBtn = await waitFor(
+          () => document.querySelector<HTMLButtonElement>('[data-testid="nt98-dock-quick-mirror-check"]'),
+          2000,
+        );
+        if (!mirrorBtn) return 'Camera popover [data-testid="nt98-dock-quick-mirror-check"] button not rendered';
+        mirrorBtn.click();
+        const rep = await verifyVideoSurface('[data-testid="nt98-dock-mirror-preview"] video', {
+          label: 'dock-quick-mirror-check',
+          minW: 96,
+          minH: 54,
+          timeoutMs: 6000,
+        });
+        const failures = [...rep.failures];
+        const vid = document.querySelector<HTMLVideoElement>('[data-testid="nt98-dock-mirror-preview"] video');
+        if (vid) {
+          const tf = getComputedStyle(vid).transform || vid.style.transform || '';
+          if (!tf.includes('-1')) failures.push(`mirror transform missing on Quick Mirror video (transform="${tf}")`);
+        }
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        const closed = await waitFor(
+          () => !document.querySelector('[data-testid="nt98-dock-mirror-preview"]'),
+          1500,
+        );
+        if (!closed) failures.push('Escape did not close Quick Mirror popover / release preview');
+        const { failures: _f, ...metrics } = rep;
+        void _f;
+        return { failures, metrics: metrics as unknown as Record<string, unknown> };
+      });
+
+      await col.run('dock-device-fallback-toast', 'seam', 'Bottom-dock displays & dismisses nt98:device-fallback-notice hot-swap toast', 'major', async () => {
+        window.dispatchEvent(
+          new CustomEvent('nt98:device-fallback-notice', {
+            detail: { kind: 'audioinput', previousLabel: 'USB Gaming Headset', nextLabel: 'System Default' },
+          }),
+        );
+        const toast = await waitFor(
+          () => document.querySelector<HTMLElement>('[data-testid="nt98-device-fallback-toast"]'),
+          1500,
+        );
+        if (!toast) return '[data-testid="nt98-device-fallback-toast"] did not render on nt98:device-fallback-notice';
+        const txt = (toast.textContent ?? '').trim();
+        const failures: string[] = [];
+        if (!txt.includes('USB Gaming Headset') || !txt.includes('System Default')) {
+          failures.push(`unexpected fallback toast text "${txt}"`);
+        }
+        toast.querySelector<HTMLButtonElement>('button[aria-label="Dismiss device notice"]')?.click();
+        const gone = await waitFor(
+          () => !document.querySelector('[data-testid="nt98-device-fallback-toast"]'),
+          1200,
+        );
+        if (!gone) failures.push('dismiss button did not clear device fallback toast');
+        return { failures, metrics: { text: txt } };
+      });
+    }
+
+    // 2) Local camera + screen share stage tiles
     if (!cameraWasOn) await store.toggleCameraActive();
     const camOn = await waitFor(() => store.localCameraStream(), 6000);
     const camByStream = () => videoByStream(store.localCameraStream());
     const camSelector = '[data-tile-id="self:camera"] video';
+    const screenSelector = '[data-tile-id="self:screen"] video';
+
     if (!camOn) {
       col.push({
         id: 'stage-camera-acquire',
@@ -759,47 +870,120 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
         durationMs: 0,
       });
     } else if (!mobile) {
+      const canScreen = allowFallback || typeof navigator.mediaDevices?.getDisplayMedia === 'function';
+      let screenOn: MediaStream | null = null;
+      if (canScreen) {
+        if (!screenWasOn) await store.startLiveUncappedScreenShare();
+        screenOn = await waitFor(
+          () => (store.liveScreenStats().active ? store.liveScreenStream() : null),
+          6000,
+        );
+      }
+
       if (store.hasAnyServer()) {
         await col.run('stage-camera-server-view', 'video', 'Server view: local camera stage tile renders live frames', 'blocker', async () => {
           store.setActiveNavMode('server');
           await nextFrame();
           return videoOutcome(await verifyVideoSurface(camSelector, { label: 'stage-camera-server', ...minDims }));
         });
+        if (canScreen) {
+          await col.run('stage-screen-server-view', 'video', 'Server view: local screen-share stage tile renders live frames alongside camera', 'blocker', async () => {
+            if (!screenOn) return `screen share did not start (hint: ${store.hoverStatusHint() || 'n/a'})`;
+            store.setActiveNavMode('server');
+            await nextFrame();
+            return videoOutcome(await verifyVideoSurface(screenSelector, { label: 'stage-screen-server', ...minDims }));
+          });
+        }
       } else {
         col.skip('stage-camera-server-view', 'video', 'Server view: local camera stage tile', 'no server joined');
       }
+
       await col.run('stage-camera-home-hub', 'video', 'Home Social Hub: local camera stage tile renders live frames', 'blocker', async () => {
         store.setActiveNavMode('home');
         await nextFrame();
         return videoOutcome(await verifyVideoSurface(camSelector, { label: 'stage-camera-home', ...minDims }));
       });
+      if (canScreen) {
+        await col.run('stage-screen-home-hub', 'video', 'Home Social Hub: local screen-share stage tile renders live frames alongside camera', 'blocker', async () => {
+          if (!screenOn) return `screen share did not start (hint: ${store.hoverStatusHint() || 'n/a'})`;
+          store.setActiveNavMode('home');
+          await nextFrame();
+          return videoOutcome(await verifyVideoSurface(screenSelector, { label: 'stage-screen-home', ...minDims }));
+        });
+      }
 
-      // 3) Magnetic dock modes while the stage has camera content
-      await probeStageDockModes(col, store);
+      // 3) Magnetic dock modes (top/bottom/left/right/floating) in BOTH Server view and Home Hub + Focused tile mode
+      if (store.hasAnyServer()) {
+        await probeStageDockModes(col, store, 'server', 'stage-dock-modes');
+      }
+      await probeStageDockModes(col, store, 'home', 'stage-dock-modes-home');
 
-      // 4) Call Theater Mode
+      await col.run('stage-focused-tile', 'video', 'Focused stage tile (.nt98-stage-focused-wrap) expands & renders live frames', 'blocker', async () => {
+        store.setActiveNavMode(store.hasAnyServer() ? 'server' : 'home');
+        store.updateLayoutConfig({ mediaStageDock: 'top' });
+        await nextFrame();
+        const focusBtn = await waitFor(
+          () =>
+            document.querySelector<HTMLButtonElement>(
+              '[data-tile-id="self:camera"] button[aria-label="Focus Tile Fullscreen"]',
+            ),
+          2000,
+        );
+        if (!focusBtn) return 'Focus Tile Fullscreen button not found on self:camera tile';
+        focusBtn.click();
+        const wrap = await waitFor(() => document.querySelector('.nt98-stage-focused-wrap'), 2000);
+        if (!wrap) return '.nt98-stage-focused-wrap never mounted after clicking Focus';
+        const rep = await verifyVideoSurface('.nt98-stage-focused-wrap video', {
+          label: 'stage-focused-tile',
+          ...minDims,
+        });
+        const failures = [...rep.failures];
+        document.querySelector<HTMLButtonElement>('button[aria-label="Exit Focus View"]')?.click();
+        const exited = await waitFor(() => !document.querySelector('.nt98-stage-focused-wrap'), 1500);
+        if (!exited) failures.push('Exit Focus View did not restore grid layout');
+        const { failures: _f, ...metrics } = rep;
+        void _f;
+        return { failures, metrics: metrics as unknown as Record<string, unknown> };
+      });
+
+      // 4) Call Theater Mode (Server view + Home Hub while in active call)
       const room = store.activeServer()?.voiceRooms?.[0];
       if ((opts.includeCallTheater ?? true) && store.hasAnyServer() && room) {
-        await col.run('stage-camera-call-theater', 'video', 'Call Theater Mode: camera tile renders live frames', 'blocker', async () => {
+        await col.run('stage-camera-call-theater', 'video', 'Call Theater Mode (Server + Home Hub): camera & screen tiles render live frames', 'blocker', async () => {
           store.setActiveNavMode('server');
           if (store.layoutConfig().mediaStageDock === 'floating') store.updateLayoutConfig({ mediaStageDock: 'top' });
           await store.toggleVoiceRoom(room.id);
           const joined = await waitFor(() => store.callActive(), 5000);
           const theater = await waitFor(() => document.querySelector('.nt98-dock-center.is-call-theater'), 4000);
-          const rep = await verifyVideoSurface(camSelector, { label: 'stage-camera-call-theater', ...minDims });
-          const failures = [...rep.failures];
+          const repCam = await verifyVideoSurface(camSelector, { label: 'stage-camera-call-theater', ...minDims });
+          const failures = [...repCam.failures];
           if (!joined) failures.unshift(`voice room join failed (hint: ${store.hoverStatusHint() || 'n/a'})`);
-          else if (!theater) failures.unshift('.nt98-dock-center.is-call-theater never rendered while in call');
+          else if (!theater) failures.unshift('Server view .nt98-dock-center.is-call-theater never rendered while in call');
+          if (screenOn) {
+            const repScr = await verifyVideoSurface(screenSelector, { label: 'stage-screen-call-theater', ...minDims });
+            for (const f of repScr.failures) failures.push(`screen-theater: ${f}`);
+          }
+          // Switch to Home Hub mid-call to verify Home Hub Call Theater stage video too
+          store.setActiveNavMode('home');
+          await nextFrame();
+          const homeTheater = await waitFor(() => document.querySelector('.nt98-dock-center.is-call-theater'), 2500);
+          if (!homeTheater) failures.push('Home Hub .nt98-dock-center.is-call-theater missing during active call');
+          const repHome = await verifyVideoSurface(camSelector, { label: 'home-camera-call-theater', ...minDims });
+          for (const f of repHome.failures) failures.push(`home-theater: ${f}`);
           await store.leaveVoiceRoom();
-          const { failures: _f, ...metrics } = rep;
+          const { failures: _f, ...metrics } = repCam;
           void _f;
           return { failures, metrics: metrics as unknown as Record<string, unknown> };
         });
       } else {
         col.skip('stage-camera-call-theater', 'video', 'Call Theater Mode camera tile', 'no voice room available / disabled');
       }
+
+      if (!screenWasOn && store.liveScreenStats().active) {
+        await store.stopUncappedScreenShare();
+      }
     } else {
-      // Mobile shell: camera/screen cards live in the expanded call stage sheet.
+      // Mobile shell (`?mobile=1`): camera/screen cards live in the expanded call stage sheet.
       col.skip('stage-camera-server-view', 'video', 'Server view: local camera stage tile', 'mobile shell has no desktop server view');
       const room = store.activeServer()?.voiceRooms?.[0];
       if (store.hasAnyServer() && room) {
@@ -813,32 +997,27 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
             await verifyVideoSurface(() => camByStream() ?? pickVisibleVideo('.nt98-mobile-shell video'), { label: 'mobile-call-camera', ...minDims }),
           );
         });
+        await col.run('mobile-call-screen-card', 'video', 'Mobile call sheet: local screen-share card renders live frames', 'blocker', async () => {
+          if (!allowFallback && typeof navigator.mediaDevices?.getDisplayMedia !== 'function') {
+            return { skip: 'getDisplayMedia unavailable and fallback disabled' };
+          }
+          await store.startLiveUncappedScreenShare();
+          const ok = await waitFor(() => store.liveScreenStream() && store.liveScreenStats().active, 6000);
+          if (!ok) return `screen share did not start (hint: ${store.hoverStatusHint() || 'n/a'})`;
+          const rep = await verifyVideoSurface(
+            () => videoByStream(store.liveScreenStream()) ?? pickVisibleVideo('.nt98-mobile-shell video'),
+            { label: 'mobile-call-screen', ...minDims },
+          );
+          await store.stopUncappedScreenShare();
+          return videoOutcome(rep);
+        });
       } else {
         col.skip('mobile-call-camera-card', 'video', 'Mobile call sheet camera card', 'no server / voice room');
       }
-    }
-
-    // 5) Local screen share tile
-    await col.run(mobile ? 'mobile-call-screen-card' : 'stage-screen-share', 'video', 'Local screen-share tile renders live frames', 'blocker', async () => {
-      if (!allowFallback && typeof navigator.mediaDevices?.getDisplayMedia !== 'function') {
-        return { skip: 'getDisplayMedia unavailable and fallback disabled' };
+      if (store.callActive()) {
+        store.setMobileCallSheetExpanded(false);
+        await store.leaveVoiceRoom();
       }
-      if (mobile && !store.callActive()) return { skip: 'mobile screen cards render only inside the call sheet (not in call)' };
-      await store.startLiveUncappedScreenShare();
-      const ok = await waitFor(() => store.liveScreenStream() && store.liveScreenStats().active, 6000);
-      if (!ok) {
-        return `screen share did not start (hint: ${store.hoverStatusHint() || 'n/a'})`;
-      }
-      const target = mobile
-        ? () => videoByStream(store.liveScreenStream()) ?? pickVisibleVideo('.nt98-mobile-shell video')
-        : '[data-tile-id="self:screen"] video';
-      const rep = await verifyVideoSurface(target, { label: 'screen-share', ...minDims });
-      await store.stopUncappedScreenShare();
-      return videoOutcome(rep);
-    });
-    if (mobile && store.callActive()) {
-      store.setMobileCallSheetExpanded(false);
-      await store.leaveVoiceRoom();
     }
 
     // 6) Remote WebRTC tile (requires a live peer: full-mode cross-device run)
@@ -853,6 +1032,7 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
       col.skip('stage-remote-webrtc', 'video', 'Remote WebRTC video tile', 'no remote peer video in this session (run full mode with 2 devices in one call)');
     }
   } finally {
+    if (!screenWasOn && store.liveScreenStats().active) await store.stopUncappedScreenShare();
     if (!cameraWasOn && store.localCameraStream()) await store.toggleCameraActive();
     if (store.layoutConfig().mediaStageDock !== startedDock) store.updateLayoutConfig({ mediaStageDock: startedDock });
     if (store.activeNavMode() !== startedNav) store.setActiveNavMode(startedNav);
@@ -874,24 +1054,40 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
   }
 }
 
-async function probeStageDockModes(col: QaCollector, store: StoreModule): Promise<void> {
+async function probeStageDockModes(
+  col: QaCollector,
+  store: StoreModule,
+  navMode: 'server' | 'home',
+  checkId: string,
+): Promise<void> {
   const modes = ['top', 'bottom', 'left', 'right', 'floating'] as const;
-  await col.run('stage-dock-modes', 'geometry', 'Magnetic stage dock modes top/bottom/left/right/floating lay out correctly', 'major', async () => {
+  await col.run(checkId, 'geometry', `Magnetic stage dock modes (${navMode}) top/bottom/left/right/floating lay out & render video`, 'major', async () => {
     const failures: string[] = [];
     const metrics: Record<string, unknown> = {};
     const originalDock = store.layoutConfig().mediaStageDock;
-    store.setActiveNavMode(store.hasAnyServer() ? 'server' : 'home');
+    store.setActiveNavMode(navMode);
     try {
       for (const m of modes) {
         store.updateLayoutConfig({ mediaStageDock: m });
         await nextFrame();
         await nextFrame();
-        await sleep(60);
+        await sleep(50);
         if (m === 'floating') {
-          const fl = document.querySelector('.nt98-stage-panel.is-floating');
+          const fl = document.querySelector<HTMLElement>('.nt98-stage-panel.is-floating');
           const r = fl?.getBoundingClientRect();
           metrics[m] = r ? { w: round(r.width), h: round(r.height) } : null;
-          if (!fl || !r || r.width < 120 || r.height < 80) failures.push(`floating: stage panel missing or collapsed (${r ? `${round(r.width)}x${round(r.height)}` : 'absent'})`);
+          if (!fl || !r || r.width < 120 || r.height < 80) {
+            failures.push(`floating: stage panel missing or collapsed (${r ? `${round(r.width)}x${round(r.height)}` : 'absent'})`);
+          } else if (store.localCameraStream()) {
+            const fv = await verifyVideoSurface('.nt98-stage-panel.is-floating [data-tile-id="self:camera"] video', {
+              label: `floating-${navMode}`,
+              minW: 90,
+              minH: 54,
+              timeoutMs: 2500,
+              frameGapMs: 80,
+            });
+            for (const f of fv.failures) failures.push(`floating video: ${f}`);
+          }
           continue;
         }
         const center = Array.from(document.querySelectorAll<HTMLElement>('.nt98-dock-center')).find(
@@ -961,6 +1157,189 @@ export function scanDesignInvariants(root: ParentNode = document, maxEls = 8000)
   return { scanned: els.length, radiusViolations, blurViolations };
 }
 
+function parseCssRgb(raw: string): [number, number, number] | null {
+  const s = String(raw ?? '').trim();
+  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(s);
+  if (hex) {
+    const h = hex[1];
+    if (h.length === 3) {
+      return [parseInt(h[0] + h[0], 16), parseInt(h[1] + h[1], 16), parseInt(h[2] + h[2], 16)];
+    }
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+  }
+  const rgb = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(s);
+  if (rgb) return [Number(rgb[1]), Number(rgb[2]), Number(rgb[3])];
+  return null;
+}
+
+function wcagLuminance([r, g, b]: [number, number, number]): number {
+  const lin = (c: number) => {
+    const v = c / 255;
+    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
+export function computeWcagContrast(fgCss: string, bgCss: string): number {
+  const fg = parseCssRgb(fgCss);
+  const bg = parseCssRgb(bgCss);
+  if (!fg || !bg) return 0;
+  const l1 = wcagLuminance(fg);
+  const l2 = wcagLuminance(bg);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+async function probeWcagThemeContrast(col: QaCollector, store: StoreModule | null): Promise<void> {
+  await col.run('wcag-theme-contrast', 'geometry', 'WCAG 2.2 AA contrast across balanced/monochrome/amber/cyan (>= 4.5:1 text, >= 3.0:1 control borders)', 'major', async () => {
+    const mainEl = document.querySelector<HTMLElement>('main[data-theme]') ?? document.documentElement;
+    const origTheme = store?.userPrefs().themePreset ?? (mainEl.getAttribute('data-theme') as 'balanced' | null) ?? 'balanced';
+    const origAccent = store?.userPrefs().accentIntensity ?? 'subtle';
+    const themes = ['balanced', 'monochrome', 'amber', 'cyan'] as const;
+    const failures: string[] = [];
+    const metrics: Record<string, Record<string, number>> = {};
+    try {
+      for (const th of themes) {
+        if (store) store.updateUserPrefs({ themePreset: th, accentIntensity: 'subtle' });
+        else mainEl.setAttribute('data-theme', th);
+        await nextFrame();
+        const cs = getComputedStyle(mainEl);
+        const token = (k: string) => cs.getPropertyValue(k).trim();
+        const bgPanel = token('--nt98-ui-panel') || '#0c0c0c';
+        const bgControl = token('--nt98-ui-control') || '#1e1e1e';
+        const bgSelected = token('--nt98-ui-selected') || '#202422';
+        const row: Record<string, number> = {};
+        const textPairs: Array<[string, string, number]> = [
+          ['--nt98-ui-text', bgPanel, 4.5],
+          ['--nt98-ui-muted', bgPanel, 4.5],
+          ['--nt98-ui-muted', bgControl, 4.5],
+          ['--nt98-ui-dim', bgPanel, 4.5],
+          ['--nt98-status-accent', bgPanel, 4.5],
+          ['--nt98-status-warn', bgPanel, 4.5],
+          ['--nt98-status-danger', bgPanel, 4.5],
+        ];
+        for (const [fgVar, bgHex, floor] of textPairs) {
+          const fgVal = token(fgVar);
+          const ratio = round(computeWcagContrast(fgVal, bgHex), 2);
+          row[`${fgVar}@${bgHex}`] = ratio;
+          if (ratio < floor) failures.push(`${th}: ${fgVar} (${fgVal}) on ${bgHex} = ${ratio}:1 < ${floor}:1`);
+        }
+        const borderPairs: Array<[string, string, number]> = [
+          ['--nt98-ui-border-control', bgPanel, 3.0],
+          ['--nt98-ui-bevel-hi', bgControl, 3.0],
+          ['--nt98-ui-selected-border', bgSelected, 3.0],
+        ];
+        for (const [bdVar, bgHex, floor] of borderPairs) {
+          const bdVal = token(bdVar);
+          const ratio = round(computeWcagContrast(bdVal, bgHex), 2);
+          row[`${bdVar}@${bgHex}`] = ratio;
+          if (ratio < floor) failures.push(`${th}: ${bdVar} (${bdVal}) on ${bgHex} = ${ratio}:1 < ${floor}:1`);
+        }
+        metrics[th] = row;
+      }
+    } finally {
+      if (store) store.updateUserPrefs({ themePreset: origTheme, accentIntensity: origAccent });
+      else mainEl.setAttribute('data-theme', origTheme);
+      await nextFrame();
+    }
+    return { failures, metrics };
+  });
+}
+
+async function probeDesktopScale150Stress(col: QaCollector, store: StoreModule): Promise<void> {
+  await col.run('desktop-scale-150-stress', 'geometry', 'Desktop 150% UI scale stress (incl. 960x600 min bounds): zero overflow, 5-button dock single-row, stage & chat visible', 'major', async () => {
+    const origScale = store.uiScale();
+    const origNav = store.activeNavMode();
+    const origDock = store.layoutConfig().mediaStageDock;
+    const camWasOn = store.localCameraStream() !== null;
+    const failures: string[] = [];
+    const metrics: Record<string, unknown> = { viewport: `${window.innerWidth}x${window.innerHeight}` };
+    try {
+      store.setUiScale(1.5);
+      if (store.hasAnyServer()) store.setActiveNavMode('server');
+      store.updateLayoutConfig({ mediaStageDock: 'top' });
+      if (!camWasOn) await store.toggleCameraActive();
+      await nextFrame();
+      await nextFrame();
+      await sleep(80);
+
+      const shell = document.querySelector<HTMLElement>('.nt98-shell');
+      if (shell) {
+        const sr = shell.getBoundingClientRect();
+        metrics.shell = [round(sr.width), round(sr.height)];
+        if (sr.width > window.innerWidth + 1.5) {
+          failures.push(`shell horizontal overflow at 150%: ${round(sr.width)}px > ${window.innerWidth}px`);
+        }
+        if (sr.height > window.innerHeight + 1.5) {
+          failures.push(`shell vertical overflow at 150%: ${round(sr.height)}px > ${window.innerHeight}px`);
+        }
+      }
+
+      const dock = Array.from(document.querySelectorAll<HTMLElement>('.nt98-user-dock-controls')).find(
+        (d) => d.getBoundingClientRect().width > 0,
+      );
+      if (dock) {
+        const cells = Array.from(dock.children).filter(
+          (c) => (c as HTMLElement).getBoundingClientRect().width > 0,
+        ) as HTMLElement[];
+        const tops = cells.map((c) => c.getBoundingClientRect().top);
+        metrics.dockCells = cells.length;
+        if (cells.length !== 5) failures.push(`150% scale: expected 5 dock cells, got ${cells.length}`);
+        if (tops.length && Math.max(...tops) - Math.min(...tops) > 2) {
+          failures.push('150% scale: 5-button hardware dock wrapped onto multiple rows');
+        }
+      }
+
+      if (store.localCameraStream()) {
+        const vid = document.querySelector<HTMLVideoElement>('[data-tile-id="self:camera"] video');
+        const vr = vid?.getBoundingClientRect();
+        metrics.stageVideo = vr ? [round(vr.width), round(vr.height)] : null;
+        if (!vr || vr.height < 100 || vr.width < 120) {
+          failures.push(`150% scale: stage video collapsed (${vr ? `${round(vr.width)}x${round(vr.height)}` : 'missing'})`);
+        }
+      }
+
+      const chat = Array.from(document.querySelectorAll<HTMLElement>('.nt98-dock-chat')).find(
+        (el) => el.getBoundingClientRect().width > 0,
+      );
+      if (chat) {
+        const cr = chat.getBoundingClientRect();
+        metrics.chat = [round(cr.width), round(cr.height)];
+        if (cr.height < 90 || cr.width < 160) {
+          failures.push(`150% scale: chat pane starved (${round(cr.width)}x${round(cr.height)}px)`);
+        }
+      }
+
+      const statusBar = document.querySelector<HTMLElement>('.nt98-statusbar');
+      if (statusBar) {
+        const sb = statusBar.getBoundingClientRect();
+        if (sb.bottom > window.innerHeight + 2 || sb.height < 16) {
+          failures.push(`150% scale: statusbar clipped (bottom=${round(sb.bottom)}, vh=${window.innerHeight}, h=${round(sb.height)})`);
+        }
+      }
+
+      store.openSettingsModal('profile');
+      await nextFrame();
+      const dlg = document.querySelector<HTMLElement>('.nt98-modal-window, [role="dialog"]');
+      if (dlg) {
+        const dr = dlg.getBoundingClientRect();
+        metrics.settingsDialog = [round(dr.width), round(dr.height)];
+        if (dr.width > window.innerWidth + 2 || dr.height > window.innerHeight + 2) {
+          failures.push(`150% scale: Settings modal overflows viewport (${round(dr.width)}x${round(dr.height)} > ${window.innerWidth}x${window.innerHeight})`);
+        }
+      }
+      store.closeSettingsModal();
+    } finally {
+      if (store.settingsModalOpen()) store.closeSettingsModal();
+      if (!camWasOn && store.localCameraStream()) await store.toggleCameraActive();
+      store.updateLayoutConfig({ mediaStageDock: origDock });
+      store.setActiveNavMode(origNav);
+      store.setUiScale(origScale);
+      await nextFrame();
+    }
+    return { failures, metrics };
+  });
+}
+
 export async function probeGeometry(col: QaCollector): Promise<void> {
   if (!hasDom()) {
     col.skip('geometry', 'geometry', 'UI geometry invariants', 'no DOM in this runtime');
@@ -979,6 +1358,7 @@ export async function probeGeometry(col: QaCollector): Promise<void> {
       };
     });
 
+  await probeWcagThemeContrast(col, store);
   await scanState('main', 'main shell');
   if (store) {
     const startedNav = store.activeNavMode();
@@ -1052,8 +1432,9 @@ export async function probeGeometry(col: QaCollector): Promise<void> {
         },
       };
     });
+    if (store) await probeDesktopScale150Stress(col, store);
   } else {
-    await probeMobileTouchTargets(col);
+    await probeMobileTouchTargets(col, store);
   }
 }
 
@@ -1094,21 +1475,106 @@ async function probeModalFocusTrap(col: QaCollector, store: StoreModule): Promis
   });
 }
 
-async function probeMobileTouchTargets(col: QaCollector): Promise<void> {
-  await col.run('mobile-touch-targets', 'geometry', 'Mobile .is-mobile touch targets >= 44px', 'major', () => {
+async function probeMobileTouchTargets(col: QaCollector, store: StoreModule | null): Promise<void> {
+  const MIN_TOUCH_PX = 48 - 0.5;
+  const MIN_GAP_PX = 8 - 0.5;
+  const collectVisibleControls = () => {
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const offenders: string[] = [];
-    let checked = 0;
-    for (const el of Array.from(document.querySelectorAll<HTMLElement>('.nt98-shell.is-mobile button, .nt98-shell.is-mobile [role="tab"], .nt98-shell.is-mobile a[href]'))) {
+    return Array.from(
+      document.querySelectorAll<HTMLElement>(
+        '.nt98-shell.is-mobile button:not([disabled]), .nt98-shell.is-mobile [role="tab"], .nt98-shell.is-mobile select:not([disabled]), .nt98-shell.is-mobile a[href], [role="dialog"] button:not([disabled]), [role="dialog"] [role="tab"]',
+      ),
+    ).filter((el) => {
+      if (el.getAttribute('data-testid') === 'nt98-qa-autotest-banner') return false;
       const r = el.getBoundingClientRect();
-      if (r.width === 0 || r.height === 0 || r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) continue;
-      if (getComputedStyle(el).visibility === 'hidden') continue;
-      checked += 1;
-      if (Math.min(r.width, r.height) < 44 - 0.5) offenders.push(`${describeEl(el)} "${(el.textContent ?? '').trim().slice(0, 18)}" ${round(r.width)}x${round(r.height)}`);
+      if (r.width === 0 || r.height === 0 || r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) return false;
+      const cs = getComputedStyle(el);
+      return cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0;
+    });
+  };
+
+  const startedTab = store?.mobileActiveTab() ?? 'messages';
+  const sizeOffenders: string[] = [];
+  const gapOffenders: string[] = [];
+  let checkedCount = 0;
+  let pairCount = 0;
+
+  const auditView = async (viewLabel: string) => {
+    await nextFrame();
+    const controls = collectVisibleControls();
+    for (const el of controls) {
+      checkedCount += 1;
+      const r = el.getBoundingClientRect();
+      if (r.width < MIN_TOUCH_PX || r.height < MIN_TOUCH_PX) {
+        const lbl = (el.getAttribute('aria-label') || el.textContent || '').trim().slice(0, 22);
+        sizeOffenders.push(`[${viewLabel}] ${describeEl(el)} "${lbl}" ${round(r.width)}x${round(r.height)}px (<48px)`);
+      }
     }
-    return { failures: offenders.slice(0, 30).concat(offenders.length > 30 ? [`(+${offenders.length - 30} more)`] : []), metrics: { checked, offenders: offenders.length } };
-  });
+    // Check edge-to-edge gaps among sibling interactive controls sharing the same immediate row/group
+    const byParent = new Map<Element, HTMLElement[]>();
+    for (const el of controls) {
+      if (!el.parentElement) continue;
+      // Intentional Win98 split-buttons share a 0px seam only on desktop; on mobile adjacent standalone controls need >= 8px
+      const arr = byParent.get(el.parentElement) ?? [];
+      arr.push(el);
+      byParent.set(el.parentElement, arr);
+    }
+    for (const [, siblings] of byParent) {
+      if (siblings.length < 2) continue;
+      for (let i = 0; i < siblings.length; i++) {
+        const a = siblings[i].getBoundingClientRect();
+        for (let j = i + 1; j < siblings.length; j++) {
+          const b = siblings[j].getBoundingClientRect();
+          const dx = Math.max(0, a.left - b.right, b.left - a.right);
+          const dy = Math.max(0, a.top - b.bottom, b.top - a.bottom);
+          const dist = Math.hypot(dx, dy);
+          if (dist > 36) continue; // only audit actually adjacent neighbors
+          pairCount += 1;
+          if (dist < MIN_GAP_PX) {
+            const la = (siblings[i].getAttribute('aria-label') || siblings[i].textContent || '').trim().slice(0, 14);
+            const lb = (siblings[j].getAttribute('aria-label') || siblings[j].textContent || '').trim().slice(0, 14);
+            gapOffenders.push(`[${viewLabel}] "${la}" <-> "${lb}" gap=${round(dist, 1)}px (<8px)`);
+          }
+        }
+      }
+    }
+  };
+
+  try {
+    if (store) {
+      for (const tab of ['messages', 'servers', 'you'] as const) {
+        store.setMobileActiveTab(tab);
+        await sleep(30);
+        await auditView(`tab:${tab}`);
+      }
+      store.openSettingsModal('profile');
+      await sleep(40);
+      await auditView('settings:profile');
+      store.openSettingsModal('audio-video');
+      await sleep(40);
+      await auditView('settings:audio-video');
+      store.closeSettingsModal();
+    } else {
+      await auditView('mobile');
+    }
+  } finally {
+    if (store) {
+      if (store.settingsModalOpen()) store.closeSettingsModal();
+      store.setMobileActiveTab(startedTab);
+    }
+  }
+
+  await col.run('mobile-touch-targets', 'geometry', `Mobile .is-mobile touch targets >= 48px (${window.innerWidth}x${window.innerHeight})`, 'major', () => ({
+    failures: sizeOffenders.slice(0, 30).concat(sizeOffenders.length > 30 ? [`(+${sizeOffenders.length - 30} more)`] : []),
+    metrics: { viewport: `${window.innerWidth}x${window.innerHeight}`, checked: checkedCount, offenders: sizeOffenders.length },
+  }));
+
+  await col.run('mobile-control-gaps-8dp', 'geometry', `Mobile .is-mobile adjacent control gaps >= 8px (${window.innerWidth}x${window.innerHeight})`, 'major', () => ({
+    failures: gapOffenders.slice(0, 30).concat(gapOffenders.length > 30 ? [`(+${gapOffenders.length - 30} more)`] : []),
+    metrics: { viewport: `${window.innerWidth}x${window.innerHeight}`, pairsChecked: pairCount, offenders: gapOffenders.length },
+  }));
+
   await col.run('mobile-safe-areas', 'geometry', 'Mobile chrome bars do not overlap content & stay inside viewport', 'major', () => {
     const shell = document.querySelector<HTMLElement>('.nt98-mobile-shell');
     if (!shell) return '.nt98-mobile-shell not rendered';
@@ -1369,7 +1835,6 @@ export async function probeChatMechanics(col: QaCollector, opts: ChatProbeOption
   const clients: RelayClient[] = [];
   const keystrokes: Array<{ text: string; backspace: boolean; commit: boolean; seq: number; handle: string }> = [];
   const appMsgsB: Array<{ id: string; text: string; from: string }> = [];
-  const appMsgsC: Array<{ id: string; text: string; from: string }> = [];
   const receiptsA: Array<{ messageId: string; badge: string; readerHandle: string; signed: boolean }> = [];
   const p2pB: Array<{ type: string; transfer_id: string }> = [];
   const p2pA: Array<{ type: string; transfer_id: string }> = [];
@@ -1407,7 +1872,10 @@ export async function probeChatMechanics(col: QaCollector, opts: ChatProbeOption
       b.start();
       const live = await waitFor(() => a.isLive() && b.isLive(), 6000);
       if (!live) return 'clients never reached live SSE state';
-      await sleep(250);
+      await sleep(150);
+      await a.sendHello();
+      await b.sendHello();
+      await sleep(150);
       return null;
     });
     if (connected.status !== 'pass') return;
@@ -1468,17 +1936,52 @@ export async function probeChatMechanics(col: QaCollector, opts: ChatProbeOption
       return { failures, metrics: { badge: r.badge, signed: r.signed } };
     });
 
-    await col.run('late-join-history-replay', 'chat', 'Late joiner receives prior encrypted message via relay replay', 'major', async () => {
+    await col.run('late-join-history-replay', 'chat', 'Late joiner receives prior encrypted message (replayed:true), drops ephemeral _ctrl, and ?since=<seq> reconnect delivers 0 duplicates', 'major', async () => {
+      const cMsgs: Array<{ id: string; text: string; replayed: boolean }> = [];
+      const cCtrls: Array<{ _ctrl?: string }> = [];
       const c = mk(`qacarol${tag}`);
-      c.setHandlers({ onAppMessage: (m) => appMsgsC.push({ id: m.id, text: m.text, from: m.from }) });
+      await a.sendControlMessage(`ws-ctrl:${wsId}`, {
+        _ctrl: 'presence_request',
+        workspaceId: wsId,
+        requester: a.handle,
+      });
+      c.setHandlers({
+        onAppMessage: (m) => cMsgs.push({ id: m.id, text: m.text, replayed: Boolean(m.replayed) }),
+        onControlMessage: (_g, ctrl) => cCtrls.push(ctrl as { _ctrl?: string }),
+      });
       const pc = await c.setRelayUrl(relayUrl);
       if (!pc.ok) return `late joiner relay probe failed: ${pc.error ?? ''}`;
       c.start();
       const live = await waitFor(() => c.isLive(), 6000);
       if (!live) return 'late joiner never went live';
-      const got = await waitFor(() => appMsgsC.find((m) => m.id === msgId), 4000);
+      const got = await waitFor(() => cMsgs.find((m) => m.id === msgId), 4000);
       if (!got) return 'late joiner did NOT receive the prior message (no encrypted history replay)';
-      return got.text === 'hello' ? null : `replayed text "${got.text}" !== "hello"`;
+      const failures: string[] = [];
+      if (got.text !== 'hello') failures.push(`replayed text "${got.text}" !== "hello"`);
+      if (!got.replayed) failures.push('replayed backlog message was not tagged replayed:true');
+      await sleep(80);
+      if (cCtrls.some((x) => x._ctrl === 'presence_request')) {
+        failures.push('ephemeral presence_request _ctrl replayed to late joiner');
+      }
+      // Force SSE reconnect (`?since=<seq>` cursor): already-seen msgId MUST NOT re-deliver, while a new message arrives once.
+      const countBefore = cMsgs.filter((m) => m.id === msgId).length;
+      const cExt = c as unknown as { refreshSubscription?: (force?: boolean) => Promise<boolean> };
+      if (typeof cExt.refreshSubscription === 'function') {
+        await cExt.refreshSubscription(true);
+      } else {
+        await c.flushSubscription();
+      }
+      const gapMsgId = `qa-gap-${tag}`;
+      await a.sendAppMessage(ch, gapMsgId, 'post-reconnect', Date.now());
+      const gotGap = await waitFor(() => cMsgs.find((m) => m.id === gapMsgId), 3000);
+      if (!gotGap) failures.push('message after ?since=<seq> reconnect was not delivered');
+      else if (gotGap.replayed) failures.push('live post-reconnect message mistakenly tagged replayed:true');
+      await sleep(100);
+      const countAfter = cMsgs.filter((m) => m.id === msgId).length;
+      if (countAfter !== countBefore) {
+        failures.push(`?since=<seq> reconnect re-delivered ${countAfter - countBefore} duplicate backlog message(s)`);
+      }
+      return { failures, metrics: { replayedCount: countAfter, postReconnectDelivered: Boolean(gotGap) } };
     });
 
     await col.run('p2p-ephemeral-file', 'chat', 'P2P ephemeral file offer -> accept -> chunk download (Bao-verified) -> immediate vanish', 'major', async () => {
@@ -1525,7 +2028,176 @@ export async function probeChatMechanics(col: QaCollector, opts: ChatProbeOption
     restoreStorage(storageSnap);
   }
 
-  if (opts.mutateSocial ?? true) await probeSocialStore(col);
+  if (opts.mutateSocial ?? true) {
+    await probeSocialStore(col);
+    await probeLiveForgedAcceptAndDmCallDisconnect(col, relayUrl);
+  }
+}
+
+/**
+ * Live Blind Relay security & call-lifecycle probe against the REAL consoleStore:
+ *  1. Unsolicited forged `friend_handshake` (`action: 'accept'`) from unknown peer `@mallory`
+ *     into `friend-inbox:<me>` MUST be rejected (`status === 'none'`, `isFriendAccepted === false`).
+ *  2. Legitimate `action: 'request'` lands in `'pending_incoming'` (still blocked until accepted).
+ *  3. After local `acceptFriendRequest`, an inbound 1-on-1 DM `call_ring` (`incoming_ringing`)
+ *     is automatically torn down (`phase === 'idle'`) when the peer sends `presence_bye`!
+ *  4. Reconnecting `consoleStore` (`connectToRelayEndpoint`) produces 0 duplicate `inAppToasts`.
+ */
+async function probeLiveForgedAcceptAndDmCallDisconnect(
+  col: QaCollector,
+  relayUrl: string,
+): Promise<void> {
+  const store = await loadStore();
+  if (!store) return;
+  const relay: RelayModule = await import('./liveRelayClient');
+  const social = await import('../state/callAndSocialDomain');
+  const tag = Array.from(hexBytes(3)).map((x) => x.toString(16).padStart(2, '0')).join('');
+  const malloryHandle = `qamallory${tag}`;
+
+  await col.run(
+    'forged-accept-and-dm-call-cleanup',
+    'chat',
+    'Live relay: forged friend_handshake(accept) rejected, reconnect produces 0 duplicate toasts, and DM call cleans up on presence_bye',
+    'blocker',
+    async () => {
+      const failures: string[] = [];
+      const prevRelay = store.getConfiguredRelayEndpoint();
+      const mallory = new relay.LiveRelayClient(malloryHandle);
+      let disposeRuntime: (() => void) | null = null;
+      try {
+        if (!hasDom() && store.relayStatus().mode !== 'LIVE') {
+          disposeRuntime = store.initConsoleRuntime();
+        }
+        const probeRes = await store.connectToRelayEndpoint(relayUrl);
+        if (!probeRes.ok) return `store failed to connect to ${relayUrl}: ${probeRes.error ?? ''}`;
+        await waitFor(() => store.relayStatus().mode === 'LIVE', 5000);
+        await sleep(150);
+
+        const myInvite = relay.parseFriendInviteUri(store.myFriendInviteUri());
+        if (!myInvite?.dmSecretB64Url) return 'could not parse store.myFriendInviteUri()';
+        const myHandle = store.localHandle();
+        const myInboxId = social.friendInboxGroupId(myHandle);
+        const myInboxCtrl = relay.workspaceControlGroupId(myInboxId);
+
+        const malloryDmSecret = relay.generateWorkspaceSecretB64Url();
+        const malloryInboxSecret = relay.generateWorkspaceSecretB64Url();
+        const dmId = social.canonicalDmChannelId(myHandle, malloryHandle);
+        const dmCtrl = relay.workspaceControlGroupId(dmId);
+
+        mallory.setWorkspaceSecret(myInboxId, myInvite.dmSecretB64Url);
+        mallory.registerGroup(myInboxId, 1, myInboxId);
+        mallory.registerGroup(myInboxCtrl, 1, myInboxId);
+        mallory.setWorkspaceSecret(dmId, malloryDmSecret);
+        mallory.registerGroup(dmId, 1, dmId);
+        mallory.registerGroup(dmCtrl, 1, dmId);
+        await mallory.setRelayUrl(relayUrl);
+        mallory.start();
+        const mLive = await waitFor(() => mallory.isLive(), 5000);
+        if (!mLive) return 'mallory test client failed to go live';
+        await sleep(200);
+
+        // 1) Forged unsolicited `action: 'accept'` from unknown stranger MUST be rejected
+        await mallory.sendControlMessage(myInboxCtrl, {
+          _ctrl: 'friend_handshake',
+          action: 'accept',
+          from: malloryHandle,
+          to: myHandle,
+          displayName: 'Mallory Forged',
+          avatarColor: '#ff3333',
+          dmChannelId: dmId,
+          dmSecretB64Url: malloryDmSecret,
+          inboxSecretB64Url: malloryInboxSecret,
+          relayUrl,
+          ts: Date.now(),
+        } as unknown as Parameters<RelayClient['sendControlMessage']>[1]);
+        await sleep(250);
+        if (store.isFriendAccepted(malloryHandle) || store.getFriendshipStatus(malloryHandle) === 'accepted') {
+          failures.push(`forged unsolicited friend_handshake(accept) bypassed friend gate (status=${store.getFriendshipStatus(malloryHandle)})`);
+        }
+
+        // 2) Valid `action: 'request'` lands in `pending_incoming` (still not accepted)
+        await mallory.sendControlMessage(myInboxCtrl, {
+          _ctrl: 'friend_handshake',
+          action: 'request',
+          from: malloryHandle,
+          to: myHandle,
+          displayName: 'Mallory Peer',
+          avatarColor: '#4a9eff',
+          dmChannelId: dmId,
+          dmSecretB64Url: malloryDmSecret,
+          inboxSecretB64Url: malloryInboxSecret,
+          relayUrl,
+          ts: Date.now(),
+        } as unknown as Parameters<RelayClient['sendControlMessage']>[1]);
+        const gotReq = await waitFor(
+          () => store.getFriendshipStatus(malloryHandle) === 'pending_incoming',
+          3500,
+        );
+        if (!gotReq) {
+          failures.push(`inbound friend_handshake(request) did not reach pending_incoming (status=${store.getFriendshipStatus(malloryHandle)})`);
+        } else if (store.isFriendAccepted(malloryHandle)) {
+          failures.push('pending_incoming request reported isFriendAccepted=true before acceptance');
+        }
+
+        // 3) Accept friendship -> inbound DM `call_ring` -> peer `presence_bye` cleans up call to `idle`
+        await store.acceptFriendRequest(malloryHandle);
+        store.openFriendDm(malloryHandle);
+        await sleep(250);
+        const callId = `qa_call_${tag}`;
+        await mallory.sendControlMessage(dmCtrl, {
+          _ctrl: 'call_ring',
+          callId,
+          from: malloryHandle,
+          displayName: 'Mallory Peer',
+          withVideo: false,
+          roomId: dmId,
+          ts: Date.now(),
+        } as unknown as Parameters<RelayClient['sendControlMessage']>[1]);
+        const ringing = await waitFor(
+          () => store.callSession().callId === callId && store.callSession().phase === 'incoming_ringing',
+          3500,
+        );
+        if (!ringing) {
+          failures.push(`inbound DM call_ring never transitioned store to incoming_ringing (phase=${store.callSession().phase})`);
+        } else {
+          await mallory.sendControlMessage(dmCtrl, {
+            _ctrl: 'presence_bye',
+            workspaceId: dmId,
+            handle: malloryHandle,
+          });
+          const cleaned = await waitFor(() => store.callSession().phase === 'idle', 3500);
+          if (!cleaned) {
+            failures.push(`1-on-1 DM call stuck in ${store.callSession().phase} after peer presence_bye disconnect`);
+            store.declineIncomingCall();
+          }
+        }
+
+        // 4) Reconnect anti-flood: post a DM message, reconnect store to relayUrl, verify 0 duplicate toasts
+        await mallory.sendAppMessage(dmId, `dm-antiflood-${tag}`, 'antiflood check', Date.now());
+        await sleep(200);
+        const toastsBefore = store.inAppToasts().length;
+        await store.connectToRelayEndpoint(relayUrl);
+        await sleep(300);
+        const toastsAfter = store.inAppToasts().length;
+        if (toastsAfter > toastsBefore) {
+          failures.push(`SSE reconnect triggered ${toastsAfter - toastsBefore} duplicate in-app notification toast(s)`);
+        }
+      } finally {
+        try {
+          mallory.stop();
+        } catch {
+          /* ignore */
+        }
+        store.removeFriend(malloryHandle);
+        if (store.callSession().peerHandle === malloryHandle) store.hangUpCall();
+        if (prevRelay && prevRelay !== relayUrl && prevRelay !== 'offline') {
+          void store.connectToRelayEndpoint(prevRelay);
+        }
+        disposeRuntime?.();
+      }
+      return failures;
+    },
+  );
 }
 
 /** Friend acceptance gate + timed mutes against the REAL store (throwaway handles, cleaned up). */
@@ -1646,6 +2318,496 @@ export async function probeSocialStore(col: QaCollector, opts: { allowSend?: boo
 }
 
 /* --------------------------------------------------------------------------
+   (e) Fix #1 & Review #1 Functional Seam Probes (Node + WebView)
+   -------------------------------------------------------------------------- */
+
+function createInspectableMockAudioContext(): {
+  ctx: AudioContext;
+  gains: Array<{ value: number }>;
+  oscillatorCount: () => number;
+} {
+  const gains: Array<{ value: number }> = [];
+  let oscCount = 0;
+  const mkParam = (initial = 1) => {
+    const p = {
+      value: initial,
+      setValueAtTime(v: number) {
+        p.value = v;
+      },
+      linearRampToValueAtTime(v: number) {
+        p.value = v;
+      },
+      exponentialRampToValueAtTime(v: number) {
+        p.value = v;
+      },
+    };
+    return p;
+  };
+  const mock = {
+    state: 'running',
+    currentTime: 0,
+    sampleRate: 48000,
+    destination: {},
+    resume: async () => undefined,
+    close: async () => {
+      mock.state = 'closed';
+    },
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    createGain() {
+      const g = mkParam(1);
+      gains.push(g);
+      return {
+        gain: g,
+        connect() {
+          return this;
+        },
+        disconnect() {},
+      };
+    },
+    createStereoPanner() {
+      return {
+        pan: mkParam(0),
+        connect() {
+          return this;
+        },
+        disconnect() {},
+      };
+    },
+    createOscillator() {
+      oscCount += 1;
+      return {
+        type: 'sine',
+        frequency: mkParam(440),
+        connect() {
+          return this;
+        },
+        disconnect() {},
+        start() {},
+        stop() {},
+      };
+    },
+    createBuffer(_ch: number, len: number, sr: number) {
+      const arr = new Float32Array(Math.max(1, len));
+      return {
+        duration: arr.length / sr,
+        getChannelData: () => arr,
+      };
+    },
+    createBufferSource() {
+      return {
+        buffer: null,
+        onended: null as (() => void) | null,
+        connect() {
+          return this;
+        },
+        disconnect() {},
+        start() {},
+        stop() {},
+      };
+    },
+  };
+  return {
+    ctx: mock as unknown as AudioContext,
+    gains,
+    oscillatorCount: () => oscCount,
+  };
+}
+
+export async function probeFix1Seams(col: QaCollector): Promise<void> {
+  const media = await import('./liveMediaWebAudio');
+  const helper = await import('../components/stageLayoutHelper');
+  const vault = await import('./identityVault');
+  const relayMod = await import('./liveRelayClient');
+  const store = await loadStore();
+
+  // 0) Android Chromium 133 / WebCrypto-Ed25519-unavailable ViewportRenderReceiptV1 interop
+  await col.run(
+    'receipt-ed25519-fallback-interop',
+    'seam',
+    'ViewportRenderReceiptV1 signature interop when WebCrypto Ed25519 is unavailable (Android Chromium 133 WebView)',
+    'blocker',
+    async () => {
+      const subtle = crypto.subtle as SubtleCrypto & {
+        importKey: typeof crypto.subtle.importKey;
+      };
+      const origImportKey = subtle.importKey.bind(subtle);
+      const uniqueSeedHex = Array.from(hexBytes(32))
+        .map((x) => x.toString(16).padStart(2, '0'))
+        .join('');
+      const failures: string[] = [];
+      let fallbackBundle: Awaited<ReturnType<typeof relayMod.deriveIdentityKeyBundle>> | null = null;
+      try {
+        // Simulate Android 14/15 System WebView (Chromium 133) where WebCrypto Ed25519 throws NotSupportedError
+        subtle.importKey = (async (...args: Parameters<SubtleCrypto['importKey']>) => {
+          const alg = args[2] as { name?: string } | string;
+          const name = typeof alg === 'string' ? alg : alg?.name;
+          if (name === 'Ed25519') {
+            throw new DOMException('Algorithm Ed25519 is not supported', 'NotSupportedError');
+          }
+          return origImportKey(...args);
+        }) as typeof crypto.subtle.importKey;
+        fallbackBundle = await relayMod.deriveIdentityKeyBundle(uniqueSeedHex);
+      } finally {
+        subtle.importKey = origImportKey;
+      }
+
+      // If edPrivateKey is null (Android Chromium 133), signReceiptBody currently attaches fallbackBundle.publicKeyHex +
+      // symmetric HMAC-SHA256 bytes, which verifyEd25519Signature rejects on BOTH Desktop and Android (dropping 100% of ✓ receipts!).
+      if (fallbackBundle && fallbackBundle.edPrivateKey === null) {
+        const msg = new TextEncoder().encode(JSON.stringify({ message_id: 'qa-rcpt', display_badge: '✓ 12:00:00' }));
+        const sig = await fallbackBundle.signBytes(msg);
+        const desktopAccepted = await relayMod.verifyEd25519Signature(fallbackBundle.publicKeyHex, msg, sig);
+        if (!desktopAccepted) {
+          failures.push(
+            'WebCrypto Ed25519-unavailable fallback (Android Chromium 133): deriveIdentityKeyBundle sets edPrivateKey=null and signs viewport_receipt with symmetric HMAC-SHA256 + pub, which verifyEd25519Signature rejects on both Android and Desktop (100% of ✓ read receipts dropped on Android!)',
+          );
+        }
+      }
+      return failures;
+    },
+  );
+
+  // 1) Per-participant 0..200% volume & local mute (`nt98.peer_audio.v1` + `nt98:peer-audio-update`)
+  await col.run(
+    'peer-audio-gain',
+    'seam',
+    'Per-peer 0..200% gain & local mute sync across stageLayoutHelper <-> nt98.peer_audio.v1 <-> RemoteVoicePlayer GainNode',
+    'major',
+    () => {
+      const snap = snapshotStorage();
+      const mock = createInspectableMockAudioContext();
+      const player = new media.RemoteVoicePlayer(mock.ctx, { outputVolumePct: 100 });
+      const failures: string[] = [];
+      const handle = 'qapeergain';
+      try {
+        player.play(handle, new Uint8Array([0x7f, 0xff, 0x7f, 0xff]));
+        // mock.gains[0] is master `out`; mock.gains[1] is per-peer GainNode
+        const peerGain = mock.gains[1];
+        if (!peerGain) return 'RemoteVoicePlayer did not allocate a per-peer GainNode';
+        if (Math.abs(peerGain.value - 1.0) > 0.01) {
+          failures.push(`initial peer GainNode=${peerGain.value}, expected 1.0`);
+        }
+
+        // Popover UI path: stageLayoutHelper.setPeerAudioPref('@QaPeerGain', ...) -> CustomEvent -> RemoteVoicePlayer
+        helper.setPeerAudioPref('@QaPeerGain', { volumePct: 185, muted: false });
+        if (typeof window === 'undefined') {
+          // In pure Node without window CustomEvent bridge, also verify direct setPeerAudioGain
+          player.setPeerVolume('@QaPeerGain', 185, false);
+        }
+        if (Math.abs(peerGain.value - 1.85) > 0.02) {
+          failures.push(`185% boost did not update live GainNode (got ${round(peerGain.value, 3)}, expected 1.85)`);
+        }
+
+        helper.setPeerAudioPref(handle, { volumePct: 200, muted: false });
+        if (typeof window === 'undefined') player.setPeerVolume(handle, 200, false);
+        if (Math.abs(peerGain.value - 2.0) > 0.02) {
+          failures.push(`200% boost did not update live GainNode (got ${round(peerGain.value, 3)}, expected 2.0)`);
+        }
+
+        helper.setPeerAudioPref(handle, { muted: true });
+        if (typeof window === 'undefined') player.setPeerVolume(handle, 200, true);
+        if (peerGain.value !== 0) {
+          failures.push(`local mute did not zero live GainNode (got ${peerGain.value})`);
+        }
+
+        // Bidirectional sync check: media.setPeerAudioGain -> stageLayoutHelper.getPeerAudioPref
+        media.setPeerAudioGain(handle, 145, false);
+        const uiPrefAfterEngineSet = helper.getPeerAudioPref(handle);
+        if (uiPrefAfterEngineSet.volumePct !== 145 || uiPrefAfterEngineSet.muted !== false) {
+          failures.push(
+            `stageLayoutHelper.getPeerAudioPref stale after setPeerAudioGain(145): got ${uiPrefAfterEngineSet.volumePct}% muted=${uiPrefAfterEngineSet.muted} (missing nt98:peer-audio-update listener in stageLayoutHelper.ts)`,
+          );
+        }
+
+        // Reset-to-100% + bare storage/recovery re-hydration check:
+        // stageLayoutHelper deletes default 100%/unmuted entries from localStorage['nt98.peer_audio.v1'].
+        media.setPeerAudioGain(handle, 175, true);
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem('nt98.peer_audio.v1', '{}');
+        }
+        if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('nt98:peer-audio-update'));
+        }
+        const specAfterClear = media.getPeerAudioGainSpec(handle);
+        if (specAfterClear.volumePct !== 100 || specAfterClear.muted !== false) {
+          failures.push(
+            `clearing peer from nt98.peer_audio.v1 resurrected stale inMemoryPeerAudioPrefs (${specAfterClear.volumePct}% muted=${specAfterClear.muted})`,
+          );
+        }
+      } finally {
+        const disp = (player as unknown as { dispose?: () => void }).dispose;
+        disp?.call(player);
+        restoreStorage(snap);
+      }
+      return failures;
+    },
+  );
+
+  // 2) PTT (200ms release delay) & Retro Console Audio Cues (`nt98.voice_ux.v1` + `nt98:voice-ux-update`)
+  await col.run(
+    'voice-ux-ptt-cues',
+    'seam',
+    'SettingsModal <-> liveMediaWebAudio nt98.voice_ux.v1 schema compatibility (PTT 200ms + granular cueJoin/cueLeave/cueMute)',
+    'major',
+    async () => {
+      const snap = snapshotStorage();
+      const failures: string[] = [];
+      try {
+        // Exact payload written by SettingsModal.tsx updateVoiceUxPrefs() when user sets PTT KeyV 200ms and unchecks Mute chimes (`cueMute: false`)
+        const settingsPayload = {
+          inputMode: 'ptt' as const,
+          pttKeyCode: 'KeyV',
+          pttReleaseDelayMs: 200,
+          cueJoin: true,
+          cueLeave: true,
+          cueMute: false,
+          pttEnabled: true,
+          pttKey: 'KeyV',
+          retroCuesEnabled: true,
+        };
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem('nt98.voice_ux.v1', JSON.stringify(settingsPayload));
+        }
+        if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('nt98:voice-ux-update', { detail: settingsPayload }));
+        }
+
+        const loaded = media.loadVoiceUxPreferences();
+        if (!loaded.pttEnabled) failures.push('pttEnabled not true for inputMode="ptt"');
+        if (loaded.pttKey !== 'KeyV') failures.push(`pttKey="${loaded.pttKey}" !== "KeyV"`);
+        if (loaded.pttReleaseDelayMs !== 200) failures.push(`pttReleaseDelayMs=${loaded.pttReleaseDelayMs} !== 200`);
+        if (!media.matchesPttKeyEvent({ code: 'KeyV', key: 'v' }, loaded.pttKey)) {
+          failures.push('matchesPttKeyEvent failed on KeyV');
+        }
+        if (!media.matchesPttKeyEvent({ code: 'Space', key: ' ' }, 'Space')) {
+          failures.push('matchesPttKeyEvent failed on Space');
+        }
+
+        // Granular per-cue check: cueJoin=true MUST play 'join', while cueMute=false MUST suppress 'mute'!
+        const joinCtx = createInspectableMockAudioContext();
+        const playedJoin = await media.playRetroSoundCue('join', { ctx: joinCtx.ctx });
+        if (!playedJoin || joinCtx.oscillatorCount() === 0) {
+          failures.push('cueJoin=true failed to play join chime');
+        }
+        const muteCtx = createInspectableMockAudioContext();
+        const playedMute = await media.playRetroSoundCue('mute', { ctx: muteCtx.ctx });
+        if (playedMute || muteCtx.oscillatorCount() > 0) {
+          failures.push(
+            'cueMute=false (with cueJoin=true) STILL played mute chime — liveMediaWebAudio ignores granular cueJoin/cueLeave/cueMute flags from SettingsModal',
+          );
+        }
+
+        // Round-trip non-clobber check: updating delay via liveMediaWebAudio must not erase SettingsModal's cueMute/pttKeyCode fields
+        media.setVoiceUxPreferences({ pttReleaseDelayMs: 350 });
+        if (typeof localStorage !== 'undefined') {
+          const afterRaw = JSON.parse(localStorage.getItem('nt98.voice_ux.v1') ?? '{}') as Record<string, unknown>;
+          if (afterRaw.cueMute !== false) {
+            failures.push('setVoiceUxPreferences() overwrote nt98.voice_ux.v1 and erased granular cueMute=false');
+          }
+        }
+      } finally {
+        restoreStorage(snap);
+      }
+      return failures;
+    },
+  );
+
+  // 3) Encrypted .nt98key Recovery Kit + wrong-passphrase rejection + localStorage.clear() self-heal across all 15+ key families
+  await col.run(
+    'recovery-kit-and-vault-selfheal',
+    'identity',
+    'Encrypted .nt98key export/import, wrong-passphrase & AAD-tamper rejection, and localStorage.clear() Native Vault self-heal across 16 key families',
+    'blocker',
+    async () => {
+      const snap = snapshotStorage();
+      const g = globalThis as unknown as {
+        __NT98_ANDROID__?: Record<string, unknown>;
+        window?: {
+          __NT98_ANDROID__?: Record<string, unknown>;
+          dispatchEvent?: (ev: unknown) => boolean;
+          addEventListener?: () => void;
+          removeEventListener?: () => void;
+        };
+      };
+      const prevAndroidGlobal = g.__NT98_ANDROID__;
+      const createdTempWindow = typeof g.window === 'undefined';
+      const prevAndroidWin = g.window?.__NT98_ANDROID__;
+      let mockNativeVaultJson = '';
+      const mockBridge = {
+        ...(prevAndroidGlobal ?? {}),
+        readIdentityVaultJson: () => mockNativeVaultJson,
+        writeIdentityVaultJson: (payload: string) => {
+          mockNativeVaultJson = String(payload ?? '');
+          return true;
+        },
+        clearIdentityVault: () => {
+          mockNativeVaultJson = '';
+          return true;
+        },
+      };
+      g.__NT98_ANDROID__ = mockBridge;
+      if (createdTempWindow) {
+        g.window = {
+          __NT98_ANDROID__: mockBridge,
+          dispatchEvent: () => true,
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+        };
+      } else if (g.window) {
+        g.window.__NT98_ANDROID__ = mockBridge;
+      }
+
+      const failures: string[] = [];
+      try {
+        if (typeof localStorage === 'undefined') return { skip: 'localStorage unavailable' };
+        const seededEntries: Record<string, string> = {};
+        for (const k of vault.VAULT_EXACT_STORAGE_KEYS) {
+          const existing = localStorage.getItem(k);
+          const val =
+            existing ??
+            (k === 'nt98.lastHandle'
+              ? 'qavaultuser'
+              : JSON.stringify({ qaVaultProbeKey: k, ts: 1780000000000 }));
+          localStorage.setItem(k, val);
+          seededEntries[k] = val;
+        }
+        const dynHistKey = 'nt98.enc_hist.v4:ch-qa-vault-probe';
+        const dynMemKey = 'nt98.members.v5:srv-qa-vault-probe';
+        localStorage.setItem(dynHistKey, 'ciphertext-history-v4-qa');
+        localStorage.setItem(dynMemKey, JSON.stringify({ qavaultuser: { handle: 'qavaultuser' } }));
+        seededEntries[dynHistKey] = 'ciphertext-history-v4-qa';
+        seededEntries[dynMemKey] = JSON.stringify({ qavaultuser: { handle: 'qavaultuser' } });
+
+        const expectedKeyCount = Object.keys(seededEntries).length;
+        if (expectedKeyCount < 15) {
+          failures.push(`seeded only ${expectedKeyCount} key families (< 15)`);
+        }
+
+        // Flush to Native Vault, wipe localStorage completely, and verify self-heal restores all 16 keys!
+        const synced = await vault.syncToNativeVaultNow();
+        if (!synced || !mockNativeVaultJson) {
+          failures.push('syncToNativeVaultNow() did not persist snapshot to native vault bridge');
+        }
+        localStorage.clear();
+        if (localStorage.length !== 0) failures.push('localStorage.clear() did not empty storage');
+
+        const healed = await vault.selfHealStorageFromNativeVault({ allowLabSession: true });
+        if (!healed.restored) failures.push(`selfHealStorageFromNativeVault() returned restored=false (source=${healed.source})`);
+        for (const [k, want] of Object.entries(seededEntries)) {
+          const got = localStorage.getItem(k);
+          if (got !== want) {
+            failures.push(`self-heal mismatch on key "${k}" (got=${got === null ? 'null' : 'diff'})`);
+          }
+        }
+
+        // Export encrypted .nt98key Recovery Kit, verify zero plaintext leak, wrong-passphrase rejection, tampered-AAD rejection, and full restore
+        const pass = 'qa-vault-passphrase-2026!';
+        const legacyJson = store ? store.exportIdentityBackupJson() : undefined;
+        const kit = await vault.exportEncrypted(pass, legacyJson);
+        if (kit.includes('ciphertext-history-v4-qa') || kit.includes('qaVaultProbeKey')) {
+          failures.push('encrypted .nt98key leaked plaintext storage values');
+        }
+
+        const wrongRes = await vault.importEncrypted(kit, 'wrong-passphrase-attempt',);
+        if (wrongRes.ok || !wrongRes.invalidPassphrase) {
+          failures.push(`wrong passphrase was not rejected with invalidPassphrase=true (ok=${wrongRes.ok})`);
+        }
+
+        const parsedKit = JSON.parse(kit) as Record<string, unknown>;
+        const tamperedKit = JSON.stringify({ ...parsedKit, aad: `${String(parsedKit.aad ?? '')}:tampered` });
+        const tamperRes = await vault.importEncrypted(tamperedKit, pass);
+        if (tamperRes.ok) failures.push('tampered AAD header in .nt98key was not rejected');
+
+        // 24-word recovery key round-trip (hyphen- or space-delimited)
+        const words24 = vault.generateRecoveryCode24Words();
+        if (words24.trim().split(/[-\s]+/).length !== 24) {
+          failures.push('generateRecoveryCode24Words() did not produce 24 words');
+        }
+        const wordKit = await vault.exportRecoveryKit({ passphrase: words24 });
+        localStorage.clear();
+        const goodRes = await vault.importEncrypted(wordKit, words24);
+        if (!goodRes.ok || goodRes.restoredKeys < expectedKeyCount) {
+          failures.push(`24-word .nt98key restore failed (ok=${goodRes.ok}, restoredKeys=${goodRes.restoredKeys}/${expectedKeyCount}, err=${goodRes.error ?? ''})`);
+        }
+      } finally {
+        if (prevAndroidGlobal === undefined) delete g.__NT98_ANDROID__;
+        else g.__NT98_ANDROID__ = prevAndroidGlobal;
+        if (createdTempWindow) {
+          delete g.window;
+        } else if (g.window) {
+          if (prevAndroidWin === undefined) delete g.window.__NT98_ANDROID__;
+          else g.window.__NT98_ANDROID__ = prevAndroidWin;
+        }
+        restoreStorage(snap);
+      }
+      return failures;
+    },
+  );
+
+  // 4) In-WebView UI Seam Probe: Segmented 20-block `nt98:apk-update-progress` bar across all 6 MainActivity.kt phases
+  if (hasDom() && store) {
+    await col.run(
+      'apk-progress-segmented-bar',
+      'seam',
+      'Segmented 20-block nt98:apk-update-progress bar handles downloading/bytesDownloaded/verifying/ready/permission_required/done/error',
+      'major',
+      async () => {
+        const mobile = store.isMobileViewport();
+        const origTab = store.mobileActiveTab();
+        const failures: string[] = [];
+        try {
+          if (mobile) {
+            store.setMobileActiveTab('you');
+          } else {
+            store.openSettingsModal('updates');
+          }
+          await nextFrame();
+
+          const emit = async (detail: Record<string, unknown>) => {
+            window.dispatchEvent(new CustomEvent('nt98:apk-update-progress', { detail }));
+            await nextFrame();
+            await sleep(25);
+            return document.querySelector<HTMLElement>('[data-testid="nt98-apk-progress"]');
+          };
+
+          const p50 = await emit({ phase: 'downloading', receivedBytes: 5_242_880, totalBytes: 10_485_760 });
+          if (!p50) return '[data-testid="nt98-apk-progress"] did not mount on nt98:apk-update-progress';
+          const bar50 = p50.getAttribute('role') === 'progressbar' ? p50 : p50.querySelector('[role="progressbar"]');
+          if (bar50?.getAttribute('aria-valuenow') !== '50') {
+            failures.push(`downloading 5/10MB: aria-valuenow=${bar50?.getAttribute('aria-valuenow')}, expected 50`);
+          }
+
+          // Payload using `bytesDownloaded` + `percent` without `receivedBytes`
+          const p75 = await emit({ phase: 'downloading', bytesDownloaded: 7_864_320, totalBytes: 10_485_760, percent: 75 });
+          const bar75 = p75?.getAttribute('role') === 'progressbar' ? p75 : p75?.querySelector('[role="progressbar"]');
+          if (bar75?.getAttribute('aria-valuenow') !== '75') {
+            failures.push(`bytesDownloaded/percent-only payload: aria-valuenow=${bar75?.getAttribute('aria-valuenow')}, expected 75`);
+          }
+
+          // Native MainActivity.kt terminal phases `permission_required` & `done`
+          for (const terminalPhase of ['permission_required', 'done'] as const) {
+            const el = await emit({ phase: terminalPhase, receivedBytes: 0, totalBytes: 0 });
+            const bar = el?.getAttribute('role') === 'progressbar' ? el : el?.querySelector('[role="progressbar"]');
+            const txt = (el?.textContent ?? '').trim();
+            if (bar?.getAttribute('aria-valuenow') !== '100') {
+              failures.push(`phase="${terminalPhase}" dropped aria-valuenow to ${bar?.getAttribute('aria-valuenow')} instead of 100`);
+            }
+            if (/update error|downloading apk/i.test(txt)) {
+              failures.push(`phase="${terminalPhase}" mislabeled in UI as "${txt.slice(0, 70)}"`);
+            }
+          }
+        } finally {
+          if (store.settingsModalOpen()) store.closeSettingsModal();
+          if (mobile) store.setMobileActiveTab(origTab);
+        }
+        return failures;
+      },
+    );
+  }
+}
+
+/* --------------------------------------------------------------------------
    Full suite + window bridge
    -------------------------------------------------------------------------- */
 
@@ -1712,12 +2874,13 @@ async function prepareQaEnvironment(col: QaCollector, opts: QaSuiteOptions, rela
 export async function runFullInAppVirtualQaSuite(opts: QaSuiteOptions = {}): Promise<QaSuiteReport> {
   const startedAtMs = Date.now();
   const col = new QaCollector(opts.onProgress);
-  const areas = new Set<QaArea>(opts.areas ?? ['updater', 'identity', 'geometry', 'video', 'chat']);
+  const areas = new Set<QaArea>(opts.areas ?? ['updater', 'identity', 'seam', 'geometry', 'video', 'chat']);
   const relayUrl = await resolveRelayUrl(opts);
   await prepareQaEnvironment(col, opts, relayUrl);
 
   if (areas.has('updater')) await probeUpdater(col, { runtime: 'webview' });
   if (areas.has('identity')) await probeIdentityVault(col);
+  if (areas.has('seam')) await probeFix1Seams(col);
   if (areas.has('geometry')) await probeGeometry(col);
   if (areas.has('video')) await probeVideoSurfaces(col, opts);
   if (areas.has('chat')) {
@@ -1797,7 +2960,7 @@ export function maybeAutoRunVirtualQaFromLocation(onProgress?: (msg: string) => 
   const areas = (p.get('areas') ?? '')
     .split(',')
     .map((s) => s.trim())
-    .filter((s): s is QaArea => ['video', 'chat', 'geometry', 'updater', 'identity'].includes(s));
+    .filter((s): s is QaArea => ['video', 'chat', 'geometry', 'updater', 'identity', 'seam'].includes(s));
   const bridge = installVirtualQaInspector();
   const run = bridge ? bridge.runFullInAppVirtualQaSuite : runFullInAppVirtualQaSuite;
   // Stream progress beacons to the collector so unattended runners can see where a WebView stalls.

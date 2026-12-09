@@ -1,14 +1,16 @@
 /* ==========================================================================
-   AGORA98 / NT98 — Shared Desktop Stage Layout & Per-Participant Audio State
+   AGORA98 / NT98 — Shared Desktop Stage Layout, Per-Participant Audio State
+   & Cross-Window Popout Click-Through HUD Recovery
    --------------------------------------------------------------------------
    1. Shared docked-stage geometry (`computeDockedStageStyle`, `computeDockedChatStyle`,
       `shouldCollapseCallTheaterChat`) — single source of truth shared between
-      `HomeHubView.tsx` and `App.tsx` (eliminating duplicate `stageStyle` logic
-      and enforcing a >=220px non-theater video stage floor at 960x600 @ 150%).
+      `HomeHubView.tsx` and `App.tsx` (enforcing >=220px non-theater video stage
+      floor at 960x600 @ 150%).
    2. TS2 / Discord per-participant local audio preferences (`0..200%` gain +
-      Local Mute), persisted to `localStorage['nt98.peer_audio.v1']` and
-      broadcast via `window` CustomEvent `'nt98:peer-audio-update'` with zero
-      cross-branch store coupling.
+      Local Mute), persisted to `localStorage['nt98.peer_audio.v1']` with full
+      two-way sync across `'nt98:peer-audio-update'` and `'storage'` events.
+   3. Cross-window `"Restore HUD Clicks"` helper over `BroadcastChannel('nt98-popout-bus')`
+      + Tauri `set_window_click_through(windowLabel, false)`.
    ========================================================================== */
 
 import { type JSX, createSignal } from 'solid-js';
@@ -38,11 +40,6 @@ export function isStageFirstOrder(dock: MediaStageDockMode): boolean {
   return dock === 'top' || dock === 'left';
 }
 
-/**
- * Computes inline style for `.nt98-dock-stage` when NOT in Call Theater Mode.
- * Enforces >=220px floor and `calc(100% - 150px)` ceiling when video tiles are
- * active so 960x600 @ 150% UI scale never crushes video frames below 140px.
- */
 export function computeDockedStageStyle(input: DockedStageStyleInput): JSX.CSSProperties {
   const { dock, cfg, bounds, stagePopped, hasVideo } = input;
   const vertical = isStageVerticalDock(dock);
@@ -102,11 +99,6 @@ export function computeDockedChatStyle(opts: {
   };
 }
 
-/**
- * Collapses the 238–352px Call Theater side chat column whenever the user
- * toggled the chat drawer closed OR when there is no active chat conversation
- * target (e.g., Friends Directory tab in `HomeHubView`).
- */
 export function shouldCollapseCallTheaterChat(opts: {
   isCallTheater: boolean;
   callChatDrawerOpen: boolean;
@@ -117,7 +109,7 @@ export function shouldCollapseCallTheaterChat(opts: {
 }
 
 /* --------------------------------------------------------------------------
-   Per-Participant Local Audio Preferences (`nt98.peer_audio.v1`)
+   Two-Way Per-Participant Local Audio Preferences (`nt98.peer_audio.v1`)
    -------------------------------------------------------------------------- */
 
 export const PEER_AUDIO_STORAGE_KEY = 'nt98.peer_audio.v1';
@@ -139,11 +131,9 @@ function normalizeHandleKey(handle: string): string {
   return handle.trim().replace(/^@+/, '').toLowerCase();
 }
 
-function loadPeerAudioPrefs(): PeerAudioPrefMap {
+function parsePeerAudioPrefsRaw(raw: string | null): PeerAudioPrefMap {
+  if (!raw) return {};
   try {
-    if (typeof localStorage === 'undefined') return {};
-    const raw = localStorage.getItem(PEER_AUDIO_STORAGE_KEY);
-    if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object') return {};
     const out: PeerAudioPrefMap = {};
@@ -152,10 +142,11 @@ function loadPeerAudioPrefs(): PeerAudioPrefMap {
       const key = normalizeHandleKey(rawHandle);
       if (!key) continue;
       const rec = v as Partial<PeerAudioPref>;
-      out[key] = {
-        volumePct: clampPeerVolumePct(typeof rec.volumePct === 'number' ? rec.volumePct : 100),
-        muted: Boolean(rec.muted),
-      };
+      const volumePct = clampPeerVolumePct(typeof rec.volumePct === 'number' ? rec.volumePct : 100);
+      const muted = Boolean(rec.muted);
+      if (volumePct !== 100 || muted) {
+        out[key] = { volumePct, muted };
+      }
     }
     return out;
   } catch {
@@ -163,16 +154,103 @@ function loadPeerAudioPrefs(): PeerAudioPrefMap {
   }
 }
 
-const [peerAudioPrefs, setPeerAudioPrefs] = createSignal<PeerAudioPrefMap>(loadPeerAudioPrefs());
+let lastSeenPeerAudioRaw: string | null = null;
+let isSelfDispatchingPeerAudio = false;
+
+function readInitialPeerAudioPrefs(): PeerAudioPrefMap {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(PEER_AUDIO_STORAGE_KEY);
+    lastSeenPeerAudioRaw = raw;
+    return parsePeerAudioPrefsRaw(raw);
+  } catch {
+    return {};
+  }
+}
+
+const [peerAudioPrefs, setPeerAudioPrefs] = createSignal<PeerAudioPrefMap>(
+  readInitialPeerAudioPrefs(),
+);
 
 export { peerAudioPrefs };
 
+export function syncPeerAudioPrefsFromStorage(force = false): PeerAudioPrefMap {
+  try {
+    if (typeof localStorage === 'undefined') return peerAudioPrefs();
+    const raw = localStorage.getItem(PEER_AUDIO_STORAGE_KEY);
+    if (!force && raw === lastSeenPeerAudioRaw) {
+      return peerAudioPrefs();
+    }
+    lastSeenPeerAudioRaw = raw;
+    const next = parsePeerAudioPrefsRaw(raw);
+    setPeerAudioPrefs(next);
+    return next;
+  } catch {
+    return peerAudioPrefs();
+  }
+}
+
+function installPeerAudioWindowSync(): void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+  const g = window as unknown as { __nt98PeerAudioUiSyncInstalled?: boolean };
+  if (g.__nt98PeerAudioUiSyncInstalled) return;
+  g.__nt98PeerAudioUiSyncInstalled = true;
+
+  window.addEventListener(PEER_AUDIO_EVENT, (ev: Event) => {
+    if (isSelfDispatchingPeerAudio) return;
+    const detail = (
+      ev as CustomEvent<{ handle?: string; volumePct?: number; muted?: boolean } | undefined>
+    ).detail;
+    let syncedFromStorage = false;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(PEER_AUDIO_STORAGE_KEY);
+        if (raw !== lastSeenPeerAudioRaw) {
+          lastSeenPeerAudioRaw = raw;
+          setPeerAudioPrefs(parsePeerAudioPrefsRaw(raw));
+          syncedFromStorage = true;
+        }
+      }
+    } catch {
+      // Fall back to event detail below
+    }
+    if (!syncedFromStorage && detail && typeof detail.handle === 'string') {
+      const key = normalizeHandleKey(detail.handle);
+      if (!key) return;
+      const cur = peerAudioPrefs()[key] ?? { volumePct: 100, muted: false };
+      const next: PeerAudioPref = {
+        volumePct: clampPeerVolumePct(
+          typeof detail.volumePct === 'number' ? detail.volumePct : cur.volumePct,
+        ),
+        muted: typeof detail.muted === 'boolean' ? detail.muted : cur.muted,
+      };
+      const map: PeerAudioPrefMap = { ...peerAudioPrefs(), [key]: next };
+      if (next.volumePct === 100 && !next.muted) delete map[key];
+      setPeerAudioPrefs(map);
+    } else if (!detail) {
+      syncPeerAudioPrefsFromStorage(true);
+    }
+  });
+
+  window.addEventListener('storage', (ev: StorageEvent) => {
+    if (!ev.key || ev.key === PEER_AUDIO_STORAGE_KEY) {
+      syncPeerAudioPrefsFromStorage(true);
+    }
+  });
+}
+
+installPeerAudioWindowSync();
+
 export function getPeerAudioPref(handle: string): PeerAudioPref {
+  installPeerAudioWindowSync();
+  const map = syncPeerAudioPrefsFromStorage(false);
   const key = normalizeHandleKey(handle);
-  return peerAudioPrefs()[key] ?? { volumePct: 100, muted: false };
+  return map[key] ?? { volumePct: 100, muted: false };
 }
 
 export function setPeerAudioPref(handle: string, patch: Partial<PeerAudioPref>): PeerAudioPref {
+  installPeerAudioWindowSync();
+  syncPeerAudioPrefsFromStorage(false);
   const key = normalizeHandleKey(handle);
   if (!key) return { volumePct: 100, muted: false };
   const cur = peerAudioPrefs()[key] ?? { volumePct: 100, muted: false };
@@ -187,18 +265,25 @@ export function setPeerAudioPref(handle: string, patch: Partial<PeerAudioPref>):
   setPeerAudioPrefs(map);
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(PEER_AUDIO_STORAGE_KEY, JSON.stringify(map));
+      const serialized = JSON.stringify(map);
+      localStorage.setItem(PEER_AUDIO_STORAGE_KEY, serialized);
+      lastSeenPeerAudioRaw = serialized;
     }
   } catch {
     // Quota / private mode: keep in-memory state
   }
   try {
     if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
-      window.dispatchEvent(
-        new CustomEvent(PEER_AUDIO_EVENT, {
-          detail: { handle: key, volumePct: next.volumePct, muted: next.muted },
-        }),
-      );
+      isSelfDispatchingPeerAudio = true;
+      try {
+        window.dispatchEvent(
+          new CustomEvent(PEER_AUDIO_EVENT, {
+            detail: { handle: key, volumePct: next.volumePct, muted: next.muted },
+          }),
+        );
+      } finally {
+        isSelfDispatchingPeerAudio = false;
+      }
     }
   } catch {
     // Headless host without CustomEvent
@@ -242,5 +327,51 @@ export function closePeerAudioMenu(restoreFocus = true): void {
         cur.trigger.focus();
       }
     });
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Cross-Window Popout Ghost Click-Through HUD Recovery
+   -------------------------------------------------------------------------- */
+
+export const POPOUT_BUS_CHANNEL_NAME = 'nt98-popout-bus';
+
+export async function restoreAllPopoutHudClicks(
+  windowLabels: ReadonlyArray<string> = [],
+): Promise<void> {
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel(POPOUT_BUS_CHANNEL_NAME);
+      ch.postMessage({ kind: 'restore-clicks', type: 'restore-clicks' });
+      ch.close();
+    }
+  } catch {
+    // BroadcastChannel unavailable
+  }
+
+  try {
+    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('nt98:restore-popout-clicks'));
+    }
+  } catch {
+    // Non-DOM runtime
+  }
+
+  const hasTauri =
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+  if (hasTauri && windowLabels.length > 0) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await Promise.all(
+        windowLabels.map((windowLabel) =>
+          invoke('set_window_click_through', { windowLabel, ignore: false }).catch(
+            () => undefined,
+          ),
+        ),
+      );
+    } catch {
+      // Non-Tauri fallback handled via BroadcastChannel
+    }
   }
 }

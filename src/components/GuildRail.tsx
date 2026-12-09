@@ -91,6 +91,11 @@ export const GuildRail: Component = () => {
             activeNavMode() === 'home' ? 'win98-btn-primary is-active' : ''
           }`}
           onClick={() => setActiveNavMode('home')}
+          aria-label={
+            totalUnreadDms() > 0
+              ? `Home — Friends and Direct Messages (${totalUnreadDms()} unread)`
+              : 'Home — Friends and Direct Messages'
+          }
           title="Home — Friends & Direct Messages"
           data-tip-title="Home Hub (Friends & DMs)"
           data-tip={`Switch to Home for your Friends List (${onlineFriendsCount()} online) and private Direct Messages.`}
@@ -122,7 +127,7 @@ export const GuildRail: Component = () => {
                 'font-weight': '800',
                 'line-height': '1',
                 'background-color': 'var(--nt98-status-danger)',
-                color: '#ffffff',
+                color: '#050505',
                 border: '1px solid #050505',
               }}
             >

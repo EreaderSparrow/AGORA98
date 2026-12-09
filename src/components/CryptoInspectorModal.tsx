@@ -21,6 +21,7 @@ import {
   userPrefs,
 } from '../state/consoleStore';
 import { EXCLUDED_PLATFORMS, MLS_EXPORTER_LABELS, SUPPORTED_PLATFORMS } from '../types/nt98';
+import { Nt98Icon } from './Nt98Icons';
 
 const FOCUSABLE_SELECTOR =
   'input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
@@ -119,7 +120,7 @@ export const CryptoInspectorModal: Component = () => {
   const mobileActionBtnStyle = () =>
     isMobileViewport()
       ? ({
-          'min-height': '44px',
+          'min-height': '48px',
           width: '100%',
           padding: '8px 12px',
           'font-size': '13px',
@@ -171,12 +172,14 @@ export const CryptoInspectorModal: Component = () => {
             class="nt98-titlebar"
             style={
               isMobileViewport()
-                ? { 'min-height': '46px', height: 'auto', padding: '4px 6px 4px 10px' }
+                ? { 'min-height': '48px', height: 'auto', padding: '4px 6px 4px 10px' }
                 : undefined
             }
           >
             <div class="nt98-titlebar-left">
-              <span class="nt98-pixel-icon">ZK</span>
+              <span class="nt98-pixel-icon" aria-hidden="true">
+                ZK
+              </span>
               <span class="nt98-titlebar-title">
                 ZERO-TRUST CRYPTO, RBAC ACL &amp; BLIND RELAY INSPECTOR // RFC 9420 + RFC 9605
               </span>
@@ -187,10 +190,10 @@ export const CryptoInspectorModal: Component = () => {
               style={
                 isMobileViewport()
                   ? {
-                      width: '44px',
-                      'min-width': '44px',
-                      height: '44px',
-                      'min-height': '44px',
+                      width: '48px',
+                      'min-width': '48px',
+                      height: '48px',
+                      'min-height': '48px',
                       'font-size': '18px',
                     }
                   : undefined
@@ -198,7 +201,7 @@ export const CryptoInspectorModal: Component = () => {
               aria-label="Close Crypto Inspector"
               onClick={() => setCryptoModalOpen(false)}
             >
-              ×
+              <Nt98Icon name="x" />
             </button>
           </div>
 
@@ -310,7 +313,7 @@ export const CryptoInspectorModal: Component = () => {
                     style={{
                       display: 'flex',
                       'flex-direction': isMobileViewport() ? 'column' : 'row',
-                      gap: '6px',
+                      gap: isMobileViewport() ? 'var(--nt98-mobile-touch-gap, 8px)' : '6px',
                       'flex-wrap': 'wrap',
                       width: isMobileViewport() ? '100%' : undefined,
                     }}
@@ -650,7 +653,7 @@ export const CryptoInspectorModal: Component = () => {
               style={
                 isMobileViewport()
                   ? {
-                      'min-height': '44px',
+                      'min-height': '48px',
                       'min-width': '88px',
                       padding: '8px 16px',
                       'font-weight': '700',

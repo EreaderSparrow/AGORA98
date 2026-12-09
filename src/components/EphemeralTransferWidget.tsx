@@ -56,7 +56,12 @@ export const EphemeralTransferWidget: Component<Props> = (props) => {
 
   const mobileBtnStyle = (): JSX.CSSProperties | undefined =>
     isMobileViewport()
-      ? { 'min-height': '44px', 'font-size': '13px', flex: '1 1 auto', 'font-weight': '700' }
+      ? {
+          'min-height': 'var(--nt98-mobile-touch-min, 48px)',
+          'font-size': '13px',
+          flex: '1 1 auto',
+          'font-weight': '700',
+        }
       : undefined;
 
   return (

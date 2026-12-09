@@ -29,6 +29,7 @@ import {
   APP_VERSION,
   GITHUB_LATEST_RELEASE_URL,
 } from '../types/nt98';
+import { Nt98Icon } from './Nt98Icons';
 
 const FOCUSABLE_SELECTOR =
   'input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
@@ -398,12 +399,14 @@ export const GettingStartedModal: Component = () => {
             class="nt98-titlebar"
             style={
               isMobileViewport()
-                ? { 'min-height': '46px', height: 'auto', padding: '4px 6px 4px 10px' }
+                ? { 'min-height': '48px', height: 'auto', padding: '4px 6px 4px 10px' }
                 : undefined
             }
           >
             <div class="nt98-titlebar-left">
-              <span class="nt98-pixel-icon">GO</span>
+              <span class="nt98-pixel-icon" aria-hidden="true">
+                GO
+              </span>
               <span class="nt98-titlebar-title">
                 GETTING STARTED // 1-CLICK SERVER SETUP (AGORA98 v{APP_VERSION})
               </span>
@@ -414,10 +417,10 @@ export const GettingStartedModal: Component = () => {
               style={
                 isMobileViewport()
                   ? {
-                      width: '44px',
-                      'min-width': '44px',
-                      height: '44px',
-                      'min-height': '44px',
+                      width: '48px',
+                      'min-width': '48px',
+                      height: '48px',
+                      'min-height': '48px',
                       'font-size': '18px',
                     }
                   : undefined
@@ -427,7 +430,7 @@ export const GettingStartedModal: Component = () => {
               data-tip-title="Close Quick Guide"
               data-tip="Close the Getting Started wizard and jump straight into your workspace."
             >
-              ×
+              <Nt98Icon name="x" />
             </button>
           </div>
 
@@ -479,7 +482,7 @@ export const GettingStartedModal: Component = () => {
               style={{
                 display: 'grid',
                 'grid-template-columns': 'repeat(3, minmax(0, 1fr))',
-                gap: '4px',
+                gap: isMobileViewport() ? 'var(--nt98-mobile-touch-gap, 8px)' : '4px',
               }}
               role="tablist"
               aria-label="Getting Started Steps"
@@ -608,7 +611,7 @@ export const GettingStartedModal: Component = () => {
                           color: 'var(--nt98-ui-text)',
                           padding: isMobileViewport() ? '10px' : '0.4rem 0.55rem',
                           'font-size': isMobileViewport() ? '16px' : '0.82rem',
-                          'min-height': isMobileViewport() ? '44px' : undefined,
+                          'min-height': isMobileViewport() ? '48px' : undefined,
                           width: isMobileViewport() ? '100%' : undefined,
                           'min-width': isMobileViewport() ? '0' : undefined,
                         }}
@@ -771,7 +774,7 @@ export const GettingStartedModal: Component = () => {
                               isMobileViewport()
                                 ? {
                                     padding: '10px 12px',
-                                    'min-height': '44px',
+                                    'min-height': '48px',
                                     width: '100%',
                                     'font-size': '13px',
                                   }
@@ -791,7 +794,7 @@ export const GettingStartedModal: Component = () => {
                               isMobileViewport()
                                 ? {
                                     padding: '10px 12px',
-                                    'min-height': '44px',
+                                    'min-height': '48px',
                                     width: '100%',
                                     'font-size': '13px',
                                   }
@@ -915,7 +918,7 @@ export const GettingStartedModal: Component = () => {
                         class="win98-btn"
                         style={
                           isMobileViewport()
-                            ? { 'min-height': '44px', width: '100%', 'font-size': '13px' }
+                            ? { 'min-height': '48px', width: '100%', 'font-size': '13px' }
                             : { padding: '0.4rem 0.75rem', 'font-size': '0.78rem' }
                         }
                         onClick={() => void handlePasteFromClipboard()}
@@ -951,7 +954,7 @@ export const GettingStartedModal: Component = () => {
                             class="win98-btn win98-btn-green"
                             style={
                               isMobileViewport()
-                                ? { 'min-height': '44px', width: '100%', 'font-weight': '700' }
+                                ? { 'min-height': '48px', width: '100%', 'font-weight': '700' }
                                 : { padding: '0.35rem 0.75rem', 'font-weight': '700' }
                             }
                             onClick={closeGettingStartedModal}
@@ -1162,7 +1165,7 @@ export const GettingStartedModal: Component = () => {
                         style={
                           isMobileViewport()
                             ? {
-                                'min-height': '44px',
+                                'min-height': '48px',
                                 width: '100%',
                                 'font-weight': '700',
                                 'font-size': '13px',
@@ -1230,7 +1233,7 @@ export const GettingStartedModal: Component = () => {
                           rel="noopener noreferrer"
                           class="win98-btn"
                           style={{
-                            'min-height': '44px',
+                            'min-height': '48px',
                             width: '100%',
                             'justify-content': 'space-between',
                             padding: '8px 10px',
@@ -1249,7 +1252,7 @@ export const GettingStartedModal: Component = () => {
                           type="button"
                           class="win98-btn"
                           style={{
-                            'min-height': '44px',
+                            'min-height': '48px',
                             width: '100%',
                             'justify-content': 'space-between',
                             padding: '8px 10px',
@@ -1260,7 +1263,10 @@ export const GettingStartedModal: Component = () => {
                           onClick={() => setDesktopDownloadsOpen((v) => !v)}
                         >
                           <span>Friends on Desktop (Windows / macOS / Linux)</span>
-                          <span>{desktopDownloadsOpen() ? '▲ Hide' : '▼ Show'}</span>
+                          <span>
+                            <Nt98Icon name={desktopDownloadsOpen() ? 'chevron-up' : 'chevron-down'} />{' '}
+                            {desktopDownloadsOpen() ? 'Hide' : 'Show'}
+                          </span>
                         </button>
 
                         <Show when={desktopDownloadsOpen()}>
@@ -1268,7 +1274,7 @@ export const GettingStartedModal: Component = () => {
                             style={{
                               display: 'grid',
                               'grid-template-columns': 'repeat(2, minmax(0, 1fr))',
-                              gap: '6px',
+                              gap: 'var(--nt98-mobile-touch-gap, 8px)',
                             }}
                           >
                             <For each={DESKTOP_ONLY_DOWNLOAD_ITEMS}>
@@ -1281,7 +1287,7 @@ export const GettingStartedModal: Component = () => {
                                   style={{
                                     'flex-direction': 'column',
                                     'align-items': 'flex-start',
-                                    'min-height': '44px',
+                                    'min-height': '48px',
                                     padding: '8px',
                                     'text-decoration': 'none',
                                     gap: '2px',
@@ -1338,7 +1344,7 @@ export const GettingStartedModal: Component = () => {
                       style={
                         isMobileViewport()
                           ? {
-                              'min-height': '44px',
+                              'min-height': '48px',
                               width: '100%',
                               'font-size': '13px',
                               'white-space': 'normal',
@@ -1386,7 +1392,7 @@ export const GettingStartedModal: Component = () => {
                       style={
                         isMobileViewport()
                           ? {
-                              'min-height': '44px',
+                              'min-height': '48px',
                               width: '100%',
                               'font-size': '13px',
                               'white-space': 'normal',
@@ -1440,7 +1446,7 @@ export const GettingStartedModal: Component = () => {
               class="win98-btn win98-btn-green"
               style={
                 isMobileViewport()
-                  ? { 'min-height': '44px', width: '100%', 'font-weight': '700', 'font-size': '13px' }
+                  ? { 'min-height': '48px', width: '100%', 'font-weight': '700', 'font-size': '13px' }
                   : { padding: '0.35rem 0.9rem', 'font-weight': '700', 'font-size': '0.78rem' }
               }
               onClick={closeGettingStartedModal}

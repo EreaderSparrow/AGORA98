@@ -151,13 +151,24 @@ const SUPPORTS_DVH =
     ? CSS.supports('height', '100dvh')
     : false;
 
+type ApkUpdatePhase =
+  | 'starting'
+  | 'downloading'
+  | 'verifying'
+  | 'ready'
+  | 'installing'
+  | 'permission_required'
+  | 'done'
+  | 'error';
+
 interface ApkUpdateProgressDetail {
-  phase: 'downloading' | 'verifying' | 'ready' | 'error';
+  phase: ApkUpdatePhase;
   receivedBytes?: number;
   bytesDownloaded?: number;
   totalBytes?: number;
   percent?: number;
   message?: string;
+  error?: string | null;
 }
 
 const TOUCH_MIN = 'var(--nt98-mobile-touch-min, 48px)';
@@ -181,6 +192,7 @@ interface Nt98AndroidNativeBridge {
   setCallActive?: (active: boolean, title: string) => void;
   listAudioRoutes?: () => string;
   setAudioRoute?: (route: string) => string;
+  installPendingApk?: () => boolean;
 }
 
 function getAndroidBridge(): Nt98AndroidNativeBridge | undefined {
@@ -796,15 +808,20 @@ export const MobileAppShell: Component = () => {
   const apkProgressPct = createMemo<number>(() => {
     const p = apkUpdateProgress();
     if (!p) return 0;
-    if (p.phase === 'verifying' || p.phase === 'ready') return 100;
-    const rx =
-      typeof p.receivedBytes === 'number'
-        ? p.receivedBytes
-        : typeof p.bytesDownloaded === 'number'
-          ? p.bytesDownloaded
-          : undefined;
-    if (typeof rx === 'number' && typeof p.totalBytes === 'number' && p.totalBytes > 0) {
-      return Math.max(0, Math.min(100, Math.round((rx / p.totalBytes) * 100)));
+    if (
+      p.phase === 'verifying' ||
+      p.phase === 'ready' ||
+      p.phase === 'installing' ||
+      p.phase === 'permission_required' ||
+      p.phase === 'done'
+    ) {
+      return 100;
+    }
+    if (p.phase === 'starting') return 0;
+    const receivedBytes = p.receivedBytes ?? p.bytesDownloaded;
+    const totalBytes = typeof p.totalBytes === 'number' ? p.totalBytes : 0;
+    if (totalBytes > 0 && typeof receivedBytes === 'number' && Number.isFinite(receivedBytes)) {
+      return Math.max(0, Math.min(100, Math.round((receivedBytes / totalBytes) * 100)));
     }
     if (typeof p.percent === 'number' && Number.isFinite(p.percent)) {
       return Math.max(0, Math.min(100, Math.round(p.percent)));
@@ -814,23 +831,40 @@ export const MobileAppShell: Component = () => {
   const apkFilledBlocks = createMemo<number>(() => {
     const p = apkUpdateProgress();
     if (!p) return 0;
-    if (p.phase === 'verifying' || p.phase === 'ready') return 20;
+    if (
+      p.phase === 'verifying' ||
+      p.phase === 'ready' ||
+      p.phase === 'installing' ||
+      p.phase === 'permission_required' ||
+      p.phase === 'done'
+    ) {
+      return 20;
+    }
     return Math.max(0, Math.min(20, Math.round((apkProgressPct() / 100) * 20)));
   });
   const apkPhaseText = createMemo<string>(() => {
     const p = apkUpdateProgress();
     if (!p) return '';
-    if (p.phase === 'verifying') {
-      return p.message ? `SHA-256 verifying... ${p.message}` : 'SHA-256 verifying...';
-    }
-    if (p.phase === 'ready') {
-      return p.message || 'Verified APK ready to install (SHA-256 OK)';
-    }
-    if (p.phase === 'error') {
-      return p.message || 'APK update failed';
-    }
+    const message = (p.error || p.message || '').trim();
     const pct = apkProgressPct();
-    return p.message ? `${p.message} (${pct}%)` : `Downloading APK... ${pct}%`;
+    switch (p.phase) {
+      case 'starting':
+        return message || 'Starting verified APK download...';
+      case 'downloading':
+        return message || `Downloading APK... ${pct}%`;
+      case 'verifying':
+        return message || 'SHA-256 verifying...';
+      case 'ready':
+        return message || 'Verified APK ready to install (100%)';
+      case 'permission_required':
+        return message || 'Allow "Install unknown apps", then tap Install';
+      case 'installing':
+        return message || 'Launching Android PackageInstaller...';
+      case 'done':
+        return message || 'Verified APK handed to Android installer (100%)';
+      case 'error':
+        return message || 'Update error — verification or download failed';
+    }
   });
 
   // Soft-keyboard detection (input focus + visualViewport shrink > 130px)
@@ -1233,13 +1267,14 @@ export const MobileAppShell: Component = () => {
   // Android System Back Gesture / Hardware Back Button History Synchronization
   const hasMobileBackLayer = createMemo<boolean>(() => {
     if (profileSetupModalOpen()) return true;
+    if (peerAudioMenu()) return true;
     if (hasDismissibleModalOpen()) return true;
     if (fullscreenCardId() !== null) return true;
     if (showCallStageSheet()) return true;
     if (activeSheet() !== null) return true;
-    if (mobileActiveTab() === 'messages' && Boolean(dmChatOpen() && activeDmId())) return true;
+    if (mobileActiveTab() === 'messages' && dmChatOpen()) return true;
     if (mobileActiveTab() === 'messages' && messagesSubTab() !== 'chats') return true;
-    if (mobileActiveTab() === 'servers' && hasAnyServer() && serverChatOpen()) return true;
+    if (mobileActiveTab() === 'servers' && serverChatOpen()) return true;
     if (mobileActiveTab() !== 'messages') return true;
     return false;
   });
@@ -1272,6 +1307,79 @@ export const MobileAppShell: Component = () => {
     }
   };
 
+  /**
+   * Direct Android System Back handler invoked by `MainActivity.kt` (`window.__NT98_HANDLE_ANDROID_BACK__()`).
+   * Returns `true` when JS consumed the Back navigation, or `false` at root (`Messages -> Chats` with no modal/sheet/fullscreen)
+   * so Android can background active calls or exit cleanly.
+   */
+  const handleAndroidSystemBack = (): boolean => {
+    // 1) Mandatory first-run onboarding cannot be backed out of
+    if (profileSetupModalOpen() && !hasCompletedProfileSetup()) {
+      syncMobileHistoryGuard();
+      return true;
+    }
+    // 2) Per-peer local volume/mute popover
+    if (peerAudioMenu()) {
+      closePeerAudioMenu(true);
+      syncMobileHistoryGuard();
+      return true;
+    }
+    // 3) Top-most dismissible modal
+    if (dismissTopModal()) {
+      syncMobileHistoryGuard();
+      return true;
+    }
+    // 4) Fullscreen stream viewer
+    if (fullscreenCardId() !== null) {
+      closeStreamFullscreen();
+      syncMobileHistoryGuard();
+      return true;
+    }
+    // 5) Expanded Call Stage Sheet: unfocus video card first, otherwise minimize to Mini-Call Bar (never hangs up!)
+    if (showCallStageSheet()) {
+      if (focusedCardId() !== null) {
+        setFocusedCardId(null);
+      } else {
+        setMobileCallSheetExpanded(false);
+      }
+      syncMobileHistoryGuard();
+      return true;
+    }
+    // 6) Full-screen bottom sheet ('members' | 'files')
+    if (activeSheet() !== null) {
+      setActiveSheet(null);
+      syncMobileHistoryGuard();
+      return true;
+    }
+    // 7) Messages tab DM conversation drill-down
+    if (mobileActiveTab() === 'messages' && dmChatOpen()) {
+      setDmChatOpen(false);
+      closeDm();
+      syncMobileHistoryGuard();
+      return true;
+    }
+    // 8) Messages tab sub-tab ('friends' | 'add' -> 'chats')
+    if (mobileActiveTab() === 'messages' && messagesSubTab() !== 'chats') {
+      setMessagesSubTab('chats');
+      syncMobileHistoryGuard();
+      return true;
+    }
+    // 9) Servers tab channel chat drill-down
+    if (mobileActiveTab() === 'servers' && serverChatOpen()) {
+      setServerChatOpen(false);
+      syncMobileHistoryGuard();
+      return true;
+    }
+    // 10) Non-root primary tab ('servers' | 'you' -> 'messages')
+    if (mobileActiveTab() !== 'messages') {
+      setMobileActiveTab('messages');
+      syncMobileHistoryGuard();
+      return true;
+    }
+    // 11) At root (Messages -> Chats, no sheet/modal/fullscreen)
+    return false;
+  };
+
   createEffect(() => {
     hasMobileBackLayer();
     syncMobileHistoryGuard();
@@ -1281,6 +1389,13 @@ export const MobileAppShell: Component = () => {
     if (typeof window === 'undefined') return;
     setShellWidth(window.innerWidth);
 
+    const prevAndroidBackHandler = (
+      window as unknown as { __NT98_HANDLE_ANDROID_BACK__?: () => boolean }
+    ).__NT98_HANDLE_ANDROID_BACK__;
+    (
+      window as unknown as { __NT98_HANDLE_ANDROID_BACK__?: () => boolean }
+    ).__NT98_HANDLE_ANDROID_BACK__ = handleAndroidSystemBack;
+
     const onPopState = () => {
       if (suppressPopCount > 0) {
         suppressPopCount -= 1;
@@ -1289,50 +1404,9 @@ export const MobileAppShell: Component = () => {
         return;
       }
       historyGuardArmed = false;
-
-      // Mandatory first-run onboarding: consume Back & re-arm without closing modal or exiting app
-      if (profileSetupModalOpen() && !hasCompletedProfileSetup()) {
+      if (!handleAndroidSystemBack()) {
         syncMobileHistoryGuard();
-        return;
       }
-
-      if (dismissTopModal()) {
-        syncMobileHistoryGuard();
-        return;
-      }
-
-      if (fullscreenCardId() !== null) {
-        closeStreamFullscreen();
-        syncMobileHistoryGuard();
-        return;
-      }
-
-      // Intercept Back when Call Stage Sheet is expanded: minimize to Mini-Call Bar instead of hanging up!
-      if (showCallStageSheet()) {
-        if (focusedCardId() !== null) {
-          setFocusedCardId(null);
-        } else {
-          setMobileCallSheetExpanded(false);
-        }
-        syncMobileHistoryGuard();
-        return;
-      }
-
-      if (activeSheet() !== null) {
-        setActiveSheet(null);
-      } else if (mobileActiveTab() === 'messages' && dmChatOpen()) {
-        setDmChatOpen(false);
-        closeDm();
-      } else if (mobileActiveTab() === 'messages' && messagesSubTab() !== 'chats') {
-        setMessagesSubTab('chats');
-      } else if (mobileActiveTab() === 'servers' && serverChatOpen()) {
-        setServerChatOpen(false);
-      } else if (mobileActiveTab() !== 'messages') {
-        setMobileActiveTab('messages');
-      }
-
-      // Re-arm immediately if a parent layer remains underneath
-      syncMobileHistoryGuard();
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1361,18 +1435,31 @@ export const MobileAppShell: Component = () => {
       const detail = (ev as CustomEvent<ApkUpdateProgressDetail | undefined>).detail;
       if (!detail || typeof detail !== 'object' || !detail.phase) return;
       if (
+        detail.phase === 'starting' ||
         detail.phase === 'downloading' ||
         detail.phase === 'verifying' ||
         detail.phase === 'ready' ||
+        detail.phase === 'installing' ||
+        detail.phase === 'permission_required' ||
+        detail.phase === 'done' ||
         detail.phase === 'error'
       ) {
+        const receivedBytes = detail.receivedBytes ?? detail.bytesDownloaded;
+        const totalBytes = detail.totalBytes;
+        const percent = typeof detail.percent === 'number' ? detail.percent : undefined;
+        const rawMessage = detail.error || detail.message;
+        const message =
+          typeof rawMessage === 'string' && rawMessage.trim().length > 0
+            ? rawMessage.trim()
+            : undefined;
         setApkUpdateProgress({
           phase: detail.phase,
-          receivedBytes: detail.receivedBytes ?? detail.bytesDownloaded,
+          receivedBytes,
           bytesDownloaded: detail.bytesDownloaded,
-          totalBytes: detail.totalBytes,
-          percent: detail.percent,
-          message: detail.message,
+          totalBytes,
+          percent,
+          message,
+          error: detail.error,
         });
       }
     };
@@ -1434,6 +1521,14 @@ export const MobileAppShell: Component = () => {
     syncMobileHistoryGuard();
 
     onCleanup(() => {
+      const winBack = window as unknown as { __NT98_HANDLE_ANDROID_BACK__?: () => boolean };
+      if (winBack.__NT98_HANDLE_ANDROID_BACK__ === handleAndroidSystemBack) {
+        if (prevAndroidBackHandler) {
+          winBack.__NT98_HANDLE_ANDROID_BACK__ = prevAndroidBackHandler;
+        } else {
+          delete winBack.__NT98_HANDLE_ANDROID_BACK__;
+        }
+      }
       clearOrientationTimers();
       if (toastDismissTimer !== undefined) window.clearTimeout(toastDismissTimer);
       window.removeEventListener('popstate', onPopState);
@@ -4494,9 +4589,11 @@ export const MobileAppShell: Component = () => {
                             color:
                               prog().phase === 'error'
                                 ? 'var(--nt98-status-danger, #f26666)'
-                                : prog().phase === 'ready'
-                                  ? 'var(--nt98-status-accent, #3ec96b)'
-                                  : 'var(--nt98-ui-text-bright, #f2f2f2)',
+                                : prog().phase === 'permission_required'
+                                  ? 'var(--nt98-status-warn, #d4a238)'
+                                  : prog().phase === 'ready' || prog().phase === 'done'
+                                    ? 'var(--nt98-status-accent, #3ec96b)'
+                                    : 'var(--nt98-ui-text-bright, #f2f2f2)',
                           }}
                         >
                           <span style={{ 'word-break': 'break-word' }}>{apkPhaseText()}</span>
@@ -4536,7 +4633,13 @@ export const MobileAppShell: Component = () => {
                           </For>
                         </div>
 
-                        <Show when={prog().phase === 'ready'}>
+                        <Show
+                          when={
+                            prog().phase === 'ready' ||
+                            prog().phase === 'permission_required' ||
+                            prog().phase === 'done'
+                          }
+                        >
                           <button
                             type="button"
                             data-testid="nt98-apk-install-btn"
@@ -4551,6 +4654,15 @@ export const MobileAppShell: Component = () => {
                             }}
                             onClick={() => {
                               if (typeof window !== 'undefined') {
+                                try {
+                                  (
+                                    window as unknown as {
+                                      __NT98_ANDROID__?: { installPendingApk?: () => unknown };
+                                    }
+                                  ).__NT98_ANDROID__?.installPendingApk?.();
+                                } catch {
+                                  // Ignore bridge error in browser preview
+                                }
                                 window.dispatchEvent(new CustomEvent('nt98:apk-install-request'));
                               }
                             }}
@@ -4618,7 +4730,10 @@ export const MobileAppShell: Component = () => {
           data-testid="nt98-mobile-mini-call-bar"
           style={{
             'min-height': TOUCH_MIN,
-            padding: '4px 8px',
+            'padding-top': '4px',
+            'padding-bottom': '8px',
+            'padding-left': 'calc(env(safe-area-inset-left, 0px) + 8px)',
+            'padding-right': 'calc(env(safe-area-inset-right, 0px) + 8px)',
             display: 'flex',
             'align-items': 'center',
             'justify-content': 'space-between',
@@ -5152,7 +5267,8 @@ export const MobileAppShell: Component = () => {
 
                           <div
                             style={{
-                              padding: '4px 8px',
+                              padding: '8px',
+                              'padding-top': '8px',
                               display: 'flex',
                               'align-items': 'center',
                               'justify-content': 'space-between',
@@ -5805,8 +5921,12 @@ export const MobileAppShell: Component = () => {
                   style={
                     isLandscapeRotated()
                       ? {
-                          width: SUPPORTS_DVH ? '100dvh' : '100vh',
-                          height: SUPPORTS_DVH ? '100dvw' : '100vw',
+                          width: SUPPORTS_DVH
+                            ? 'calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))'
+                            : 'calc(100vh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))',
+                          height: SUPPORTS_DVH
+                            ? 'calc(100dvw - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))'
+                            : 'calc(100vw - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))',
                           left: '50%',
                           top: '50%',
                           right: 'auto',

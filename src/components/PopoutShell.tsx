@@ -42,6 +42,7 @@ import type {
 } from '../types/nt98';
 import { MediaStreamVideo } from './MediaStreamVideo';
 import { Nt98Icon } from './Nt98Icons';
+import { POPOUT_BUS_CHANNEL_NAME } from './stageLayoutHelper';
 import { Win98Tooltip } from './Win98Tooltip';
 
 export interface PopoutShellProps {
@@ -301,6 +302,23 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     const onExternalRestore = () => {
       if (clickThrough()) void applyWindowClickThrough(false);
     };
+    let popoutRestoreBus: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        popoutRestoreBus = new BroadcastChannel(POPOUT_BUS_CHANNEL_NAME);
+        popoutRestoreBus.onmessage = (ev: MessageEvent) => {
+          const data = ev.data as { kind?: string; type?: string; windowLabel?: string } | null;
+          if (
+            (data?.kind === 'restore-clicks' || data?.type === 'restore-clicks') &&
+            (!data.windowLabel || data.windowLabel === windowLabel)
+          ) {
+            onExternalRestore();
+          }
+        };
+      } catch {
+        popoutRestoreBus = null;
+      }
+    }
     if (typeof window !== 'undefined') {
       window.addEventListener('keydown', onHotKey);
       window.addEventListener('nt98:restore-popout-clicks', onExternalRestore);
@@ -311,6 +329,12 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
         window.removeEventListener('keydown', onHotKey);
         window.removeEventListener('nt98:restore-popout-clicks', onExternalRestore);
       }
+      try {
+        popoutRestoreBus?.close();
+      } catch {
+        // Ignore BroadcastChannel close failures
+      }
+      popoutRestoreBus = null;
       for (const fn of trackCleanups.values()) fn();
       trackCleanups.clear();
       intersectionObserver?.disconnect();
@@ -647,16 +671,19 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
           }}
         >
           <span class="nt98-ellipsis">
-            Ghost Click-Through ON — Press {isMac ? 'Cmd+Shift+G' : 'Ctrl+Shift+G'} (or Dock Back in
-            main window) to restore clicks
+            {isTauri
+              ? `Click-Through ON — Restore clicks from main AGORA98 window (View menu / Dock placeholder, or press ${isMac ? 'Cmd+Shift+G' : 'Ctrl+Shift+G'})`
+              : `Ghost Click-Through ON — Press ${isMac ? 'Cmd+Shift+G' : 'Ctrl+Shift+G'} (or Restore HUD Clicks in main window) to restore clicks`}
           </span>
-          <button
-            type="button"
-            class="win98-btn nt98-tile-btn"
-            onClick={() => void applyWindowClickThrough(false)}
-          >
-            Restore Clicks
-          </button>
+          <Show when={!isTauri}>
+            <button
+              type="button"
+              class="win98-btn nt98-tile-btn"
+              onClick={() => void applyWindowClickThrough(false)}
+            >
+              Restore Clicks
+            </button>
+          </Show>
         </div>
       </Show>
 

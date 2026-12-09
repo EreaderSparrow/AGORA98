@@ -1237,16 +1237,20 @@ export const MobileAppShell: Component = () => {
   );
 
   const dismissTopModal = (): boolean => {
+    if (profileSetupModalOpen() && hasCompletedProfileSetup()) {
+      setProfileSetupModalOpen(false);
+      return true;
+    }
     if (cryptoModalOpen()) {
       setCryptoModalOpen(false);
       return true;
     }
-    if (screenShareModalOpen()) {
-      setScreenShareModalOpen(false);
-      return true;
-    }
     if (relayModalOpen()) {
       setRelayModalOpen(false);
+      return true;
+    }
+    if (screenShareModalOpen()) {
+      setScreenShareModalOpen(false);
       return true;
     }
     if (gettingStartedModalOpen()) {
@@ -1255,10 +1259,6 @@ export const MobileAppShell: Component = () => {
     }
     if (settingsModalOpen()) {
       closeSettingsModal();
-      return true;
-    }
-    if (profileSetupModalOpen() && hasCompletedProfileSetup()) {
-      setProfileSetupModalOpen(false);
       return true;
     }
     return false;
@@ -1318,7 +1318,21 @@ export const MobileAppShell: Component = () => {
       syncMobileHistoryGuard();
       return true;
     }
-    // 2) Per-peer local volume/mute popover
+    // 2a) NotificationMuteMenu <Portal> ([data-testid="nt98-mute-popover"]) — close via outside pointerdown without firing window Escape onto underlying modals
+    if (
+      typeof document !== 'undefined' &&
+      document.querySelector('[data-testid="nt98-mute-popover"]')
+    ) {
+      const outsideTarget = document.body ?? document.documentElement;
+      const ev =
+        typeof PointerEvent === 'function'
+          ? new PointerEvent('pointerdown', { bubbles: true, cancelable: true })
+          : new MouseEvent('pointerdown', { bubbles: true, cancelable: true });
+      outsideTarget?.dispatchEvent(ev);
+      syncMobileHistoryGuard();
+      return true;
+    }
+    // 2b) Per-peer local volume/mute popover (direct signal close without window Escape)
     if (peerAudioMenu()) {
       closePeerAudioMenu(true);
       syncMobileHistoryGuard();
@@ -4654,16 +4668,20 @@ export const MobileAppShell: Component = () => {
                             }}
                             onClick={() => {
                               if (typeof window !== 'undefined') {
-                                try {
-                                  (
-                                    window as unknown as {
-                                      __NT98_ANDROID__?: { installPendingApk?: () => unknown };
-                                    }
-                                  ).__NT98_ANDROID__?.installPendingApk?.();
-                                } catch {
-                                  // Ignore bridge error in browser preview
+                                const androidBridge = (
+                                  window as unknown as {
+                                    __NT98_ANDROID__?: { installPendingApk?: () => unknown };
+                                  }
+                                ).__NT98_ANDROID__;
+                                if (typeof androidBridge?.installPendingApk === 'function') {
+                                  try {
+                                    androidBridge.installPendingApk();
+                                  } catch {
+                                    // Ignore bridge error in browser preview
+                                  }
+                                } else {
+                                  window.dispatchEvent(new CustomEvent('nt98:apk-install-request'));
                                 }
-                                window.dispatchEvent(new CustomEvent('nt98:apk-install-request'));
                               }
                             }}
                           >

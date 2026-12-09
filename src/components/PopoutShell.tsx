@@ -120,6 +120,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
   const [streams, setStreams] = createSignal<Record<string, MediaStream>>({});
   const [pinned, setPinned] = createSignal(false);
   const [ghostBar, setGhostBar] = createSignal(false);
+  const [clickThrough, setClickThrough] = createSignal(false);
   const [fitMode, setFitMode] = createSignal<'contain' | 'cover'>('contain');
   const [draft, setDraft] = createSignal('');
   const [fileDropHover, setFileDropHover] = createSignal(false);
@@ -161,10 +162,77 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     }
   };
 
+  const removeStreamTile = (tileId: string) => {
+    setStreams((prev) => {
+      if (!(tileId in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[tileId];
+      return copy;
+    });
+  };
+
+  const applyWindowClickThrough = async (ignore: boolean) => {
+    setClickThrough(ignore);
+    if (ignore && !pinned()) {
+      setPinned(true);
+      void ipcSetAlwaysOnTop(true);
+    }
+    if (isTauriRuntime()) {
+      try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        await invoke('set_window_click_through', { windowLabel, ignore });
+        return;
+      } catch {
+        // Fallback to Tauri v2 Window API if custom IPC command is unavailable
+      }
+      try {
+        const { getCurrentWindow } = await import('@tauri-apps/api/window');
+        await getCurrentWindow().setIgnoreCursorEvents(ignore);
+      } catch {
+        // Non-Tauri browser preview
+      }
+    }
+  };
+
   onMount(() => {
+    const trackCleanups = new Map<string, () => void>();
+
+    const watchStreamLifecycle = (tileId: string, stream: MediaStream) => {
+      trackCleanups.get(tileId)?.();
+      const checkAlive = () => {
+        const tracks = stream.getVideoTracks?.() ?? [];
+        if (tracks.length > 0 && tracks.every((t) => t.readyState === 'ended')) {
+          trackCleanups.get(tileId)?.();
+          trackCleanups.delete(tileId);
+          removeStreamTile(tileId);
+        }
+      };
+      const videoTracks = stream.getVideoTracks?.() ?? [];
+      for (const tr of videoTracks) {
+        tr.addEventListener?.('ended', checkAlive);
+      }
+      stream.addEventListener?.('removetrack', checkAlive);
+      trackCleanups.set(tileId, () => {
+        for (const tr of videoTracks) {
+          tr.removeEventListener?.('ended', checkAlive);
+        }
+        stream.removeEventListener?.('removetrack', checkAlive);
+      });
+    };
+
     const conn = popoutManager.connectAsPopoutChild(windowLabel, {
       onSnapshot: (s: PopoutSyncSnapshot) => {
         setSnapshot(s);
+        if (!s.cameraActive) {
+          trackCleanups.get('self:camera')?.();
+          trackCleanups.delete('self:camera');
+          removeStreamTile('self:camera');
+        }
+        if (!s.screenActive) {
+          trackCleanups.get('self:screen')?.();
+          trackCleanups.delete('self:screen');
+          removeStreamTile('self:screen');
+        }
         if (typeof document !== 'undefined' && Number.isFinite(s.uiScale)) {
           const scale = Math.max(0.8, Math.min(1.5, s.uiScale));
           document.documentElement.style.setProperty('--nt98-ui-scale', String(scale));
@@ -183,6 +251,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
         }
       },
       onRemoteStream: (tileId: string, stream: MediaStream) => {
+        watchStreamLifecycle(tileId, stream);
         setStreams((prev) => ({ ...prev, [tileId]: stream }));
       },
       onForceClose: () => {
@@ -223,7 +292,27 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
       );
     }
 
+    const onHotKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        void applyWindowClickThrough(!clickThrough());
+      }
+    };
+    const onExternalRestore = () => {
+      if (clickThrough()) void applyWindowClickThrough(false);
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('keydown', onHotKey);
+      window.addEventListener('nt98:restore-popout-clicks', onExternalRestore);
+    }
+
     onCleanup(() => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', onHotKey);
+        window.removeEventListener('nt98:restore-popout-clicks', onExternalRestore);
+      }
+      for (const fn of trackCleanups.values()) fn();
+      trackCleanups.clear();
       intersectionObserver?.disconnect();
       intersectionObserver = null;
       sendChildAction = null;
@@ -304,12 +393,27 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
   };
 
   const visibleVideoStreams = createMemo(() => {
-    const entries = Object.entries(streams()).filter(([tileId]) => !tileId.endsWith(':voice'));
+    const entries = Object.entries(streams()).filter(([tileId, st]) => {
+      if (tileId.endsWith(':voice')) return false;
+      const vTracks = st?.getVideoTracks?.();
+      if (Array.isArray(vTracks) && vTracks.length > 0 && vTracks.every((t) => t.readyState === 'ended')) {
+        return false;
+      }
+      return true;
+    });
     if (props.kind === 'tile') {
       const exact = entries.filter(([id]) => id === props.targetId);
       return exact.length > 0 ? exact : entries.slice(0, 1);
     }
     return entries;
+  });
+
+  const popoutTileCountAttr = createMemo(() => {
+    const n = visibleVideoStreams().length;
+    if (n <= 1) return '1';
+    if (n === 2) return '2';
+    if (n <= 4) return '4';
+    return 'many';
   });
 
   const forwardFileToMain = (file: File | undefined | null) => {
@@ -451,13 +555,40 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
 
           <button
             type="button"
+            class={`win98-btn nt98-popout-btn ${clickThrough() ? 'win98-btn-green is-active' : ''}`}
+            data-testid="nt98-popout-click-through"
+            aria-pressed={clickThrough()}
+            aria-label="Toggle Ghost Click-Through Gaming HUD"
+            onClick={() => void applyWindowClickThrough(!clickThrough())}
+            data-tip-title="Ghost Click-Through (Gaming HUD)"
+            data-tip={
+              isMac
+                ? 'Pass mouse clicks directly through this HUD into your fullscreen game. Press Cmd+Shift+G (or Dock Back from main window) to restore clicks.'
+                : 'Pass mouse clicks directly through this HUD into your fullscreen game. Press Ctrl+Shift+G (or Dock Back from main window) to restore clicks.'
+            }
+          >
+            <span class="nt98-btn-label-full">
+              <Nt98Icon name="ghost" /> {clickThrough() ? 'Click-Through ON' : 'Ghost Click-Through'}
+            </span>
+            <span class="nt98-btn-label-short">
+              <Nt98Icon name="ghost" /> HUD
+            </span>
+          </button>
+
+          <button
+            type="button"
             class="win98-btn nt98-popout-btn"
             onClick={dockBackAndClose}
+            aria-label="Dock Back to Main Window"
             data-tip-title="Dock Back to Main Window"
             data-tip="Close this pop-out window and return the panel to the main AGORA98 console."
           >
-            <span class="nt98-btn-label-full">↙ Dock Back</span>
-            <span class="nt98-btn-label-short">↙</span>
+            <span class="nt98-btn-label-full">
+              <Nt98Icon name="dock-return" /> Dock Back
+            </span>
+            <span class="nt98-btn-label-short">
+              <Nt98Icon name="dock-return" />
+            </span>
           </button>
 
           <Show when={!isMac}>
@@ -491,11 +622,43 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
               data-tip-title="Close & Dock Back"
               data-tip="Close this OS window and dock the panel back into AGORA98."
             >
-              ×
+              <Nt98Icon name="x" />
             </button>
           </Show>
         </div>
       </header>
+
+      <Show when={clickThrough()}>
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="nt98-popout-click-through-notice"
+          style={{
+            padding: '2px 8px',
+            'font-size': '0.68rem',
+            'background-color': 'var(--nt98-status-accent-bg)',
+            'border-bottom': '1px solid var(--nt98-status-accent-dim)',
+            color: 'var(--nt98-status-accent)',
+            display: 'flex',
+            'align-items': 'center',
+            'justify-content': 'space-between',
+            gap: '6px',
+            'flex-shrink': 0,
+          }}
+        >
+          <span class="nt98-ellipsis">
+            Ghost Click-Through ON — Press {isMac ? 'Cmd+Shift+G' : 'Ctrl+Shift+G'} (or Dock Back in
+            main window) to restore clicks
+          </span>
+          <button
+            type="button"
+            class="win98-btn nt98-tile-btn"
+            onClick={() => void applyWindowClickThrough(false)}
+          >
+            Restore Clicks
+          </button>
+        </div>
+      </Show>
 
       {/* POPOUT BODY */}
       <div class="nt98-popout-body">
@@ -607,6 +770,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
                 class={`nt98-popout-video-grid ${
                   visibleVideoStreams().length === 1 ? 'is-single' : ''
                 }`}
+                data-tile-count={popoutTileCountAttr()}
               >
                 <For each={visibleVideoStreams()}>
                   {([tileId, stream]) => (
@@ -821,6 +985,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
                 <input
                   type="text"
                   class="nt98-console-input"
+                  aria-label={`Message ${chatChannelName()}`}
                   value={draft()}
                   onInput={(e) => {
                     const val = e.currentTarget.value;

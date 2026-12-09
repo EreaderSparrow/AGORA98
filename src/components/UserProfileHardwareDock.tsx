@@ -1,4 +1,15 @@
-import { type Component, For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
+import {
+  type Component,
+  For,
+  Show,
+  batch,
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  onMount,
+} from 'solid-js';
+import { deviceManager } from '../bridge/deviceManager';
 import {
   availableCameras,
   availableMics,
@@ -15,6 +26,7 @@ import {
   refreshHardwareDevices,
   saveUserProfile,
   servers,
+  setHoverStatusHint,
   setScreenShareModalOpen,
   stopUncappedScreenShare,
   toggleCameraActive,
@@ -24,6 +36,7 @@ import {
   userProfile,
 } from '../state/consoleStore';
 import type { UserPresenceStatus } from '../types/nt98';
+import { MediaStreamVideo } from './MediaStreamVideo';
 import { Nt98Icon } from './Nt98Icons';
 
 type DevicePopoverKind = 'mic' | 'speaker' | 'camera' | null;
@@ -37,9 +50,9 @@ const PRESENCE_OPTIONS: Array<{ value: UserPresenceStatus; label: string }> = [
 
 function presenceDotColor(status: UserPresenceStatus | undefined): string {
   if (status === 'invisible') return 'var(--nt98-ui-dim)';
-  if (status === 'idle') return 'var(--nt98-status-warn, #d8a234)';
-  if (status === 'dnd') return 'var(--nt98-status-danger, #e05252)';
-  return 'var(--nt98-status-accent, #2bd968)';
+  if (status === 'idle') return 'var(--nt98-status-warn, #d4a238)';
+  if (status === 'dnd') return 'var(--nt98-status-danger, #f26666)';
+  return 'var(--nt98-status-accent, #3ec96b)';
 }
 
 function initialsOf(name: string, handle: string): string {
@@ -53,7 +66,73 @@ function initialsOf(name: string, handle: string): string {
 
 export const UserProfileHardwareDock: Component = () => {
   const [openPopover, setOpenPopover] = createSignal<DevicePopoverKind>(null);
+  const [quickMirrorActive, setQuickMirrorActive] = createSignal(false);
+  const [ownedMirrorStream, setOwnedMirrorStream] = createSignal<MediaStream | null>(null);
+  const [quickMirrorError, setQuickMirrorError] = createSignal<string | null>(null);
+  const [deviceFallbackNotice, setDeviceFallbackNotice] = createSignal<string | null>(null);
+
   let dockRef: HTMLDivElement | undefined;
+  let micCaretRef: HTMLButtonElement | undefined;
+  let speakerCaretRef: HTMLButtonElement | undefined;
+  let cameraCaretRef: HTMLButtonElement | undefined;
+  let fallbackTimer: number | undefined;
+
+  const stopQuickMirror = () => {
+    const owned = ownedMirrorStream();
+    if (owned) {
+      for (const tr of owned.getTracks()) {
+        try {
+          tr.stop();
+        } catch {
+          // Ignore track stop errors
+        }
+      }
+    }
+    batch(() => {
+      setQuickMirrorActive(false);
+      setOwnedMirrorStream(null);
+      setQuickMirrorError(null);
+    });
+  };
+
+  const toggleQuickMirrorCheck = async () => {
+    if (quickMirrorActive()) {
+      stopQuickMirror();
+      return;
+    }
+    setQuickMirrorError(null);
+    if (localCameraStream()) {
+      setQuickMirrorActive(true);
+      return;
+    }
+    try {
+      const ds = deviceState();
+      const stream = await deviceManager.startCameraPreview(
+        ds.cameraDeviceId,
+        ds.cameraResolution,
+        ds.cameraFps,
+      );
+      batch(() => {
+        setQuickMirrorActive(true);
+        setOwnedMirrorStream(stream);
+      });
+    } catch (err) {
+      setQuickMirrorError(err instanceof Error ? err.message : 'Unable to start camera pre-check.');
+      stopQuickMirror();
+    }
+  };
+
+  const quickMirrorStream = createMemo<MediaStream | null>(() => {
+    if (!quickMirrorActive()) return null;
+    return localCameraStream() ?? ownedMirrorStream();
+  });
+
+  // Always release any owned pre-check camera stream when the camera popover closes
+  createEffect(() => {
+    if (openPopover() !== 'camera') {
+      stopQuickMirror();
+    }
+  });
 
   const activeCallTargetLabel = createMemo(() => {
     const sess = callSession();
@@ -81,14 +160,44 @@ export const UserProfileHardwareDock: Component = () => {
     return 'Call Connected';
   });
 
+  const focusTriggerFor = (kind: DevicePopoverKind) => {
+    const btn =
+      kind === 'mic'
+        ? micCaretRef
+        : kind === 'speaker'
+          ? speakerCaretRef
+          : kind === 'camera'
+            ? cameraCaretRef
+            : undefined;
+    if (btn && typeof btn.focus === 'function') {
+      queueMicrotask(() => {
+        if (typeof document !== 'undefined' && document.contains(btn)) btn.focus();
+      });
+    }
+  };
+
   const togglePopover = (kind: Exclude<DevicePopoverKind, null>) => {
-    setOpenPopover((prev) => {
-      const next = prev === kind ? null : kind;
-      if (next !== null) {
-        void refreshHardwareDevices(false);
-      }
-      return next;
-    });
+    const next = openPopover() === kind ? null : kind;
+    setOpenPopover(next);
+    if (next !== null) {
+      void refreshHardwareDevices(false);
+    }
+  };
+
+  const showDeviceFallbackBanner = (msg: string) => {
+    const clean = msg.trim();
+    if (!clean) return;
+    if (fallbackTimer !== undefined && typeof window !== 'undefined') {
+      window.clearTimeout(fallbackTimer);
+    }
+    setDeviceFallbackNotice(clean);
+    setHoverStatusHint(clean);
+    if (typeof window !== 'undefined') {
+      fallbackTimer = window.setTimeout(() => {
+        fallbackTimer = undefined;
+        setDeviceFallbackNotice(null);
+      }, 6500);
+    }
   };
 
   onMount(() => {
@@ -100,15 +209,43 @@ export const UserProfileHardwareDock: Component = () => {
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && openPopover()) {
+      const cur = openPopover();
+      if (e.key === 'Escape' && cur !== null) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         setOpenPopover(null);
+        focusTriggerFor(cur);
       }
     };
+    const onFallbackEvent = (e: Event) => {
+      const detail = (e as CustomEvent<{
+        kind?: string;
+        previousLabel?: string;
+        nextLabel?: string;
+        message?: string;
+      }>).detail;
+      const text =
+        detail?.message ||
+        (detail?.previousLabel
+          ? `${detail.previousLabel} unplugged -> Switched to ${detail.nextLabel || 'Default'}`
+          : 'Headset unplugged -> Switched to Default');
+      showDeviceFallbackBanner(text);
+    };
+
     document.addEventListener('mousedown', onDocClick);
-    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('nt98:device-fallback-notice', onFallbackEvent);
+    }
     onCleanup(() => {
       document.removeEventListener('mousedown', onDocClick);
-      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('nt98:device-fallback-notice', onFallbackEvent);
+        if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
+      }
+      stopQuickMirror();
     });
   });
 
@@ -116,6 +253,40 @@ export const UserProfileHardwareDock: Component = () => {
 
   return (
     <div ref={dockRef} class="nt98-user-dock win98-inset">
+      {/* Device Hot-Swap Fallback Toast (e.g. Headset unplugged -> Switched to Default) */}
+      <Show when={deviceFallbackNotice()}>
+        {(msg) => (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="nt98-device-fallback-toast"
+            style={{
+              display: 'flex',
+              'align-items': 'center',
+              'justify-content': 'space-between',
+              gap: '6px',
+              padding: '3px 6px',
+              'font-size': '0.66rem',
+              'background-color': 'var(--nt98-status-warn-bg, #1e1608)',
+              border: '1px solid var(--nt98-status-warn-dim, #96701e)',
+              color: 'var(--nt98-ui-text-bright)',
+            }}
+          >
+            <span class="nt98-ellipsis" title={msg()}>
+              {msg()}
+            </span>
+            <button
+              type="button"
+              class="win98-btn nt98-tile-btn"
+              aria-label="Dismiss device notice"
+              onClick={() => setDeviceFallbackNotice(null)}
+            >
+              <Nt98Icon name="x" size={10} />
+            </button>
+          </div>
+        )}
+      </Show>
+
       {/* Anchored Quick Device Popover (Mic / Speaker / Camera) */}
       <Show when={openPopover() !== null}>
         <div class="nt98-device-popover" role="dialog" aria-label="Quick Device Picker">
@@ -127,18 +298,70 @@ export const UserProfileHardwareDock: Component = () => {
                   ? 'Select Speaker / Output'
                   : 'Select Camera'}
             </span>
-            <button
-              type="button"
-              class="win98-btn"
-              style={{ padding: '1px 5px', 'font-size': '0.66rem' }}
-              onClick={() => {
-                setOpenPopover(null);
-                openSettingsModal('audio-video');
-              }}
-            >
-              Test Audio/Video
-            </button>
+            <div style={{ display: 'inline-flex', gap: '4px', 'flex-wrap': 'wrap' }}>
+              <Show when={openPopover() === 'camera'}>
+                <button
+                  type="button"
+                  class={`win98-btn ${quickMirrorActive() ? 'win98-btn-danger is-active' : 'win98-btn-green'}`}
+                  data-testid="nt98-dock-quick-mirror-check"
+                  style={{ padding: '1px 5px', 'font-size': '0.66rem' }}
+                  onClick={() => void toggleQuickMirrorCheck()}
+                >
+                  {quickMirrorActive() ? 'Stop Mirror' : 'Quick Mirror Check'}
+                </button>
+              </Show>
+              <button
+                type="button"
+                class="win98-btn"
+                style={{ padding: '1px 5px', 'font-size': '0.66rem' }}
+                onClick={() => {
+                  setOpenPopover(null);
+                  openSettingsModal('audio-video');
+                }}
+              >
+                Test Audio/Video
+              </button>
+            </div>
           </div>
+
+          <Show when={openPopover() === 'camera' && quickMirrorError()}>
+            {(err) => (
+              <div
+                style={{
+                  padding: '3px 5px',
+                  'margin-bottom': '4px',
+                  'font-size': '0.66rem',
+                  color: 'var(--nt98-status-danger)',
+                  border: '1px solid var(--nt98-status-danger)',
+                }}
+              >
+                {err()}
+              </div>
+            )}
+          </Show>
+
+          <Show when={openPopover() === 'camera' && quickMirrorActive() && quickMirrorStream()}>
+            {(st) => (
+              <div
+                data-testid="nt98-dock-mirror-preview"
+                style={{
+                  position: 'relative',
+                  width: '100%',
+                  'aspect-ratio': '16 / 9',
+                  'min-height': '124px',
+                  'margin-bottom': '6px',
+                  'background-color': '#000000',
+                  border: '1px solid var(--nt98-ui-border-control, #6a6a6a)',
+                  overflow: 'hidden',
+                  'flex-shrink': 0,
+                }}
+              >
+                <div style={{ position: 'absolute', inset: 0 }}>
+                  <MediaStreamVideo stream={st()} muted={true} mirror={true} fit="contain" />
+                </div>
+              </div>
+            )}
+          </Show>
 
           <Show when={openPopover() === 'mic'}>
             <For
@@ -163,11 +386,14 @@ export const UserProfileHardwareDock: Component = () => {
                   onClick={() => {
                     updateDeviceState({ micDeviceId: mic.deviceId });
                     setOpenPopover(null);
+                    focusTriggerFor('mic');
                   }}
                 >
                   <span class="nt98-ellipsis">{mic.label}</span>
                   <Show when={deviceState().micDeviceId === mic.deviceId}>
-                    <span style={{ color: 'var(--nt98-status-accent)' }}>✓</span>
+                    <span style={{ color: 'var(--nt98-status-accent)' }}>
+                      <Nt98Icon name="check" />
+                    </span>
                   </Show>
                 </button>
               )}
@@ -197,11 +423,14 @@ export const UserProfileHardwareDock: Component = () => {
                   onClick={() => {
                     updateDeviceState({ speakerDeviceId: spk.deviceId });
                     setOpenPopover(null);
+                    focusTriggerFor('speaker');
                   }}
                 >
                   <span class="nt98-ellipsis">{spk.label}</span>
                   <Show when={deviceState().speakerDeviceId === spk.deviceId}>
-                    <span style={{ color: 'var(--nt98-status-accent)' }}>✓</span>
+                    <span style={{ color: 'var(--nt98-status-accent)' }}>
+                      <Nt98Icon name="check" />
+                    </span>
                   </Show>
                 </button>
               )}
@@ -230,12 +459,18 @@ export const UserProfileHardwareDock: Component = () => {
                   }`}
                   onClick={() => {
                     updateDeviceState({ cameraDeviceId: cam.deviceId });
+                    if (quickMirrorActive() && !localCameraStream()) {
+                      stopQuickMirror();
+                    }
                     setOpenPopover(null);
+                    focusTriggerFor('camera');
                   }}
                 >
                   <span class="nt98-ellipsis">{cam.label}</span>
                   <Show when={deviceState().cameraDeviceId === cam.deviceId}>
-                    <span style={{ color: 'var(--nt98-status-accent)' }}>✓</span>
+                    <span style={{ color: 'var(--nt98-status-accent)' }}>
+                      <Nt98Icon name="check" />
+                    </span>
                   </Show>
                 </button>
               )}
@@ -266,7 +501,11 @@ export const UserProfileHardwareDock: Component = () => {
               type="button"
               class="win98-btn"
               style={{ 'font-size': '0.66rem', padding: '2px 6px' }}
-              onClick={() => setOpenPopover(null)}
+              onClick={() => {
+                const cur = openPopover();
+                setOpenPopover(null);
+                focusTriggerFor(cur);
+              }}
             >
               Close
             </button>
@@ -310,7 +549,7 @@ export const UserProfileHardwareDock: Component = () => {
           tabIndex={0}
           style={{
             'background-color':
-              userProfile().avatarColor || 'var(--nt98-status-accent, #2bd968)',
+              userProfile().avatarColor || 'var(--nt98-status-accent, #3ec96b)',
             cursor: 'pointer',
           }}
           onClick={() => openSettingsModal('profile')}
@@ -394,6 +633,7 @@ export const UserProfileHardwareDock: Component = () => {
             <Nt98Icon name={deviceState().micMuted ? 'mic-off' : 'mic'} />
           </button>
           <button
+            ref={micCaretRef}
             type="button"
             class={`win98-btn nt98-split-btn-caret ${openPopover() === 'mic' ? 'is-active' : ''}`}
             onClick={() => togglePopover('mic')}
@@ -402,7 +642,7 @@ export const UserProfileHardwareDock: Component = () => {
             data-tip-title="Choose Microphone"
             data-tip="Quickly switch between your connected microphones."
           >
-            ▾
+            <Nt98Icon name="chevron-down" size={10} />
           </button>
         </div>
 
@@ -421,6 +661,7 @@ export const UserProfileHardwareDock: Component = () => {
             <Nt98Icon name={deviceState().speakerDeafened ? 'speaker-off' : 'speaker'} />
           </button>
           <button
+            ref={speakerCaretRef}
             type="button"
             class={`win98-btn nt98-split-btn-caret ${
               openPopover() === 'speaker' ? 'is-active' : ''
@@ -431,7 +672,7 @@ export const UserProfileHardwareDock: Component = () => {
             data-tip-title="Choose Speaker Output"
             data-tip="Quickly switch between your headphones and speakers."
           >
-            ▾
+            <Nt98Icon name="chevron-down" size={10} />
           </button>
         </div>
 
@@ -450,6 +691,7 @@ export const UserProfileHardwareDock: Component = () => {
             <Nt98Icon name={localCameraStream() ? 'video' : 'video-off'} />
           </button>
           <button
+            ref={cameraCaretRef}
             type="button"
             class={`win98-btn nt98-split-btn-caret ${
               openPopover() === 'camera' ? 'is-active' : ''
@@ -460,7 +702,7 @@ export const UserProfileHardwareDock: Component = () => {
             data-tip-title="Choose Camera"
             data-tip="Quickly switch between your connected webcams."
           >
-            ▾
+            <Nt98Icon name="chevron-down" size={10} />
           </button>
         </div>
 

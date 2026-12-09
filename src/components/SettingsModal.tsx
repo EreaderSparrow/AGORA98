@@ -8,11 +8,15 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  on,
   onCleanup,
+  onMount,
+  untrack,
 } from 'solid-js';
 import { installOrDownloadUpdate, setupLocalPrivateRelay } from '../bridge/autoUpdater';
 import { deviceManager } from '../bridge/deviceManager';
 import { DEFAULT_WEBRTC_STUN_SERVERS } from '../bridge/webrtcPeerMesh';
+import { MediaStreamVideo } from './MediaStreamVideo';
 import {
   RELAY_PRESET_URLS,
   activeChannel,
@@ -223,15 +227,404 @@ const THEME_PRESET_CARDS: ReadonlyArray<{
     id: 'amber',
     title: 'Soft Amber CRT',
     desc: 'Warm vintage amber phosphor highlights on deep charcoal.',
-    swatches: ['#0c0a06', '#e0d6c2', '#e6b450'],
+    swatches: ['#0c0a06', '#e0d6c2', '#e0a630'],
   },
   {
     id: 'cyan',
     title: 'Muted Cyan',
     desc: 'Cool slate-cyan accents paired with soft terminal silver.',
-    swatches: ['#070b0d', '#d8e3e8', '#58d1eb'],
+    swatches: ['#070b0d', '#d8e3e8', '#38c6d9'],
   },
 ] as const;
+
+const MOBILE_TOUCH_MIN = 'var(--nt98-mobile-touch-min, 48px)';
+const MOBILE_TOUCH_GAP = 'var(--nt98-mobile-touch-gap, 8px)';
+
+const VOICE_UX_STORAGE_KEY = 'nt98.voice_ux.v1';
+const PTT_RELEASE_DELAY_OPTIONS = [0, 100, 200, 350, 500] as const;
+
+interface VoiceUxPrefs {
+  inputMode: 'vad' | 'ptt';
+  pttKeyCode: string;
+  pttReleaseDelayMs: number;
+  cueJoin: boolean;
+  cueLeave: boolean;
+  cueMute: boolean;
+}
+
+const DEFAULT_VOICE_UX_PREFS: VoiceUxPrefs = {
+  inputMode: 'vad',
+  pttKeyCode: 'Space',
+  pttReleaseDelayMs: 200,
+  cueJoin: true,
+  cueLeave: true,
+  cueMute: true,
+};
+
+function loadVoiceUxPrefs(): VoiceUxPrefs {
+  if (typeof window === 'undefined') return { ...DEFAULT_VOICE_UX_PREFS };
+  try {
+    const raw = window.localStorage.getItem(VOICE_UX_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_VOICE_UX_PREFS };
+    const parsed = JSON.parse(raw) as (Partial<VoiceUxPrefs> & {
+      pttEnabled?: boolean;
+      pttKey?: string;
+      retroCuesEnabled?: boolean;
+    }) | null;
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_VOICE_UX_PREFS };
+    const inputMode: 'vad' | 'ptt' =
+      parsed.inputMode === 'ptt' || (parsed.inputMode === undefined && parsed.pttEnabled === true)
+        ? 'ptt'
+        : 'vad';
+    const rawKey =
+      typeof parsed.pttKeyCode === 'string' && parsed.pttKeyCode.trim().length > 0
+        ? parsed.pttKeyCode.trim()
+        : typeof parsed.pttKey === 'string' && parsed.pttKey.trim().length > 0
+          ? parsed.pttKey.trim()
+          : DEFAULT_VOICE_UX_PREFS.pttKeyCode;
+    const delayNum = Number(parsed.pttReleaseDelayMs);
+    const pttReleaseDelayMs =
+      Number.isFinite(delayNum) && delayNum >= 0 && delayNum <= 5000
+        ? Math.round(delayNum)
+        : DEFAULT_VOICE_UX_PREFS.pttReleaseDelayMs;
+    const fallbackCue = typeof parsed.retroCuesEnabled === 'boolean' ? parsed.retroCuesEnabled : true;
+    return {
+      inputMode,
+      pttKeyCode: rawKey,
+      pttReleaseDelayMs,
+      cueJoin: typeof parsed.cueJoin === 'boolean' ? parsed.cueJoin : fallbackCue,
+      cueLeave: typeof parsed.cueLeave === 'boolean' ? parsed.cueLeave : fallbackCue,
+      cueMute: typeof parsed.cueMute === 'boolean' ? parsed.cueMute : fallbackCue,
+    };
+  } catch {
+    return { ...DEFAULT_VOICE_UX_PREFS };
+  }
+}
+
+function formatKeyCodeFriendly(code: string): string {
+  if (!code) return 'Space';
+  if (code === 'Space') return 'Space';
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (/^Numpad(.+)$/.test(code)) return `Numpad ${code.slice(6)}`;
+  const special: Record<string, string> = {
+    ShiftLeft: 'Left Shift',
+    ShiftRight: 'Right Shift',
+    ControlLeft: 'Left Ctrl',
+    ControlRight: 'Right Ctrl',
+    AltLeft: 'Left Alt',
+    AltRight: 'Right Alt',
+    MetaLeft: 'Left Meta',
+    MetaRight: 'Right Meta',
+    CapsLock: 'Caps Lock',
+    Backquote: 'Backquote (`)',
+    Minus: 'Minus (-)',
+    Equal: 'Equals (=)',
+    BracketLeft: 'Left Bracket ([)',
+    BracketRight: 'Right Bracket (])',
+    Backslash: 'Backslash (\\)',
+    Semicolon: 'Semicolon (;)',
+    Quote: "Quote (')",
+    Comma: 'Comma (,)',
+    Period: 'Period (.)',
+    Slash: 'Slash (/)',
+  };
+  if (special[code]) return special[code];
+  return code.replace(/([a-z])([A-Z0-9])/g, '$1 $2');
+}
+
+const RECOVERY_PBKDF2_ITERATIONS = 310_000;
+
+interface EncryptedRecoveryKitV1 {
+  v: number;
+  kdf: string;
+  iter: number;
+  salt: string;
+  iv: string;
+  ct: string;
+  aad?: string;
+}
+
+interface IdentityVaultBridgeLike {
+  exportEncrypted?: (...args: unknown[]) => unknown | Promise<unknown>;
+  importEncrypted?: (...args: unknown[]) => unknown | Promise<unknown>;
+}
+
+interface AndroidDownloadBridgeLike {
+  saveRecoveryKitToDownloads?: (filename: string, base64: string) => unknown;
+}
+
+type ApkUpdatePhase = 'downloading' | 'verifying' | 'ready' | 'error';
+
+interface ApkUpdateProgressDetail {
+  phase: ApkUpdatePhase;
+  receivedBytes?: number;
+  totalBytes?: number;
+  message?: string;
+}
+
+const APK_PROGRESS_SEGMENT_INDICES = Array.from({ length: 20 }, (_, idx) => idx);
+
+function computeApkProgressPct(p: ApkUpdateProgressDetail): number {
+  if (p.phase === 'verifying' || p.phase === 'ready') return 100;
+  if (
+    typeof p.receivedBytes === 'number' &&
+    typeof p.totalBytes === 'number' &&
+    p.totalBytes > 0
+  ) {
+    return Math.max(0, Math.min(100, Math.round((p.receivedBytes / p.totalBytes) * 100)));
+  }
+  return 0;
+}
+
+function formatApkPhaseText(p: ApkUpdateProgressDetail): string {
+  if (p.phase === 'verifying') {
+    return p.message && /sha-?256/i.test(p.message)
+      ? p.message
+      : p.message
+        ? `SHA-256 verifying... (${p.message})`
+        : 'SHA-256 verifying...';
+  }
+  if (p.phase === 'downloading') {
+    if (
+      typeof p.receivedBytes === 'number' &&
+      typeof p.totalBytes === 'number' &&
+      p.totalBytes > 0
+    ) {
+      const rxMb = (p.receivedBytes / (1024 * 1024)).toFixed(1);
+      const totMb = (p.totalBytes / (1024 * 1024)).toFixed(1);
+      return p.message || `Downloading APK... (${rxMb} / ${totMb} MB)`;
+    }
+    return p.message || 'Downloading APK...';
+  }
+  if (p.phase === 'ready') {
+    return p.message || 'SHA-256 verified — ready to install';
+  }
+  return p.message || 'Update error — verification or download failed';
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function utf8ToBase64(text: string): string {
+  return bytesToBase64(new TextEncoder().encode(text));
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const clean = b64.trim().replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '');
+  const padLen = (4 - (clean.length % 4)) % 4;
+  const padded = clean + '='.repeat(padLen);
+  const bin = atob(padded);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+async function encryptRecoveryKitWebCrypto(
+  plainJson: string,
+  passphrase: string,
+): Promise<string> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    throw new Error('WebCrypto subtle API unavailable in this environment.');
+  }
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const enc = new TextEncoder();
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(passphrase) as BufferSource,
+    'PBKDF2',
+    false,
+    ['deriveKey'],
+  );
+  const aesKey = await crypto.subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      salt: salt as BufferSource,
+      iterations: RECOVERY_PBKDF2_ITERATIONS,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt'],
+  );
+  const ctBuf = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: iv as BufferSource },
+    aesKey,
+    enc.encode(plainJson) as BufferSource,
+  );
+  const envelope: EncryptedRecoveryKitV1 = {
+    v: 1,
+    kdf: 'pbkdf2-sha256',
+    iter: RECOVERY_PBKDF2_ITERATIONS,
+    salt: bytesToBase64(salt),
+    iv: bytesToBase64(iv),
+    ct: bytesToBase64(new Uint8Array(ctBuf)),
+  };
+  return JSON.stringify(envelope);
+}
+
+function tryParseEncryptedKitEnvelope(raw: string): EncryptedRecoveryKitV1 | null {
+  const parseCandidate = (candidate: string): EncryptedRecoveryKitV1 | null => {
+    try {
+      const obj = JSON.parse(candidate) as Record<string, unknown> | null;
+      if (!obj || typeof obj !== 'object') return null;
+      const salt =
+        typeof obj.salt === 'string'
+          ? obj.salt
+          : typeof obj.saltB64 === 'string'
+            ? obj.saltB64
+            : null;
+      const iv =
+        typeof obj.iv === 'string'
+          ? obj.iv
+          : typeof obj.ivB64 === 'string'
+            ? obj.ivB64
+            : typeof obj.nonce === 'string'
+              ? obj.nonce
+              : null;
+      const ct =
+        typeof obj.ct === 'string'
+          ? obj.ct
+          : typeof obj.ciphertextB64 === 'string'
+            ? obj.ciphertextB64
+            : typeof obj.ciphertext === 'string'
+              ? obj.ciphertext
+              : null;
+      if (!salt || !iv || !ct) return null;
+      const iterRaw = Number(obj.iter ?? obj.iterations ?? RECOVERY_PBKDF2_ITERATIONS);
+      const iter =
+        Number.isFinite(iterRaw) && iterRaw >= 1_000 && iterRaw <= 5_000_000
+          ? Math.round(iterRaw)
+          : RECOVERY_PBKDF2_ITERATIONS;
+      return {
+        v: Number(obj.v ?? 1) || 1,
+        kdf: typeof obj.kdf === 'string' ? obj.kdf : 'pbkdf2-sha256',
+        iter,
+        salt,
+        iv,
+        ct,
+        ...(typeof obj.aad === 'string' ? { aad: obj.aad } : {}),
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const direct = parseCandidate(raw);
+  if (direct) return direct;
+  if (!raw.startsWith('{')) {
+    try {
+      const decoded = new TextDecoder().decode(base64ToBytes(raw));
+      return parseCandidate(decoded);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function decryptRecoveryKitWebCrypto(
+  envelope: EncryptedRecoveryKitV1,
+  passphrase: string,
+): Promise<string> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    throw new Error('WebCrypto subtle API unavailable in this environment.');
+  }
+  const salt = base64ToBytes(envelope.salt);
+  const iv = base64ToBytes(envelope.iv);
+  const ct = base64ToBytes(envelope.ct);
+  const enc = new TextEncoder();
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(passphrase) as BufferSource,
+    'PBKDF2',
+    false,
+    ['deriveKey'],
+  );
+  const aesKey = await crypto.subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      salt: salt as BufferSource,
+      iterations: envelope.iter,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['decrypt'],
+  );
+  const gcmParams: AesGcmParams = envelope.aad
+    ? {
+        name: 'AES-GCM',
+        iv: iv as BufferSource,
+        additionalData: enc.encode(envelope.aad) as BufferSource,
+      }
+    : { name: 'AES-GCM', iv: iv as BufferSource };
+  const ptBuf = await crypto.subtle.decrypt(gcmParams, aesKey, ct as BufferSource);
+  const decoded = new TextDecoder().decode(ptBuf);
+  try {
+    const inner = JSON.parse(decoded) as Record<string, unknown> | null;
+    if (
+      inner &&
+      typeof inner === 'object' &&
+      typeof inner.legacyBackupJson === 'string' &&
+      inner.legacyBackupJson.trim().length > 0
+    ) {
+      return inner.legacyBackupJson;
+    }
+  } catch {
+    // Return raw decoded JSON
+  }
+  return decoded;
+}
+
+function getIdentityVaultBridge(): IdentityVaultBridgeLike | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as { __NT98_IDENTITY_VAULT__?: IdentityVaultBridgeLike };
+  return w.__NT98_IDENTITY_VAULT__ && typeof w.__NT98_IDENTITY_VAULT__ === 'object'
+    ? w.__NT98_IDENTITY_VAULT__
+    : null;
+}
+
+function getAndroidDownloadBridge(): AndroidDownloadBridgeLike | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as { __NT98_ANDROID__?: AndroidDownloadBridgeLike };
+  return w.__NT98_ANDROID__ && typeof w.__NT98_ANDROID__ === 'object'
+    ? w.__NT98_ANDROID__
+    : null;
+}
+
+function saveFileAndroidOrBlob(filename: string, content: string, mimeType: string): void {
+  const androidBridge = getAndroidDownloadBridge();
+  if (typeof androidBridge?.saveRecoveryKitToDownloads === 'function') {
+    try {
+      const res = androidBridge.saveRecoveryKitToDownloads(filename, utf8ToBase64(content));
+      if (res !== false && res !== '') return;
+    } catch {
+      // Fall back to standard Blob download if Android bridge throws
+    }
+  }
+  if (typeof document !== 'undefined') {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
 
 async function copyText(text: string): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
@@ -283,10 +676,13 @@ export const SettingsModal: Component = () => {
   const [profColor, setProfColor] = createSignal<string>('#2bd968');
   const [profileNotice, setProfileNotice] = createSignal<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [copiedIdTag, setCopiedIdTag] = createSignal<string | null>(null);
-  const [importPanelOpen, setImportPanelOpen] = createSignal<boolean>(false);
+  const [importPanelOpen, setImportPanelOpen] = createSignal<boolean>(true);
   const [importJsonText, setImportJsonText] = createSignal<string>('');
+  const [recoveryPassphrase, setRecoveryPassphrase] = createSignal<string>('');
+  const [recoveryBusy, setRecoveryBusy] = createSignal<boolean>(false);
+  const [recoveryNotice, setRecoveryNotice] = createSignal<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  // Tab 2: Voice, Audio & Camera testbench state
+  // Tab 2: Voice, Audio & Camera testbench + Voice UX state
   const [refreshingDevices, setRefreshingDevices] = createSignal<boolean>(false);
   const [deviceStatusNote, setDeviceStatusNote] = createSignal<string | null>(null);
   const [micTestActive, setMicTestActive] = createSignal<boolean>(false);
@@ -300,7 +696,9 @@ export const SettingsModal: Component = () => {
   const [cameraPreviewActive, setCameraPreviewActive] = createSignal<boolean>(false);
   const [cameraPreviewStream, setCameraPreviewStream] = createSignal<MediaStream | null>(null);
   const [cameraPreviewError, setCameraPreviewError] = createSignal<string | null>(null);
-  let cameraVideoRef: HTMLVideoElement | undefined;
+
+  const [voiceUxPrefs, setVoiceUxPrefs] = createSignal<VoiceUxPrefs>(loadVoiceUxPrefs());
+  const [pttCapturing, setPttCapturing] = createSignal<boolean>(false);
 
   // Tab 5: Servers & Network state
   const [relayUrlInput, setRelayUrlInput] = createSignal<string>(RELAY_PRESET_URLS.CLOUD_DEFAULT);
@@ -320,6 +718,74 @@ export const SettingsModal: Component = () => {
     verifiedSha256: boolean;
     actionTaken: string;
   } | null>(null);
+  const [apkProgress, setApkProgress] = createSignal<ApkUpdateProgressDetail | null>(null);
+
+  onMount(() => {
+    if (typeof window === 'undefined') return;
+    const onApkProgress = (ev: Event) => {
+      const detail = (ev as CustomEvent<ApkUpdateProgressDetail | undefined>).detail;
+      if (!detail || typeof detail !== 'object' || !detail.phase) return;
+      setApkProgress({
+        phase: detail.phase,
+        receivedBytes:
+          typeof detail.receivedBytes === 'number' && Number.isFinite(detail.receivedBytes)
+            ? Math.max(0, detail.receivedBytes)
+            : undefined,
+        totalBytes:
+          typeof detail.totalBytes === 'number' && Number.isFinite(detail.totalBytes)
+            ? Math.max(0, detail.totalBytes)
+            : undefined,
+        message: typeof detail.message === 'string' ? detail.message : undefined,
+      });
+    };
+    window.addEventListener('nt98:apk-update-progress', onApkProgress);
+    onCleanup(() => {
+      window.removeEventListener('nt98:apk-update-progress', onApkProgress);
+    });
+  });
+
+  const updateVoiceUxPrefs = (patch: Partial<VoiceUxPrefs>) => {
+    const next: VoiceUxPrefs = {
+      ...voiceUxPrefs(),
+      ...patch,
+    };
+    setVoiceUxPrefs(next);
+    if (typeof window !== 'undefined') {
+      const storedPayload = {
+        ...next,
+        pttEnabled: next.inputMode === 'ptt',
+        pttKey: next.pttKeyCode,
+        retroCuesEnabled: Boolean(next.cueJoin || next.cueLeave || next.cueMute),
+      };
+      try {
+        window.localStorage.setItem(VOICE_UX_STORAGE_KEY, JSON.stringify(storedPayload));
+      } catch {
+        // Ignore localStorage quota / sandbox errors
+      }
+      window.dispatchEvent(new CustomEvent('nt98:voice-ux-update', { detail: storedPayload }));
+    }
+  };
+
+  createEffect(() => {
+    if (!pttCapturing() || typeof window === 'undefined') return;
+    const onCaptureKey = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      if (e.key === 'Escape' || e.code === 'Escape') {
+        setPttCapturing(false);
+        return;
+      }
+      const code = (e.code || e.key || '').trim();
+      if (!code) return;
+      setPttCapturing(false);
+      updateVoiceUxPrefs({ pttKeyCode: code });
+    };
+    window.addEventListener('keydown', onCaptureKey, true);
+    onCleanup(() => {
+      window.removeEventListener('keydown', onCaptureKey, true);
+    });
+  });
 
   const stopMicTest = () => {
     if (stopMicTestFn) {
@@ -346,11 +812,10 @@ export const SettingsModal: Component = () => {
         }
       }
     }
-    setCameraPreviewStream(null);
-    setCameraPreviewActive(false);
-    if (cameraVideoRef) {
-      cameraVideoRef.srcObject = null;
-    }
+    batch(() => {
+      setCameraPreviewStream(null);
+      setCameraPreviewActive(false);
+    });
   };
 
   const stopAllHardwareTests = () => {
@@ -358,44 +823,37 @@ export const SettingsModal: Component = () => {
     stopCameraTest();
   };
 
-  // Sync form state whenever modal opens; clean up media streams whenever closed or tab changes away from audio-video
-  createEffect(() => {
-    if (settingsModalOpen()) {
-      const p = userProfile();
-      setProfName(p.displayName);
-      setProfHandle(p.handle);
-      setProfStatus(p.statusText);
-      setProfBio(p.bio ?? '');
-      setProfPresence(p.presenceStatus ?? 'online');
-      setProfColor(p.avatarColor);
-      setProfileNotice(null);
-      const cfg = getConfiguredRelayEndpoint();
-      setRelayUrlInput(cfg === 'offline' ? RELAY_PRESET_URLS.CLOUD_DEFAULT : cfg);
-    } else {
-      stopAllHardwareTests();
-    }
-  });
+  // Sync form state ONLY when modal opens; clean up media streams whenever closed
+  createEffect(
+    on(settingsModalOpen, (isOpen) => {
+      if (isOpen) {
+        const p = untrack(() => userProfile());
+        const cfg = untrack(() => getConfiguredRelayEndpoint());
+        batch(() => {
+          setProfName(p.displayName);
+          setProfHandle(p.handle);
+          setProfStatus(p.statusText);
+          setProfBio(p.bio ?? '');
+          setProfPresence(p.presenceStatus ?? 'online');
+          setProfColor(p.avatarColor);
+          setProfileNotice(null);
+          setRecoveryNotice(null);
+          setRelayUrlInput(cfg === 'offline' ? RELAY_PRESET_URLS.CLOUD_DEFAULT : cfg);
+          setVoiceUxPrefs(loadVoiceUxPrefs());
+        });
+      } else {
+        setPttCapturing(false);
+        stopAllHardwareTests();
+      }
+    }),
+  );
 
   createEffect(() => {
     if (settingsActiveTab() !== 'audio-video') {
+      setPttCapturing(false);
       stopAllHardwareTests();
     } else if (settingsModalOpen()) {
       void refreshHardwareDevices(false);
-    }
-  });
-
-  // Bind live camera MediaStream to <video> element cleanly
-  createEffect(() => {
-    const stream = cameraPreviewStream();
-    if (cameraVideoRef) {
-      cameraVideoRef.muted = true;
-      cameraVideoRef.srcObject = stream;
-      if (stream) {
-        cameraVideoRef.onloadedmetadata = () => {
-          void cameraVideoRef?.play().catch(() => {});
-        };
-        void cameraVideoRef.play().catch(() => {});
-      }
     }
   });
 
@@ -429,6 +887,7 @@ export const SettingsModal: Component = () => {
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (pttCapturing()) return;
       if (profileSetupModalOpen() && !hasCompletedProfileSetup()) return;
       if (!isTopmostDialog(dialogRef)) return;
 
@@ -590,61 +1049,202 @@ export const SettingsModal: Component = () => {
     if (ok) {
       setCopiedIdTag('backup-json');
       window.setTimeout(() => setCopiedIdTag(null), 2400);
+      setRecoveryNotice({
+        kind: 'ok',
+        text: 'Copied Identity Backup JSON to clipboard. Save it in a private encrypted note.',
+      });
       setProfileNotice({
         kind: 'ok',
         text: 'Copied Identity Backup JSON to clipboard. Save it in a private encrypted note.',
       });
     } else {
-      setProfileNotice({
-        kind: 'err',
-        text: 'Clipboard access blocked — grant clipboard permission or export to file.',
-      });
+      const msg = 'Clipboard access blocked — grant clipboard permission or export to file.';
+      setRecoveryNotice({ kind: 'err', text: msg });
+      setProfileNotice({ kind: 'err', text: msg });
     }
   };
 
-  const handleExportBackupFile = () => {
-    const json = exportIdentityBackupJson();
-    if (typeof document !== 'undefined') {
-      const blob = new Blob([json], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `agora98-identity-${userProfile().handle || 'backup'}.json`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    }
-    setProfileNotice({
-      kind: 'ok',
-      text: 'Exported Identity Backup (.json). Store it somewhere safe and private.',
+  const syncDraftFromCurrentProfile = () => {
+    const p = userProfile();
+    batch(() => {
+      setProfName(p.displayName);
+      setProfHandle(p.handle);
+      setProfStatus(p.statusText);
+      setProfBio(p.bio ?? '');
+      setProfPresence(p.presenceStatus ?? 'online');
+      setProfColor(p.avatarColor);
     });
+    return p;
   };
 
-  const handleImportBackup = () => {
+  const handleExportBackupFile = async () => {
+    setRecoveryNotice(null);
+    const pass = recoveryPassphrase();
+    const handleSlug = userProfile().handle || 'backup';
+    const plainJson = exportIdentityBackupJson();
+
+    if (!pass) {
+      const filename = `agora98-identity-${handleSlug}.json`;
+      saveFileAndroidOrBlob(filename, plainJson, 'application/json');
+      const okMsg = 'Exported Identity Backup (.json). Store it somewhere safe and private.';
+      setRecoveryNotice({ kind: 'ok', text: okMsg });
+      setProfileNotice({ kind: 'ok', text: okMsg });
+      return;
+    }
+
+    setRecoveryBusy(true);
+    try {
+      let encryptedPayload: string | null = null;
+      const vault = getIdentityVaultBridge();
+      if (typeof vault?.exportEncrypted === 'function') {
+        try {
+          const vRes = await vault.exportEncrypted(pass, plainJson);
+          if (typeof vRes === 'string' && vRes.trim().length > 0) {
+            encryptedPayload = vRes;
+          } else if (vRes && typeof vRes === 'object') {
+            const rec = vRes as Record<string, unknown>;
+            const candidate = rec.payload ?? rec.kit ?? rec.data ?? rec.json;
+            if (typeof candidate === 'string' && candidate.trim().length > 0) {
+              encryptedPayload = candidate;
+            }
+          }
+        } catch {
+          encryptedPayload = null;
+        }
+      }
+
+      if (!encryptedPayload) {
+        encryptedPayload = await encryptRecoveryKitWebCrypto(plainJson, pass);
+      }
+
+      const filename = `agora98-recovery-${handleSlug}.nt98key`;
+      saveFileAndroidOrBlob(filename, encryptedPayload, 'application/octet-stream');
+      const okMsg = `Exported encrypted Recovery Kit (${filename}) with AES-256-GCM.`;
+      setRecoveryNotice({ kind: 'ok', text: okMsg });
+      setProfileNotice({ kind: 'ok', text: okMsg });
+    } catch (err) {
+      const errMsg =
+        err instanceof Error
+          ? `Could not encrypt recovery kit: ${err.message}`
+          : 'Could not encrypt recovery kit.';
+      setRecoveryNotice({ kind: 'err', text: errMsg });
+      setProfileNotice({ kind: 'err', text: errMsg });
+    } finally {
+      setRecoveryBusy(false);
+    }
+  };
+
+  const handleImportBackup = async () => {
+    setRecoveryNotice(null);
     const raw = importJsonText().trim();
     if (!raw) {
-      setProfileNotice({ kind: 'err', text: 'Paste backup JSON or choose a .json file first.' });
+      const msg = 'Paste backup JSON or choose a .nt98key / .json file first.';
+      setRecoveryNotice({ kind: 'err', text: msg });
+      setProfileNotice({ kind: 'err', text: msg });
       return;
     }
-    const res = importIdentityBackupJson(raw);
+
+    const pass = recoveryPassphrase();
+    const envelope = tryParseEncryptedKitEnvelope(raw);
+    const vault = getIdentityVaultBridge();
+    const looksEncrypted = Boolean(envelope) || (!raw.startsWith('{') && pass.length > 0);
+
+    if (looksEncrypted) {
+      if (!pass) {
+        const msg =
+          'This .nt98key recovery kit is encrypted — enter your passphrase above to unlock and restore.';
+        setRecoveryNotice({ kind: 'err', text: msg });
+        setProfileNotice({ kind: 'err', text: msg });
+        return;
+      }
+
+      setRecoveryBusy(true);
+      try {
+        let decryptedJson: string | null = null;
+        let vaultRestoredDirectly = false;
+
+        if (typeof vault?.importEncrypted === 'function') {
+          try {
+            const vOut = await vault.importEncrypted(raw, pass);
+            if (typeof vOut === 'string' && vOut.trim().length > 0) {
+              decryptedJson = vOut;
+            } else if (vOut === true) {
+              vaultRestoredDirectly = true;
+            } else if (vOut && typeof vOut === 'object') {
+              const rec = vOut as Record<string, unknown>;
+              const candidate =
+                rec.legacyBackupJson ??
+                rec.backupJson ??
+                rec.decryptedJson ??
+                rec.json ??
+                rec.payload ??
+                rec.data;
+              if (typeof candidate === 'string' && candidate.trim().length > 0) {
+                decryptedJson = candidate;
+              } else if (rec.ok === true) {
+                vaultRestoredDirectly = true;
+              }
+            }
+          } catch {
+            decryptedJson = null;
+          }
+        }
+
+        if (!decryptedJson && !vaultRestoredDirectly) {
+          if (!envelope) {
+            const msg = 'Incorrect passphrase or unrecognized .nt98key recovery kit format.';
+            setRecoveryNotice({ kind: 'err', text: msg });
+            setProfileNotice({ kind: 'err', text: msg });
+            return;
+          }
+          try {
+            decryptedJson = await decryptRecoveryKitWebCrypto(envelope, pass);
+          } catch {
+            const msg = 'Incorrect passphrase or corrupted .nt98key recovery kit.';
+            setRecoveryNotice({ kind: 'err', text: msg });
+            setProfileNotice({ kind: 'err', text: msg });
+            return;
+          }
+        }
+
+        if (decryptedJson) {
+          const res = importIdentityBackupJson(decryptedJson);
+          if (!res.ok) {
+            const msg = res.error || 'Decrypted recovery kit did not contain valid identity keys.';
+            setRecoveryNotice({ kind: 'err', text: msg });
+            setProfileNotice({ kind: 'err', text: msg });
+            return;
+          }
+        }
+
+        const p = syncDraftFromCurrentProfile();
+        setImportJsonText('');
+        const okMsg = `Restored encrypted recovery kit for ${p.displayName} (@${p.handle}).`;
+        setRecoveryNotice({ kind: 'ok', text: okMsg });
+        setProfileNotice({ kind: 'ok', text: okMsg });
+      } finally {
+        setRecoveryBusy(false);
+      }
+      return;
+    }
+
+    let res: { ok: boolean; error?: string };
+    try {
+      res = importIdentityBackupJson(raw);
+    } catch {
+      res = { ok: false, error: 'Invalid Identity Backup JSON.' };
+    }
     if (!res.ok) {
-      setProfileNotice({ kind: 'err', text: res.error || 'Invalid Identity Backup JSON.' });
+      const msg = res.error || 'Invalid Identity Backup JSON.';
+      setRecoveryNotice({ kind: 'err', text: msg });
+      setProfileNotice({ kind: 'err', text: msg });
       return;
     }
-    const p = userProfile();
-    setProfName(p.displayName);
-    setProfHandle(p.handle);
-    setProfStatus(p.statusText);
-    setProfBio(p.bio ?? '');
-    setProfPresence(p.presenceStatus ?? 'online');
-    setProfColor(p.avatarColor);
+    const p = syncDraftFromCurrentProfile();
     setImportJsonText('');
-    setImportPanelOpen(false);
-    setProfileNotice({
-      kind: 'ok',
-      text: `Restored identity backup for ${p.displayName} (@${p.handle}).`,
-    });
+    const okMsg = `Restored identity backup for ${p.displayName} (@${p.handle}).`;
+    setRecoveryNotice({ kind: 'ok', text: okMsg });
+    setProfileNotice({ kind: 'ok', text: okMsg });
   };
 
   // --- Tab 2 handlers ---
@@ -732,8 +1332,10 @@ export const SettingsModal: Component = () => {
         ds.cameraResolution,
         ds.cameraFps,
       );
-      setCameraPreviewStream(stream);
-      setCameraPreviewActive(true);
+      batch(() => {
+        setCameraPreviewActive(true);
+        setCameraPreviewStream(stream);
+      });
     } catch (err) {
       setCameraPreviewError(
         err instanceof Error ? err.message : 'Unable to open camera preview.',
@@ -830,14 +1432,17 @@ export const SettingsModal: Component = () => {
     }
   };
 
-  // --- Mobile Responsive Style Helpers ---
+  // --- Mobile Responsive Style Helpers (>= 48px touch targets & >= 8px gaps) ---
+  const mobileChipRowStyle = () =>
+    isMobileViewport() ? ({ gap: MOBILE_TOUCH_GAP } as const) : undefined;
+
   const mobileTextInputStyle = () =>
     isMobileViewport()
       ? ({
           color: 'var(--nt98-ui-text)',
           padding: '10px',
           'font-size': '16px',
-          'min-height': '44px',
+          'min-height': MOBILE_TOUCH_MIN,
           width: '100%',
           'min-width': '0',
         } as const)
@@ -852,8 +1457,8 @@ export const SettingsModal: Component = () => {
       ? ({
           flex: '1',
           width: '100%',
-          'min-width': '0',
-          'min-height': '44px',
+          'min-width': MOBILE_TOUCH_MIN,
+          'min-height': MOBILE_TOUCH_MIN,
           'font-size': '16px',
           color: 'var(--nt98-ui-text)',
         } as const)
@@ -867,7 +1472,8 @@ export const SettingsModal: Component = () => {
   const mobileChipBtnStyle = () =>
     isMobileViewport()
       ? ({
-          'min-height': '44px',
+          'min-height': MOBILE_TOUCH_MIN,
+          'min-width': MOBILE_TOUCH_MIN,
           padding: '8px 10px',
           'font-size': '13px',
           'white-space': 'normal',
@@ -878,7 +1484,8 @@ export const SettingsModal: Component = () => {
   const mobileActionBtnStyle = (primary = false) =>
     isMobileViewport()
       ? ({
-          'min-height': primary ? '48px' : '44px',
+          'min-height': MOBILE_TOUCH_MIN,
+          'min-width': MOBILE_TOUCH_MIN,
           width: '100%',
           padding: '8px 12px',
           'font-size': primary ? '14px' : '13px',
@@ -893,7 +1500,7 @@ export const SettingsModal: Component = () => {
     isMobileViewport()
       ? ({
           'grid-template-columns': '1fr auto',
-          gap: '4px 8px',
+          gap: MOBILE_TOUCH_GAP,
         } as const)
       : ({ 'font-size': '0.78rem' } as const);
 
@@ -901,9 +1508,23 @@ export const SettingsModal: Component = () => {
     isMobileViewport()
       ? ({
           'grid-column': '1 / -1',
+          'min-height': MOBILE_TOUCH_MIN,
+          'min-width': MOBILE_TOUCH_MIN,
+          height: MOBILE_TOUCH_MIN,
           'font-size': '16px',
         } as const)
       : undefined;
+
+  const mobileCheckboxLabelStyle = (fontSizeDesktop = '12px', fontSizeMobile = '12px') => ({
+    display: 'inline-flex',
+    'align-items': 'center',
+    gap: MOBILE_TOUCH_GAP,
+    'min-height': isMobileViewport() ? MOBILE_TOUCH_MIN : undefined,
+    'min-width': isMobileViewport() ? MOBILE_TOUCH_MIN : undefined,
+    'font-size': isMobileViewport() ? fontSizeMobile : fontSizeDesktop,
+    cursor: 'pointer',
+    color: 'var(--nt98-ui-text, #dedede)',
+  } as const);
 
   const handleTabListKeyDown = (e: KeyboardEvent) => {
     const currentIdx = SETTINGS_TABS.findIndex((t) => t.id === settingsActiveTab());
@@ -938,7 +1559,10 @@ export const SettingsModal: Component = () => {
                 padding:
                   'calc(env(safe-area-inset-top, 0px) + 6px) calc(env(safe-area-inset-right, 0px) + 6px) calc(env(safe-area-inset-bottom, 0px) + 6px) calc(env(safe-area-inset-left, 0px) + 6px)',
               }
-            : undefined
+            : {
+                padding:
+                  'max(12px, env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) max(12px, env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px))',
+              }
         }
         onClick={(e) => {
           if (e.target === e.currentTarget) closeSettingsModal();
@@ -948,26 +1572,34 @@ export const SettingsModal: Component = () => {
           ref={dialogRef}
           tabIndex={-1}
           class="nt98-modal-window win98-window-frame"
-          style={
-            isMobileViewport()
-              ? {
-                  width:
-                    'calc(100vw - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 12px)',
-                  'max-width': '100%',
-                  height:
-                    'calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px)',
-                  'max-height':
-                    'calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px)',
-                  outline: 'none',
-                }
-              : {
-                  width: 'min(96vw, calc(860px * var(--nt98-ui-scale, 1)))',
-                  height:
-                    'min(calc(100dvh - max(1.75rem, 28px) - 26px), calc(680px * var(--nt98-ui-scale, 1)))',
-                  'max-height': 'calc(100dvh - max(1.75rem, 28px) - 26px)',
-                  outline: 'none',
-                }
-          }
+          style={(() => {
+            const hasDvh =
+              typeof CSS !== 'undefined' &&
+              typeof CSS.supports === 'function' &&
+              CSS.supports('height', '100dvh');
+            if (isMobileViewport()) {
+              const mobileSpan = hasDvh
+                ? 'calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px)'
+                : 'calc(100vh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px)';
+              return {
+                width:
+                  'calc(100vw - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 12px)',
+                'max-width': '100%',
+                height: mobileSpan,
+                'max-height': mobileSpan,
+                outline: 'none',
+              };
+            }
+            const desktopSpan = hasDvh
+              ? 'calc(100dvh - max(1.75rem, 28px) - 26px)'
+              : 'calc(100vh - max(1.75rem, 28px) - 26px)';
+            return {
+              width: 'min(96vw, calc(860px * var(--nt98-ui-scale, 1)))',
+              height: `min(${desktopSpan}, calc(680px * var(--nt98-ui-scale, 1)))`,
+              'max-height': desktopSpan,
+              outline: 'none',
+            };
+          })()}
           role="dialog"
           aria-modal="true"
           aria-label="AGORA98 Settings"
@@ -977,12 +1609,19 @@ export const SettingsModal: Component = () => {
             class="nt98-titlebar"
             style={
               isMobileViewport()
-                ? { 'min-height': '46px', height: 'auto', padding: '4px 6px 4px 10px' }
+                ? {
+                    'min-height': MOBILE_TOUCH_MIN,
+                    height: 'auto',
+                    padding: '4px 6px 4px 10px',
+                    gap: MOBILE_TOUCH_GAP,
+                  }
                 : undefined
             }
           >
             <div class="nt98-titlebar-left">
-              <span class="nt98-pixel-icon">CF</span>
+              <span class="nt98-pixel-icon" aria-hidden="true">
+                CF
+              </span>
               <span class="nt98-titlebar-title">
                 SETTINGS // AGORA98 v{APP_VERSION} — PREFERENCES, AUDIO/VIDEO &amp; UPDATES
               </span>
@@ -993,11 +1632,11 @@ export const SettingsModal: Component = () => {
               style={
                 isMobileViewport()
                   ? {
-                      width: '44px',
-                      'min-width': '44px',
-                      height: '44px',
-                      'min-height': '44px',
-                      'font-size': '18px',
+                      width: MOBILE_TOUCH_MIN,
+                      'min-width': MOBILE_TOUCH_MIN,
+                      height: MOBILE_TOUCH_MIN,
+                      'min-height': MOBILE_TOUCH_MIN,
+                      'font-size': '16px',
                     }
                   : undefined
               }
@@ -1006,7 +1645,7 @@ export const SettingsModal: Component = () => {
               data-tip-title="Close Settings"
               data-tip="Close Settings and stop any active microphone or camera test previews."
             >
-              ×
+              <Nt98Icon name="x" />
             </button>
           </div>
 
@@ -1043,7 +1682,7 @@ export const SettingsModal: Component = () => {
                       padding: '6px',
                       display: 'flex',
                       'flex-direction': 'row',
-                      gap: '4px',
+                      gap: MOBILE_TOUCH_GAP,
                       'flex-shrink': '0',
                       'background-color': 'var(--nt98-ui-panel)',
                       'border-bottom': '1px solid var(--nt98-ui-bevel-hi)',
@@ -1081,7 +1720,8 @@ export const SettingsModal: Component = () => {
                           ? {
                               width: 'auto',
                               'flex-shrink': '0',
-                              'min-height': '44px',
+                              'min-height': MOBILE_TOUCH_MIN,
+                              'min-width': MOBILE_TOUCH_MIN,
                               padding: '8px 10px',
                               'font-size': '13px',
                               'font-weight': active() ? '700' : '400',
@@ -1283,7 +1923,7 @@ export const SettingsModal: Component = () => {
                       <span style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
                         Presence Status
                       </span>
-                      <div class="nt98-chip-row">
+                      <div class="nt98-chip-row" style={mobileChipRowStyle()}>
                         <For each={PRESENCE_STATUS_OPTIONS}>
                           {(opt) => {
                             const selected = () => profPresence() === opt.id;
@@ -1314,7 +1954,7 @@ export const SettingsModal: Component = () => {
                       <span style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
                         Name Color Swatch
                       </span>
-                      <div class="nt98-chip-row">
+                      <div class="nt98-chip-row" style={mobileChipRowStyle()}>
                         <For each={NT98_AVATAR_SWATCHES}>
                           {(sw) => {
                             const selected = () => profColor().toLowerCase() === sw.hex.toLowerCase();
@@ -1323,7 +1963,8 @@ export const SettingsModal: Component = () => {
                                 type="button"
                                 class={`win98-btn ${selected() ? 'is-active' : ''}`}
                                 style={{
-                                  'min-height': isMobileViewport() ? '44px' : undefined,
+                                  'min-height': isMobileViewport() ? MOBILE_TOUCH_MIN : undefined,
+                                  'min-width': isMobileViewport() ? MOBILE_TOUCH_MIN : undefined,
                                   padding: isMobileViewport() ? '8px 10px' : undefined,
                                   border: selected()
                                     ? `1px solid ${sw.hex}`
@@ -1358,7 +1999,7 @@ export const SettingsModal: Component = () => {
                         display: 'flex',
                         'flex-direction': isMobileViewport() ? 'column' : 'row',
                         'align-items': isMobileViewport() ? 'stretch' : 'center',
-                        gap: '8px',
+                        gap: MOBILE_TOUCH_GAP,
                         'flex-wrap': 'wrap',
                       }}
                     >
@@ -1383,9 +2024,13 @@ export const SettingsModal: Component = () => {
                         data-tip-title="Copy My Friend Invite Link"
                         data-tip="Copy your encrypted agora98://friend?... invite link so friends can add you directly."
                       >
-                        {copiedIdTag() === 'friend-uri'
-                          ? '✓ Copied Friend Invite Link'
-                          : 'Copy My Friend Invite Link'}
+                        {copiedIdTag() === 'friend-uri' ? (
+                          <>
+                            <Nt98Icon name="check" /> Copied Friend Invite Link
+                          </>
+                        ) : (
+                          'Copy My Friend Invite Link'
+                        )}
                       </button>
                       <Show when={profileNotice()}>
                         {(n) => (
@@ -1405,7 +2050,7 @@ export const SettingsModal: Component = () => {
                     </div>
                   </form>
 
-                  {/* Cryptographic Identity & Backup */}
+                  {/* Cryptographic Identity & Backup / Encrypted Recovery Kit */}
                   <div
                     class="nt98-fieldset"
                     style={{
@@ -1440,7 +2085,7 @@ export const SettingsModal: Component = () => {
                           'flex-direction': isMobileViewport() ? 'column' : 'row',
                           'justify-content': 'space-between',
                           'align-items': isMobileViewport() ? 'stretch' : 'center',
-                          gap: '8px',
+                          gap: MOBILE_TOUCH_GAP,
                           'flex-wrap': 'wrap',
                         }}
                       >
@@ -1458,7 +2103,13 @@ export const SettingsModal: Component = () => {
                           data-tip-title="Copy User ID"
                           data-tip="Copy your unique local User ID to the clipboard."
                         >
-                          {copiedIdTag() === 'uid' ? '✓ Copied' : 'Copy User ID'}
+                          {copiedIdTag() === 'uid' ? (
+                            <>
+                              <Nt98Icon name="check" /> Copied
+                            </>
+                          ) : (
+                            'Copy User ID'
+                          )}
                         </button>
                       </div>
 
@@ -1468,7 +2119,7 @@ export const SettingsModal: Component = () => {
                           'flex-direction': isMobileViewport() ? 'column' : 'row',
                           'justify-content': 'space-between',
                           'align-items': isMobileViewport() ? 'stretch' : 'center',
-                          gap: '8px',
+                          gap: MOBILE_TOUCH_GAP,
                           'flex-wrap': 'wrap',
                         }}
                       >
@@ -1490,24 +2141,68 @@ export const SettingsModal: Component = () => {
                           data-tip-title="Copy Public Key Fingerprint"
                           data-tip="Copy your Ed25519 public key hex fingerprint to verify identity with friends."
                         >
-                          {copiedIdTag() === 'pk' ? '✓ Copied' : 'Copy Public Key'}
+                          {copiedIdTag() === 'pk' ? (
+                            <>
+                              <Nt98Icon name="check" /> Copied
+                            </>
+                          ) : (
+                            'Copy Public Key'
+                          )}
                         </button>
                       </div>
                     </div>
 
+                    {/* Optional Passphrase for Encrypted .nt98key Recovery Kit */}
+                    <div style={{ display: 'flex', 'flex-direction': 'column', gap: '4px' }}>
+                      <label
+                        for="nt98-recovery-passphrase-input"
+                        style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}
+                      >
+                        <Nt98Icon name="lock" /> Optional Recovery Kit Passphrase (encrypts/decrypts{' '}
+                        <code>.nt98key</code> with PBKDF2-SHA256 + AES-256-GCM; leave empty for plain{' '}
+                        <code>.json</code>)
+                      </label>
+                      <input
+                        id="nt98-recovery-passphrase-input"
+                        data-testid="nt98-recovery-passphrase"
+                        type="password"
+                        autocomplete="new-password"
+                        aria-label="Recovery Kit Encryption Passphrase (Optional)"
+                        class="nt98-text-input win98-inset"
+                        style={mobileTextInputStyle()}
+                        value={recoveryPassphrase()}
+                        onInput={(e) => {
+                          setRecoveryPassphrase(e.currentTarget.value);
+                          if (recoveryNotice()?.kind === 'err') setRecoveryNotice(null);
+                        }}
+                        placeholder="Optional passphrase for encrypted .nt98key recovery kit"
+                        data-tip-title="Recovery Kit Passphrase (Optional)"
+                        data-tip="Enter a passphrase to export or unlock an AES-256-GCM encrypted .nt98key recovery kit, or leave blank for unencrypted .json backup."
+                      />
+                    </div>
+
                     <div
                       class="nt98-chip-row"
-                      style={{ 'flex-direction': isMobileViewport() ? 'column' : 'row' }}
+                      style={{
+                        'flex-direction': isMobileViewport() ? 'column' : 'row',
+                        gap: isMobileViewport() ? MOBILE_TOUCH_GAP : undefined,
+                      }}
                     >
                       <button
                         type="button"
+                        data-testid="nt98-recovery-export"
                         class="win98-btn win98-btn-green"
                         style={mobileActionBtnStyle(true)}
-                        onClick={handleExportBackupFile}
-                        data-tip-title="Export Identity Backup"
-                        data-tip="Download a local .json backup of your profile and Ed25519 keys so you can move to another device."
+                        disabled={recoveryBusy()}
+                        onClick={() => void handleExportBackupFile()}
+                        data-tip-title="Export Identity Backup or Encrypted Recovery Kit"
+                        data-tip="Download an encrypted .nt98key recovery kit when a passphrase is set, or an unencrypted .json backup when left blank."
                       >
-                        Export Identity Backup (.json)
+                        {recoveryBusy()
+                          ? 'Processing Recovery Kit...'
+                          : recoveryPassphrase().length > 0
+                            ? 'Export Encrypted Recovery Kit (.nt98key)'
+                            : 'Export Identity Backup (.json)'}
                       </button>
 
                       <button
@@ -1518,9 +2213,13 @@ export const SettingsModal: Component = () => {
                         data-tip-title="Copy Identity Backup JSON"
                         data-tip="Copy your Identity Backup JSON directly to the clipboard (recommended on Android)."
                       >
-                        {copiedIdTag() === 'backup-json'
-                          ? '✓ Copied Backup JSON'
-                          : 'Copy Backup JSON'}
+                        {copiedIdTag() === 'backup-json' ? (
+                          <>
+                            <Nt98Icon name="check" /> Copied Backup JSON
+                          </>
+                        ) : (
+                          'Copy Backup JSON'
+                        )}
                       </button>
 
                       <button
@@ -1529,44 +2228,61 @@ export const SettingsModal: Component = () => {
                         style={mobileActionBtnStyle()}
                         onClick={() => setImportPanelOpen((v) => !v)}
                         data-tip-title="Import Identity Backup"
-                        data-tip="Restore your profile and keys from a previously exported Identity Backup JSON file."
+                        data-tip="Restore your profile and keys from a previously exported .nt98key recovery kit or .json backup."
                       >
                         {importPanelOpen() ? 'Hide Import Panel' : 'Import Identity Backup'}
                       </button>
                     </div>
 
+                    <Show when={recoveryNotice()}>
+                      {(rn) => (
+                        <div
+                          role={rn().kind === 'err' ? 'alert' : 'status'}
+                          class={`nt98-rbac-verdict ${rn().kind === 'err' ? 'is-denied' : 'is-ok'}`}
+                        >
+                          {rn().text}
+                        </div>
+                      )}
+                    </Show>
+
                     <Show when={importPanelOpen()}>
-                      <div style={{ display: 'flex', 'flex-direction': 'column', gap: '6px', 'margin-top': '4px' }}>
+                      <div style={{ display: 'flex', 'flex-direction': 'column', gap: MOBILE_TOUCH_GAP, 'margin-top': '4px' }}>
                         <div
                           style={{
                             display: 'flex',
                             'flex-direction': isMobileViewport() ? 'column' : 'row',
-                            gap: '6px',
+                            gap: isMobileViewport() ? MOBILE_TOUCH_GAP : '6px',
                             'align-items': isMobileViewport() ? 'stretch' : 'center',
                           }}
                         >
                           <label
                             class="win98-btn"
                             style={mobileActionBtnStyle()}
-                            data-tip-title="Choose JSON File"
-                            data-tip="Select an agora98-identity.json file from disk."
+                            data-tip-title="Choose .nt98key or .json File"
+                            data-tip="Select an agora98-recovery.nt98key or agora98-identity.json file from disk."
                           >
-                            <span>Choose .json File</span>
+                            <span>Choose .nt98key / .json File</span>
                             <input
                               type="file"
-                              accept=".json,application/json"
+                              aria-label="Choose Identity Backup or Encrypted Recovery Kit File"
+                              accept=".nt98key,.json,application/json,application/octet-stream"
                               style={{ display: 'none' }}
                               onChange={async (e) => {
                                 const f = e.currentTarget.files?.[0];
-                                if (f) setImportJsonText(await f.text());
+                                if (f) {
+                                  setImportJsonText(await f.text());
+                                  if (recoveryNotice()?.kind === 'err') setRecoveryNotice(null);
+                                }
                               }}
                             />
                           </label>
                           <span style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
-                            or paste backup JSON:
+                            or paste <code>.nt98key</code> / backup JSON:
                           </span>
                         </div>
                         <textarea
+                          data-testid="nt98-recovery-import-textarea"
+                          aria-label="Identity Backup JSON or Encrypted Recovery Kit"
                           class="nt98-text-input win98-inset"
                           rows={3}
                           spellcheck={false}
@@ -1579,21 +2295,26 @@ export const SettingsModal: Component = () => {
                             'min-height': isMobileViewport() ? '84px' : undefined,
                           }}
                           value={importJsonText()}
-                          onInput={(e) => setImportJsonText(e.currentTarget.value)}
-                          placeholder='{"displayName":"...","handle":"..."}'
-                          data-tip-title="Paste Identity JSON"
-                          data-tip="Paste the contents of your exported identity backup file here."
+                          onInput={(e) => {
+                            setImportJsonText(e.currentTarget.value);
+                            if (recoveryNotice()?.kind === 'err') setRecoveryNotice(null);
+                          }}
+                          placeholder='{"displayName":"...","handle":"..."} or {"v":1,"kdf":"pbkdf2-sha256",...}'
+                          data-tip-title="Paste Identity JSON or .nt98key"
+                          data-tip="Paste the contents of your exported .nt98key recovery kit or identity backup JSON file here."
                         />
                         <div>
                           <button
                             type="button"
+                            data-testid="nt98-recovery-import"
                             class="win98-btn win98-btn-green"
                             style={mobileActionBtnStyle(true)}
-                            onClick={handleImportBackup}
+                            disabled={recoveryBusy()}
+                            onClick={() => void handleImportBackup()}
                             data-tip-title="Restore Backup Now"
-                            data-tip="Validate and apply the backup JSON to your local AGORA98 profile."
+                            data-tip="Decrypt (if .nt98key) and restore the backup to your local AGORA98 profile."
                           >
-                            Apply Imported Backup
+                            {recoveryBusy() ? 'Restoring...' : 'Apply Imported Backup'}
                           </button>
                         </div>
                       </div>
@@ -1612,7 +2333,7 @@ export const SettingsModal: Component = () => {
                       'flex-direction': isMobileViewport() ? 'column' : 'row',
                       'justify-content': 'space-between',
                       'align-items': isMobileViewport() ? 'stretch' : 'center',
-                      gap: '8px',
+                      gap: MOBILE_TOUCH_GAP,
                       'flex-wrap': 'wrap',
                       padding: '8px 10px',
                       'background-color': 'var(--nt98-ui-panel, #0c0c0c)',
@@ -1661,7 +2382,7 @@ export const SettingsModal: Component = () => {
                         display: 'flex',
                         'flex-direction': isMobileViewport() ? 'column' : 'row',
                         'align-items': isMobileViewport() ? 'stretch' : 'center',
-                        gap: isMobileViewport() ? '4px' : '8px',
+                        gap: MOBILE_TOUCH_GAP,
                         'flex-wrap': 'wrap',
                       }}
                     >
@@ -1703,6 +2424,7 @@ export const SettingsModal: Component = () => {
                       <span style={{ color: 'var(--nt98-ui-text, #dedede)' }}>Input Volume:</span>
                       <input
                         type="range"
+                        aria-label="Microphone Input Volume"
                         class="nt98-range"
                         style={mobileRangeStyle()}
                         min={0}
@@ -1745,15 +2467,7 @@ export const SettingsModal: Component = () => {
                       </button>
 
                       <label
-                        style={{
-                          display: 'inline-flex',
-                          'align-items': 'center',
-                          gap: '8px',
-                          'min-height': isMobileViewport() ? '44px' : undefined,
-                          'font-size': isMobileViewport() ? '13px' : '12px',
-                          cursor: 'pointer',
-                          color: 'var(--nt98-ui-text, #dedede)',
-                        }}
+                        style={mobileCheckboxLabelStyle('12px', '13px')}
                         data-tip-title="Hear Myself (Sidetone)"
                         data-tip="Monitor your own processed microphone locally to check clarity. Keep OFF during normal calls to prevent self-echo."
                       >
@@ -1842,7 +2556,7 @@ export const SettingsModal: Component = () => {
                         display: 'flex',
                         'flex-direction': isMobileViewport() ? 'column' : 'row',
                         'align-items': isMobileViewport() ? 'stretch' : 'center',
-                        gap: isMobileViewport() ? '4px' : '8px',
+                        gap: MOBILE_TOUCH_GAP,
                         'flex-wrap': 'wrap',
                       }}
                     >
@@ -1882,6 +2596,7 @@ export const SettingsModal: Component = () => {
                       <span style={{ color: 'var(--nt98-ui-text, #dedede)' }}>Output Volume:</span>
                       <input
                         type="range"
+                        aria-label="Speaker Output Volume"
                         class="nt98-range"
                         style={mobileRangeStyle()}
                         min={0}
@@ -1952,7 +2667,7 @@ export const SettingsModal: Component = () => {
                         display: 'flex',
                         'flex-direction': isMobileViewport() ? 'column' : 'row',
                         'align-items': isMobileViewport() ? 'stretch' : 'center',
-                        gap: isMobileViewport() ? '4px' : '8px',
+                        gap: MOBILE_TOUCH_GAP,
                         'flex-wrap': 'wrap',
                       }}
                     >
@@ -1989,7 +2704,7 @@ export const SettingsModal: Component = () => {
                       </select>
                     </div>
 
-                    <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'flex-wrap': 'wrap' }}>
+                    <div style={{ display: 'flex', 'align-items': 'center', gap: MOBILE_TOUCH_GAP, 'flex-wrap': 'wrap' }}>
                       <span style={{ 'font-size': '12px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
                         Resolution:
                       </span>
@@ -2073,23 +2788,35 @@ export const SettingsModal: Component = () => {
                           'flex-wrap': 'wrap',
                         }}
                       >
-                        <video
-                          ref={cameraVideoRef}
-                          autoplay
-                          playsinline
-                          muted
+                        <div
+                          data-testid="nt98-settings-camera-preview"
                           style={{
-                            width: isMobileViewport() ? '100%' : 'auto',
-                            'max-width': isMobileViewport() ? '100%' : '300px',
-                            height: 'auto',
-                            'max-height': isMobileViewport() ? '220px' : '170px',
-                            'background-color': '#000000',
-                            border: '1px solid var(--nt98-ui-bevel-hi)',
-                            'object-fit': 'contain',
-                            transform: shouldMirrorCameraPreview() ? 'scaleX(-1)' : undefined,
-                            display: 'block',
+                            width: isMobileViewport() ? '100%' : '288px',
+                            'aspect-ratio': '16 / 9',
+                            'min-height': '162px',
+                            position: 'relative',
+                            background: '#000',
+                            border: '1px solid var(--nt98-ui-border-control)',
+                            overflow: 'hidden',
+                            'flex-shrink': '0',
                           }}
-                        />
+                        >
+                          <div
+                            style={{
+                              position: 'absolute',
+                              inset: '0',
+                              width: '100%',
+                              height: '100%',
+                            }}
+                          >
+                            <MediaStreamVideo
+                              stream={cameraPreviewStream()}
+                              muted={true}
+                              mirror={shouldMirrorCameraPreview()}
+                              fit="contain"
+                            />
+                          </div>
+                        </div>
                         <div style={{ 'font-size': isMobileViewport() ? '11px' : '0.74rem', color: 'var(--nt98-ui-muted)', flex: '1', 'min-width': '0' }}>
                           <div style={{ color: 'var(--nt98-status-accent)', 'font-weight': '700', 'margin-bottom': '4px' }}>
                             LOCAL PREVIEW ACTIVE{shouldMirrorCameraPreview() ? ' (Mirrored)' : ''}
@@ -2104,6 +2831,218 @@ export const SettingsModal: Component = () => {
                         </div>
                       </div>
                     </Show>
+                  </div>
+
+                  {/* Voice Input Mode (VAD vs Push-to-Talk) & Retro Console Audio Cues */}
+                  <div
+                    class="nt98-fieldset"
+                    style={{
+                      'background-color': 'var(--nt98-ui-panel, #0c0c0c)',
+                      'border-color': 'var(--nt98-ui-bevel-hi, #383838)',
+                      display: 'flex',
+                      'flex-direction': 'column',
+                      gap: '8px',
+                    }}
+                  >
+                    <div
+                      class="nt98-fieldset-title"
+                      style={{ color: 'var(--nt98-ui-text, #dedede)', margin: 0 }}
+                    >
+                      Voice Input Mode &amp; Retro Console Audio Cues
+                    </div>
+
+                    <div style={{ display: 'flex', 'flex-direction': 'column', gap: '5px' }}>
+                      <span style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
+                        Input Mode
+                      </span>
+                      <div
+                        role="radiogroup"
+                        aria-label="Voice Input Mode"
+                        class="nt98-chip-row"
+                        style={mobileChipRowStyle()}
+                        onKeyDown={(e) => {
+                          if (
+                            e.key === 'ArrowLeft' ||
+                            e.key === 'ArrowRight' ||
+                            e.key === 'ArrowUp' ||
+                            e.key === 'ArrowDown'
+                          ) {
+                            e.preventDefault();
+                            const nextMode = voiceUxPrefs().inputMode === 'vad' ? 'ptt' : 'vad';
+                            updateVoiceUxPrefs({ inputMode: nextMode });
+                          }
+                        }}
+                      >
+                        <button
+                          type="button"
+                          role="radio"
+                          data-testid="nt98-voice-ux-mode-vad"
+                          aria-checked={voiceUxPrefs().inputMode === 'vad'}
+                          class={`win98-btn ${voiceUxPrefs().inputMode === 'vad' ? 'win98-btn-green is-active' : ''}`}
+                          style={mobileChipBtnStyle()}
+                          onClick={() => {
+                            setPttCapturing(false);
+                            updateVoiceUxPrefs({ inputMode: 'vad' });
+                          }}
+                          data-tip-title="Input Mode: Voice Activity"
+                          data-tip="Transmit your microphone automatically whenever you speak."
+                        >
+                          <Nt98Icon name="mic" />
+                          <span>Voice Activity</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          role="radio"
+                          data-testid="nt98-voice-ux-mode-ptt"
+                          aria-checked={voiceUxPrefs().inputMode === 'ptt'}
+                          class={`win98-btn ${voiceUxPrefs().inputMode === 'ptt' ? 'win98-btn-green is-active' : ''}`}
+                          style={mobileChipBtnStyle()}
+                          onClick={() => updateVoiceUxPrefs({ inputMode: 'ptt' })}
+                          data-tip-title="Input Mode: Push-to-Talk"
+                          data-tip="Keep microphone gated until you hold your configured Push-to-Talk key."
+                        >
+                          <Nt98Icon name="mic-off" />
+                          <span>Push-to-Talk</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <Show when={voiceUxPrefs().inputMode === 'ptt'}>
+                      <div
+                        class="win98-inset"
+                        style={{
+                          padding: '8px 10px',
+                          'background-color': 'var(--nt98-ui-bg, #060606)',
+                          display: 'flex',
+                          'flex-direction': isMobileViewport() ? 'column' : 'row',
+                          'align-items': isMobileViewport() ? 'stretch' : 'center',
+                          gap: MOBILE_TOUCH_GAP,
+                          'flex-wrap': 'wrap',
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            'flex-direction': isMobileViewport() ? 'column' : 'row',
+                            'align-items': isMobileViewport() ? 'stretch' : 'center',
+                            gap: MOBILE_TOUCH_GAP,
+                            flex: '1',
+                            'min-width': '0',
+                          }}
+                        >
+                          <span style={{ 'font-size': '12px', color: 'var(--nt98-ui-text, #dedede)' }}>
+                            PTT Keybind:
+                          </span>
+                          <button
+                            type="button"
+                            data-testid="nt98-voice-ux-ptt-keybind"
+                            aria-label="Capture Push-to-Talk Keybind"
+                            class={`win98-btn ${pttCapturing() ? 'win98-btn-amber is-active' : ''}`}
+                            style={mobileActionBtnStyle()}
+                            onClick={() => setPttCapturing((v) => !v)}
+                            data-tip-title="Push-to-Talk Keybind"
+                            data-tip="Click, then press any key to bind Push-to-Talk (press Esc to cancel)."
+                          >
+                            {pttCapturing()
+                              ? 'Press a key...'
+                              : `${formatKeyCodeFriendly(voiceUxPrefs().pttKeyCode)} (${voiceUxPrefs().pttKeyCode})`}
+                          </button>
+                        </div>
+
+                        <div
+                          style={{
+                            display: 'flex',
+                            'flex-direction': isMobileViewport() ? 'column' : 'row',
+                            'align-items': isMobileViewport() ? 'stretch' : 'center',
+                            gap: MOBILE_TOUCH_GAP,
+                          }}
+                        >
+                          <label
+                            for="nt98-ptt-release-delay"
+                            style={{ 'font-size': '12px', color: 'var(--nt98-ui-text, #dedede)' }}
+                          >
+                            Release delay:
+                          </label>
+                          <select
+                            id="nt98-ptt-release-delay"
+                            data-testid="nt98-voice-ux-release-delay"
+                            aria-label="Push-to-Talk Release Delay"
+                            class="nt98-select"
+                            style={
+                              isMobileViewport()
+                                ? mobileSelectStyle()
+                                : { 'min-width': '135px', 'font-size': '0.78rem', color: 'var(--nt98-ui-text)' }
+                            }
+                            value={String(voiceUxPrefs().pttReleaseDelayMs)}
+                            onChange={(e) =>
+                              updateVoiceUxPrefs({
+                                pttReleaseDelayMs: Number(e.currentTarget.value),
+                              })
+                            }
+                            data-tip-title="Push-to-Talk Release Delay"
+                            data-tip="Hold mic open briefly after releasing your PTT key so word endings are never clipped."
+                          >
+                            <For each={PTT_RELEASE_DELAY_OPTIONS}>
+                              {(ms) => (
+                                <option value={String(ms)}>
+                                  {ms} ms{ms === 200 ? ' (Default)' : ''}
+                                </option>
+                              )}
+                            </For>
+                          </select>
+                        </div>
+                      </div>
+                    </Show>
+
+                    <div style={{ display: 'flex', 'flex-direction': 'column', gap: '5px' }}>
+                      <span style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
+                        Retro console audio cues
+                      </span>
+                      <div class="nt98-chip-row" style={mobileChipRowStyle()}>
+                        <button
+                          type="button"
+                          data-testid="nt98-voice-ux-cue-join"
+                          aria-pressed={voiceUxPrefs().cueJoin}
+                          class={`win98-btn ${voiceUxPrefs().cueJoin ? 'win98-btn-green is-active' : ''}`}
+                          style={mobileChipBtnStyle()}
+                          onClick={() => updateVoiceUxPrefs({ cueJoin: !voiceUxPrefs().cueJoin })}
+                          data-tip-title="Voice Join Chime"
+                          data-tip="Play crisp early-2000s console chime when joining or when a peer enters voice."
+                        >
+                          <Nt98Icon name="speaker" />
+                          <span>Join Chime: {voiceUxPrefs().cueJoin ? 'ON' : 'OFF'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid="nt98-voice-ux-cue-leave"
+                          aria-pressed={voiceUxPrefs().cueLeave}
+                          class={`win98-btn ${voiceUxPrefs().cueLeave ? 'win98-btn-green is-active' : ''}`}
+                          style={mobileChipBtnStyle()}
+                          onClick={() => updateVoiceUxPrefs({ cueLeave: !voiceUxPrefs().cueLeave })}
+                          data-tip-title="Voice Leave Chime"
+                          data-tip="Play crisp early-2000s console chime when leaving or when a peer exits voice."
+                        >
+                          <Nt98Icon name="speaker" />
+                          <span>Leave Chime: {voiceUxPrefs().cueLeave ? 'ON' : 'OFF'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid="nt98-voice-ux-cue-mute"
+                          aria-pressed={voiceUxPrefs().cueMute}
+                          class={`win98-btn ${voiceUxPrefs().cueMute ? 'win98-btn-green is-active' : ''}`}
+                          style={mobileChipBtnStyle()}
+                          onClick={() => updateVoiceUxPrefs({ cueMute: !voiceUxPrefs().cueMute })}
+                          data-tip-title="Mute / Unmute Chime"
+                          data-tip="Play tactile retro console feedback tone when toggling mute or deafen."
+                        >
+                          <Nt98Icon name="mic" />
+                          <span>Mute-Unmute Chime: {voiceUxPrefs().cueMute ? 'ON' : 'OFF'}</span>
+                        </button>
+                      </div>
+                    </div>
                   </div>
 
                   {/* Voice Processing & Bitrate */}
@@ -2124,7 +3063,7 @@ export const SettingsModal: Component = () => {
                       Voice Processing &amp; Audio Quality
                     </div>
 
-                    <div class="nt98-chip-row">
+                    <div class="nt98-chip-row" style={mobileChipRowStyle()}>
                       <button
                         type="button"
                         class={`win98-btn ${deviceState().rnnoiseEnabled ? 'win98-btn-green is-active' : ''}`}
@@ -2166,7 +3105,7 @@ export const SettingsModal: Component = () => {
                       Audio Quality Bitrate (Current: <strong style={{ color: 'var(--nt98-ui-text, #dedede)' }}>{deviceState().voiceBitrateKbps} kbps</strong>):
                     </div>
 
-                    <div class="nt98-chip-row">
+                    <div class="nt98-chip-row" style={mobileChipRowStyle()}>
                       <For each={VOICE_BITRATE_PRESETS}>
                         {(preset) => (
                           <button
@@ -2211,7 +3150,7 @@ export const SettingsModal: Component = () => {
                       <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)', 'margin-bottom': '5px' }}>
                         Capture Resolution
                       </div>
-                      <div class="nt98-chip-row">
+                      <div class="nt98-chip-row" style={mobileChipRowStyle()}>
                         <For each={NT98_SCREEN_RES_PRESETS}>
                           {(preset) => {
                             const active = () =>
@@ -2245,7 +3184,7 @@ export const SettingsModal: Component = () => {
                       <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)', 'margin-bottom': '5px' }}>
                         Frame Rate
                       </div>
-                      <div class="nt98-chip-row">
+                      <div class="nt98-chip-row" style={mobileChipRowStyle()}>
                         <For each={SCREEN_FPS_PRESETS}>
                           {(fps) => (
                             <button
@@ -2274,7 +3213,7 @@ export const SettingsModal: Component = () => {
                       <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)', 'margin-bottom': '5px' }}>
                         Hardware Video Encoder
                       </div>
-                      <div class="nt98-chip-row">
+                      <div class="nt98-chip-row" style={mobileChipRowStyle()}>
                         {(
                           [
                             { id: 'Av1Hw', label: 'AV1 (Hardware)', tip: 'Best quality per megabit on RTX 40/50, RX 7000+, Intel Arc, and M3+.' },
@@ -2306,6 +3245,7 @@ export const SettingsModal: Component = () => {
                       <span style={{ color: 'var(--nt98-ui-text, #dedede)' }}>Video Bitrate:</span>
                       <input
                         type="range"
+                        aria-label="Screen Share Video Bitrate"
                         class="nt98-range"
                         style={mobileRangeStyle()}
                         min={2000}
@@ -2332,7 +3272,7 @@ export const SettingsModal: Component = () => {
                         display: 'flex',
                         'flex-direction': isMobileViewport() ? 'column' : 'row',
                         'align-items': isMobileViewport() ? 'stretch' : 'center',
-                        gap: '8px',
+                        gap: MOBILE_TOUCH_GAP,
                         'flex-wrap': 'wrap',
                         'padding-top': '4px',
                       }}
@@ -2378,6 +3318,7 @@ export const SettingsModal: Component = () => {
                       <span style={{ color: 'var(--nt98-ui-text, #dedede)' }}>UI Zoom Scale:</span>
                       <input
                         type="range"
+                        aria-label="Global UI Zoom Scale"
                         class="nt98-range"
                         style={mobileRangeStyle()}
                         min={80}
@@ -2393,7 +3334,7 @@ export const SettingsModal: Component = () => {
                       </strong>
                     </div>
 
-                    <div class="nt98-chip-row">
+                    <div class="nt98-chip-row" style={mobileChipRowStyle()}>
                       <For each={UI_SCALE_PRESETS}>
                         {(preset) => (
                           <button
@@ -2501,7 +3442,7 @@ export const SettingsModal: Component = () => {
                         'grid-template-columns': isMobileViewport()
                           ? '1fr'
                           : 'repeat(auto-fit, minmax(240px, 1fr))',
-                        gap: '8px',
+                        gap: MOBILE_TOUCH_GAP,
                       }}
                     >
                       <For each={THEME_PRESET_CARDS}>
@@ -2516,7 +3457,8 @@ export const SettingsModal: Component = () => {
                                 'align-items': 'flex-start',
                                 'text-align': 'left',
                                 padding: isMobileViewport() ? '10px 12px' : '9px 10px',
-                                'min-height': isMobileViewport() ? '48px' : undefined,
+                                'min-height': isMobileViewport() ? MOBILE_TOUCH_MIN : undefined,
+                                'min-width': isMobileViewport() ? MOBILE_TOUCH_MIN : undefined,
                                 'white-space': 'normal',
                                 gap: '5px',
                                 border: selected()
@@ -2586,7 +3528,7 @@ export const SettingsModal: Component = () => {
                       Accent Intensity, Readability &amp; Tooltips
                     </div>
 
-                    <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'flex-wrap': 'wrap' }}>
+                    <div style={{ display: 'flex', 'align-items': 'center', gap: MOBILE_TOUCH_GAP, 'flex-wrap': 'wrap' }}>
                       <span style={{ 'font-size': isMobileViewport() ? '12px' : '0.78rem', color: 'var(--nt98-ui-text)' }}>
                         Accent Intensity:
                       </span>
@@ -2616,6 +3558,7 @@ export const SettingsModal: Component = () => {
                       </span>
                       <input
                         type="range"
+                        aria-label="Chat History Font Size"
                         class="nt98-range"
                         style={mobileRangeStyle()}
                         min={12}
@@ -2639,6 +3582,7 @@ export const SettingsModal: Component = () => {
                       </span>
                       <input
                         type="range"
+                        aria-label="Live Preview Font Size"
                         class="nt98-range"
                         style={mobileRangeStyle()}
                         min={17}
@@ -2656,7 +3600,7 @@ export const SettingsModal: Component = () => {
                       </strong>
                     </div>
 
-                    <div class="nt98-chip-row">
+                    <div class="nt98-chip-row" style={mobileChipRowStyle()}>
                       <button
                         type="button"
                         class={`win98-btn ${userPrefs().crispPixelMode ? 'win98-btn-green is-active' : ''}`}
@@ -2731,17 +3675,7 @@ export const SettingsModal: Component = () => {
                       Notifications, Sounds &amp; Background Alerts
                     </div>
 
-                    <label
-                      style={{
-                        display: 'inline-flex',
-                        'align-items': 'center',
-                        gap: '8px',
-                        'min-height': isMobileViewport() ? '44px' : undefined,
-                        'font-size': '12px',
-                        cursor: 'pointer',
-                        color: 'var(--nt98-ui-text, #dedede)',
-                      }}
-                    >
+                    <label style={mobileCheckboxLabelStyle()}>
                       <input
                         type="checkbox"
                         checked={notificationPrefs().enabled}
@@ -2752,17 +3686,7 @@ export const SettingsModal: Component = () => {
                       <span>Enable notifications for messages, calls, and friend requests</span>
                     </label>
 
-                    <label
-                      style={{
-                        display: 'inline-flex',
-                        'align-items': 'center',
-                        gap: '8px',
-                        'min-height': isMobileViewport() ? '44px' : undefined,
-                        'font-size': '12px',
-                        cursor: 'pointer',
-                        color: 'var(--nt98-ui-text, #dedede)',
-                      }}
-                    >
+                    <label style={mobileCheckboxLabelStyle()}>
                       <input
                         type="checkbox"
                         checked={notificationPrefs().suppressWhenDndOrInvisible}
@@ -2778,17 +3702,7 @@ export const SettingsModal: Component = () => {
                       </span>
                     </label>
 
-                    <label
-                      style={{
-                        display: 'inline-flex',
-                        'align-items': 'center',
-                        gap: '8px',
-                        'min-height': isMobileViewport() ? '44px' : undefined,
-                        'font-size': '12px',
-                        cursor: 'pointer',
-                        color: 'var(--nt98-ui-text, #dedede)',
-                      }}
-                    >
+                    <label style={mobileCheckboxLabelStyle()}>
                       <input
                         type="checkbox"
                         checked={notificationPrefs().osNotifications}
@@ -2808,7 +3722,7 @@ export const SettingsModal: Component = () => {
                       style={{
                         display: 'flex',
                         'align-items': 'center',
-                        gap: '8px',
+                        gap: MOBILE_TOUCH_GAP,
                         'flex-wrap': 'wrap',
                       }}
                     >
@@ -2831,17 +3745,7 @@ export const SettingsModal: Component = () => {
                       </Show>
                     </div>
 
-                    <label
-                      style={{
-                        display: 'inline-flex',
-                        'align-items': 'center',
-                        gap: '8px',
-                        'min-height': isMobileViewport() ? '44px' : undefined,
-                        'font-size': '12px',
-                        cursor: 'pointer',
-                        color: 'var(--nt98-ui-text, #dedede)',
-                      }}
-                    >
+                    <label style={mobileCheckboxLabelStyle()}>
                       <input
                         type="checkbox"
                         checked={notificationPrefs().voiceJoinLeaveCuesEnabled}
@@ -2883,7 +3787,7 @@ export const SettingsModal: Component = () => {
                       <span style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
                         Message Chime Policy
                       </span>
-                      <div class="nt98-chip-row">
+                      <div class="nt98-chip-row" style={mobileChipRowStyle()}>
                         <For
                           each={
                             [
@@ -2932,20 +3836,10 @@ export const SettingsModal: Component = () => {
                         'align-items': 'center',
                         'justify-content': 'space-between',
                         'flex-wrap': 'wrap',
-                        gap: '8px',
+                        gap: MOBILE_TOUCH_GAP,
                       }}
                     >
-                      <label
-                        style={{
-                          display: 'inline-flex',
-                          'align-items': 'center',
-                          gap: '8px',
-                          'min-height': isMobileViewport() ? '44px' : undefined,
-                          'font-size': '12px',
-                          cursor: 'pointer',
-                          color: 'var(--nt98-ui-text, #dedede)',
-                        }}
-                      >
+                      <label style={mobileCheckboxLabelStyle()}>
                         <input
                           type="checkbox"
                           checked={notificationPrefs().callRingtoneEnabled}
@@ -2973,20 +3867,10 @@ export const SettingsModal: Component = () => {
                         'align-items': 'center',
                         'justify-content': 'space-between',
                         'flex-wrap': 'wrap',
-                        gap: '8px',
+                        gap: MOBILE_TOUCH_GAP,
                       }}
                     >
-                      <label
-                        style={{
-                          display: 'inline-flex',
-                          'align-items': 'center',
-                          gap: '8px',
-                          'min-height': isMobileViewport() ? '44px' : undefined,
-                          'font-size': '12px',
-                          cursor: 'pointer',
-                          color: 'var(--nt98-ui-text, #dedede)',
-                        }}
-                      >
+                      <label style={mobileCheckboxLabelStyle()}>
                         <input
                           type="checkbox"
                           checked={notificationPrefs().friendRequestAlertEnabled}
@@ -3026,7 +3910,7 @@ export const SettingsModal: Component = () => {
                         'align-items': 'center',
                         'justify-content': 'space-between',
                         'flex-wrap': 'wrap',
-                        gap: '8px',
+                        gap: MOBILE_TOUCH_GAP,
                       }}
                     >
                       <div
@@ -3073,7 +3957,13 @@ export const SettingsModal: Component = () => {
                         </div>
                       }
                     >
-                      <div style={{ display: 'flex', 'flex-direction': 'column', gap: '4px' }}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          'flex-direction': 'column',
+                          gap: isMobileViewport() ? MOBILE_TOUCH_GAP : '4px',
+                        }}
+                      >
                         <For each={activeNotificationMuteList()}>
                           {(entry) => (
                             <div
@@ -3302,7 +4192,11 @@ export const SettingsModal: Component = () => {
                         class="nt98-net-input-row"
                         style={
                           isMobileViewport()
-                            ? { 'flex-direction': 'column', 'align-items': 'stretch', gap: '6px' }
+                            ? {
+                                'flex-direction': 'column',
+                                'align-items': 'stretch',
+                                gap: MOBILE_TOUCH_GAP,
+                              }
                             : undefined
                         }
                       >
@@ -3333,7 +4227,10 @@ export const SettingsModal: Component = () => {
 
                       <div
                         class="nt98-chip-row"
-                        style={{ 'flex-direction': isMobileViewport() ? 'column' : 'row' }}
+                        style={{
+                          'flex-direction': isMobileViewport() ? 'column' : 'row',
+                          gap: isMobileViewport() ? MOBILE_TOUCH_GAP : undefined,
+                        }}
                       >
                         <button
                           type="button"
@@ -3449,7 +4346,16 @@ export const SettingsModal: Component = () => {
                       <Show when={localRelayInfo()}>
                         {(st) => (
                           <div class={`nt98-rbac-verdict ${st().running ? 'is-ok' : ''}`}>
-                            <strong>{st().running ? '✓ READY: ' : 'INFO: '}</strong>
+                            <strong>
+                              {st().running ? (
+                                <>
+                                  <Nt98Icon name="check" />
+                                  {' READY: '}
+                                </>
+                              ) : (
+                                'INFO: '
+                              )}
+                            </strong>
                             {st().detail}
                           </div>
                         )}
@@ -3559,7 +4465,10 @@ export const SettingsModal: Component = () => {
                     {/* Gaming & Motion Toggles */}
                     <div
                       class="nt98-chip-row"
-                      style={{ 'flex-direction': isMobileViewport() ? 'column' : 'row' }}
+                      style={{
+                        'flex-direction': isMobileViewport() ? 'column' : 'row',
+                        gap: isMobileViewport() ? MOBILE_TOUCH_GAP : undefined,
+                      }}
                     >
                       <Show when={!isMobileViewport()}>
                         <button
@@ -3676,14 +4585,25 @@ export const SettingsModal: Component = () => {
                         width: '100%',
                         'justify-content': 'space-between',
                         padding: isMobileViewport() ? '8px 10px' : '5px 8px',
-                        'min-height': isMobileViewport() ? '44px' : undefined,
+                        'min-height': isMobileViewport() ? MOBILE_TOUCH_MIN : undefined,
+                        'min-width': isMobileViewport() ? MOBILE_TOUCH_MIN : undefined,
                       }}
                       onClick={() => setDiagOpen((v) => !v)}
                       data-tip-title="Advanced Diagnostics"
                       data-tip="Show developer inspection tools like the MLS Crypto & Wire Inspector and solo Demo Bot toggle."
                     >
                       <span>Advanced Diagnostics</span>
-                      <span>{diagOpen() ? '▲ Hide' : '▼ Expand'}</span>
+                      <span>
+                        {diagOpen() ? (
+                          <>
+                            <Nt98Icon name="chevron-up" /> Hide
+                          </>
+                        ) : (
+                          <>
+                            <Nt98Icon name="chevron-down" /> Expand
+                          </>
+                        )}
+                      </span>
                     </button>
 
                     <Show when={diagOpen()}>
@@ -3692,6 +4612,7 @@ export const SettingsModal: Component = () => {
                         style={{
                           'margin-top': '8px',
                           'flex-direction': isMobileViewport() ? 'column' : 'row',
+                          gap: isMobileViewport() ? MOBILE_TOUCH_GAP : undefined,
                         }}
                       >
                         <button
@@ -3784,9 +4705,14 @@ export const SettingsModal: Component = () => {
                             <span
                               class={`nt98-badge ${st().updateAvailable ? 'nt98-badge-amber' : 'nt98-badge-green'}`}
                             >
-                              {st().updateAvailable
-                                ? `Update v${st().latestVersion} Available`
-                                : `✓ Up to date (v${st().currentVersion})`}
+                              {st().updateAvailable ? (
+                                `Update v${st().latestVersion} Available`
+                              ) : (
+                                <>
+                                  <Nt98Icon name="check" />
+                                  {` Up to date (v${st().currentVersion})`}
+                                </>
+                              )}
                             </span>
                           </Show>
                         )}
@@ -3805,15 +4731,7 @@ export const SettingsModal: Component = () => {
                       }}
                     >
                       <label
-                        style={{
-                          display: 'inline-flex',
-                          'align-items': 'center',
-                          gap: '8px',
-                          'min-height': isMobileViewport() ? '44px' : undefined,
-                          'font-size': '12px',
-                          cursor: 'pointer',
-                          color: 'var(--nt98-ui-text, #dedede)',
-                        }}
+                        style={mobileCheckboxLabelStyle()}
                         data-tip-title="Auto-Check Updates"
                         data-tip="Automatically check GitHub Releases for new AGORA98 versions when the app starts."
                       >
@@ -3875,12 +4793,114 @@ export const SettingsModal: Component = () => {
                       </div>
                     </div>
 
+                    {/* Segmented Win98 APK OTA Download / SHA-256 Verification Progress Bar */}
+                    <Show when={apkProgress()}>
+                      {(prog) => {
+                        const pct = () => computeApkProgressPct(prog());
+                        const filled = () => Math.max(0, Math.min(20, Math.round((pct() / 100) * 20)));
+                        const phaseLabel = () => formatApkPhaseText(prog());
+                        const blockColor = () =>
+                          prog().phase === 'error'
+                            ? 'var(--nt98-status-danger)'
+                            : prog().phase === 'verifying'
+                              ? 'var(--nt98-status-warn)'
+                              : 'var(--nt98-status-accent)';
+                        return (
+                          <div
+                            data-testid="nt98-apk-progress"
+                            role="progressbar"
+                            aria-label="Update Download and Verification Progress"
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-valuenow={pct()}
+                            aria-valuetext={`${pct()}% — ${phaseLabel()}`}
+                            class="win98-inset"
+                            style={{
+                              padding: '8px 10px',
+                              'background-color': 'var(--nt98-ui-bg, #060606)',
+                              display: 'flex',
+                              'flex-direction': 'column',
+                              gap: '6px',
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                'justify-content': 'space-between',
+                                'align-items': 'center',
+                                gap: '8px',
+                                'font-size': '11px',
+                              }}
+                            >
+                              <span
+                                style={{
+                                  color:
+                                    prog().phase === 'error'
+                                      ? 'var(--nt98-status-danger)'
+                                      : 'var(--nt98-ui-text, #dedede)',
+                                }}
+                              >
+                                {phaseLabel()}
+                              </span>
+                              <strong style={{ color: blockColor() }}>{pct()}%</strong>
+                            </div>
+                            <div
+                              class="win98-inset"
+                              style={{
+                                display: 'grid',
+                                'grid-template-columns': 'repeat(20, minmax(0, 1fr))',
+                                gap: '2px',
+                                padding: '3px',
+                                height: '18px',
+                                'background-color': '#000000',
+                              }}
+                            >
+                              <For each={APK_PROGRESS_SEGMENT_INDICES}>
+                                {(segIdx) => (
+                                  <span
+                                    aria-hidden="true"
+                                    style={{
+                                      display: 'block',
+                                      width: '100%',
+                                      height: '100%',
+                                      'background-color':
+                                        segIdx < filled()
+                                          ? blockColor()
+                                          : 'var(--nt98-ui-panel, #0c0c0c)',
+                                    }}
+                                  />
+                                )}
+                              </For>
+                            </div>
+                            <Show when={prog().phase === 'ready'}>
+                              <div>
+                                <button
+                                  type="button"
+                                  class="win98-btn win98-btn-green"
+                                  style={mobileActionBtnStyle(true)}
+                                  onClick={() => {
+                                    if (typeof window !== 'undefined') {
+                                      window.dispatchEvent(
+                                        new CustomEvent('nt98:apk-install-request'),
+                                      );
+                                    }
+                                  }}
+                                >
+                                  Install Verified Update
+                                </button>
+                              </div>
+                            </Show>
+                          </div>
+                        );
+                      }}
+                    </Show>
+
                     {/* 1-Click Download & Install Update + Releases Page Link */}
                     <div
                       style={{
                         display: 'flex',
                         'flex-direction': isMobileViewport() ? 'column' : 'row',
-                        gap: '8px',
+                        gap: MOBILE_TOUCH_GAP,
                         'align-items': isMobileViewport() ? 'stretch' : 'center',
                         'flex-wrap': 'wrap',
                       }}
@@ -3919,7 +4939,14 @@ export const SettingsModal: Component = () => {
                       {(fb) => (
                         <div class={`nt98-rbac-verdict ${fb().ok ? 'is-ok' : 'is-denied'}`}>
                           <strong>
-                            {fb().ok ? '✓ UPDATE ACTION: ' : '[UPDATE ERROR] '}
+                            {fb().ok ? (
+                              <>
+                                <Nt98Icon name="check" />
+                                {' UPDATE ACTION: '}
+                              </>
+                            ) : (
+                              '[UPDATE ERROR] '
+                            )}
                           </strong>
                           {fb().actionTaken}
                           {fb().verifiedSha256 ? ' (SHA-256 verified)' : ''}
@@ -3939,7 +4966,7 @@ export const SettingsModal: Component = () => {
               display: 'flex',
               'justify-content': 'space-between',
               'align-items': 'center',
-              gap: '8px',
+              gap: MOBILE_TOUCH_GAP,
               padding: isMobileViewport() ? '8px 10px' : '7px 12px',
               'background-color': 'var(--nt98-ui-panel)',
               'border-top': '1px solid var(--nt98-ui-bevel-hi)',
@@ -3955,8 +4982,8 @@ export const SettingsModal: Component = () => {
               style={
                 isMobileViewport()
                   ? {
-                      'min-height': '44px',
-                      'min-width': '88px',
+                      'min-height': MOBILE_TOUCH_MIN,
+                      'min-width': 'max(88px, var(--nt98-mobile-touch-min, 48px))',
                       padding: '8px 16px',
                       'font-weight': '700',
                       'font-size': '14px',

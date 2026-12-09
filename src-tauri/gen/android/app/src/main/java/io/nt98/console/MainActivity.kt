@@ -21,6 +21,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Base64
@@ -72,6 +73,7 @@ class MainActivity : TauriActivity() {
   private var lastImeHeightPx: Int = 0
 
   private val vaultLock = Any()
+  private val pendingInstallLock = Any()
   private val otaExecutor = Executors.newSingleThreadExecutor()
 
   @Volatile
@@ -82,6 +84,9 @@ class MainActivity : TauriActivity() {
 
   @Volatile
   private var pendingInstallVerifiedSha: Boolean = false
+
+  @Volatile
+  private var lastPendingInstallInvokeRealtimeMs: Long = 0L
 
   @Volatile
   private var awaitingUnknownSourcesGrant: Boolean = false
@@ -1082,15 +1087,39 @@ class MainActivity : TauriActivity() {
           return@execute
         }
 
+        val installedCertDigests = certInspection.installedCertDigests
+        val isOfficialReleaseCert = certInspection.archiveCertDigests.contains(EXPECTED_RELEASE_CERT_SHA256)
+
+        // Production release build already signed with EXPECTED_RELEASE_CERT_SHA256 must fail closed
+        // immediately if the downloaded APK is not signed by the official AGORA98 release key.
+        if (!BuildConfig.DEBUG &&
+            installedCertDigests.contains(EXPECTED_RELEASE_CERT_SHA256) &&
+            !isOfficialReleaseCert) {
+          pendingInstallApkFile = null
+          pendingInstallVerifiedSha = false
+          runCatching { finalFile.delete() }
+          val errMsg =
+            "Rejected APK update $safeName: signing certificate mismatch with official AGORA98 release key; deleted"
+          emitOtaProgress(
+            phase = "error",
+            assetName = safeName,
+            receivedBytes = downloadedBytes,
+            totalBytes = maxOf(totalBytes, downloadedBytes),
+            verifiedSha256 = false,
+            message = errMsg,
+            error = errMsg,
+            sha256Actual = actualHex
+          )
+          return@execute
+        }
+
         pendingInstallApkFile = finalFile
         pendingInstallVerifiedSha = true
 
-        // When installed build uses a different signing certificate (e.g., local debug build or pre-Fix#1
-        // ephemeral CI key), hold cleanly at `phase = "ready"` advising a 1-tap `.nt98key` Recovery Kit
-        // export before launching one-time certificate migration instead of auto-firing into an
-        // unexplained OS INSTALL_FAILED_UPDATE_INCOMPATIBLE dialog!
+        // When installed build uses a legacy non-official signing certificate or is a debug build,
+        // hold cleanly at `phase = "ready"` advising a 1-tap `.nt98key` Recovery Kit export before
+        // launching one-time certificate migration instead of auto-firing an OS conflict dialog.
         if (!certInspection.signatureMatchesInstalled) {
-          val isOfficialReleaseCert = certInspection.archiveCertDigests.contains(EXPECTED_RELEASE_CERT_SHA256)
           val certLabel = if (isOfficialReleaseCert) "official AGORA98 release key" else "different signing certificate"
           val holdMsg =
             "Verified SHA-256 for $safeName ($certLabel). Because your installed build uses an older/debug signing key, export a 1-tap Encrypted .nt98key Recovery Kit in Settings -> Profile first, then tap Install Verified Update for one-time certificate migration."
@@ -1140,6 +1169,14 @@ class MainActivity : TauriActivity() {
   internal fun installPendingApkInternal(): Boolean {
     val apk = pendingInstallApkFile ?: return false
     if (!apk.isFile) return false
+    synchronized(pendingInstallLock) {
+      val nowMs = SystemClock.elapsedRealtime()
+      if (lastPendingInstallInvokeRealtimeMs != 0L &&
+          nowMs - lastPendingInstallInvokeRealtimeMs < PENDING_INSTALL_DEBOUNCE_MS) {
+        return true
+      }
+      lastPendingInstallInvokeRealtimeMs = nowMs
+    }
     runOnUiThread {
       launchOrRequestApkInstall(apk, pendingInstallVerifiedSha, extraNote = null)
     }
@@ -1452,6 +1489,7 @@ class MainActivity : TauriActivity() {
     private const val MAX_VAULT_BYTES = 16 * 1024 * 1024
     private const val MAX_RELEASE_TEXT_BYTES = 256 * 1024
     private const val MAX_OTA_REDIRECTS = 6
+    private const val PENDING_INSTALL_DEBOUNCE_MS = 500L
     private const val EXPECTED_RELEASE_CERT_SHA256 =
       "b4c9a60d2e0d2942ffe513bb152b7e9ab76d59eb000cffedf929fbcb12f12d3e"
     private val HEX_CHARS = charArrayOf(
@@ -1463,7 +1501,8 @@ class MainActivity : TauriActivity() {
       (function() {
         try {
           if (typeof window === 'undefined' || !window.__NT98_ANDROID__) return;
-          if (!window.__NT98_APK_INSTALL_LISTENER_WIRED__) {
+          if (!window.__NT98_NATIVE_APK_INSTALL_LISTENER__) {
+            window.__NT98_NATIVE_APK_INSTALL_LISTENER__ = true;
             window.__NT98_APK_INSTALL_LISTENER_WIRED__ = true;
             window.addEventListener('nt98:apk-install-request', function() {
               try { window.__NT98_ANDROID__.installPendingApk(); } catch (_) {}

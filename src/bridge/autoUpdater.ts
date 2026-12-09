@@ -836,12 +836,25 @@ export async function setupLocalPrivateRelay(): Promise<LocalRelaySetupStatus> {
 }
 
 // Wire manual UI `'nt98:apk-install-request'` button events to `__NT98_ANDROID__.installPendingApk()`
+// (skipping when MainActivity DOCUMENT_START already registered `__NT98_NATIVE_APK_INSTALL_LISTENER__`)
 export function ensureApkInstallRequestListenerWired(): void {
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    const winFlags = window as unknown as { __NT98_APK_INSTALL_LISTENER_WIRED__?: boolean };
+    const winFlags = window as unknown as {
+      __NT98_APK_INSTALL_LISTENER_WIRED__?: boolean;
+      __NT98_NATIVE_APK_INSTALL_LISTENER__?: boolean;
+    };
+    if (winFlags.__NT98_NATIVE_APK_INSTALL_LISTENER__ === true) {
+      return;
+    }
     if (!winFlags.__NT98_APK_INSTALL_LISTENER_WIRED__) {
       winFlags.__NT98_APK_INSTALL_LISTENER_WIRED__ = true;
       window.addEventListener('nt98:apk-install-request', () => {
+        if (
+          (window as unknown as { __NT98_NATIVE_APK_INSTALL_LISTENER__?: boolean })
+            .__NT98_NATIVE_APK_INSTALL_LISTENER__ === true
+        ) {
+          return;
+        }
         try {
           getAndroidOtaBridge()?.installPendingApk?.();
         } catch {

@@ -964,12 +964,21 @@ export async function verifyEd25519Signature(
 ): Promise<boolean> {
   const cleanHex = String(pubKeyHex ?? '').trim().toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(cleanHex) || sigBytes.length !== 64) return false;
+  const pubBytes = fromHex(cleanHex);
+  const decodedA = edPointDecode(pubBytes);
+  const decodedR = edPointDecode(sigBytes.subarray(0, 32));
+  if (!decodedA || !decodedR || isSmallOrderEdPoint(decodedA) || isSmallOrderEdPoint(decodedR)) {
+    return false;
+  }
+  if (bytesToBigIntLE(sigBytes.subarray(32, 64)) >= ED_L) {
+    return false;
+  }
   try {
     let pubKey = edVerifyKeyCache.get(cleanHex);
     if (!pubKey) {
       pubKey = await crypto.subtle.importKey(
         'raw',
-        bs(fromHex(cleanHex)),
+        bs(pubBytes),
         { name: 'Ed25519' } as unknown as AlgorithmIdentifier,
         false,
         ['verify'],
@@ -990,7 +999,7 @@ export async function verifyEd25519Signature(
     const errName = (err as { name?: string } | null)?.name ?? '';
     const errMsg = String((err as { message?: string } | null)?.message ?? err ?? '');
     if (errName === 'NotSupportedError' || /not\s*supported|unrecognized/i.test(errMsg)) {
-      return ed25519VerifyPure(fromHex(cleanHex), data, sigBytes);
+      return ed25519VerifyPure(pubBytes, data, sigBytes);
     }
     return false;
   }

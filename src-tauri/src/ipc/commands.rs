@@ -692,9 +692,9 @@ pub mod direct {
                 hdr_entries.push(format!("'{ek}'='{ev}'"));
             }
             let ps_url = url.replace('\'', "''");
+            let hdrs = hdr_entries.join(";");
             let ps_script = format!(
-                "$ProgressPreference='SilentlyContinue'; $h=@{{{}}; (Invoke-WebRequest -UseBasicParsing -TimeoutSec {max_secs} -Headers $h -Uri '{ps_url}').Content",
-                hdr_entries.join(";")
+                "$ProgressPreference='SilentlyContinue'; $h=@{{{hdrs}}}; (Invoke-WebRequest -UseBasicParsing -TimeoutSec {max_secs} -Headers $h -Uri '{ps_url}').Content"
             );
             let mut ps = Command::new("powershell.exe");
             ps.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);

@@ -1,4 +1,5 @@
-import type { Component } from 'solid-js';
+import { type Component, Show } from 'solid-js';
+import { installOrDownloadUpdate } from '../bridge/autoUpdater';
 import {
   hoverStatusHint,
   offlineServerMembers,
@@ -25,6 +26,16 @@ export const StatusBar: Component = () => {
   const onlineCount = () => onlineServerMembers().length;
   const totalCount = () => onlineServerMembers().length + offlineServerMembers().length;
   const scalePct = () => Math.round(uiScale() * 100);
+  const updateCheckResult = updateCheckState;
+
+  const handleInstallReadyUpdate = (e: MouseEvent) => {
+    e.stopPropagation();
+    openSettingsModal('updates');
+    const info = updateCheckResult();
+    if (info?.updateAvailable) {
+      void installOrDownloadUpdate(info).catch(() => undefined);
+    }
+  };
 
   return (
     <footer class="nt98-statusbar" aria-label="Status Bar">
@@ -97,37 +108,49 @@ export const StatusBar: Component = () => {
         </span>
       </div>
 
-      {/* 4. Clickable Version Pill */}
-      <div
-        class="nt98-status-cell win98-inset-panel nt98-status-clickable"
-        role="button"
-        tabIndex={0}
-        onClick={() => openSettingsModal('updates')}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            openSettingsModal('updates');
-          }
-        }}
-        data-tip-title={`AGORA98 v${APP_VERSION}`}
-        data-tip={
-          updateCheckState()?.updateAvailable
-            ? `Update v${updateCheckState()?.latestVersion} available! Click to download and install.`
-            : 'Click to check for updates or view release notes.'
+      {/* 4. Version Pill / mIRC-style Ready Update Install Prompt */}
+      <Show
+        when={updateCheckResult()?.updateAvailable}
+        fallback={
+          <div
+            class="nt98-status-cell win98-inset-panel nt98-status-clickable nt98-version-pill"
+            role="button"
+            tabIndex={0}
+            onClick={() => openSettingsModal('updates')}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                openSettingsModal('updates');
+              }
+            }}
+            data-tip-title={`AGORA98 v${APP_VERSION}`}
+            data-tip="Click to check for updates or view release notes."
+          >
+            <span class="nt98-ellipsis" style={{ color: 'var(--nt98-ui-text)', 'font-weight': '700' }}>
+              v{APP_VERSION}
+            </span>
+          </div>
         }
       >
-        <span
-          style={{
-            color: updateCheckState()?.updateAvailable
-              ? 'var(--nt98-status-accent)'
-              : 'var(--nt98-ui-text)',
-            'font-weight': '700',
-          }}
+        <div
+          class="nt98-status-cell win98-inset-panel"
+          data-tip-title={`AGORA98 v${APP_VERSION}`}
+          data-tip={`Update v${updateCheckResult()?.latestVersion} ready! Click to verify SHA-256 and install.`}
         >
-          v{APP_VERSION}
-          {updateCheckState()?.updateAvailable ? ' • Update' : ''}
-        </span>
-      </div>
+          <button
+            type="button"
+            class="win98-btn win98-btn-green nt98-tile-btn nt98-update-pill"
+            data-testid="nt98-statusbar-update-install"
+            style={{ 'min-width': 0, 'max-width': '100%' }}
+            onClick={handleInstallReadyUpdate}
+            aria-label={`Update v${updateCheckResult()?.latestVersion ?? APP_VERSION} Ready — Install`}
+          >
+            <span class="nt98-ellipsis">
+              Update v{updateCheckResult()?.latestVersion ?? APP_VERSION} Ready — Install
+            </span>
+          </button>
+        </div>
+      </Show>
     </footer>
   );
 };

@@ -137,6 +137,45 @@ import { MediaStreamVideo } from './MediaStreamVideo';
 import { NotificationMuteButton } from './NotificationMuteMenu';
 import { Nt98Icon, type Nt98IconName } from './Nt98Icons';
 import { P2pFileHubPanel } from './P2pFileHubPanel';
+import { PeerAudioPopoverHost } from './LiveVoiceScreenDeck';
+import {
+  closePeerAudioMenu,
+  getPeerAudioPref,
+  openPeerAudioMenu,
+  peerAudioMenu,
+} from './stageLayoutHelper';
+
+/** True when the WebView supports dynamic viewport units (Android WebView >= 108); falls back to vh/vw on older engines. */
+const SUPPORTS_DVH =
+  typeof CSS !== 'undefined' && typeof CSS.supports === 'function'
+    ? CSS.supports('height', '100dvh')
+    : false;
+
+interface ApkUpdateProgressDetail {
+  phase: 'downloading' | 'verifying' | 'ready' | 'error';
+  receivedBytes?: number;
+  bytesDownloaded?: number;
+  totalBytes?: number;
+  percent?: number;
+  message?: string;
+}
+
+const TOUCH_MIN = 'var(--nt98-mobile-touch-min, 48px)';
+const TOUCH_GAP = 'var(--nt98-mobile-touch-gap, 8px)';
+
+const TOUCH_TARGET_STYLE: JSX.CSSProperties = {
+  'min-width': TOUCH_MIN,
+  'min-height': TOUCH_MIN,
+};
+
+const SAFE_AREA_ALL_PADDING: JSX.CSSProperties = {
+  'padding-top': 'env(safe-area-inset-top, 0px)',
+  'padding-right': 'env(safe-area-inset-right, 0px)',
+  'padding-bottom': 'env(safe-area-inset-bottom, 0px)',
+  'padding-left': 'env(safe-area-inset-left, 0px)',
+};
+
+const APK_PROGRESS_SEGMENTS: ReadonlyArray<number> = Array.from({ length: 20 }, (_, i) => i);
 
 interface Nt98AndroidNativeBridge {
   setCallActive?: (active: boolean, title: string) => void;
@@ -394,149 +433,150 @@ const MobileChatStream: Component<{
             </Show>
           }
         >
-          <For each={activeChannelMessages()}>
-            {(msg, idx) => (
-              <div
-                ref={(el) => observeRow(el, msg)}
-                class={msg.justCommittedUpward ? 'nt98-msg-row is-committing-upward' : 'nt98-msg-row'}
-                style={{
-                  display: 'flex',
-                  'align-items': 'center',
-                  'justify-content': 'space-between',
-                  gap: '8px',
-                  padding: '4px 4px',
-                  'border-bottom': '1px solid var(--nt98-ui-panel, #0d0d0d)',
-                  'background-color': msg.justCommittedUpward
-                    ? 'var(--nt98-status-accent-bg, #041d0e)'
-                    : 'transparent',
-                  'word-break': 'break-word',
-                }}
-              >
-                <div style={{ flex: '1', 'min-width': '0' }}>
-                  <span
-                    style={{
-                      color: 'var(--nt98-ui-muted, #8a8a8a)',
-                      'font-size': scaledPx(12),
-                      'margin-right': '5px',
-                    }}
-                  >
-                    [{msg.timestampHms}]
-                  </span>
-                  <span
-                    style={{
-                      color: msg.isSelf
-                        ? 'var(--nt98-status-accent, #00ff66)'
-                        : 'var(--nt98-ui-text, #dedede)',
-                      'font-weight': '700',
-                      'margin-right': '6px',
-                    }}
-                  >
-                    &lt;@{msg.senderHandle}&gt;
-                  </span>
-                  <span style={{ color: 'var(--nt98-ui-text, #dedede)' }}>{msg.body}</span>
-                </div>
-
-                {/* Strictly single accent `✓` (44x44px touch target) WITHOUT duplicate right-hand timestamp */}
-                <div style={{ position: 'relative', 'flex-shrink': '0' }}>
-                  <Show when={msg.firstSeenHms}>
-                    <button
-                      type="button"
-                      class="nt98-single-check"
+          <div style={{ display: 'flex', 'flex-direction': 'column', gap: TOUCH_GAP }}>
+            <For each={activeChannelMessages()}>
+              {(msg, idx) => (
+                <div
+                  ref={(el) => observeRow(el, msg)}
+                  class={msg.justCommittedUpward ? 'nt98-msg-row is-committing-upward' : 'nt98-msg-row'}
+                  style={{
+                    display: 'flex',
+                    'align-items': 'center',
+                    'justify-content': 'space-between',
+                    gap: TOUCH_GAP,
+                    padding: '4px 4px',
+                    'border-bottom': '1px solid var(--nt98-ui-panel, #0d0d0d)',
+                    'background-color': msg.justCommittedUpward
+                      ? 'var(--nt98-status-accent-bg, #041d0e)'
+                      : 'transparent',
+                    'word-break': 'break-word',
+                  }}
+                >
+                  <div style={{ flex: '1', 'min-width': '0' }}>
+                    <span
                       style={{
-                        background: 'transparent',
-                        border: 'none',
-                        color: 'var(--nt98-status-accent, #00ff66)',
-                        'font-weight': '700',
-                        'font-size': scaledPx(14),
-                        padding: '0 6px',
-                        margin: '-8px 0',
-                        'min-width': '44px',
-                        'min-height': '44px',
-                        display: 'inline-flex',
-                        'align-items': 'center',
-                        'justify-content': 'center',
-                        cursor: 'pointer',
-                      }}
-                      title={
-                        msg.seenByMembers.length > 0
-                          ? `Seen by ${msg.seenByMembers.map((m) => `@${m.reader_handle} (${m.formatted_hms})`).join(', ')}`
-                          : `Seen at ${msg.firstSeenHms}`
-                      }
-                      aria-label="Seen receipt"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setOpenReceiptId((prev) => (prev === msg.id ? null : msg.id));
+                        color: 'var(--nt98-ui-muted, #8a8a8a)',
+                        'font-size': scaledPx(12),
+                        'margin-right': '5px',
                       }}
                     >
-                      <span aria-hidden="true">✓</span>
-                    </button>
+                      [{msg.timestampHms}]
+                    </span>
+                    <span
+                      style={{
+                        color: msg.isSelf
+                          ? 'var(--nt98-status-accent, #00ff66)'
+                          : 'var(--nt98-ui-text, #dedede)',
+                        'font-weight': '700',
+                        'margin-right': '6px',
+                      }}
+                    >
+                      &lt;@{msg.senderHandle}&gt;
+                    </span>
+                    <span style={{ color: 'var(--nt98-ui-text, #dedede)' }}>{msg.body}</span>
+                  </div>
 
-                    <Show when={openReceiptId() === msg.id}>
-                      <div
-                        class="nt98-receipt-tooltip"
-                        role="tooltip"
-                        onClick={(e) => e.stopPropagation()}
+                  {/* Strictly single accent `✓` (48x48px touch target) WITHOUT duplicate right-hand timestamp */}
+                  <div style={{ position: 'relative', 'flex-shrink': '0' }}>
+                    <Show when={msg.firstSeenHms}>
+                      <button
+                        type="button"
+                        class="nt98-single-check"
                         style={{
-                          position: 'absolute',
-                          right: '0',
-                          ...(idx() < 2
-                            ? { top: '100%', bottom: 'auto' }
-                            : { bottom: '100%', top: 'auto' }),
-                          'z-index': '40',
-                          'min-width': '180px',
-                          'max-width': 'min(280px, calc(100vw - 28px))',
-                          padding: '6px 8px',
-                          'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
-                          border: '1px solid var(--nt98-status-accent, #00ff66)',
-                          'font-size': scaledPx(11),
-                          'word-break': 'break-word',
-                          display: 'block',
+                          ...TOUCH_TARGET_STYLE,
+                          background: 'transparent',
+                          border: 'none',
+                          color: 'var(--nt98-status-accent, #00ff66)',
+                          'font-weight': '700',
+                          'font-size': scaledPx(14),
+                          padding: '0 6px',
+                          margin: '0',
+                          display: 'inline-flex',
+                          'align-items': 'center',
+                          'justify-content': 'center',
+                          cursor: 'pointer',
+                        }}
+                        title={
+                          msg.seenByMembers.length > 0
+                            ? `Seen by ${msg.seenByMembers.map((m) => `@${m.reader_handle} (${m.formatted_hms})`).join(', ')}`
+                            : `Seen at ${msg.firstSeenHms}`
+                        }
+                        aria-label="Seen receipt"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setOpenReceiptId((prev) => (prev === msg.id ? null : msg.id));
                         }}
                       >
+                        <span aria-hidden="true">✓</span>
+                      </button>
+
+                      <Show when={openReceiptId() === msg.id}>
                         <div
+                          class="nt98-receipt-tooltip"
+                          role="tooltip"
+                          onClick={(e) => e.stopPropagation()}
                           style={{
-                            color: 'var(--nt98-status-accent, #00ff66)',
-                            'font-weight': '700',
-                            'margin-bottom': '4px',
+                            position: 'absolute',
+                            right: '0',
+                            ...(idx() < 2
+                              ? { top: '100%', bottom: 'auto' }
+                              : { bottom: '100%', top: 'auto' }),
+                            'z-index': '40',
+                            'min-width': '180px',
+                            'max-width': 'min(280px, calc(100vw - 28px))',
+                            padding: '6px 8px',
+                            'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
+                            border: '1px solid var(--nt98-status-accent, #00ff66)',
+                            'font-size': scaledPx(11),
+                            'word-break': 'break-word',
+                            display: 'block',
                           }}
                         >
-                          Seen On Screen (E2EE)
-                        </div>
-                        <Show
-                          when={msg.seenByMembers.length > 0}
-                          fallback={
-                            <div style={{ color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
-                              Seen at {msg.firstSeenHms}
-                            </div>
-                          }
-                        >
-                          <For each={msg.seenByMembers}>
-                            {(entry) => (
-                              <div
-                                style={{
-                                  display: 'flex',
-                                  'justify-content': 'space-between',
-                                  gap: '8px',
-                                  color: 'var(--nt98-ui-text, #dedede)',
-                                }}
-                              >
-                                <span style={{ color: 'var(--nt98-status-accent, #00ff66)' }}>
-                                  ✓ @{entry.reader_handle}
-                                </span>
-                                <span style={{ color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
-                                  {entry.formatted_hms}
-                                </span>
+                          <div
+                            style={{
+                              color: 'var(--nt98-status-accent, #00ff66)',
+                              'font-weight': '700',
+                              'margin-bottom': '4px',
+                            }}
+                          >
+                            Seen On Screen (E2EE)
+                          </div>
+                          <Show
+                            when={msg.seenByMembers.length > 0}
+                            fallback={
+                              <div style={{ color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
+                                Seen at {msg.firstSeenHms}
                               </div>
-                            )}
-                          </For>
-                        </Show>
-                      </div>
+                            }
+                          >
+                            <For each={msg.seenByMembers}>
+                              {(entry) => (
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    'justify-content': 'space-between',
+                                    gap: '8px',
+                                    color: 'var(--nt98-ui-text, #dedede)',
+                                  }}
+                                >
+                                  <span style={{ color: 'var(--nt98-status-accent, #00ff66)' }}>
+                                    ✓ @{entry.reader_handle}
+                                  </span>
+                                  <span style={{ color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
+                                    {entry.formatted_hms}
+                                  </span>
+                                </div>
+                              )}
+                            </For>
+                          </Show>
+                        </div>
+                      </Show>
                     </Show>
-                  </Show>
+                  </div>
                 </div>
-              </div>
-            )}
-          </For>
+              )}
+            </For>
+          </div>
         </Show>
 
         {/* Inline Live Ephemeral Zero-Cache P2P Transfer Cards (Auto-Vanish at 100% or Abort) */}
@@ -545,8 +585,8 @@ const MobileChatStream: Component<{
             style={{
               display: 'flex',
               'flex-direction': 'column',
-              gap: '6px',
-              'margin-top': '6px',
+              gap: TOUCH_GAP,
+              'margin-top': '8px',
               'max-width': '100%',
               'overflow-x': 'hidden',
               'word-break': 'break-word',
@@ -644,7 +684,7 @@ const MobileChatStream: Component<{
         style={{
           display: 'flex',
           'align-items': 'stretch',
-          gap: '6px',
+          gap: TOUCH_GAP,
           padding: '8px',
           'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
           'flex-shrink': '0',
@@ -661,8 +701,7 @@ const MobileChatStream: Component<{
             fileInputRef?.click();
           }}
           style={{
-            'min-height': '48px',
-            'min-width': '48px',
+            ...TOUCH_TARGET_STYLE,
             padding: '0 10px',
             'flex-shrink': '0',
           }}
@@ -687,7 +726,7 @@ const MobileChatStream: Component<{
           aria-label="Encrypted message input"
           style={{
             flex: '1',
-            'min-width': '0',
+            'min-width': TOUCH_MIN,
             'min-height': '48px',
             padding: '8px 10px',
             'font-size': '16px',
@@ -703,7 +742,7 @@ const MobileChatStream: Component<{
           onPointerDown={(e) => e.preventDefault()}
           onMouseDown={(e) => e.preventDefault()}
           style={{
-            'min-height': '48px',
+            'min-height': TOUCH_MIN,
             'min-width': '68px',
             padding: '0 12px',
             'font-size': scaledPx(15),
@@ -743,6 +782,56 @@ interface MobileCallParticipant {
    ========================================================================== */
 export const MobileAppShell: Component = () => {
   let shellRef: HTMLDivElement | undefined;
+
+  // Viewport width tracking (< 400px compacts Mini-Call Bar audio route to icon-only)
+  const [shellWidth, setShellWidth] = createSignal<number>(
+    typeof window !== 'undefined' ? window.innerWidth : 412,
+  );
+  const isNarrowUnder400 = createMemo(() => shellWidth() < 400);
+
+  // Android OTA APK update progress ('nt98:apk-update-progress')
+  const [apkUpdateProgress, setApkUpdateProgress] = createSignal<ApkUpdateProgressDetail | null>(
+    null,
+  );
+  const apkProgressPct = createMemo<number>(() => {
+    const p = apkUpdateProgress();
+    if (!p) return 0;
+    if (p.phase === 'verifying' || p.phase === 'ready') return 100;
+    const rx =
+      typeof p.receivedBytes === 'number'
+        ? p.receivedBytes
+        : typeof p.bytesDownloaded === 'number'
+          ? p.bytesDownloaded
+          : undefined;
+    if (typeof rx === 'number' && typeof p.totalBytes === 'number' && p.totalBytes > 0) {
+      return Math.max(0, Math.min(100, Math.round((rx / p.totalBytes) * 100)));
+    }
+    if (typeof p.percent === 'number' && Number.isFinite(p.percent)) {
+      return Math.max(0, Math.min(100, Math.round(p.percent)));
+    }
+    return 0;
+  });
+  const apkFilledBlocks = createMemo<number>(() => {
+    const p = apkUpdateProgress();
+    if (!p) return 0;
+    if (p.phase === 'verifying' || p.phase === 'ready') return 20;
+    return Math.max(0, Math.min(20, Math.round((apkProgressPct() / 100) * 20)));
+  });
+  const apkPhaseText = createMemo<string>(() => {
+    const p = apkUpdateProgress();
+    if (!p) return '';
+    if (p.phase === 'verifying') {
+      return p.message ? `SHA-256 verifying... ${p.message}` : 'SHA-256 verifying...';
+    }
+    if (p.phase === 'ready') {
+      return p.message || 'Verified APK ready to install (SHA-256 OK)';
+    }
+    if (p.phase === 'error') {
+      return p.message || 'APK update failed';
+    }
+    const pct = apkProgressPct();
+    return p.message ? `${p.message} (${pct}%)` : `Downloading APK... ${pct}%`;
+  });
 
   // Soft-keyboard detection (input focus + visualViewport shrink > 130px)
   const [inputFocused, setInputFocused] = createSignal(false);
@@ -810,13 +899,23 @@ export const MobileAppShell: Component = () => {
   let fsTouchOriginY = 0;
   let fsTouchMoved = false;
   let fsLastTapAtMs = 0;
+  let fsLastTouchAtMs = 0;
+  let fsLastPointerType = 'mouse';
 
   const clampFsZoom = (z: number) => Math.max(1, Math.min(5, Math.round(z * 100) / 100));
 
-  const clampFsPan = (x: number, y: number, zoom: number): { x: number; y: number } => {
+  const clampFsPan = (
+    x: number,
+    y: number,
+    zoom: number,
+    rotDeg: 0 | 90 | 270 = fsRotateDeg(),
+  ): { x: number; y: number } => {
     if (zoom <= 1.02) return { x: 0, y: 0 };
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 400;
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const rawVw = typeof window !== 'undefined' ? window.innerWidth : 400;
+    const rawVh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const rotated = rotDeg === 90 || rotDeg === 270;
+    const vw = rotated ? rawVh : rawVw;
+    const vh = rotated ? rawVw : rawVh;
     const maxX = Math.max(40, ((zoom - 1) * vw) / 2);
     const maxY = Math.max(40, ((zoom - 1) * vh) / 2);
     return {
@@ -826,6 +925,8 @@ export const MobileAppShell: Component = () => {
   };
 
   const handleFsTouchStart = (e: TouchEvent) => {
+    fsLastTouchAtMs = Date.now();
+    fsLastPointerType = 'touch';
     if (e.touches.length === 2) {
       const dx = e.touches[0].clientX - e.touches[1].clientX;
       const dy = e.touches[0].clientY - e.touches[1].clientY;
@@ -842,6 +943,7 @@ export const MobileAppShell: Component = () => {
   };
 
   const handleFsTouchMove = (e: TouchEvent) => {
+    fsLastTouchAtMs = Date.now();
     if (e.touches.length === 2 && fsPinchStartDist > 0) {
       e.preventDefault();
       const dx = e.touches[0].clientX - e.touches[1].clientX;
@@ -867,6 +969,7 @@ export const MobileAppShell: Component = () => {
   };
 
   const handleFsTouchEnd = (e: TouchEvent) => {
+    fsLastTouchAtMs = Date.now();
     if (e.touches.length === 0 && e.changedTouches.length === 1 && !fsTouchMoved) {
       const now = Date.now();
       if (now - fsLastTapAtMs < 280) {
@@ -1010,6 +1113,13 @@ export const MobileAppShell: Component = () => {
     () => mobileCallSheetExpanded() && callSheetEligible(),
   );
 
+  // Close peer audio popover automatically if call stage sheet minimizes or ends
+  createEffect(() => {
+    if (!showCallStageSheet() && peerAudioMenu()) {
+      closePeerAudioMenu(false);
+    }
+  });
+
   const callTargetLabel = createMemo(() => {
     const sess = callSession();
     if (sess.scope === 'dm-call' && sess.peerHandle) {
@@ -1041,6 +1151,27 @@ export const MobileAppShell: Component = () => {
       return `@${sess.peerHandle}`;
     }
     return 'Active Media';
+  });
+
+  const miniCallBarLabel = createMemo(() => {
+    const sess = callSession();
+    if (sess.phase === 'outgoing_ringing' || sess.phase === 'incoming_ringing') {
+      const rawPeer = sess.peerHandle?.replace(/^@+/, '').trim();
+      return rawPeer ? `Ringing @${rawPeer}…` : `Ringing ${callTargetLabel()}…`;
+    }
+    if (callActive()) {
+      return `In E2EE call — ${callTargetLabel()}`;
+    }
+    if (liveScreenStats().active && localCameraStream()) {
+      return 'Camera live · Sharing screen';
+    }
+    if (liveScreenStats().active) {
+      return 'Sharing screen';
+    }
+    if (localCameraStream()) {
+      return 'Camera live';
+    }
+    return `In E2EE call — ${callTargetLabel()}`;
   });
 
   // Keep Android native foreground service & AudioManager communication mode synchronized
@@ -1148,6 +1279,7 @@ export const MobileAppShell: Component = () => {
 
   onMount(() => {
     if (typeof window === 'undefined') return;
+    setShellWidth(window.innerWidth);
 
     const onPopState = () => {
       if (suppressPopCount > 0) {
@@ -1204,14 +1336,44 @@ export const MobileAppShell: Component = () => {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !hasDismissibleModalOpen()) {
-        if (activeSheet() !== null) {
+      if (e.key === 'Escape' && !hasDismissibleModalOpen() && !peerAudioMenu()) {
+        if (fullscreenCardId() !== null) {
+          e.preventDefault();
+          closeStreamFullscreen();
+          syncMobileHistoryGuard();
+        } else if (activeSheet() !== null) {
           e.preventDefault();
           setActiveSheet(null);
+          syncMobileHistoryGuard();
         } else if (showCallStageSheet()) {
           e.preventDefault();
-          setMobileCallSheetExpanded(false);
+          if (focusedCardId() !== null) {
+            setFocusedCardId(null);
+          } else {
+            setMobileCallSheetExpanded(false);
+          }
+          syncMobileHistoryGuard();
         }
+      }
+    };
+
+    const onApkUpdateProgress = (ev: Event) => {
+      const detail = (ev as CustomEvent<ApkUpdateProgressDetail | undefined>).detail;
+      if (!detail || typeof detail !== 'object' || !detail.phase) return;
+      if (
+        detail.phase === 'downloading' ||
+        detail.phase === 'verifying' ||
+        detail.phase === 'ready' ||
+        detail.phase === 'error'
+      ) {
+        setApkUpdateProgress({
+          phase: detail.phase,
+          receivedBytes: detail.receivedBytes ?? detail.bytesDownloaded,
+          bytesDownloaded: detail.bytesDownloaded,
+          totalBytes: detail.totalBytes,
+          percent: detail.percent,
+          message: detail.message,
+        });
       }
     };
 
@@ -1230,6 +1392,7 @@ export const MobileAppShell: Component = () => {
 
     const onViewportResize = () => {
       const curW = window.innerWidth;
+      setShellWidth(curW);
       const curH = vv?.height ?? window.innerHeight;
       if (Math.abs(curW - lastViewportWidth) > 40) {
         lastViewportWidth = curW;
@@ -1245,6 +1408,7 @@ export const MobileAppShell: Component = () => {
 
     const resetOrientationBaseline = () => {
       lastViewportWidth = window.innerWidth;
+      setShellWidth(lastViewportWidth);
       baselineHeight = Math.max(window.innerHeight || 0, vv?.height ?? 0);
       setViewportKeyboardOpen(false);
       onViewportResize();
@@ -1262,6 +1426,8 @@ export const MobileAppShell: Component = () => {
 
     window.addEventListener('popstate', onPopState);
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', onViewportResize);
+    window.addEventListener('nt98:apk-update-progress', onApkUpdateProgress);
     vv?.addEventListener('resize', onViewportResize);
     window.addEventListener('orientationchange', onOrientationChange);
     screenOrientation?.addEventListener?.('change', onOrientationChange);
@@ -1272,6 +1438,8 @@ export const MobileAppShell: Component = () => {
       if (toastDismissTimer !== undefined) window.clearTimeout(toastDismissTimer);
       window.removeEventListener('popstate', onPopState);
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', onViewportResize);
+      window.removeEventListener('nt98:apk-update-progress', onApkUpdateProgress);
       vv?.removeEventListener('resize', onViewportResize);
       window.removeEventListener('orientationchange', onOrientationChange);
       screenOrientation?.removeEventListener?.('change', onOrientationChange);
@@ -1729,6 +1897,8 @@ export const MobileAppShell: Component = () => {
     'background-color': 'var(--nt98-bg-abyss, #000000)',
     color: 'var(--nt98-ui-text, #dedede)',
     'padding-top': 'env(safe-area-inset-top, 0px)',
+    'padding-left': 'env(safe-area-inset-left, 0px)',
+    'padding-right': 'env(safe-area-inset-right, 0px)',
   });
 
   return (
@@ -1747,19 +1917,23 @@ export const MobileAppShell: Component = () => {
           <div
             role="status"
             aria-live="assertive"
+            data-testid="nt98-mobile-toast"
             class="win98-outset-thin"
             style={{
               position: 'fixed',
               top: 'env(safe-area-inset-top, 0px)',
               left: '0',
               right: '0',
-              'z-index': '90',
-              'min-height': '48px',
-              padding: '6px 10px',
+              'z-index': 'var(--nt98-z-toast, 430)',
+              'min-height': TOUCH_MIN,
+              'padding-top': '6px',
+              'padding-bottom': '6px',
+              'padding-left': 'calc(10px + env(safe-area-inset-left, 0px))',
+              'padding-right': 'calc(10px + env(safe-area-inset-right, 0px))',
               display: 'flex',
               'align-items': 'center',
               'justify-content': 'space-between',
-              gap: '8px',
+              gap: TOUCH_GAP,
               'background-color':
                 toast().tone === 'err'
                   ? 'var(--nt98-status-danger-bg, #220808)'
@@ -1798,22 +1972,24 @@ export const MobileAppShell: Component = () => {
               onClick={dismissMobileToast}
               aria-label="Dismiss notice"
               style={{
-                'min-width': '44px',
-                'min-height': '44px',
+                ...TOUCH_TARGET_STYLE,
                 padding: '0 10px',
                 'font-size': scaledChromePx(14),
                 'font-weight': '700',
                 'flex-shrink': '0',
               }}
             >
-              ×
+              <Nt98Icon name="x" size={14} />
             </button>
           </div>
         )}
       </Show>
 
-      {/* Main Content Area (100% single-column mobile screen) */}
-      <main
+      {/* Main Content Area (100% single-column mobile screen; App.tsx already wraps in <main>) */}
+      <div
+        class="nt98-mobile-content-host"
+        role="presentation"
+        data-testid="nt98-mobile-content-host"
         style={{
           flex: '1',
           'min-height': '0',
@@ -1843,12 +2019,12 @@ export const MobileAppShell: Component = () => {
                   {/* Top Header: AGORA98 + Compact Relay Status + [+ Add Friend] Shortcut */}
                   <header
                     style={{
-                      'min-height': '48px',
+                      'min-height': TOUCH_MIN,
                       padding: '6px 10px',
                       display: 'flex',
                       'align-items': 'center',
                       'justify-content': 'space-between',
-                      gap: '8px',
+                      gap: TOUCH_GAP,
                       'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
                       'border-bottom': '1px solid var(--nt98-ui-bevel-hi, #383838)',
                       'flex-shrink': '0',
@@ -1898,7 +2074,7 @@ export const MobileAppShell: Component = () => {
                       type="button"
                       class={`win98-btn ${messagesSubTab() === 'add' ? 'win98-btn-green is-active' : 'win98-btn-green'}`}
                       style={{
-                        'min-height': '44px',
+                        ...TOUCH_TARGET_STYLE,
                         padding: '0 10px',
                         gap: '5px',
                         'font-size': scaledChromePx(12),
@@ -1918,8 +2094,8 @@ export const MobileAppShell: Component = () => {
                     aria-label="Messages sections"
                     style={{
                       display: 'grid',
-                      'grid-template-columns': 'repeat(3, minmax(0, 1fr))',
-                      gap: '6px',
+                      'grid-template-columns': `repeat(3, minmax(${TOUCH_MIN}, 1fr))`,
+                      gap: TOUCH_GAP,
                       padding: '8px',
                       'background-color': 'var(--nt98-ui-bg, #000000)',
                       'border-bottom': '1px solid var(--nt98-ui-bevel-mid, #222222)',
@@ -1932,8 +2108,7 @@ export const MobileAppShell: Component = () => {
                       aria-selected={messagesSubTab() === 'chats'}
                       class={`win98-btn ${messagesSubTab() === 'chats' ? 'win98-btn-green is-active' : ''}`}
                       style={{
-                        'min-height': '48px',
-                        'min-width': '0',
+                        ...TOUCH_TARGET_STYLE,
                         overflow: 'hidden',
                         'text-overflow': 'ellipsis',
                         'font-size': scaledChromePx(13),
@@ -1949,8 +2124,7 @@ export const MobileAppShell: Component = () => {
                       aria-selected={messagesSubTab() === 'friends'}
                       class={`win98-btn ${messagesSubTab() === 'friends' ? 'win98-btn-green is-active' : ''}`}
                       style={{
-                        'min-height': '48px',
-                        'min-width': '0',
+                        ...TOUCH_TARGET_STYLE,
                         overflow: 'hidden',
                         'text-overflow': 'ellipsis',
                         'font-size': scaledChromePx(13),
@@ -1966,8 +2140,7 @@ export const MobileAppShell: Component = () => {
                       aria-selected={messagesSubTab() === 'add'}
                       class={`win98-btn ${messagesSubTab() === 'add' ? 'win98-btn-green is-active' : ''}`}
                       style={{
-                        'min-height': '48px',
-                        'min-width': '0',
+                        ...TOUCH_TARGET_STYLE,
                         overflow: 'hidden',
                         'text-overflow': 'ellipsis',
                         'font-size': scaledChromePx(13),
@@ -2014,13 +2187,13 @@ export const MobileAppShell: Component = () => {
                                 message any member from your servers — standalone E2EE DMs work even
                                 with zero servers joined.
                               </div>
-                              <div style={{ display: 'flex', gap: '8px', 'flex-wrap': 'wrap' }}>
+                              <div style={{ display: 'flex', gap: TOUCH_GAP, 'flex-wrap': 'wrap' }}>
                                 <button
                                   type="button"
                                   class="win98-btn win98-btn-green"
                                   style={{
+                                    ...TOUCH_TARGET_STYLE,
                                     flex: '1',
-                                    'min-height': '48px',
                                     'font-size': scaledPx(13),
                                     'font-weight': '700',
                                   }}
@@ -2033,8 +2206,8 @@ export const MobileAppShell: Component = () => {
                                     type="button"
                                     class="win98-btn"
                                     style={{
+                                      ...TOUCH_TARGET_STYLE,
                                       flex: '1',
-                                      'min-height': '48px',
                                       'font-size': scaledPx(13),
                                       'font-weight': '700',
                                     }}
@@ -2056,7 +2229,7 @@ export const MobileAppShell: Component = () => {
                                   style={{
                                     display: 'flex',
                                     'align-items': 'stretch',
-                                    gap: '6px',
+                                    gap: TOUCH_GAP,
                                     padding: '6px',
                                     'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
                                   }}
@@ -2065,9 +2238,8 @@ export const MobileAppShell: Component = () => {
                                     type="button"
                                     onClick={() => openMobileFriendDm(th.peerHandle)}
                                     style={{
+                                      ...TOUCH_TARGET_STYLE,
                                       flex: '1',
-                                      'min-width': '0',
-                                      'min-height': '48px',
                                       padding: '4px 6px',
                                       display: 'flex',
                                       'align-items': 'center',
@@ -2179,8 +2351,7 @@ export const MobileAppShell: Component = () => {
                                         void startMobileFriendCall(th.peerHandle, false);
                                       }}
                                       style={{
-                                        'min-width': '44px',
-                                        'min-height': '44px',
+                                        ...TOUCH_TARGET_STYLE,
                                         padding: '0 10px',
                                         'flex-shrink': '0',
                                         'align-self': 'center',
@@ -2201,15 +2372,15 @@ export const MobileAppShell: Component = () => {
                         <div
                           style={{
                             display: 'grid',
-                            'grid-template-columns': 'repeat(3, minmax(0, 1fr))',
-                            gap: '6px',
+                            'grid-template-columns': `repeat(3, minmax(${TOUCH_MIN}, 1fr))`,
+                            gap: TOUCH_GAP,
                           }}
                         >
                           <button
                             type="button"
                             class={`win98-btn ${friendsFilter() === 'all' ? 'win98-btn-green is-active' : ''}`}
                             style={{
-                              'min-height': '44px',
+                              ...TOUCH_TARGET_STYLE,
                               'font-size': scaledChromePx(11),
                               'font-weight': '700',
                             }}
@@ -2221,7 +2392,7 @@ export const MobileAppShell: Component = () => {
                             type="button"
                             class={`win98-btn ${friendsFilter() === 'online' ? 'win98-btn-green is-active' : ''}`}
                             style={{
-                              'min-height': '44px',
+                              ...TOUCH_TARGET_STYLE,
                               'font-size': scaledChromePx(11),
                               'font-weight': '700',
                             }}
@@ -2239,7 +2410,7 @@ export const MobileAppShell: Component = () => {
                                   : ''
                             }`}
                             style={{
-                              'min-height': '44px',
+                              ...TOUCH_TARGET_STYLE,
                               'font-size': scaledChromePx(11),
                               'font-weight': '700',
                             }}
@@ -2280,7 +2451,7 @@ export const MobileAppShell: Component = () => {
                                     'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
                                     display: 'flex',
                                     'flex-direction': 'column',
-                                    gap: '8px',
+                                    gap: TOUCH_GAP,
                                   }}
                                 >
                                   <div
@@ -2288,7 +2459,7 @@ export const MobileAppShell: Component = () => {
                                       display: 'flex',
                                       'align-items': 'center',
                                       'justify-content': 'space-between',
-                                      gap: '8px',
+                                      gap: TOUCH_GAP,
                                       'min-width': '0',
                                     }}
                                   >
@@ -2388,7 +2559,7 @@ export const MobileAppShell: Component = () => {
                                             type="button"
                                             class="win98-btn win98-btn-danger"
                                             style={{
-                                              'min-height': '44px',
+                                              ...TOUCH_TARGET_STYLE,
                                               'font-size': scaledChromePx(12),
                                               'font-weight': '700',
                                             }}
@@ -2402,15 +2573,15 @@ export const MobileAppShell: Component = () => {
                                         <div
                                           style={{
                                             display: 'grid',
-                                            'grid-template-columns': 'repeat(2, minmax(0, 1fr))',
-                                            gap: '6px',
+                                            'grid-template-columns': `repeat(2, minmax(${TOUCH_MIN}, 1fr))`,
+                                            gap: TOUCH_GAP,
                                           }}
                                         >
                                           <button
                                             type="button"
                                             class="win98-btn win98-btn-green"
                                             style={{
-                                              'min-height': '46px',
+                                              ...TOUCH_TARGET_STYLE,
                                               'font-size': scaledChromePx(12),
                                               'font-weight': '700',
                                             }}
@@ -2423,7 +2594,7 @@ export const MobileAppShell: Component = () => {
                                             type="button"
                                             class="win98-btn win98-btn-danger"
                                             style={{
-                                              'min-height': '46px',
+                                              ...TOUCH_TARGET_STYLE,
                                               'font-size': scaledChromePx(12),
                                               'font-weight': '700',
                                             }}
@@ -2439,16 +2610,15 @@ export const MobileAppShell: Component = () => {
                                     <div
                                       style={{
                                         display: 'grid',
-                                        'grid-template-columns': 'repeat(4, minmax(0, 1fr))',
-                                        gap: '5px',
+                                        'grid-template-columns': `repeat(4, minmax(${TOUCH_MIN}, 1fr))`,
+                                        gap: TOUCH_GAP,
                                       }}
                                     >
                                       <button
                                         type="button"
                                         class="win98-btn win98-btn-green"
                                         style={{
-                                          'min-height': '44px',
-                                          'min-width': '0',
+                                          ...TOUCH_TARGET_STYLE,
                                           padding: '0 4px',
                                           'font-size': scaledChromePx(11),
                                           'font-weight': '700',
@@ -2462,8 +2632,7 @@ export const MobileAppShell: Component = () => {
                                         type="button"
                                         class="win98-btn"
                                         style={{
-                                          'min-height': '44px',
-                                          'min-width': '0',
+                                          ...TOUCH_TARGET_STYLE,
                                           padding: '0 4px',
                                           'font-size': scaledChromePx(11),
                                         }}
@@ -2476,8 +2645,7 @@ export const MobileAppShell: Component = () => {
                                         type="button"
                                         class="win98-btn"
                                         style={{
-                                          'min-height': '44px',
-                                          'min-width': '0',
+                                          ...TOUCH_TARGET_STYLE,
                                           padding: '0 4px',
                                           'font-size': scaledChromePx(11),
                                         }}
@@ -2493,8 +2661,7 @@ export const MobileAppShell: Component = () => {
                                             type="button"
                                             class="win98-btn"
                                             style={{
-                                              'min-height': '44px',
-                                              'min-width': '0',
+                                              ...TOUCH_TARGET_STYLE,
                                               padding: '0 4px',
                                               'font-size': scaledChromePx(11),
                                             }}
@@ -2508,8 +2675,7 @@ export const MobileAppShell: Component = () => {
                                           type="button"
                                           class="win98-btn win98-btn-danger"
                                           style={{
-                                            'min-height': '44px',
-                                            'min-width': '0',
+                                            ...TOUCH_TARGET_STYLE,
                                             padding: '0 4px',
                                             'font-size': scaledChromePx(11),
                                             'font-weight': '700',
@@ -2537,7 +2703,7 @@ export const MobileAppShell: Component = () => {
                               'margin-top': '4px',
                               display: 'flex',
                               'flex-direction': 'column',
-                              gap: '6px',
+                              gap: TOUCH_GAP,
                             }}
                           >
                             <div
@@ -2560,7 +2726,7 @@ export const MobileAppShell: Component = () => {
                                     display: 'flex',
                                     'align-items': 'center',
                                     'justify-content': 'space-between',
-                                    gap: '8px',
+                                    gap: TOUCH_GAP,
                                   }}
                                 >
                                   <div
@@ -2601,12 +2767,12 @@ export const MobileAppShell: Component = () => {
                                       </div>
                                     </div>
                                   </div>
-                                  <div style={{ display: 'flex', gap: '4px', 'flex-shrink': '0' }}>
+                                  <div style={{ display: 'flex', gap: TOUCH_GAP, 'flex-shrink': '0' }}>
                                     <button
                                       type="button"
                                       class="win98-btn win98-btn-green"
                                       style={{
-                                        'min-height': '44px',
+                                        ...TOUCH_TARGET_STYLE,
                                         padding: '0 10px',
                                         gap: '5px',
                                         'font-size': scaledChromePx(12),
@@ -2641,7 +2807,7 @@ export const MobileAppShell: Component = () => {
                             'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
                             display: 'flex',
                             'flex-direction': 'column',
-                            gap: '8px',
+                            gap: TOUCH_GAP,
                           }}
                         >
                           <div
@@ -2672,8 +2838,8 @@ export const MobileAppShell: Component = () => {
                             spellcheck={false}
                             aria-label="Friend invite link or handle"
                             style={{
+                              ...TOUCH_TARGET_STYLE,
                               width: '100%',
-                              'min-height': '48px',
                               padding: '8px 10px',
                               'font-size': '16px',
                               'background-color': 'var(--nt98-ui-bg, #000000)',
@@ -2685,8 +2851,8 @@ export const MobileAppShell: Component = () => {
                             type="submit"
                             class="win98-btn win98-btn-green"
                             style={{
+                              ...TOUCH_TARGET_STYLE,
                               width: '100%',
-                              'min-height': '48px',
                               'font-size': scaledPx(14),
                               'font-weight': '700',
                             }}
@@ -2717,7 +2883,7 @@ export const MobileAppShell: Component = () => {
                             'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
                             display: 'flex',
                             'flex-direction': 'column',
-                            gap: '8px',
+                            gap: TOUCH_GAP,
                           }}
                         >
                           <div
@@ -2737,8 +2903,8 @@ export const MobileAppShell: Component = () => {
                             aria-label="Your Friend Invite Link"
                             onClick={(e) => e.currentTarget.select()}
                             style={{
+                              ...TOUCH_TARGET_STYLE,
                               width: '100%',
-                              'min-height': '48px',
                               padding: '8px 10px',
                               'font-size': '16px',
                               'background-color': 'var(--nt98-ui-bg, #000000)',
@@ -2750,17 +2916,17 @@ export const MobileAppShell: Component = () => {
                             type="button"
                             class="win98-btn win98-btn-green"
                             style={{
+                              ...TOUCH_TARGET_STYLE,
                               width: '100%',
-                              'min-height': '48px',
                               gap: '6px',
                               'font-size': scaledPx(14),
                               'font-weight': '700',
                             }}
                             onClick={() => void handleCopyFriendLink()}
                           >
-                            <Nt98Icon name="link" size={14} />
+                            <Nt98Icon name={copiedFriendUri() ? 'check' : 'link'} size={14} />
                             <span>
-                              {copiedFriendUri() ? '✓ Link Copied' : 'Copy My Friend Link'}
+                              {copiedFriendUri() ? 'Link Copied' : 'Copy My Friend Link'}
                             </span>
                           </button>
                         </div>
@@ -2781,12 +2947,12 @@ export const MobileAppShell: Component = () => {
               >
                 <header
                   style={{
-                    'min-height': '48px',
+                    'min-height': TOUCH_MIN,
                     padding: '4px 8px',
                     display: 'flex',
                     'align-items': 'center',
                     'justify-content': 'space-between',
-                    gap: '6px',
+                    gap: TOUCH_GAP,
                     'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
                     'border-bottom': '1px solid var(--nt98-ui-bevel-hi, #383838)',
                     'flex-shrink': '0',
@@ -2796,8 +2962,9 @@ export const MobileAppShell: Component = () => {
                     type="button"
                     class="win98-btn"
                     style={{
-                      'min-height': '48px',
+                      ...TOUCH_TARGET_STYLE,
                       padding: '0 10px',
+                      gap: '4px',
                       'font-size': scaledChromePx(13),
                       'font-weight': '700',
                       'flex-shrink': '0',
@@ -2807,7 +2974,8 @@ export const MobileAppShell: Component = () => {
                       closeDm();
                     }}
                   >
-                    ← Back
+                    <Nt98Icon name="chevron-left" size={14} />
+                    <span>Back</span>
                   </button>
 
                   <div style={{ flex: '1', 'min-width': '0', overflow: 'hidden' }}>
@@ -2850,7 +3018,7 @@ export const MobileAppShell: Component = () => {
                     </div>
                   </div>
 
-                  <div style={{ display: 'flex', 'align-items': 'center', gap: '4px', 'flex-shrink': '0' }}>
+                  <div style={{ display: 'flex', 'align-items': 'center', gap: TOUCH_GAP, 'flex-shrink': '0' }}>
                     <NotificationMuteButton
                       scope="peer"
                       targetId={activeDmPeerHandle()}
@@ -2862,8 +3030,7 @@ export const MobileAppShell: Component = () => {
                         type="button"
                         class="win98-btn"
                         style={{
-                          'min-height': '48px',
-                          'min-width': '44px',
+                          ...TOUCH_TARGET_STYLE,
                           padding: '0 8px',
                           'font-size': scaledChromePx(12),
                         }}
@@ -2880,8 +3047,7 @@ export const MobileAppShell: Component = () => {
                         type="button"
                         class="win98-btn"
                         style={{
-                          'min-height': '48px',
-                          'min-width': '44px',
+                          ...TOUCH_TARGET_STYLE,
                           padding: '0 8px',
                           'font-size': scaledChromePx(12),
                         }}
@@ -2907,7 +3073,7 @@ export const MobileAppShell: Component = () => {
                       'border-bottom': '1px solid var(--nt98-status-warn-dim)',
                       display: 'flex',
                       'flex-direction': 'column',
-                      gap: '6px',
+                      gap: TOUCH_GAP,
                       'font-size': scaledPx(12),
                       color: 'var(--nt98-ui-text-bright)',
                       'flex-shrink': '0',
@@ -2920,12 +3086,12 @@ export const MobileAppShell: Component = () => {
                           ? `Friend request sent to @${activeDmPeerHandle()}. Waiting for acceptance.`
                           : `Send and accept a friend request with @${activeDmPeerHandle()} before messaging or calling.`}
                     </span>
-                    <div style={{ display: 'flex', gap: '6px' }}>
+                    <div style={{ display: 'flex', gap: TOUCH_GAP }}>
                       <Show when={getFriendshipStatus(activeDmPeerHandle()) === 'pending_incoming'}>
                         <button
                           type="button"
                           class="win98-btn win98-btn-green"
-                          style={{ flex: '1', 'min-height': '44px', 'font-weight': '700' }}
+                          style={{ ...TOUCH_TARGET_STYLE, flex: '1', 'font-weight': '700' }}
                           onClick={() => void acceptFriendRequest(activeDmPeerHandle())}
                         >
                           <Nt98Icon name="check" size={14} />
@@ -2934,7 +3100,7 @@ export const MobileAppShell: Component = () => {
                         <button
                           type="button"
                           class="win98-btn win98-btn-danger"
-                          style={{ 'min-height': '44px', padding: '0 12px', 'font-weight': '700' }}
+                          style={{ ...TOUCH_TARGET_STYLE, padding: '0 12px', 'font-weight': '700' }}
                           onClick={() => void declineFriendRequest(activeDmPeerHandle())}
                         >
                           Decline
@@ -2944,7 +3110,7 @@ export const MobileAppShell: Component = () => {
                         <button
                           type="button"
                           class="win98-btn win98-btn-green"
-                          style={{ flex: '1', 'min-height': '44px', 'font-weight': '700' }}
+                          style={{ ...TOUCH_TARGET_STYLE, flex: '1', 'font-weight': '700' }}
                           onClick={() =>
                             void addFriendByInviteOrHandle(`@${activeDmPeerHandle()}`)
                           }
@@ -2987,7 +3153,7 @@ export const MobileAppShell: Component = () => {
                 >
                   <header
                     style={{
-                      'min-height': '48px',
+                      'min-height': TOUCH_MIN,
                       padding: '6px 12px',
                       display: 'flex',
                       'align-items': 'center',
@@ -3045,12 +3211,12 @@ export const MobileAppShell: Component = () => {
                         friend&apos;s agora98:// invite link to join theirs. Nothing is ever stored
                         in the cloud.
                       </div>
-                      <div style={{ display: 'flex', 'flex-direction': 'column', gap: '8px' }}>
+                      <div style={{ display: 'flex', 'flex-direction': 'column', gap: TOUCH_GAP }}>
                         <button
                           type="button"
                           class="win98-btn win98-btn-green"
                           style={{
-                            'min-height': '48px',
+                            ...TOUCH_TARGET_STYLE,
                             'font-size': scaledPx(14),
                             'font-weight': '700',
                           }}
@@ -3062,7 +3228,7 @@ export const MobileAppShell: Component = () => {
                           type="button"
                           class="win98-btn"
                           style={{
-                            'min-height': '48px',
+                            ...TOUCH_TARGET_STYLE,
                             'font-size': scaledPx(14),
                             'font-weight': '700',
                           }}
@@ -3093,7 +3259,7 @@ export const MobileAppShell: Component = () => {
                       style={{
                         display: 'flex',
                         'align-items': 'center',
-                        gap: '6px',
+                        gap: TOUCH_GAP,
                         padding: '8px',
                         'overflow-x': 'auto',
                         'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
@@ -3109,7 +3275,7 @@ export const MobileAppShell: Component = () => {
                               type="button"
                               class={`win98-btn ${active() ? 'win98-btn-green is-active' : ''}`}
                               style={{
-                                'min-height': '48px',
+                                ...TOUCH_TARGET_STYLE,
                                 padding: '0 12px',
                                 'font-size': scaledChromePx(13),
                                 'font-weight': '700',
@@ -3132,7 +3298,7 @@ export const MobileAppShell: Component = () => {
                         type="button"
                         class="win98-btn win98-btn-green"
                         style={{
-                          'min-height': '48px',
+                          ...TOUCH_TARGET_STYLE,
                           padding: '0 12px',
                           'font-size': scaledChromePx(13),
                           'flex-shrink': '0',
@@ -3162,7 +3328,7 @@ export const MobileAppShell: Component = () => {
                           'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
                           display: 'flex',
                           'flex-direction': 'column',
-                          gap: '8px',
+                          gap: TOUCH_GAP,
                         }}
                       >
                         <div
@@ -3170,7 +3336,7 @@ export const MobileAppShell: Component = () => {
                             display: 'flex',
                             'align-items': 'center',
                             'justify-content': 'space-between',
-                            gap: '8px',
+                            gap: TOUCH_GAP,
                           }}
                         >
                           <div style={{ 'min-width': '0', flex: '1' }}>
@@ -3200,7 +3366,7 @@ export const MobileAppShell: Component = () => {
                             type="button"
                             class="win98-btn"
                             style={{
-                              'min-height': '48px',
+                              ...TOUCH_TARGET_STYLE,
                               padding: '0 10px',
                               gap: '5px',
                               'font-size': scaledChromePx(12),
@@ -3214,13 +3380,13 @@ export const MobileAppShell: Component = () => {
                         </div>
 
                         {/* Consolidated Server Invite, Mute & Two-Tap Leave Server */}
-                        <div style={{ display: 'flex', 'align-items': 'center', gap: '6px', 'flex-wrap': 'wrap' }}>
+                        <div style={{ display: 'flex', 'align-items': 'center', gap: TOUCH_GAP, 'flex-wrap': 'wrap' }}>
                           <button
                             type="button"
                             class="win98-btn win98-btn-green"
                             style={{
+                              ...TOUCH_TARGET_STYLE,
                               flex: '1',
-                              'min-height': '48px',
                               'font-size': scaledChromePx(12),
                               'font-weight': '700',
                             }}
@@ -3241,7 +3407,7 @@ export const MobileAppShell: Component = () => {
                                 type="button"
                                 class="win98-btn"
                                 style={{
-                                  'min-height': '48px',
+                                  ...TOUCH_TARGET_STYLE,
                                   padding: '0 10px',
                                   'font-size': scaledChromePx(12),
                                 }}
@@ -3255,7 +3421,7 @@ export const MobileAppShell: Component = () => {
                               type="button"
                               class="win98-btn win98-btn-danger"
                               style={{
-                                'min-height': '48px',
+                                ...TOUCH_TARGET_STYLE,
                                 padding: '0 10px',
                                 'font-size': scaledChromePx(12),
                                 'font-weight': '700',
@@ -3271,7 +3437,7 @@ export const MobileAppShell: Component = () => {
                               type="button"
                               class="win98-btn"
                               style={{
-                                'min-height': '48px',
+                                ...TOUCH_TARGET_STYLE,
                                 padding: '0 10px',
                                 'font-size': scaledChromePx(12),
                               }}
@@ -3293,7 +3459,7 @@ export const MobileAppShell: Component = () => {
                             'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
                             display: 'flex',
                             'flex-direction': 'column',
-                            gap: '8px',
+                            gap: TOUCH_GAP,
                           }}
                         >
                           <div
@@ -3317,8 +3483,8 @@ export const MobileAppShell: Component = () => {
                             }
                             aria-label="New channel or room name"
                             style={{
+                              ...TOUCH_TARGET_STYLE,
                               width: '100%',
-                              'min-height': '48px',
                               'font-size': '16px',
                               padding: '8px 10px',
                               'background-color': 'var(--nt98-ui-bg, #000000)',
@@ -3335,8 +3501,8 @@ export const MobileAppShell: Component = () => {
                               placeholder="Topic (optional)"
                               aria-label="Channel topic"
                               style={{
+                                ...TOUCH_TARGET_STYLE,
                                 width: '100%',
-                                'min-height': '48px',
                                 'font-size': '16px',
                                 padding: '8px 10px',
                                 'background-color': 'var(--nt98-ui-bg, #000000)',
@@ -3345,13 +3511,13 @@ export const MobileAppShell: Component = () => {
                               }}
                             />
                           </Show>
-                          <div style={{ display: 'flex', gap: '8px' }}>
+                          <div style={{ display: 'flex', gap: TOUCH_GAP }}>
                             <button
                               type="submit"
                               class="win98-btn win98-btn-green"
                               style={{
+                                ...TOUCH_TARGET_STYLE,
                                 flex: '1',
-                                'min-height': '48px',
                                 'font-size': scaledPx(13),
                                 'font-weight': '700',
                               }}
@@ -3361,7 +3527,7 @@ export const MobileAppShell: Component = () => {
                             <button
                               type="button"
                               class="win98-btn"
-                              style={{ flex: '1', 'min-height': '48px', 'font-size': scaledPx(13) }}
+                              style={{ ...TOUCH_TARGET_STYLE, flex: '1', 'font-size': scaledPx(13) }}
                               onClick={() => setCreateServerItemKind(null)}
                             >
                               Cancel
@@ -3371,13 +3537,13 @@ export const MobileAppShell: Component = () => {
                       </Show>
 
                       {/* TEXT CHANNELS */}
-                      <div style={{ display: 'flex', 'flex-direction': 'column', gap: '6px' }}>
+                      <div style={{ display: 'flex', 'flex-direction': 'column', gap: TOUCH_GAP }}>
                         <div
                           style={{
                             display: 'flex',
                             'align-items': 'center',
                             'justify-content': 'space-between',
-                            gap: '8px',
+                            gap: TOUCH_GAP,
                           }}
                         >
                           <div
@@ -3394,7 +3560,7 @@ export const MobileAppShell: Component = () => {
                             type="button"
                             class={`win98-btn ${createServerItemKind() === 'text' ? 'win98-btn-green is-active' : ''}`}
                             style={{
-                              'min-height': '44px',
+                              ...TOUCH_TARGET_STYLE,
                               padding: '0 10px',
                               'font-size': scaledChromePx(12),
                             }}
@@ -3409,7 +3575,7 @@ export const MobileAppShell: Component = () => {
                         </div>
                         <For each={activeServer().textChannels}>
                           {(ch, idx) => (
-                            <div style={{ display: 'flex', gap: '6px', 'align-items': 'stretch' }}>
+                            <div style={{ display: 'flex', gap: TOUCH_GAP, 'align-items': 'stretch' }}>
                               <button
                                 type="button"
                                 class="win98-outset-thin"
@@ -3419,9 +3585,8 @@ export const MobileAppShell: Component = () => {
                                   setServerChatOpen(true);
                                 }}
                                 style={{
+                                  ...TOUCH_TARGET_STYLE,
                                   flex: '1',
-                                  'min-width': '0',
-                                  'min-height': '48px',
                                   padding: '8px 12px',
                                   display: 'flex',
                                   'align-items': 'center',
@@ -3463,14 +3628,13 @@ export const MobileAppShell: Component = () => {
                                       type="button"
                                       class="win98-btn"
                                       style={{
-                                        'min-height': '48px',
-                                        'min-width': '44px',
+                                        ...TOUCH_TARGET_STYLE,
                                         'font-size': scaledChromePx(14),
                                       }}
                                       aria-label={`Delete #${ch.name}`}
                                       onClick={() => setConfirmDeleteItemId(ch.id)}
                                     >
-                                      ×
+                                      <Nt98Icon name="x" size={14} />
                                     </button>
                                   }
                                 >
@@ -3478,7 +3642,7 @@ export const MobileAppShell: Component = () => {
                                     type="button"
                                     class="win98-btn win98-btn-danger"
                                     style={{
-                                      'min-height': '48px',
+                                      ...TOUCH_TARGET_STYLE,
                                       padding: '0 10px',
                                       'font-size': scaledChromePx(12),
                                       'font-weight': '700',
@@ -3498,13 +3662,13 @@ export const MobileAppShell: Component = () => {
                       </div>
 
                       {/* VOICE & VIDEO ROOMS (with live connected occupants rendered inline under each room!) */}
-                      <div style={{ display: 'flex', 'flex-direction': 'column', gap: '6px' }}>
+                      <div style={{ display: 'flex', 'flex-direction': 'column', gap: TOUCH_GAP }}>
                         <div
                           style={{
                             display: 'flex',
                             'align-items': 'center',
                             'justify-content': 'space-between',
-                            gap: '8px',
+                            gap: TOUCH_GAP,
                           }}
                         >
                           <div
@@ -3521,7 +3685,7 @@ export const MobileAppShell: Component = () => {
                             type="button"
                             class={`win98-btn ${createServerItemKind() === 'voice' ? 'win98-btn-green is-active' : ''}`}
                             style={{
-                              'min-height': '44px',
+                              ...TOUCH_TARGET_STYLE,
                               padding: '0 10px',
                               'font-size': scaledChromePx(12),
                             }}
@@ -3543,11 +3707,11 @@ export const MobileAppShell: Component = () => {
                                 style={{
                                   display: 'flex',
                                   'flex-direction': 'column',
-                                  gap: '4px',
+                                  gap: TOUCH_GAP,
                                 }}
                               >
                                 <div
-                                  style={{ display: 'flex', gap: '6px', 'align-items': 'stretch' }}
+                                  style={{ display: 'flex', gap: TOUCH_GAP, 'align-items': 'stretch' }}
                                 >
                                   <button
                                     type="button"
@@ -3558,7 +3722,7 @@ export const MobileAppShell: Component = () => {
                                     }}
                                     style={{
                                       flex: '1',
-                                      'min-width': '0',
+                                      'min-width': TOUCH_MIN,
                                       'min-height': '52px',
                                       padding: '8px 12px',
                                       display: 'flex',
@@ -3611,6 +3775,7 @@ export const MobileAppShell: Component = () => {
                                       type="button"
                                       class="win98-btn win98-btn-danger"
                                       style={{
+                                        'min-width': TOUCH_MIN,
                                         'min-height': '52px',
                                         padding: '0 10px',
                                         'font-size': scaledChromePx(12),
@@ -3632,14 +3797,14 @@ export const MobileAppShell: Component = () => {
                                           type="button"
                                           class="win98-btn"
                                           style={{
+                                            'min-width': TOUCH_MIN,
                                             'min-height': '52px',
-                                            'min-width': '44px',
                                             'font-size': scaledChromePx(14),
                                           }}
                                           aria-label={`Delete ${room.name}`}
                                           onClick={() => setConfirmDeleteItemId(room.id)}
                                         >
-                                          ×
+                                          <Nt98Icon name="x" size={14} />
                                         </button>
                                       }
                                     >
@@ -3647,6 +3812,7 @@ export const MobileAppShell: Component = () => {
                                         type="button"
                                         class="win98-btn win98-btn-danger"
                                         style={{
+                                          'min-width': TOUCH_MIN,
                                           'min-height': '52px',
                                           padding: '0 10px',
                                           'font-size': scaledChromePx(12),
@@ -3727,6 +3893,15 @@ export const MobileAppShell: Component = () => {
                                               'flex-shrink': '0',
                                             }}
                                           >
+                                            <Show
+                                              when={
+                                                occ.handle.toLowerCase() !==
+                                                  localHandle().toLowerCase() &&
+                                                getPeerAudioPref(occ.handle).muted
+                                              }
+                                            >
+                                              <Nt98Icon name="speaker-off" size={12} />
+                                            </Show>
                                             <Show when={occ.micMuted}>
                                               <Nt98Icon name="mic-off" size={12} />
                                             </Show>
@@ -3762,12 +3937,12 @@ export const MobileAppShell: Component = () => {
                 >
                   <header
                     style={{
-                      'min-height': '48px',
+                      'min-height': TOUCH_MIN,
                       padding: '4px 8px',
                       display: 'flex',
                       'align-items': 'center',
                       'justify-content': 'space-between',
-                      gap: '6px',
+                      gap: TOUCH_GAP,
                       'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
                       'border-bottom': '1px solid var(--nt98-ui-bevel-hi, #383838)',
                       'flex-shrink': '0',
@@ -3777,15 +3952,17 @@ export const MobileAppShell: Component = () => {
                       type="button"
                       class="win98-btn"
                       style={{
-                        'min-height': '48px',
+                        ...TOUCH_TARGET_STYLE,
                         padding: '0 10px',
+                        gap: '4px',
                         'font-size': scaledChromePx(13),
                         'font-weight': '700',
                         'flex-shrink': '0',
                       }}
                       onClick={() => setServerChatOpen(false)}
                     >
-                      ← Channels
+                      <Nt98Icon name="chevron-left" size={14} />
+                      <span>Channels</span>
                     </button>
                     <div style={{ flex: '1', 'min-width': '0', overflow: 'hidden' }}>
                       <div
@@ -3812,7 +3989,7 @@ export const MobileAppShell: Component = () => {
                         {activeServer().name}
                       </div>
                     </div>
-                    <div style={{ display: 'flex', 'align-items': 'center', gap: '4px', 'flex-shrink': '0' }}>
+                    <div style={{ display: 'flex', 'align-items': 'center', gap: TOUCH_GAP, 'flex-shrink': '0' }}>
                       <NotificationMuteButton
                         scope="channel"
                         targetId={activeChannel().id}
@@ -3823,7 +4000,7 @@ export const MobileAppShell: Component = () => {
                         type="button"
                         class="win98-btn"
                         style={{
-                          'min-height': '48px',
+                          ...TOUCH_TARGET_STYLE,
                           padding: '0 8px',
                           gap: '4px',
                           'font-size': scaledChromePx(12),
@@ -3838,8 +4015,7 @@ export const MobileAppShell: Component = () => {
                         type="button"
                         class="win98-btn"
                         style={{
-                          'min-height': '48px',
-                          'min-width': '44px',
+                          ...TOUCH_TARGET_STYLE,
                           'font-size': scaledChromePx(15),
                         }}
                         aria-label="P2P Files"
@@ -3874,7 +4050,7 @@ export const MobileAppShell: Component = () => {
             >
               <header
                 style={{
-                  'min-height': '48px',
+                  'min-height': TOUCH_MIN,
                   padding: '6px 12px',
                   display: 'flex',
                   'align-items': 'center',
@@ -3991,8 +4167,8 @@ export const MobileAppShell: Component = () => {
                   <div
                     style={{
                       display: 'grid',
-                      'grid-template-columns': 'repeat(4, minmax(0, 1fr))',
-                      gap: '5px',
+                      'grid-template-columns': `repeat(4, minmax(${TOUCH_MIN}, 1fr))`,
+                      gap: TOUCH_GAP,
                     }}
                   >
                     <For each={PRESENCE_OPTIONS}>
@@ -4005,8 +4181,7 @@ export const MobileAppShell: Component = () => {
                             aria-pressed={isSelected()}
                             class={`win98-btn ${isSelected() ? 'win98-btn-green is-active' : ''}`}
                             style={{
-                              'min-height': '44px',
-                              'min-width': '0',
+                              ...TOUCH_TARGET_STYLE,
                               padding: '0 4px',
                               gap: '4px',
                               'font-size': scaledChromePx(11),
@@ -4030,30 +4205,30 @@ export const MobileAppShell: Component = () => {
                     </For>
                   </div>
 
-                  <div style={{ display: 'flex', gap: '8px', 'flex-wrap': 'wrap' }}>
+                  <div style={{ display: 'flex', gap: TOUCH_GAP, 'flex-wrap': 'wrap' }}>
                     <button
                       type="button"
                       class="win98-btn win98-btn-green"
                       style={{
+                        ...TOUCH_TARGET_STYLE,
                         flex: '1',
-                        'min-height': '48px',
                         gap: '6px',
                         'font-size': scaledPx(13),
                         'font-weight': '700',
                       }}
                       onClick={() => void handleCopyFriendLink()}
                     >
-                      <Nt98Icon name="link" size={14} />
+                      <Nt98Icon name={copiedFriendUri() ? 'check' : 'link'} size={14} />
                       <span>
-                        {copiedFriendUri() ? '✓ Copied Link' : 'Copy My Friend Link'}
+                        {copiedFriendUri() ? 'Copied Link' : 'Copy My Friend Link'}
                       </span>
                     </button>
                     <button
                       type="button"
                       class="win98-btn"
                       style={{
+                        ...TOUCH_TARGET_STYLE,
                         flex: '1',
-                        'min-height': '48px',
                         gap: '6px',
                         'font-size': scaledPx(13),
                         'font-weight': '700',
@@ -4095,13 +4270,13 @@ export const MobileAppShell: Component = () => {
                     value={Math.round(uiScale() * 100)}
                     onInput={(e) => setUiScale(Number(e.currentTarget.value) / 100)}
                     aria-label="Global UI Scale"
-                    style={{ width: '100%', 'min-height': '48px' }}
+                    style={{ ...TOUCH_TARGET_STYLE, width: '100%' }}
                   />
                   <div
                     style={{
                       display: 'grid',
-                      'grid-template-columns': 'repeat(4, minmax(0, 1fr))',
-                      gap: '6px',
+                      'grid-template-columns': `repeat(4, minmax(${TOUCH_MIN}, 1fr))`,
+                      gap: TOUCH_GAP,
                     }}
                   >
                     <For each={SCALE_PRESETS}>
@@ -4110,8 +4285,7 @@ export const MobileAppShell: Component = () => {
                           type="button"
                           class={`win98-btn ${Math.abs(uiScale() - sc) < 0.01 ? 'win98-btn-green is-active' : ''}`}
                           style={{
-                            'min-height': '44px',
-                            'min-width': '0',
+                            ...TOUCH_TARGET_STYLE,
                             'font-size': scaledChromePx(12),
                           }}
                           onClick={() => setUiScale(sc)}
@@ -4125,8 +4299,8 @@ export const MobileAppShell: Component = () => {
                   <div
                     style={{
                       display: 'grid',
-                      'grid-template-columns': 'repeat(2, minmax(0, 1fr))',
-                      gap: '6px',
+                      'grid-template-columns': `repeat(2, minmax(${TOUCH_MIN}, 1fr))`,
+                      gap: TOUCH_GAP,
                     }}
                   >
                     <For each={MOBILE_THEME_PRESETS}>
@@ -4135,8 +4309,7 @@ export const MobileAppShell: Component = () => {
                           type="button"
                           class={`win98-btn ${userPrefs().themePreset === th.id ? 'win98-btn-green is-active' : ''}`}
                           style={{
-                            'min-height': '48px',
-                            'min-width': '0',
+                            ...TOUCH_TARGET_STYLE,
                             overflow: 'hidden',
                             'text-overflow': 'ellipsis',
                             'font-size': scaledChromePx(12),
@@ -4152,8 +4325,8 @@ export const MobileAppShell: Component = () => {
                   <div
                     style={{
                       display: 'grid',
-                      'grid-template-columns': 'repeat(3, minmax(0, 1fr))',
-                      gap: '6px',
+                      'grid-template-columns': `repeat(3, minmax(${TOUCH_MIN}, 1fr))`,
+                      gap: TOUCH_GAP,
                     }}
                   >
                     <For each={MOBILE_ACCENT_OPTIONS}>
@@ -4162,8 +4335,7 @@ export const MobileAppShell: Component = () => {
                           type="button"
                           class={`win98-btn ${userPrefs().accentIntensity === acc.id ? 'win98-btn-green is-active' : ''}`}
                           style={{
-                            'min-height': '44px',
-                            'min-width': '0',
+                            ...TOUCH_TARGET_STYLE,
                             'font-size': scaledChromePx(12),
                           }}
                           onClick={() => updateUserPrefs({ accentIntensity: acc.id })}
@@ -4183,7 +4355,7 @@ export const MobileAppShell: Component = () => {
                     'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
                     display: 'flex',
                     'flex-direction': 'column',
-                    gap: '8px',
+                    gap: TOUCH_GAP,
                   }}
                 >
                   <div
@@ -4199,8 +4371,8 @@ export const MobileAppShell: Component = () => {
                     type="button"
                     class="win98-btn win98-btn-green"
                     style={{
+                      ...TOUCH_TARGET_STYLE,
                       width: '100%',
-                      'min-height': '48px',
                       padding: '0 12px',
                       display: 'flex',
                       'align-items': 'center',
@@ -4219,8 +4391,8 @@ export const MobileAppShell: Component = () => {
                     type="button"
                     class="win98-btn"
                     style={{
+                      ...TOUCH_TARGET_STYLE,
                       width: '100%',
-                      'min-height': '48px',
                       padding: '0 12px',
                       display: 'flex',
                       'align-items': 'center',
@@ -4238,8 +4410,8 @@ export const MobileAppShell: Component = () => {
                     type="button"
                     class="win98-btn"
                     style={{
+                      ...TOUCH_TARGET_STYLE,
                       width: '100%',
-                      'min-height': '48px',
                       padding: '0 12px',
                       display: 'flex',
                       'align-items': 'center',
@@ -4257,8 +4429,8 @@ export const MobileAppShell: Component = () => {
                     type="button"
                     class="win98-btn"
                     style={{
+                      ...TOUCH_TARGET_STYLE,
                       width: '100%',
-                      'min-height': '48px',
                       padding: '0 12px',
                       display: 'flex',
                       'align-items': 'center',
@@ -4276,8 +4448,8 @@ export const MobileAppShell: Component = () => {
                     type="button"
                     class={`win98-btn ${updateCheckState()?.updateAvailable ? 'win98-btn-green' : ''}`}
                     style={{
+                      ...TOUCH_TARGET_STYLE,
                       width: '100%',
-                      'min-height': '48px',
                       padding: '0 12px',
                       display: 'flex',
                       'align-items': 'center',
@@ -4295,12 +4467,108 @@ export const MobileAppShell: Component = () => {
                       {updateCheckState()?.updateAvailable ? ' · Update Ready' : ''})
                     </span>
                   </button>
+
+                  {/* Android OTA APK Update Segmented Win98 Progress Bar (20 solid blocks, no gradients) */}
+                  <Show when={apkUpdateProgress()}>
+                    {(prog) => (
+                      <div
+                        data-testid="nt98-apk-progress"
+                        class="win98-inset"
+                        style={{
+                          padding: '10px',
+                          'background-color': 'var(--nt98-ui-bg, #060606)',
+                          border: '1px solid var(--nt98-ui-bevel-hi, #5e5e5e)',
+                          display: 'flex',
+                          'flex-direction': 'column',
+                          gap: TOUCH_GAP,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            'align-items': 'center',
+                            'justify-content': 'space-between',
+                            gap: TOUCH_GAP,
+                            'font-size': scaledPx(12),
+                            'font-weight': '700',
+                            color:
+                              prog().phase === 'error'
+                                ? 'var(--nt98-status-danger, #f26666)'
+                                : prog().phase === 'ready'
+                                  ? 'var(--nt98-status-accent, #3ec96b)'
+                                  : 'var(--nt98-ui-text-bright, #f2f2f2)',
+                          }}
+                        >
+                          <span style={{ 'word-break': 'break-word' }}>{apkPhaseText()}</span>
+                          <span style={{ 'flex-shrink': '0' }}>{apkProgressPct()}%</span>
+                        </div>
+
+                        <div
+                          role="progressbar"
+                          aria-label="APK update progress"
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={apkProgressPct()}
+                          style={{
+                            display: 'grid',
+                            'grid-template-columns': 'repeat(20, minmax(0, 1fr))',
+                            gap: '2px',
+                            padding: '3px',
+                            height: '20px',
+                            'background-color': 'var(--nt98-bg-abyss, #000000)',
+                            border: '1px solid var(--nt98-ui-bevel-mid, #333333)',
+                          }}
+                        >
+                          <For each={APK_PROGRESS_SEGMENTS}>
+                            {(segIdx) => (
+                              <div
+                                aria-hidden="true"
+                                style={{
+                                  'background-color':
+                                    segIdx < apkFilledBlocks()
+                                      ? prog().phase === 'error'
+                                        ? 'var(--nt98-status-danger, #f26666)'
+                                        : 'var(--nt98-status-accent, #3ec96b)'
+                                      : 'var(--nt98-ui-gunmetal, #161616)',
+                                }}
+                              />
+                            )}
+                          </For>
+                        </div>
+
+                        <Show when={prog().phase === 'ready'}>
+                          <button
+                            type="button"
+                            data-testid="nt98-apk-install-btn"
+                            class="win98-btn win98-btn-green"
+                            style={{
+                              ...TOUCH_TARGET_STYLE,
+                              width: '100%',
+                              padding: '0 12px',
+                              gap: '6px',
+                              'font-size': scaledPx(13),
+                              'font-weight': '700',
+                            }}
+                            onClick={() => {
+                              if (typeof window !== 'undefined') {
+                                window.dispatchEvent(new CustomEvent('nt98:apk-install-request'));
+                              }
+                            }}
+                          >
+                            <Nt98Icon name="check" size={14} />
+                            <span>Install</span>
+                          </button>
+                        </Show>
+                      </div>
+                    )}
+                  </Show>
+
                   <button
                     type="button"
                     class="win98-btn"
                     style={{
+                      ...TOUCH_TARGET_STYLE,
                       width: '100%',
-                      'min-height': '48px',
                       padding: '0 12px',
                       display: 'flex',
                       'align-items': 'center',
@@ -4318,8 +4586,8 @@ export const MobileAppShell: Component = () => {
                     type="button"
                     class="win98-btn"
                     style={{
+                      ...TOUCH_TARGET_STYLE,
                       width: '100%',
-                      'min-height': '48px',
                       padding: '0 12px',
                       display: 'flex',
                       'align-items': 'center',
@@ -4338,96 +4606,136 @@ export const MobileAppShell: Component = () => {
             </div>
           </Match>
         </Switch>
-      </main>
+      </div>
 
       {/* ====================================================================
           PERSISTENT 48PX ACTIVE MINI-CALL BAR (Docked Directly Above 3-Tab Nav)
+          Valid flat sibling buttons (expand + audio route + mute + separated End)
          ==================================================================== */}
       <Show when={showMiniCallBar()}>
         <div
-          role="button"
-          tabIndex={0}
-          onClick={() => setMobileCallSheetExpanded(true)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') setMobileCallSheetExpanded(true);
-          }}
+          class="nt98-mobile-mini-call-bar"
+          data-testid="nt98-mobile-mini-call-bar"
           style={{
-            'min-height': '48px',
+            'min-height': TOUCH_MIN,
             padding: '4px 8px',
             display: 'flex',
             'align-items': 'center',
             'justify-content': 'space-between',
-            gap: '6px',
+            gap: TOUCH_GAP,
             'background-color': 'var(--nt98-status-accent-bg, #041d0e)',
             'border-top': '2px solid var(--nt98-status-accent, #00ff66)',
             color: 'var(--nt98-status-accent, #00ff66)',
-            cursor: 'pointer',
             'flex-shrink': '0',
           }}
         >
-          <div
+          <button
+            type="button"
+            data-testid="nt98-mini-call-expand"
+            aria-label={`Expand call stage: ${miniCallBarLabel()}`}
+            onClick={() => setMobileCallSheetExpanded(true)}
             style={{
+              ...TOUCH_TARGET_STYLE,
               flex: '1',
-              'min-width': '0',
+              padding: '0 6px',
+              display: 'flex',
+              'align-items': 'center',
+              gap: '6px',
+              background: 'transparent',
+              border: 'none',
+              color: 'inherit',
+              'font-family': 'inherit',
               'font-size': scaledChromePx(12),
               'font-weight': '700',
+              'text-align': 'left',
               overflow: 'hidden',
-              'text-overflow': 'ellipsis',
-              'white-space': 'nowrap',
+              cursor: 'pointer',
             }}
           >
-            ● In E2EE Call — {callTargetLabel()}
-          </div>
-          <div style={{ display: 'flex', gap: '4px', 'flex-shrink': '0' }}>
-            <button
-              type="button"
-              class="win98-btn"
+            <PresenceDot color="var(--nt98-status-accent, #00ff66)" size={8} />
+            <span
               style={{
-                'min-height': '40px',
-                padding: '0 8px',
-                'font-size': scaledChromePx(11),
-              }}
-              aria-label={`Audio output route: ${audioRouteLabel(androidAudioRoute())}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                void cycleAndroidAudioRoute();
+                flex: '1',
+                'min-width': '0',
+                overflow: 'hidden',
+                'text-overflow': 'ellipsis',
+                'white-space': 'nowrap',
               }}
             >
-              <Nt98Icon name="speaker" size={13} />
+              {miniCallBarLabel()}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="nt98-mini-call-route"
+            class="win98-btn"
+            style={{
+              ...TOUCH_TARGET_STYLE,
+              padding: isNarrowUnder400() ? '0 8px' : '0 10px',
+              gap: '4px',
+              'font-size': scaledChromePx(11),
+              'flex-shrink': '0',
+            }}
+            aria-label={`Audio output route: ${audioRouteLabel(androidAudioRoute())}`}
+            onClick={() => {
+              void cycleAndroidAudioRoute();
+            }}
+          >
+            <Nt98Icon name="speaker" size={14} />
+            <Show when={!isNarrowUnder400()}>
               <span>{audioRouteCompactLabel(androidAudioRoute())}</span>
-            </button>
-            <button
-              type="button"
-              class={`win98-btn ${deviceState().micMuted ? 'win98-btn-amber is-active' : ''}`}
-              style={{
-                'min-height': '40px',
-                padding: '0 8px',
-                'font-size': scaledChromePx(11),
-              }}
-              onClick={(e) => {
-                e.stopPropagation();
-                toggleMicMute();
-              }}
-            >
-              {deviceState().micMuted ? 'Unmute' : 'Mute'}
-            </button>
-            <button
-              type="button"
-              class="win98-btn win98-btn-danger"
-              style={{
-                'min-height': '40px',
-                padding: '0 8px',
-                'font-size': scaledChromePx(11),
-                'font-weight': '700',
-              }}
-              onClick={(e) => {
-                e.stopPropagation();
-                hangUpCall();
-              }}
-            >
-              End
-            </button>
-          </div>
+            </Show>
+          </button>
+
+          <button
+            type="button"
+            data-testid="nt98-mini-call-mute"
+            aria-pressed={deviceState().micMuted}
+            aria-label={deviceState().micMuted ? 'Unmute microphone' : 'Mute microphone'}
+            class={`win98-btn ${deviceState().micMuted ? 'win98-btn-amber is-active' : ''}`}
+            style={{
+              ...TOUCH_TARGET_STYLE,
+              padding: '0 8px',
+              'font-size': scaledChromePx(11),
+              'flex-shrink': '0',
+            }}
+            onClick={() => {
+              toggleMicMute();
+            }}
+          >
+            {deviceState().micMuted ? 'Unmute' : 'Mute'}
+          </button>
+
+          <span
+            aria-hidden="true"
+            style={{
+              width: '1px',
+              'align-self': 'stretch',
+              margin: '6px 0',
+              'background-color': 'var(--nt98-ui-bevel-hi, #5e5e5e)',
+              'flex-shrink': '0',
+            }}
+          />
+
+          <button
+            type="button"
+            data-testid="nt98-mini-call-end"
+            aria-label="End call"
+            class="win98-btn win98-btn-danger"
+            style={{
+              ...TOUCH_TARGET_STYLE,
+              padding: '0 10px',
+              'font-size': scaledChromePx(11),
+              'font-weight': '700',
+              'flex-shrink': '0',
+            }}
+            onClick={() => {
+              hangUpCall();
+            }}
+          >
+            End
+          </button>
         </div>
       </Show>
 
@@ -4439,7 +4747,10 @@ export const MobileAppShell: Component = () => {
         aria-label="Mobile Navigation"
         style={{
           display: keyboardOpen() ? 'none' : 'grid',
-          'grid-template-columns': 'repeat(3, minmax(0, 1fr))',
+          'grid-template-columns': `repeat(3, minmax(${TOUCH_MIN}, 1fr))`,
+          gap: TOUCH_GAP,
+          'padding-left': '8px',
+          'padding-right': '8px',
           'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
           'border-top': '2px solid var(--nt98-ui-bevel-hi, #383838)',
           'padding-bottom': 'env(safe-area-inset-bottom, 0px)',
@@ -4470,7 +4781,7 @@ export const MobileAppShell: Component = () => {
                 }}
                 style={{
                   'min-height': '56px',
-                  'min-width': '0',
+                  'min-width': TOUCH_MIN,
                   overflow: 'hidden',
                   'text-overflow': 'ellipsis',
                   padding: '6px 4px',
@@ -4534,28 +4845,30 @@ export const MobileAppShell: Component = () => {
          ==================================================================== */}
       <Show when={showCallStageSheet()}>
         <section
+          role="dialog"
+          aria-modal="true"
           aria-label="Encrypted Call Stage"
+          data-testid="nt98-mobile-call-sheet"
           style={{
             position: 'fixed',
             inset: '0',
             'z-index': '75',
-            'padding-top': 'env(safe-area-inset-top, 0px)',
-            'padding-bottom': 'env(safe-area-inset-bottom, 0px)',
+            ...SAFE_AREA_ALL_PADDING,
             display: 'flex',
             'flex-direction': 'column',
             'background-color': 'var(--nt98-bg-abyss, #000000)',
             color: 'var(--nt98-ui-text, #dedede)',
           }}
         >
-          {/* Call Sheet Header: [↙ Minimize] + Room/@Peer Title + Live WebRTC Telemetry Pill */}
+          {/* Call Sheet Header: [Minimize] + Room/@Peer Title + Live WebRTC Telemetry Pill */}
           <header
             style={{
-              'min-height': '48px',
+              'min-height': TOUCH_MIN,
               padding: '6px 8px',
               display: 'flex',
               'align-items': 'center',
               'justify-content': 'space-between',
-              gap: '8px',
+              gap: TOUCH_GAP,
               'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
               'border-bottom': '1px solid var(--nt98-ui-bevel-hi, #383838)',
               'flex-shrink': '0',
@@ -4564,16 +4877,19 @@ export const MobileAppShell: Component = () => {
             <button
               type="button"
               class="win98-btn"
+              aria-label="Minimize call stage"
               onClick={() => setMobileCallSheetExpanded(false)}
               style={{
-                'min-height': '44px',
+                ...TOUCH_TARGET_STYLE,
                 padding: '0 10px',
+                gap: '5px',
                 'font-size': scaledChromePx(12),
                 'font-weight': '700',
                 'flex-shrink': '0',
               }}
             >
-              ↙ Minimize
+              <Nt98Icon name="chevron-down" size={14} />
+              <span>Minimize</span>
             </button>
 
             <div style={{ 'min-width': '0', flex: '1' }}>
@@ -4602,7 +4918,11 @@ export const MobileAppShell: Component = () => {
                   ? 'Ringing peer (E2EE)...'
                   : callSession().phase === 'incoming_ringing'
                     ? 'Incoming E2EE Call'
-                    : 'In E2EE Call'}
+                    : hasLocalStandaloneMedia()
+                      ? liveScreenStats().active
+                        ? 'Sharing screen'
+                        : 'Camera live'
+                      : 'In E2EE Call'}
               </div>
             </div>
 
@@ -4628,7 +4948,7 @@ export const MobileAppShell: Component = () => {
               style={{
                 padding: '8px',
                 display: 'flex',
-                gap: '6px',
+                gap: TOUCH_GAP,
                 'background-color': 'var(--nt98-status-accent-bg, #041d0e)',
                 'border-bottom': '1px solid var(--nt98-status-accent, #00ff66)',
                 'flex-shrink': '0',
@@ -4638,8 +4958,8 @@ export const MobileAppShell: Component = () => {
                 type="button"
                 class="win98-btn win98-btn-green"
                 style={{
+                  ...TOUCH_TARGET_STYLE,
                   flex: '1',
-                  'min-height': '48px',
                   'font-size': scaledChromePx(13),
                   'font-weight': '700',
                 }}
@@ -4652,8 +4972,8 @@ export const MobileAppShell: Component = () => {
                 type="button"
                 class="win98-btn win98-btn-green"
                 style={{
+                  ...TOUCH_TARGET_STYLE,
                   flex: '1',
-                  'min-height': '48px',
                   'font-size': scaledChromePx(13),
                   'font-weight': '700',
                 }}
@@ -4666,7 +4986,7 @@ export const MobileAppShell: Component = () => {
                 type="button"
                 class="win98-btn win98-btn-danger"
                 style={{
-                  'min-height': '48px',
+                  ...TOUCH_TARGET_STYLE,
                   padding: '0 12px',
                   'font-size': scaledChromePx(13),
                   'font-weight': '700',
@@ -4708,6 +5028,44 @@ export const MobileAppShell: Component = () => {
                   const isMultiUnfocused = () =>
                     callVideoCardIds().length >= 2 && focusedCardId() !== cardId;
 
+                  let clickFocusTimer: number | undefined;
+                  const clearClickFocusTimer = () => {
+                    if (clickFocusTimer !== undefined && typeof window !== 'undefined') {
+                      window.clearTimeout(clickFocusTimer);
+                      clickFocusTimer = undefined;
+                    }
+                  };
+                  onCleanup(clearClickFocusTimer);
+
+                  const toggleCardFocus = () => {
+                    setFocusedCardId((cur) => (cur === cardId ? null : cardId));
+                  };
+
+                  const handleCardSingleClick = () => {
+                    clearClickFocusTimer();
+                    if (typeof window === 'undefined') {
+                      toggleCardFocus();
+                      return;
+                    }
+                    clickFocusTimer = window.setTimeout(() => {
+                      clickFocusTimer = undefined;
+                      toggleCardFocus();
+                    }, 220);
+                  };
+
+                  const handleCardDoubleClick = () => {
+                    clearClickFocusTimer();
+                    openStreamFullscreen(cardId);
+                  };
+
+                  const handleCardKeyDown = (e: KeyboardEvent) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      clearClickFocusTimer();
+                      toggleCardFocus();
+                    }
+                  };
+
                   return (
                     <Show when={card()}>
                       {(c) => (
@@ -4722,56 +5080,74 @@ export const MobileAppShell: Component = () => {
                           }}
                         >
                           <div
-                            onClick={() =>
-                              setFocusedCardId((cur) => (cur === cardId ? null : cardId))
-                            }
-                            onDblClick={() => openStreamFullscreen(cardId)}
+                            role="button"
+                            tabIndex={0}
+                            aria-pressed={focusedCardId() === cardId}
+                            aria-label={`${c().label}${resBadge()} — activate to toggle focus, double-tap for fullscreen`}
+                            data-tile-id={cardId}
+                            data-testid={`nt98-mobile-video-card-${cardId}`}
+                            onClick={handleCardSingleClick}
+                            onDblClick={handleCardDoubleClick}
+                            onKeyDown={handleCardKeyDown}
                             style={{
+                              position: 'relative',
                               width: '100%',
                               'aspect-ratio': aspectCss(),
-                              'max-height': '56dvh',
-                              ...(isMultiUnfocused() ? { 'max-height': '34dvh' } : {}),
+                              'min-height': 'min(160px, 44vh)',
+                              ...(SUPPORTS_DVH
+                                ? { 'max-height': '56dvh' }
+                                : { 'max-height': '56vh' }),
+                              ...(isMultiUnfocused()
+                                ? SUPPORTS_DVH
+                                  ? { 'max-height': '34dvh' }
+                                  : { 'max-height': '34vh' }
+                                : {}),
                               'background-color': 'var(--nt98-bg-abyss, #000000)',
-                              position: 'relative',
-                              display: 'flex',
-                              'align-items': 'center',
-                              'justify-content': 'center',
                               overflow: 'hidden',
                               cursor: 'pointer',
                             }}
                           >
-                            <Show
-                              when={c().stream}
-                              fallback={
-                                <Show when={c().thumbUrl}>
-                                  {(url) => (
-                                    <img
-                                      src={url()}
-                                      alt={c().label}
-                                      style={{
-                                        width: '100%',
-                                        height: '100%',
-                                        'max-width': '100%',
-                                        'max-height': '100%',
-                                        'object-fit': fitMode(),
-                                      }}
-                                    />
-                                  )}
-                                </Show>
-                              }
+                            <div
+                              style={{
+                                position: 'absolute',
+                                inset: '0',
+                                width: '100%',
+                                height: '100%',
+                              }}
                             >
-                              {(st) => (
-                                <MediaStreamVideo
-                                  stream={st()}
-                                  fit={fitMode()}
-                                  mirror={c().mirror}
-                                  muted={true}
-                                  onIntrinsicSize={(w, h) =>
-                                    setVideoDims((prev) => ({ ...prev, [cardId]: { w, h } }))
-                                  }
-                                />
-                              )}
-                            </Show>
+                              <Show
+                                when={c().stream}
+                                fallback={
+                                  <Show when={c().thumbUrl}>
+                                    {(url) => (
+                                      <img
+                                        src={url()}
+                                        alt={c().label}
+                                        style={{
+                                          width: '100%',
+                                          height: '100%',
+                                          'max-width': '100%',
+                                          'max-height': '100%',
+                                          'object-fit': fitMode(),
+                                        }}
+                                      />
+                                    )}
+                                  </Show>
+                                }
+                              >
+                                {(st) => (
+                                  <MediaStreamVideo
+                                    stream={st()}
+                                    fit={fitMode()}
+                                    mirror={c().mirror}
+                                    muted={true}
+                                    onIntrinsicSize={(w, h) =>
+                                      setVideoDims((prev) => ({ ...prev, [cardId]: { w, h } }))
+                                    }
+                                  />
+                                )}
+                              </Show>
+                            </div>
                           </div>
 
                           <div
@@ -4780,7 +5156,7 @@ export const MobileAppShell: Component = () => {
                               display: 'flex',
                               'align-items': 'center',
                               'justify-content': 'space-between',
-                              gap: '6px',
+                              gap: TOUCH_GAP,
                               'font-size': scaledPx(12),
                               color: 'var(--nt98-status-accent, #00ff66)',
                               'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
@@ -4797,13 +5173,12 @@ export const MobileAppShell: Component = () => {
                               {resBadge()}
                             </span>
 
-                            <div style={{ display: 'flex', gap: '4px', 'flex-shrink': '0' }}>
+                            <div style={{ display: 'flex', gap: TOUCH_GAP, 'flex-shrink': '0' }}>
                               <button
                                 type="button"
                                 class="win98-btn"
                                 style={{
-                                  'min-height': '40px',
-                                  'min-width': '44px',
+                                  ...TOUCH_TARGET_STYLE,
                                   padding: '0 8px',
                                   'font-size': scaledChromePx(11),
                                 }}
@@ -4822,8 +5197,7 @@ export const MobileAppShell: Component = () => {
                                 type="button"
                                 class="win98-btn win98-btn-green"
                                 style={{
-                                  'min-height': '40px',
-                                  'min-width': '44px',
+                                  ...TOUCH_TARGET_STYLE,
                                   padding: '0 8px',
                                   gap: '4px',
                                   'font-size': scaledChromePx(11),
@@ -4840,8 +5214,7 @@ export const MobileAppShell: Component = () => {
                                   type="button"
                                   class="win98-btn"
                                   style={{
-                                    'min-height': '40px',
-                                    'min-width': '44px',
+                                    ...TOUCH_TARGET_STYLE,
                                     padding: '0 8px',
                                     gap: '4px',
                                     'font-size': scaledChromePx(11),
@@ -4863,23 +5236,81 @@ export const MobileAppShell: Component = () => {
               </For>
             </Show>
 
-            {/* Real Participant Grid (with unified live per-participant sound meter on EVERY user!) */}
+            {/* Real Participant Grid (with unified live sound meter + per-peer local volume/mute on remote peers!) */}
             <div
               style={{
                 display: 'grid',
                 'grid-template-columns': 'repeat(2, minmax(0, 1fr))',
-                gap: '8px',
+                gap: TOUCH_GAP,
               }}
             >
               <For each={callParticipants()}>
                 {(p) => {
                   const meterPct = () => mobileAudioPct(p);
                   const speakingNow = () => !p.micMuted && (p.speaking || meterPct() > 8);
+                  const isRemote = () => p.handle.toLowerCase() !== localHandle().toLowerCase();
+                  const peerPref = () => getPeerAudioPref(p.handle);
+                  const hasNonDefaultAudioPref = () =>
+                    isRemote() && (peerPref().muted || peerPref().volumePct !== 100);
+
+                  let volumeBtnRef: HTMLButtonElement | undefined;
+                  let lpTimer: number | undefined;
+                  let lpStartX = 0;
+                  let lpStartY = 0;
+
+                  const clearLpTimer = () => {
+                    if (lpTimer !== undefined && typeof window !== 'undefined') {
+                      window.clearTimeout(lpTimer);
+                      lpTimer = undefined;
+                    }
+                  };
+                  onCleanup(clearLpTimer);
+
+                  const openPeerVolumeAt = (
+                    x: number,
+                    y: number,
+                    triggerEl: HTMLElement | null,
+                  ) => {
+                    if (!isRemote()) return;
+                    openPeerAudioMenu(
+                      p.handle,
+                      `@${p.handle}`,
+                      { x: Math.round(x), y: Math.round(y) },
+                      triggerEl,
+                    );
+                  };
+
                   return (
                     <div
                       class="win98-outset-thin"
+                      onPointerDown={(e) => {
+                        if (!isRemote()) return;
+                        if ((e.target as HTMLElement | null)?.closest('button')) return;
+                        clearLpTimer();
+                        lpStartX = e.clientX;
+                        lpStartY = e.clientY;
+                        const cardEl = e.currentTarget;
+                        lpTimer = window.setTimeout(() => {
+                          lpTimer = undefined;
+                          openPeerVolumeAt(lpStartX, lpStartY, volumeBtnRef ?? cardEl);
+                        }, 500);
+                      }}
+                      onPointerMove={(e) => {
+                        if (lpTimer === undefined) return;
+                        if (Math.hypot(e.clientX - lpStartX, e.clientY - lpStartY) > 10) {
+                          clearLpTimer();
+                        }
+                      }}
+                      onPointerUp={clearLpTimer}
+                      onPointerCancel={clearLpTimer}
+                      onContextMenu={(e) => {
+                        if (!isRemote()) return;
+                        e.preventDefault();
+                        clearLpTimer();
+                        openPeerVolumeAt(e.clientX, e.clientY, volumeBtnRef ?? e.currentTarget);
+                      }}
                       style={{
-                        padding: '14px 10px 10px',
+                        padding: '10px',
                         'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
                         border: speakingNow()
                           ? '2px solid var(--nt98-status-accent, #00ff66)'
@@ -4887,26 +5318,72 @@ export const MobileAppShell: Component = () => {
                         display: 'flex',
                         'flex-direction': 'column',
                         'align-items': 'center',
-                        gap: '8px',
+                        gap: TOUCH_GAP,
                         'min-width': '0',
                       }}
                     >
                       <div
                         style={{
-                          width: '48px',
-                          height: '48px',
-                          'background-color':
-                            p.avatarColor || 'var(--nt98-status-accent, #2bd968)',
-                          color: '#000000',
-                          'font-weight': '700',
-                          'font-size': scaledPx(16),
+                          width: '100%',
                           display: 'flex',
                           'align-items': 'center',
-                          'justify-content': 'center',
+                          'justify-content': isRemote() ? 'space-between' : 'center',
+                          gap: TOUCH_GAP,
                         }}
                       >
-                        {initialsOf(p.displayName || p.handle)}
+                        <div
+                          style={{
+                            width: '48px',
+                            height: '48px',
+                            'background-color':
+                              p.avatarColor || 'var(--nt98-status-accent, #2bd968)',
+                            color: '#000000',
+                            'font-weight': '700',
+                            'font-size': scaledPx(16),
+                            display: 'flex',
+                            'align-items': 'center',
+                            'justify-content': 'center',
+                            'flex-shrink': '0',
+                          }}
+                        >
+                          {initialsOf(p.displayName || p.handle)}
+                        </div>
+
+                        <Show when={isRemote()}>
+                          <button
+                            ref={volumeBtnRef}
+                            type="button"
+                            data-testid={`nt98-peer-audio-btn-${p.handle}`}
+                            aria-haspopup="dialog"
+                            aria-label={`Local volume and mute for @${p.handle}`}
+                            class={`win98-btn ${
+                              peerPref().muted
+                                ? 'win98-btn-amber is-active'
+                                : hasNonDefaultAudioPref()
+                                  ? 'win98-btn-green'
+                                  : ''
+                            }`}
+                            style={{
+                              ...TOUCH_TARGET_STYLE,
+                              padding: '0',
+                              'flex-shrink': '0',
+                            }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              clearLpTimer();
+                              const btn = e.currentTarget;
+                              const rect = btn.getBoundingClientRect();
+                              openPeerVolumeAt(rect.left, rect.bottom, btn);
+                            }}
+                          >
+                            <Nt98Icon
+                              name={peerPref().muted ? 'speaker-off' : 'volume-sliders'}
+                              size={15}
+                            />
+                          </button>
+                        </Show>
                       </div>
+
                       <div
                         style={{
                           'font-size': scaledPx(13),
@@ -4920,6 +5397,39 @@ export const MobileAppShell: Component = () => {
                       >
                         @{p.handle}
                       </div>
+
+                      <Show when={hasNonDefaultAudioPref()}>
+                        <div
+                          data-testid={`nt98-peer-audio-indicator-${p.handle}`}
+                          style={{
+                            padding: '2px 6px',
+                            border: `1px solid ${
+                              peerPref().muted
+                                ? 'var(--nt98-status-danger, #f26666)'
+                                : 'var(--nt98-status-accent-dim, #26914c)'
+                            }`,
+                            'background-color': 'var(--nt98-ui-bg, #060606)',
+                            color: peerPref().muted
+                              ? 'var(--nt98-status-danger, #f26666)'
+                              : 'var(--nt98-status-accent, #3ec96b)',
+                            'font-size': scaledPx(10),
+                            'font-weight': '700',
+                            display: 'inline-flex',
+                            'align-items': 'center',
+                            gap: '4px',
+                            'max-width': '100%',
+                          }}
+                        >
+                          <Nt98Icon
+                            name={peerPref().muted ? 'speaker-off' : 'volume-sliders'}
+                            size={11}
+                          />
+                          <span>
+                            {peerPref().muted ? 'Local Mute' : `${peerPref().volumePct}%`}
+                          </span>
+                        </div>
+                      </Show>
+
                       <div
                         style={{
                           'font-size': scaledPx(11),
@@ -4965,7 +5475,7 @@ export const MobileAppShell: Component = () => {
               display: 'flex',
               'align-items': 'center',
               'justify-content': 'space-between',
-              gap: '6px',
+              gap: TOUCH_GAP,
               padding: '6px 8px',
               'background-color': 'var(--nt98-ui-bg, #000000)',
               'border-top': '1px solid var(--nt98-ui-bevel-mid, #222222)',
@@ -4977,8 +5487,8 @@ export const MobileAppShell: Component = () => {
               aria-pressed={liveScreenStats().active}
               class={`win98-btn ${liveScreenStats().active ? 'win98-btn-amber is-active' : ''}`}
               style={{
+                ...TOUCH_TARGET_STYLE,
                 flex: '1',
-                'min-height': '44px',
                 gap: '6px',
                 'font-size': scaledChromePx(12),
                 opacity: canCaptureDisplayMedia() || liveScreenStats().active ? '1' : '0.72',
@@ -5003,7 +5513,7 @@ export const MobileAppShell: Component = () => {
                 type="button"
                 class="win98-btn"
                 style={{
-                  'min-height': '44px',
+                  ...TOUCH_TARGET_STYLE,
                   padding: '0 12px',
                   gap: '6px',
                   'font-size': scaledChromePx(12),
@@ -5021,8 +5531,8 @@ export const MobileAppShell: Component = () => {
           <div
             style={{
               display: 'grid',
-              'grid-template-columns': 'repeat(5, minmax(0, 1fr))',
-              gap: '4px',
+              'grid-template-columns': `repeat(5, minmax(${TOUCH_MIN}, 1fr))`,
+              gap: TOUCH_GAP,
               padding: '8px',
               'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
               'border-top': '1px solid var(--nt98-ui-bevel-hi, #383838)',
@@ -5035,7 +5545,7 @@ export const MobileAppShell: Component = () => {
               class={`win98-btn ${deviceState().micMuted ? 'win98-btn-amber is-active' : ''}`}
               style={{
                 'min-height': '56px',
-                'min-width': '0',
+                'min-width': TOUCH_MIN,
                 overflow: 'hidden',
                 'text-overflow': 'ellipsis',
                 'flex-direction': 'column',
@@ -5054,7 +5564,7 @@ export const MobileAppShell: Component = () => {
               class="win98-btn"
               style={{
                 'min-height': '56px',
-                'min-width': '0',
+                'min-width': TOUCH_MIN,
                 overflow: 'hidden',
                 'text-overflow': 'ellipsis',
                 'flex-direction': 'column',
@@ -5075,7 +5585,7 @@ export const MobileAppShell: Component = () => {
               class={`win98-btn ${deviceState().speakerDeafened ? 'win98-btn-amber is-active' : ''}`}
               style={{
                 'min-height': '56px',
-                'min-width': '0',
+                'min-width': TOUCH_MIN,
                 overflow: 'hidden',
                 'text-overflow': 'ellipsis',
                 'flex-direction': 'column',
@@ -5098,7 +5608,7 @@ export const MobileAppShell: Component = () => {
               class={`win98-btn ${deviceState().cameraActive ? 'win98-btn-green is-active' : ''}`}
               style={{
                 'min-height': '56px',
-                'min-width': '0',
+                'min-width': TOUCH_MIN,
                 overflow: 'hidden',
                 'text-overflow': 'ellipsis',
                 'flex-direction': 'column',
@@ -5117,7 +5627,7 @@ export const MobileAppShell: Component = () => {
               class="win98-btn win98-btn-danger"
               style={{
                 'min-height': '56px',
-                'min-width': '0',
+                'min-width': TOUCH_MIN,
                 overflow: 'hidden',
                 'text-overflow': 'ellipsis',
                 'flex-direction': 'column',
@@ -5162,13 +5672,33 @@ export const MobileAppShell: Component = () => {
             return `translate3d(${p.x}px, ${p.y}px, 0px) scale(${z}) rotate(${rot}deg)`;
           };
 
+          let fsCanvasEl: HTMLDivElement | undefined;
+          const nonPassiveTouchOpts: AddEventListenerOptions = { passive: false };
+          const bindFsCanvasRef = (el: HTMLDivElement) => {
+            fsCanvasEl = el;
+            el.addEventListener('touchstart', handleFsTouchStart, nonPassiveTouchOpts);
+            el.addEventListener('touchmove', handleFsTouchMove, nonPassiveTouchOpts);
+            el.addEventListener('touchend', handleFsTouchEnd);
+            el.addEventListener('touchcancel', handleFsTouchEnd);
+          };
+          onCleanup(() => {
+            if (!fsCanvasEl) return;
+            fsCanvasEl.removeEventListener('touchstart', handleFsTouchStart, nonPassiveTouchOpts);
+            fsCanvasEl.removeEventListener('touchmove', handleFsTouchMove, nonPassiveTouchOpts);
+            fsCanvasEl.removeEventListener('touchend', handleFsTouchEnd);
+            fsCanvasEl.removeEventListener('touchcancel', handleFsTouchEnd);
+            fsCanvasEl = undefined;
+          });
+
           return (
             <section
+              role="dialog"
+              aria-modal="true"
               class="nt98-mobile-stream-fullscreen"
+              data-testid="nt98-mobile-fullscreen-viewer"
               aria-label={`Fullscreen stream ${fsCard().label}`}
               style={{
-                'padding-top': 'env(safe-area-inset-top, 0px)',
-                'padding-bottom': 'env(safe-area-inset-bottom, 0px)',
+                ...SAFE_AREA_ALL_PADDING,
               }}
             >
               <Show when={fsHudVisible()}>
@@ -5180,12 +5710,15 @@ export const MobileAppShell: Component = () => {
                     left: '0',
                     right: '0',
                     'z-index': '5',
-                    'min-height': '48px',
-                    padding: '6px 8px',
+                    'min-height': TOUCH_MIN,
+                    'padding-top': '6px',
+                    'padding-bottom': '6px',
+                    'padding-left': 'calc(8px + env(safe-area-inset-left, 0px))',
+                    'padding-right': 'calc(8px + env(safe-area-inset-right, 0px))',
                     display: 'flex',
                     'align-items': 'center',
                     'justify-content': 'space-between',
-                    gap: '6px',
+                    gap: TOUCH_GAP,
                     'background-color': 'rgba(10, 10, 10, 0.92)',
                   }}
                 >
@@ -5193,7 +5726,7 @@ export const MobileAppShell: Component = () => {
                     type="button"
                     class="win98-btn"
                     style={{
-                      'min-height': '44px',
+                      ...TOUCH_TARGET_STYLE,
                       padding: '0 10px',
                       gap: '5px',
                       'font-size': scaledChromePx(12),
@@ -5225,7 +5758,7 @@ export const MobileAppShell: Component = () => {
                     type="button"
                     class={`win98-btn ${deviceState().speakerDeafened ? 'win98-btn-amber is-active' : ''}`}
                     style={{
-                      'min-height': '44px',
+                      ...TOUCH_TARGET_STYLE,
                       padding: '0 10px',
                       gap: '4px',
                       'font-size': scaledChromePx(12),
@@ -5242,11 +5775,22 @@ export const MobileAppShell: Component = () => {
               </Show>
 
               <div
+                ref={bindFsCanvasRef}
                 class="nt98-mobile-stream-canvas"
-                onTouchStart={handleFsTouchStart}
-                onTouchMove={handleFsTouchMove}
-                onTouchEnd={handleFsTouchEnd}
-                onDblClick={() => {
+                data-testid="nt98-mobile-fullscreen-canvas"
+                onPointerDown={(e) => {
+                  fsLastPointerType = e.pointerType || 'mouse';
+                }}
+                onDblClick={(e) => {
+                  const evtPointerType = (e as unknown as { pointerType?: string }).pointerType;
+                  if (
+                    evtPointerType === 'touch' ||
+                    fsLastPointerType === 'touch' ||
+                    Date.now() - fsLastTouchAtMs < 600 ||
+                    e.detail < 2
+                  ) {
+                    return;
+                  }
                   if (fsZoom() > 1.1) {
                     setFsZoom(1);
                     setFsPan({ x: 0, y: 0 });
@@ -5261,8 +5805,8 @@ export const MobileAppShell: Component = () => {
                   style={
                     isLandscapeRotated()
                       ? {
-                          width: '100dvh',
-                          height: '100dvw',
+                          width: SUPPORTS_DVH ? '100dvh' : '100vh',
+                          height: SUPPORTS_DVH ? '100dvw' : '100vw',
                           left: '50%',
                           top: '50%',
                           right: 'auto',
@@ -5312,12 +5856,15 @@ export const MobileAppShell: Component = () => {
                     left: '0',
                     right: '0',
                     'z-index': '5',
-                    padding: '6px 8px',
+                    'padding-top': '6px',
+                    'padding-bottom': '6px',
+                    'padding-left': 'calc(8px + env(safe-area-inset-left, 0px))',
+                    'padding-right': 'calc(8px + env(safe-area-inset-right, 0px))',
                     display: 'flex',
                     'align-items': 'center',
                     'justify-content': 'center',
                     'flex-wrap': 'wrap',
-                    gap: '6px',
+                    gap: TOUCH_GAP,
                     'background-color': 'rgba(10, 10, 10, 0.92)',
                   }}
                 >
@@ -5325,7 +5872,7 @@ export const MobileAppShell: Component = () => {
                     type="button"
                     class="win98-btn"
                     style={{
-                      'min-height': '44px',
+                      ...TOUCH_TARGET_STYLE,
                       padding: '0 10px',
                       'font-size': scaledChromePx(12),
                     }}
@@ -5343,14 +5890,17 @@ export const MobileAppShell: Component = () => {
                     type="button"
                     class="win98-btn"
                     style={{
-                      'min-height': '44px',
+                      ...TOUCH_TARGET_STYLE,
                       padding: '0 10px',
                       gap: '5px',
                       'font-size': scaledChromePx(12),
                     }}
-                    onClick={() =>
-                      setFsRotateDeg((cur) => (cur === 0 ? 90 : cur === 90 ? 270 : 0))
-                    }
+                    onClick={() => {
+                      const nextRot: 0 | 90 | 270 =
+                        fsRotateDeg() === 0 ? 90 : fsRotateDeg() === 90 ? 270 : 0;
+                      setFsRotateDeg(nextRot);
+                      setFsPan((cur) => clampFsPan(cur.x, cur.y, fsZoom(), nextRot));
+                    }}
                   >
                     <Nt98Icon name="rotate" size={14} />
                     <span>Rotate 90°</span>
@@ -5360,8 +5910,7 @@ export const MobileAppShell: Component = () => {
                     type="button"
                     class="win98-btn"
                     style={{
-                      'min-height': '44px',
-                      'min-width': '44px',
+                      ...TOUCH_TARGET_STYLE,
                       'font-size': scaledChromePx(14),
                       'font-weight': '700',
                     }}
@@ -5379,7 +5928,7 @@ export const MobileAppShell: Component = () => {
                     type="button"
                     class={`win98-btn ${fsZoom() > 1.02 ? 'win98-btn-green' : ''}`}
                     style={{
-                      'min-height': '44px',
+                      ...TOUCH_TARGET_STYLE,
                       padding: '0 10px',
                       'font-size': scaledChromePx(12),
                     }}
@@ -5395,8 +5944,7 @@ export const MobileAppShell: Component = () => {
                     type="button"
                     class="win98-btn"
                     style={{
-                      'min-height': '44px',
-                      'min-width': '44px',
+                      ...TOUCH_TARGET_STYLE,
                       'font-size': scaledChromePx(14),
                       'font-weight': '700',
                     }}
@@ -5404,6 +5952,7 @@ export const MobileAppShell: Component = () => {
                     onClick={() => {
                       const next = clampFsZoom(fsZoom() + 0.5);
                       setFsZoom(next);
+                      setFsPan((cur) => clampFsPan(cur.x, cur.y, next));
                     }}
                   >
                     +
@@ -5421,6 +5970,14 @@ export const MobileAppShell: Component = () => {
          ==================================================================== */}
       <Show when={activeSheet() !== null}>
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={
+            activeSheet() === 'members'
+              ? `Server Members (${serverMembersDirectory().length})`
+              : 'Zero-Cache P2P File Share'
+          }
+          data-testid="nt98-mobile-bottom-sheet"
           onClick={(e) => {
             if (e.target === e.currentTarget) setActiveSheet(null);
           }}
@@ -5428,8 +5985,7 @@ export const MobileAppShell: Component = () => {
             position: 'fixed',
             inset: '0',
             'z-index': '80',
-            'padding-top': 'env(safe-area-inset-top, 0px)',
-            'padding-bottom': 'env(safe-area-inset-bottom, 0px)',
+            ...SAFE_AREA_ALL_PADDING,
             'background-color': 'rgba(0, 0, 0, 0.84)',
             display: 'flex',
             'flex-direction': 'column',
@@ -5439,7 +5995,7 @@ export const MobileAppShell: Component = () => {
           <div
             class="win98-outset"
             style={{
-              'max-height': '86dvh',
+              'max-height': SUPPORTS_DVH ? '86dvh' : '86vh',
               display: 'flex',
               'flex-direction': 'column',
               'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
@@ -5449,12 +6005,12 @@ export const MobileAppShell: Component = () => {
           >
             <div
               style={{
-                'min-height': '48px',
+                'min-height': TOUCH_MIN,
                 padding: '6px 12px',
                 display: 'flex',
                 'align-items': 'center',
                 'justify-content': 'space-between',
-                gap: '8px',
+                gap: TOUCH_GAP,
                 'border-bottom': '1px solid var(--nt98-ui-bevel-hi, #383838)',
                 'flex-shrink': '0',
               }}
@@ -5485,8 +6041,7 @@ export const MobileAppShell: Component = () => {
                 type="button"
                 class="win98-btn win98-btn-danger"
                 style={{
-                  'min-height': '48px',
-                  'min-width': '48px',
+                  ...TOUCH_TARGET_STYLE,
                   'font-size': scaledChromePx(15),
                   'font-weight': '700',
                   'flex-shrink': '0',
@@ -5494,7 +6049,7 @@ export const MobileAppShell: Component = () => {
                 onClick={() => setActiveSheet(null)}
                 aria-label="Close sheet"
               >
-                ×
+                <Nt98Icon name="x" size={15} />
               </button>
             </div>
 
@@ -5524,7 +6079,7 @@ export const MobileAppShell: Component = () => {
                             display: 'flex',
                             'align-items': 'center',
                             'justify-content': 'space-between',
-                            gap: '8px',
+                            gap: TOUCH_GAP,
                           }}
                         >
                           <div
@@ -5573,7 +6128,7 @@ export const MobileAppShell: Component = () => {
                             </div>
                           </div>
                           <Show when={!isMe()}>
-                            <div style={{ display: 'flex', gap: '4px', 'flex-shrink': '0' }}>
+                            <div style={{ display: 'flex', gap: TOUCH_GAP, 'flex-shrink': '0' }}>
                               <Show
                                 when={isFriendAccepted(m.handle)}
                                 fallback={
@@ -5585,7 +6140,7 @@ export const MobileAppShell: Component = () => {
                                         class="win98-btn win98-btn-green"
                                         disabled={getFriendshipStatus(m.handle) === 'pending_outgoing'}
                                         style={{
-                                          'min-height': '44px',
+                                          ...TOUCH_TARGET_STYLE,
                                           padding: '0 8px',
                                           gap: '4px',
                                           'font-size': scaledChromePx(11),
@@ -5613,7 +6168,7 @@ export const MobileAppShell: Component = () => {
                                       type="button"
                                       class="win98-btn win98-btn-green"
                                       style={{
-                                        'min-height': '44px',
+                                        ...TOUCH_TARGET_STYLE,
                                         padding: '0 8px',
                                         gap: '4px',
                                         'font-size': scaledChromePx(11),
@@ -5631,8 +6186,7 @@ export const MobileAppShell: Component = () => {
                                   type="button"
                                   class="win98-btn win98-btn-green"
                                   style={{
-                                    'min-height': '44px',
-                                    'min-width': '44px',
+                                    ...TOUCH_TARGET_STYLE,
                                     padding: '0 8px',
                                   }}
                                   onClick={() => openMobileFriendDm(m.handle)}
@@ -5644,8 +6198,7 @@ export const MobileAppShell: Component = () => {
                                   type="button"
                                   class="win98-btn"
                                   style={{
-                                    'min-height': '44px',
-                                    'min-width': '44px',
+                                    ...TOUCH_TARGET_STYLE,
                                     padding: '0 8px',
                                   }}
                                   onClick={() => void startMobileFriendCall(m.handle, false)}
@@ -5696,7 +6249,7 @@ export const MobileAppShell: Component = () => {
                             display: 'flex',
                             'align-items': 'center',
                             'justify-content': 'space-between',
-                            gap: '8px',
+                            gap: TOUCH_GAP,
                             opacity: '0.84',
                           }}
                         >
@@ -5736,7 +6289,7 @@ export const MobileAppShell: Component = () => {
                               </div>
                             </div>
                           </div>
-                          <div style={{ display: 'flex', gap: '4px', 'flex-shrink': '0' }}>
+                          <div style={{ display: 'flex', gap: TOUCH_GAP, 'flex-shrink': '0' }}>
                             <Show
                               when={isFriendAccepted(m.handle)}
                               fallback={
@@ -5748,7 +6301,7 @@ export const MobileAppShell: Component = () => {
                                       class="win98-btn"
                                       disabled={getFriendshipStatus(m.handle) === 'pending_outgoing'}
                                       style={{
-                                        'min-height': '44px',
+                                        ...TOUCH_TARGET_STYLE,
                                         padding: '0 8px',
                                         gap: '4px',
                                         'font-size': scaledChromePx(11),
@@ -5776,7 +6329,7 @@ export const MobileAppShell: Component = () => {
                                     type="button"
                                     class="win98-btn win98-btn-green"
                                     style={{
-                                      'min-height': '44px',
+                                      ...TOUCH_TARGET_STYLE,
                                       padding: '0 8px',
                                       gap: '4px',
                                       'font-size': scaledChromePx(11),
@@ -5794,8 +6347,7 @@ export const MobileAppShell: Component = () => {
                                 type="button"
                                 class="win98-btn"
                                 style={{
-                                  'min-height': '44px',
-                                  'min-width': '44px',
+                                  ...TOUCH_TARGET_STYLE,
                                   padding: '0 8px',
                                 }}
                                 onClick={() => openMobileFriendDm(m.handle)}
@@ -5807,8 +6359,7 @@ export const MobileAppShell: Component = () => {
                                 type="button"
                                 class="win98-btn"
                                 style={{
-                                  'min-height': '44px',
-                                  'min-width': '44px',
+                                  ...TOUCH_TARGET_STYLE,
                                   padding: '0 8px',
                                 }}
                                 onClick={() => void startMobileFriendCall(m.handle, false)}
@@ -5832,6 +6383,9 @@ export const MobileAppShell: Component = () => {
           </div>
         </div>
       </Show>
+
+      {/* Portal-hosted Per-Participant Volume (0..200%) & Local Mute Popover */}
+      <PeerAudioPopoverHost />
     </div>
   );
 };

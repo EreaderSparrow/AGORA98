@@ -473,10 +473,18 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
           'min-height': '64px',
           'max-height': '34%',
         }}
+        aria-live="off"
         aria-label="Live Typing Preview Deck"
         data-tip-title="Live Typing Preview"
         data-tip="Shows messages character-by-character as you and your friends type — including backspaces — before pressing Enter."
       >
+        <span class="sr-only" aria-live="polite">
+          {combinedLiveStreams().length > 0
+            ? `${combinedLiveStreams()
+                .map((s) => `@${s.senderHandle}`)
+                .join(', ')} typing live`
+            : ''}
+        </span>
         <div class="nt98-live-deck-header">
           <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'flex-wrap': 'wrap' }}>
             <strong style={{ color: 'var(--nt98-ui-text)' }}>Live Preview Deck</strong>
@@ -514,7 +522,7 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
                     <span class="nt98-live-stream-user">@{stream.senderHandle}:</span>
                     <span>{stream.liveText}</span>
                     {/* Signature Mechanic #3: 3 Animated Retro Dots */}
-                    <span class="nt98-retro-dots" aria-label="typing live">
+                    <span class="nt98-retro-dots" aria-hidden="true">
                       <span class="nt98-retro-dot">.</span>
                       <span class="nt98-retro-dot">.</span>
                       <span class="nt98-retro-dot">.</span>
@@ -1011,7 +1019,7 @@ export const RightDockPanel: Component<RightDockPanelProps> = (props) => {
                 if (w) void dockBackOsWindow(w.windowLabel);
               }}
             >
-              ↙ Click to Dock Back
+              <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
             </button>
           </div>
         }
@@ -1132,9 +1140,9 @@ export const RightDockPanel: Component<RightDockPanelProps> = (props) => {
             onClick={() => setMemberListOpen(false)}
             aria-label="Collapse Right Panel"
             data-tip-title="Collapse Right Panel"
-            data-tip="Collapse Members and P2P File Share to the right edge (click « on the right edge to reopen)."
+            data-tip="Collapse Members and P2P File Share to the right edge."
           >
-            »
+            <Nt98Icon name="chevron-right" size={11} />
           </button>
         </div>
       </div>

@@ -40,7 +40,14 @@ export type Nt98IconName =
   | 'rotate'
   | 'check'
   | 'x'
-  | 'chevron-down';
+  | 'chevron-down'
+  | 'chevron-up'
+  | 'chevron-left'
+  | 'chevron-right'
+  | 'plus'
+  | 'window'
+  | 'dock-return'
+  | 'volume-sliders';
 
 export interface Nt98IconProps {
   name: Nt98IconName;
@@ -259,6 +266,39 @@ export const Nt98Icon: Component<Nt98IconProps> = (props) => {
 
         <Match when={props.name === 'chevron-down'}>
           <path d="M4 6l4 4 4-4" />
+        </Match>
+
+        <Match when={props.name === 'chevron-up'}>
+          <path d="M4 10l4-4 4 4" />
+        </Match>
+
+        <Match when={props.name === 'chevron-left'}>
+          <path d="M10 4L6 8l4 4" />
+        </Match>
+
+        <Match when={props.name === 'chevron-right'}>
+          <path d="M6 4l4 4-4 4" />
+        </Match>
+
+        <Match when={props.name === 'plus'}>
+          <path d="M8 3v10M3 8h10" />
+        </Match>
+
+        <Match when={props.name === 'window'}>
+          <rect x="2" y="3" width="12" height="10" />
+          <path d="M2 6h12" />
+        </Match>
+
+        <Match when={props.name === 'dock-return'}>
+          <path d="M12.5 3.5v6h-6M12.5 9.5L4 3.5" />
+          <path d="M3 13.5h10" />
+        </Match>
+
+        <Match when={props.name === 'volume-sliders'}>
+          <path d="M3 3v10M8 3v10M13 3v10" />
+          <rect x="1.5" y="9" width="3" height="2" fill="currentColor" stroke="none" />
+          <rect x="6.5" y="4.5" width="3" height="2" fill="currentColor" stroke="none" />
+          <rect x="11.5" y="7" width="3" height="2" fill="currentColor" stroke="none" />
         </Match>
       </Switch>
     </svg>

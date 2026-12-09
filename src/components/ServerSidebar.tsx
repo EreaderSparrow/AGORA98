@@ -81,18 +81,26 @@ export const ServerSidebar: Component = () => {
 
   onMount(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (createKind() !== null) {
-          setCreateKind(null);
-          return;
-        }
-        if (confirmDeleteId() !== null) {
-          setConfirmDeleteId(null);
-          return;
-        }
-        if (confirmLeave()) {
-          setConfirmLeave(false);
-        }
+      if (e.key !== 'Escape') return;
+      if (typeof document !== 'undefined' && document.querySelector('.nt98-modal-window')) {
+        return;
+      }
+      if (createKind() !== null) {
+        e.preventDefault();
+        e.stopPropagation();
+        setCreateKind(null);
+        return;
+      }
+      if (confirmDeleteId() !== null) {
+        e.preventDefault();
+        e.stopPropagation();
+        setConfirmDeleteId(null);
+        return;
+      }
+      if (confirmLeave()) {
+        e.preventDefault();
+        e.stopPropagation();
+        setConfirmLeave(false);
       }
     };
     document.addEventListener('keydown', onKeyDown);
@@ -142,11 +150,12 @@ export const ServerSidebar: Component = () => {
               <button
                 type="button"
                 class="win98-btn nt98-chan-add-btn"
+                aria-label="Collapse Server Sidebar"
                 onClick={() => updateLayoutConfig({ leftSidebarCollapsed: true })}
                 data-tip-title="Collapse Sidebar"
-                data-tip="Hide this channels panel to give chat and video more room. Reopen it from the View menu or the » tab."
+                data-tip="Hide this channels panel to give chat and video more room. Reopen it from the View menu or the left expander tab."
               >
-                «
+                <Nt98Icon name="chevron-left" size={11} />
               </button>
             </div>
           </div>
@@ -237,11 +246,12 @@ export const ServerSidebar: Component = () => {
                 <button
                   type="button"
                   class={`win98-btn nt98-chan-add-btn ${createKind() === 'text' ? 'is-active' : ''}`}
+                  aria-label="Create Text Channel"
                   onClick={() => openCreate('text')}
                   data-tip-title="Create Text Channel"
                   data-tip="Add a new #channel to this server. Everyone in the server gets it instantly."
                 >
-                  +
+                  <Nt98Icon name="plus" size={11} />
                 </button>
               </span>
             </div>
@@ -334,11 +344,12 @@ export const ServerSidebar: Component = () => {
                         <button
                           type="button"
                           class="win98-btn nt98-chan-del-btn"
+                          aria-label={`Delete #${ch.name}`}
                           onClick={() => setConfirmDeleteId(ch.id)}
                           data-tip-title={`Delete #${ch.name}`}
                           data-tip="Delete this channel for everyone in the server (its history is erased)."
                         >
-                          ×
+                          <Nt98Icon name="x" size={10} />
                         </button>
                       }
                     >
@@ -372,11 +383,12 @@ export const ServerSidebar: Component = () => {
                 <button
                   type="button"
                   class={`win98-btn nt98-chan-add-btn ${createKind() === 'voice' ? 'is-active' : ''}`}
+                  aria-label="Create Voice Room"
                   onClick={() => openCreate('voice')}
                   data-tip-title="Create Voice Room"
                   data-tip="Add a new voice room to this server. Everyone in the server gets it instantly."
                 >
-                  +
+                  <Nt98Icon name="plus" size={11} />
                 </button>
               </span>
             </div>
@@ -494,11 +506,12 @@ export const ServerSidebar: Component = () => {
                             <button
                               type="button"
                               class="win98-btn nt98-chan-del-btn"
+                              aria-label={`Delete ${room.name}`}
                               onClick={() => setConfirmDeleteId(room.id)}
                               data-tip-title={`Delete ${room.name}`}
                               data-tip="Delete this voice room for everyone in the server."
                             >
-                              ×
+                              <Nt98Icon name="x" size={10} />
                             </button>
                           }
                         >

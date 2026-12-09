@@ -50,6 +50,13 @@ import {
 import { NotificationMuteButton } from './NotificationMuteMenu';
 import { Nt98Icon } from './Nt98Icons';
 import { PanelSplitter } from './PanelSplitter';
+import {
+  computeDockedChatStyle,
+  computeDockedStageStyle,
+  isStageFirstOrder,
+  isStageVerticalDock,
+  shouldCollapseCallTheaterChat,
+} from './stageLayoutHelper';
 import { UserProfileHardwareDock } from './UserProfileHardwareDock';
 
 const PRESENCE_OPTIONS: Array<{ value: UserPresenceStatus; label: string; color: string }> = [
@@ -136,8 +143,8 @@ export const HomeHubView: Component = () => {
   const stagePopped = () => isPanelPoppedOut('stage', 'main');
   const stagePoppedWin = () => poppedOutWindows().find((w) => w.kind === 'stage');
   const stageDocked = () => dock() !== 'floating' && (mediaStageHasContent() || stagePopped());
-  const stageVertical = () => dock() === 'left' || dock() === 'right';
-  const stageFirst = () => dock() === 'top' || dock() === 'left';
+  const stageVertical = () => isStageVerticalDock(dock());
+  const stageFirst = () => isStageFirstOrder(dock());
   const isCallTheater = () => callActive() && !stagePopped() && dock() !== 'floating';
   const [theaterRightOpen, setTheaterRightOpen] = createSignal(false);
   createEffect(() => {
@@ -145,36 +152,14 @@ export const HomeHubView: Component = () => {
   });
   const showRightPanel = () => (isCallTheater() ? theaterRightOpen() : cfg().rightPanelOpen);
 
-  const stageStyle = (): JSX.CSSProperties => {
-    const order = stageFirst() ? 0 : 2;
-    if (stagePopped()) {
-      return stageVertical()
-        ? { width: `${Math.max(200, bounds().sidebarMinW)}px`, 'max-width': '48%', order }
-        : { height: 'auto', order };
-    }
-    if (stageVertical()) {
-      return {
-        width: `${Math.max(bounds().centerMinW, cfg().mediaStageWidthPx)}px`,
-        'min-width': 'min(200px, 46%)',
-        'max-width': '50%',
-        order,
-      };
-    }
-    if (!mediaStageHasVideo()) {
-      return {
-        height: 'auto',
-        'min-height': `${Math.min(180, bounds().stageVoiceMinH)}px`,
-        'max-height': 'min(42%, calc(100% - 170px))',
-        order,
-      };
-    }
-    return {
-      height: `${Math.max(bounds().stageVideoMinH, cfg().mediaStageHeightPx)}px`,
-      'min-height': '180px',
-      'max-height': 'min(56%, calc(100% - 170px))',
-      order,
-    };
-  };
+  const stageStyle = (): JSX.CSSProperties =>
+    computeDockedStageStyle({
+      dock: dock(),
+      cfg: cfg(),
+      bounds: bounds(),
+      stagePopped: stagePopped(),
+      hasVideo: mediaStageHasVideo(),
+    });
 
   const onlineFriends = createMemo(() => acceptedFriendsList().filter((f) => f.online));
   const pendingFriends = createMemo(() => [
@@ -265,11 +250,12 @@ export const HomeHubView: Component = () => {
           <button
             type="button"
             class="win98-btn nt98-dock-expander is-left"
+            aria-label="Show Home Sidebar"
             onClick={() => updateLayoutConfig({ leftSidebarCollapsed: false })}
             data-tip-title="Show Home Sidebar"
             data-tip="Expand the Friends and Direct Messages sidebar."
           >
-            »
+            <Nt98Icon name="chevron-right" size={11} />
           </button>
         }
       >
@@ -298,11 +284,12 @@ export const HomeHubView: Component = () => {
                 <button
                   type="button"
                   class="win98-btn nt98-chan-add-btn"
+                  aria-label="Collapse Home Sidebar"
                   onClick={() => updateLayoutConfig({ leftSidebarCollapsed: true })}
                   data-tip-title="Collapse Sidebar"
-                  data-tip="Hide this Friends and Direct Messages panel. Reopen it from the View menu or the » tab."
+                  data-tip="Hide this Friends and Direct Messages panel. Reopen it from the View menu or the left expander tab."
                 >
-                  «
+                  <Nt98Icon name="chevron-left" size={11} />
                 </button>
               </div>
             </div>
@@ -492,7 +479,13 @@ export const HomeHubView: Component = () => {
       {/* CENTER: Persistent Media Stage Dock + (Active DM Conversation OR Friends View) */}
       <div
         class={`nt98-dock-center ${isCallTheater() ? 'is-call-theater' : ''} ${
-          isCallTheater() && !callChatDrawerOpen() ? 'is-chat-collapsed' : ''
+          shouldCollapseCallTheaterChat({
+            isCallTheater: isCallTheater(),
+            callChatDrawerOpen: callChatDrawerOpen(),
+            hasChatTarget: homeSubView() === 'dms' && activeDmThread() !== null,
+          })
+            ? 'is-chat-collapsed'
+            : ''
         }`}
         data-dock={dock()}
         style={{ 'min-width': `${Math.min(280, bounds().centerMinW)}px` }}
@@ -514,7 +507,7 @@ export const HomeHubView: Component = () => {
                       if (w) void dockBackOsWindow(w.windowLabel);
                     }}
                   >
-                    ↙ Click to Dock Back
+                    <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
                   </button>
                 </div>
               }
@@ -551,17 +544,13 @@ export const HomeHubView: Component = () => {
         <section
           class="nt98-dock-chat nt98-home-main win98-outset-thin"
           aria-label="Home Workspace"
-          style={
-            isCallTheater()
-              ? { 'background-color': 'var(--nt98-ui-panel)' }
-              : {
-                  order: stageDocked() && !stageFirst() ? 0 : 3,
-                  'min-width': stageVertical()
-                    ? 'min(200px, 48%)'
-                    : `${Math.min(260, bounds().centerMinW)}px`,
-                  'background-color': 'var(--nt98-ui-panel)',
-                }
-          }
+          style={computeDockedChatStyle({
+            isCallTheater: isCallTheater(),
+            stageDocked: stageDocked(),
+            dock: dock(),
+            bounds: bounds(),
+            backgroundColor: 'var(--nt98-ui-panel)',
+          })}
         >
           <Show
             when={homeSubView() === 'dms' ? activeDmThread() : null}
@@ -780,7 +769,13 @@ export const HomeHubView: Component = () => {
                               class="win98-btn win98-btn-primary"
                               onClick={() => void handleCopyFriendLink()}
                             >
-                              {copiedLinkToast() ? '✓ Copied' : 'Copy Link'}
+                              {copiedLinkToast() ? (
+                                <>
+                                  <Nt98Icon name="check" /> <span>Copied</span>
+                                </>
+                              ) : (
+                                'Copy Link'
+                              )}
                             </button>
                           </div>
                         </div>
@@ -1033,7 +1028,7 @@ export const HomeHubView: Component = () => {
                                       onClick={() => removeFriend(friend.handle)}
                                       title={`Remove @${friend.handle}`}
                                     >
-                                      × Remove
+                                      <Nt98Icon name="x" /> <span>Remove</span>
                                     </button>
                                   </Show>
                                 </div>
@@ -1355,7 +1350,7 @@ export const HomeHubView: Component = () => {
                               if (w) void dockBackOsWindow(w.windowLabel);
                             }}
                           >
-                            ↙ Click to Dock Back
+                            <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
                           </button>
                         </div>
                       }
@@ -1384,6 +1379,7 @@ export const HomeHubView: Component = () => {
               <button
                 type="button"
                 class="win98-btn nt98-dock-expander is-right"
+                aria-label="Show Right Panel"
                 onClick={() => {
                   if (isCallTheater()) setTheaterRightOpen(true);
                   else updateLayoutConfig({ rightPanelOpen: true });
@@ -1391,7 +1387,7 @@ export const HomeHubView: Component = () => {
                 data-tip-title="Show Right Panel"
                 data-tip="Open the Participants and P2P File Share panel."
               >
-                «
+                <Nt98Icon name="chevron-left" size={11} />
               </button>
             }
           >

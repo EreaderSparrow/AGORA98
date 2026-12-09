@@ -19,8 +19,11 @@ import {
   onCleanup,
   onMount,
 } from 'solid-js';
+import { Portal } from 'solid-js/web';
 import { shouldMirrorCameraStream } from '../bridge/deviceManager';
 import {
+  activeDmId,
+  activeNavMode,
   availableCameras,
   callActive,
   callChatDrawerOpen,
@@ -29,6 +32,8 @@ import {
   deviceState,
   dockBackOsWindow,
   friendsList,
+  homeSubView,
+  isMobileViewport,
   isPanelPoppedOut,
   knownMembersAcrossServers,
   layoutConfig,
@@ -37,6 +42,7 @@ import {
   liveVoiceStats,
   localCameraStream,
   localHandle,
+  openFriendDm,
   popOutPanelToOsWindow,
   poppedOutWindows,
   remoteMediaStreams,
@@ -66,6 +72,199 @@ import type {
 } from '../types/nt98';
 import { MediaStreamVideo } from './MediaStreamVideo';
 import { Nt98Icon } from './Nt98Icons';
+import {
+  closePeerAudioMenu,
+  getPeerAudioPref,
+  openPeerAudioMenu,
+  peerAudioMenu,
+  setPeerAudioPref,
+} from './stageLayoutHelper';
+
+/* --------------------------------------------------------------------------
+   TS2 / Discord Per-Participant 0..200% Volume & Local Mute Portal Popover
+   -------------------------------------------------------------------------- */
+
+const PEER_POPOVER_W = 252;
+const PEER_POPOVER_H_EST = 154;
+
+export const PeerAudioPopoverHost: Component = () => {
+  let popRef: HTMLDivElement | undefined;
+
+  createEffect(() => {
+    const menu = peerAudioMenu();
+    if (!menu || typeof window === 'undefined') return;
+
+    const onPointerDown = (e: PointerEvent) => {
+      const t = e.target as Node | null;
+      if (popRef && t && !popRef.contains(t)) {
+        closePeerAudioMenu(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        closePeerAudioMenu(true);
+      }
+    };
+    const onResize = () => closePeerAudioMenu(false);
+
+    const armId = window.setTimeout(() => {
+      document.addEventListener('pointerdown', onPointerDown, true);
+    }, 0);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('resize', onResize);
+
+    queueMicrotask(() => {
+      popRef?.querySelector<HTMLElement>('input[type="range"]')?.focus();
+    });
+
+    onCleanup(() => {
+      window.clearTimeout(armId);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('resize', onResize);
+    });
+  });
+
+  return (
+    <Show when={peerAudioMenu()}>
+      {(menu) => {
+        const mobile = () => isMobileViewport();
+        const pos = () => {
+          const m = menu();
+          const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
+          const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
+          const left = Math.max(6, Math.min(m.x, vw - PEER_POPOVER_W - 6));
+          const flipUp = m.y + PEER_POPOVER_H_EST + 8 > vh;
+          const top = flipUp ? Math.max(6, m.y - PEER_POPOVER_H_EST - 8) : Math.max(6, m.y + 4);
+          return { left: Math.round(left), top: Math.round(top) };
+        };
+        const pref = () => getPeerAudioPref(menu().handle);
+        const rowStyle = {
+          display: 'flex',
+          'align-items': 'center',
+          'justify-content': 'space-between',
+          gap: '8px',
+        } as const;
+
+        return (
+          <Portal>
+            <div
+              ref={popRef}
+              role="dialog"
+              aria-modal="false"
+              aria-label={`Local audio for ${menu().label}`}
+              class="nt98-peer-audio-popover win98-window-frame"
+              data-testid="nt98-peer-audio-popover"
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                position: 'fixed',
+                left: `${pos().left}px`,
+                top: `${pos().top}px`,
+                width: `${PEER_POPOVER_W}px`,
+                'max-width': 'calc(100vw - 12px)',
+                'z-index': 'var(--nt98-z-dropdown, 320)',
+                padding: '8px',
+                display: 'flex',
+                'flex-direction': 'column',
+                gap: mobile() ? '10px' : '6px',
+                'background-color': 'var(--nt98-ui-panel)',
+                'font-size': mobile() ? '14px' : '11px',
+              }}
+            >
+              <div style={rowStyle}>
+                <strong
+                  class="nt98-ellipsis"
+                  style={{ color: 'var(--nt98-ui-text-bright)' }}
+                  title={menu().label}
+                >
+                  <Nt98Icon name="volume-sliders" /> {menu().label}
+                </strong>
+                <button
+                  type="button"
+                  class="win98-btn nt98-tile-btn"
+                  style={
+                    mobile()
+                      ? {
+                          'min-width': 'var(--nt98-mobile-touch-min, 48px)',
+                          'min-height': 'var(--nt98-mobile-touch-min, 48px)',
+                        }
+                      : undefined
+                  }
+                  aria-label="Close local audio controls"
+                  onClick={() => closePeerAudioMenu(true)}
+                >
+                  <Nt98Icon name="x" />
+                </button>
+              </div>
+
+              <label style={{ ...rowStyle, 'flex-wrap': 'wrap' }}>
+                <span>Local volume</span>
+                <strong
+                  style={{
+                    color: pref().muted ? 'var(--nt98-status-danger)' : 'var(--nt98-status-accent)',
+                  }}
+                >
+                  {pref().muted ? 'LOCAL MUTED' : `${pref().volumePct}%`}
+                </strong>
+                <input
+                  type="range"
+                  min="0"
+                  max="200"
+                  step="5"
+                  class="nt98-range"
+                  data-testid="nt98-peer-audio-slider"
+                  style={{
+                    width: '100%',
+                    'min-height': mobile() ? 'var(--nt98-mobile-touch-min, 48px)' : undefined,
+                  }}
+                  value={pref().volumePct}
+                  aria-label={`Local volume for ${menu().label}, 0 to 200 percent`}
+                  onInput={(e) =>
+                    setPeerAudioPref(menu().handle, { volumePct: Number(e.currentTarget.value) })
+                  }
+                />
+              </label>
+
+              <div style={{ ...rowStyle, gap: mobile() ? 'var(--nt98-mobile-touch-gap, 8px)' : '6px' }}>
+                <button
+                  type="button"
+                  class="win98-btn"
+                  data-testid="nt98-peer-audio-reset"
+                  style={
+                    mobile()
+                      ? { 'min-height': 'var(--nt98-mobile-touch-min, 48px)', flex: 1 }
+                      : { flex: 1 }
+                  }
+                  onClick={() => setPeerAudioPref(menu().handle, { volumePct: 100 })}
+                >
+                  100%
+                </button>
+                <button
+                  type="button"
+                  class={`win98-btn ${pref().muted ? 'win98-btn-amber is-active' : ''}`}
+                  data-testid="nt98-peer-audio-mute"
+                  style={
+                    mobile()
+                      ? { 'min-height': 'var(--nt98-mobile-touch-min, 48px)', flex: 1 }
+                      : { flex: 1 }
+                  }
+                  aria-pressed={pref().muted}
+                  onClick={() => setPeerAudioPref(menu().handle, { muted: !pref().muted })}
+                >
+                  <Nt98Icon name={pref().muted ? 'speaker-off' : 'speaker'} />{' '}
+                  {pref().muted ? 'Unmute' : 'Local Mute'}
+                </button>
+              </div>
+            </div>
+          </Portal>
+        );
+      }}
+    </Show>
+  );
+};
 
 /* --------------------------------------------------------------------------
    Helpers
@@ -519,6 +718,13 @@ const StageTileView: Component<{
             onPointerDown={(e) => {
               if (isPip()) dragPip(e);
             }}
+            onContextMenu={(e) => {
+              const peer = tile().peerHandle;
+              if (!tile().own && peer) {
+                e.preventDefault();
+                openPeerAudioMenu(peer, `@${peer}`, { x: e.clientX, y: e.clientY }, e.currentTarget);
+              }
+            }}
             data-tip-title={isPip() ? 'Drag Floating Tile' : tile().label}
             data-tip={
               isPip()
@@ -535,6 +741,41 @@ const StageTileView: Component<{
             </span>
 
             <span class="nt98-stage-tile-tools" onPointerDown={(e) => e.stopPropagation()}>
+              <Show when={!tile().own && tile().peerHandle}>
+                {(peer) => {
+                  const pref = () => getPeerAudioPref(peer());
+                  return (
+                    <button
+                      type="button"
+                      class={`win98-btn nt98-tile-btn ${
+                        pref().muted
+                          ? 'win98-btn-danger is-active'
+                          : pref().volumePct !== 100
+                            ? 'win98-btn-primary is-active'
+                            : ''
+                      }`}
+                      aria-label={`Local volume and mute for @${peer()}`}
+                      onClick={(e) => {
+                        const r = e.currentTarget.getBoundingClientRect();
+                        openPeerAudioMenu(
+                          peer(),
+                          `@${peer()}`,
+                          { x: r.left, y: r.bottom },
+                          e.currentTarget,
+                        );
+                      }}
+                      data-tip-title={`Local Audio: @${peer()}`}
+                      data-tip={`Adjust local 0–200% volume (${pref().muted ? 'Muted' : `${pref().volumePct}%`}) or locally mute @${peer()}.`}
+                    >
+                      <Nt98Icon name={pref().muted ? 'speaker-off' : 'volume-sliders'} />
+                      <Show when={pref().muted || pref().volumePct !== 100}>
+                        <span>{pref().muted ? '0%' : `${pref().volumePct}%`}</span>
+                      </Show>
+                    </button>
+                  );
+                }}
+              </Show>
+
               <button
                 type="button"
                 class={`win98-btn nt98-tile-btn ${fitMode() === 'cover' ? 'is-active' : ''}`}
@@ -552,6 +793,8 @@ const StageTileView: Component<{
               <button
                 type="button"
                 class={`win98-btn nt98-tile-btn ${props.focused() ? 'win98-btn-primary is-active' : ''}`}
+                aria-label={props.focused() ? 'Exit Focus View' : 'Focus Tile Fullscreen'}
+                aria-pressed={props.focused()}
                 onClick={() => props.onToggleFocus()}
                 data-tip-title={props.focused() ? 'Exit Focus View' : 'Focus Tile Fullscreen'}
                 data-tip={
@@ -560,7 +803,7 @@ const StageTileView: Component<{
                     : 'Expand this video tile across the entire stage.'
                 }
               >
-                ⛶
+                <Nt98Icon name={props.focused() ? 'minimize' : 'maximize'} />
               </button>
 
               <button
@@ -570,7 +813,7 @@ const StageTileView: Component<{
                 data-tip-title="Pop Out OS Window"
                 data-tip="Detach this video stream into its own OS window (supports Pin On Top & Ghost Bar)."
               >
-                ⧉ Pop Out
+                <Nt98Icon name="popout" /> <span>Pop Out</span>
               </button>
 
               <Show when={!props.focused()}>
@@ -612,17 +855,23 @@ const StageTileView: Component<{
           <div
             ref={tileBodyEl}
             class="nt98-stage-tile-body nt98-stage-video-frame"
+            data-testid="nt98-stage-video-frame"
             style={
               hasManualHeight()
-                ? { height: `${Math.max(layout().heightPx, scaledMinBounds().tileMinH)}px`, flex: '0 0 auto' }
-                : { flex: '1 1 0', 'min-height': '0' }
+                ? {
+                    height: `${Math.max(layout().heightPx, scaledMinBounds().tileMinH)}px`,
+                    flex: '0 0 auto',
+                  }
+                : { flex: '1 1 0', 'min-height': props.focused() ? '160px' : '140px' }
             }
           >
             <Show
               when={!isPopped()}
               fallback={
                 <div class="nt98-popped-out-banner win98-inset">
-                  <span>⧉ {tile().label} is popped out in an OS window.</span>
+                  <span>
+                    <Nt98Icon name="popout" /> {tile().label} is popped out in an OS window.
+                  </span>
                   <button
                     type="button"
                     class="win98-btn win98-btn-primary"
@@ -631,7 +880,7 @@ const StageTileView: Component<{
                       if (w) void dockBackOsWindow(w.windowLabel);
                     }}
                   >
-                    ↙ Click to Dock Back
+                    <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
                   </button>
                 </div>
               }
@@ -677,15 +926,57 @@ const StageTileView: Component<{
           <Show when={!props.focused()}>
             <div
               class="nt98-tile-grip"
+              role="separator"
+              tabIndex={0}
+              aria-label={`Resize ${tile().label} tile (Arrow keys to resize, Enter to auto-fit)`}
               onPointerDown={(e) => (isPip() ? resizePip(e) : resizeHeight(e))}
               onDblClick={() => {
                 if (!isPip()) updateVideoTileLayout(props.id, { heightPx: 0 });
               }}
+              onKeyDown={(e) => {
+                if (isPip()) {
+                  const r = layout().floatingRect;
+                  const minW = Math.max(150, scaledMinBounds().tileMinW);
+                  const minH = Math.max(100, scaledMinBounds().tileMinH);
+                  if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    updateVideoTileLayout(props.id, {
+                      floatingRect: {
+                        ...r,
+                        width: Math.max(minW, r.width + (e.key === 'ArrowRight' ? 16 : -16)),
+                      },
+                    });
+                  } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    updateVideoTileLayout(props.id, {
+                      floatingRect: {
+                        ...r,
+                        height: Math.max(minH, r.height + (e.key === 'ArrowDown' ? 16 : -16)),
+                      },
+                    });
+                  }
+                  return;
+                }
+                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  const curH =
+                    layout().heightPx > 0
+                      ? layout().heightPx
+                      : Math.max(160, tileBodyEl?.clientHeight ?? 240);
+                  const minH = Math.max(140, scaledMinBounds().tileMinH);
+                  updateVideoTileLayout(props.id, {
+                    heightPx: clamp(curH + (e.key === 'ArrowDown' ? 16 : -16), minH, 640),
+                  });
+                } else if (e.key === 'Enter' || e.key === 'Home') {
+                  e.preventDefault();
+                  updateVideoTileLayout(props.id, { heightPx: 0 });
+                }
+              }}
               data-tip-title="Resize Tile"
               data-tip={
                 isPip()
-                  ? 'Drag the corner to resize this floating tile.'
-                  : 'Drag the bottom edge to set custom tile height, or double-click to auto-fit full 16:9.'
+                  ? 'Drag the corner or press Arrow keys to resize this floating tile.'
+                  : 'Drag the bottom edge (or press ArrowUp/ArrowDown) to set custom tile height; double-click or press Enter to auto-fit full 16:9.'
               }
             />
           </Show>
@@ -858,6 +1149,9 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
     h: typeof window !== 'undefined' ? window.innerHeight : 800,
   });
 
+  const [stageBodyCompact, setStageBodyCompact] = createSignal(false);
+  let stageBodyRo: ResizeObserver | null = null;
+
   onMount(() => {
     const onEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && focusedTileId() !== null) {
@@ -870,11 +1164,34 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
     };
     window.addEventListener('keydown', onEsc);
     window.addEventListener('resize', onWinResize);
+
+    if (typeof ResizeObserver !== 'undefined') {
+      stageBodyRo = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const h = entry.contentRect.height;
+          if (h > 0) setStageBodyCompact(h < 196);
+        }
+      });
+      if (stageBodyRef) stageBodyRo.observe(stageBodyRef);
+    }
+
     onCleanup(() => {
       window.removeEventListener('keydown', onEsc);
       window.removeEventListener('resize', onWinResize);
+      stageBodyRo?.disconnect();
+      stageBodyRo = null;
     });
   });
+
+  const bindStageBodyRef = (el: HTMLDivElement) => {
+    stageBodyRef = el;
+    stageBodyRo?.disconnect();
+    if (el) {
+      stageBodyRo?.observe(el);
+      const h = el.getBoundingClientRect().height;
+      if (h > 0) setStageBodyCompact(h < 196);
+    }
+  };
 
   const minFloatY = () => Math.round(Math.max(28, 28 * uiScale()) + 4);
 
@@ -1003,12 +1320,47 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
       if (!liveVoiceStats().active) return 0;
       return levelToPct(Math.max(liveVoiceStats().rmsL, liveVoiceStats().rmsR));
     }
+    const peerPref = getPeerAudioPref(m.handle);
+    if (peerPref.muted || peerPref.volumePct <= 0) return 0;
+    const gainScale = peerPref.volumePct / 100;
     const raw = Math.max(
       remoteVoicePeers()[m.handle]?.rms ?? 0,
       webrtcCallTelemetry().peers[m.handle]?.rxAudioLevel ?? 0,
     );
-    if (raw > 1e-5) return levelToPct(raw);
-    return m.speaking ? 36 : 0;
+    if (raw > 1e-5) return levelToPct(raw * gainScale);
+    return m.speaking ? Math.min(100, Math.round(36 * gainScale)) : 0;
+  };
+
+  const dmCallPeerHandle = createMemo<string | null>(() => {
+    const room = connectedVoiceRoomId() ?? callSession().roomId;
+    if (!room || !room.startsWith('dm:')) return callSession().peerHandle || null;
+    const myH = localHandle();
+    return (
+      callSession().peerHandle ||
+      room
+        .split(':')
+        .slice(1)
+        .find((h) => h && h !== myH) ||
+      null
+    );
+  });
+
+  const hasSideChatTarget = createMemo<boolean>(() => {
+    if (activeNavMode() !== 'home') return true;
+    if (homeSubView() === 'dms' && activeDmId()) return true;
+    return Boolean(dmCallPeerHandle());
+  });
+
+  const handleToggleSideChat = () => {
+    if (activeNavMode() === 'home' && (homeSubView() !== 'dms' || !activeDmId())) {
+      const peer = dmCallPeerHandle();
+      if (peer) {
+        openFriendDm(peer);
+        if (!callChatDrawerOpen()) toggleCallChatDrawer();
+      }
+      return;
+    }
+    toggleCallChatDrawer();
   };
 
   const stageInner = () => (
@@ -1135,16 +1487,30 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
               <button
                 type="button"
                 class={`win98-btn nt98-tile-btn ${
-                  callChatDrawerOpen() ? 'win98-btn-primary is-active' : ''
+                  callChatDrawerOpen() &&
+                  (activeNavMode() !== 'home' || (homeSubView() === 'dms' && Boolean(activeDmId())))
+                    ? 'win98-btn-primary is-active'
+                    : ''
                 }`}
-                aria-pressed={callChatDrawerOpen()}
-                onClick={() => toggleCallChatDrawer()}
+                disabled={!hasSideChatTarget()}
+                aria-pressed={
+                  callChatDrawerOpen() &&
+                  (activeNavMode() !== 'home' || (homeSubView() === 'dms' && Boolean(activeDmId())))
+                }
+                onClick={handleToggleSideChat}
                 data-tip-title={callChatDrawerOpen() ? 'Hide Side Chat' : 'Show Side Chat'}
-                data-tip="Toggle the compact side chat drawer during an active call to give full width to video streams and participant avatars."
+                data-tip={
+                  hasSideChatTarget()
+                    ? 'Toggle the compact side chat drawer during an active call to give full width to video streams and participant avatars.'
+                    : 'Open a Direct Message or Server Channel to show side chat alongside your call.'
+                }
               >
                 <Nt98Icon name="chat" />{' '}
                 <span class="nt98-btn-label-full">
-                  {callChatDrawerOpen() ? 'Hide Chat' : 'Chat'}
+                  {callChatDrawerOpen() &&
+                  (activeNavMode() !== 'home' || (homeSubView() === 'dms' && Boolean(activeDmId())))
+                    ? 'Hide Chat'
+                    : 'Chat'}
                 </span>
               </button>
             </Show>
@@ -1155,7 +1521,8 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
       {/* Stage Video & Participant Theater Canvas */}
       <div
         class={`nt98-stage-body ${hasVideoTiles() ? 'has-video' : 'is-voice-only'}`}
-        ref={stageBodyRef}
+        data-testid="nt98-stage-body"
+        ref={bindStageBodyRef}
       >
         <Show
           when={focusedTileId()}
@@ -1189,14 +1556,61 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
                       <div class="nt98-theater-avatar-grid">
                         <For each={displayParticipants()}>
                           {(m) => {
+                            const isRemote = () => m.handle !== localHandle();
+                            const peerPref = () => getPeerAudioPref(m.handle);
                             const peerMetrics = () => webrtcCallTelemetry().peers[m.handle];
                             const meterPct = () => participantAudioPct(m);
-                            const speakingNow = () => !m.micMuted && (m.speaking || meterPct() > 8);
+                            const speakingNow = () =>
+                              !m.micMuted && !peerPref().muted && (m.speaking || meterPct() > 8);
+                            const openPeerMenuFromCard = (
+                              x: number,
+                              y: number,
+                              trigger: HTMLElement | null,
+                            ) => {
+                              if (!isRemote()) return;
+                              openPeerAudioMenu(
+                                m.handle,
+                                m.displayName || `@${m.handle}`,
+                                { x, y },
+                                trigger,
+                              );
+                            };
                             return (
                               <div
                                 class={`nt98-theater-participant-card ${
                                   speakingNow() ? 'is-speaking' : ''
                                 }`}
+                                data-peer-handle={m.handle}
+                                role={isRemote() ? 'button' : undefined}
+                                tabIndex={isRemote() ? 0 : undefined}
+                                aria-label={
+                                  isRemote()
+                                    ? `${m.displayName || `@${m.handle}`} — click or press Enter to adjust 0–200% local volume or mute`
+                                    : undefined
+                                }
+                                style={isRemote() ? { cursor: 'pointer' } : undefined}
+                                onClick={(e) => {
+                                  if (!isRemote()) return;
+                                  const r = e.currentTarget.getBoundingClientRect();
+                                  openPeerMenuFromCard(
+                                    e.clientX || r.left + 12,
+                                    e.clientY || r.bottom,
+                                    e.currentTarget,
+                                  );
+                                }}
+                                onContextMenu={(e) => {
+                                  if (!isRemote()) return;
+                                  e.preventDefault();
+                                  openPeerMenuFromCard(e.clientX, e.clientY, e.currentTarget);
+                                }}
+                                onKeyDown={(e) => {
+                                  if (!isRemote()) return;
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    const r = e.currentTarget.getBoundingClientRect();
+                                    openPeerMenuFromCard(r.left + 12, r.bottom, e.currentTarget);
+                                  }
+                                }}
                               >
                                 <div
                                   class="nt98-theater-avatar-box"
@@ -1214,23 +1628,29 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
                                   <span>·</span>
                                   <span
                                     style={{
-                                      color: m.micMuted
-                                        ? 'var(--nt98-status-danger)'
-                                        : speakingNow()
-                                          ? 'var(--nt98-status-accent)'
-                                          : 'var(--nt98-ui-muted)',
+                                      color:
+                                        m.micMuted || (isRemote() && peerPref().muted)
+                                          ? 'var(--nt98-status-danger)'
+                                          : speakingNow()
+                                            ? 'var(--nt98-status-accent)'
+                                            : 'var(--nt98-ui-muted)',
                                     }}
                                   >
-                                    {m.micMuted
-                                      ? 'Mic Muted'
-                                      : m.speakerDeafened
-                                        ? 'Deafened'
-                                        : speakingNow()
-                                          ? 'Speaking'
-                                          : m.voiceRoomId
-                                            ? 'Connected'
-                                            : 'Ringing...'}
+                                    {isRemote() && peerPref().muted
+                                      ? 'Locally Muted'
+                                      : m.micMuted
+                                        ? 'Mic Muted'
+                                        : m.speakerDeafened
+                                          ? 'Deafened'
+                                          : speakingNow()
+                                            ? 'Speaking'
+                                            : m.voiceRoomId
+                                              ? 'Connected'
+                                              : 'Ringing...'}
                                   </span>
+                                  <Show when={isRemote() && !peerPref().muted && peerPref().volumePct !== 100}>
+                                    <span>· {peerPref().volumePct}%</span>
+                                  </Show>
                                   <Show when={peerMetrics() && peerMetrics()!.rttMs > 0}>
                                     <span>· {Math.round(peerMetrics()!.rttMs)} ms</span>
                                   </Show>
@@ -1238,13 +1658,14 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
                                     style={{
                                       display: 'inline-flex',
                                       gap: '3px',
-                                      color: m.micMuted
-                                        ? 'var(--nt98-status-danger)'
-                                        : 'var(--nt98-status-accent)',
+                                      color:
+                                        m.micMuted || (isRemote() && peerPref().muted)
+                                          ? 'var(--nt98-status-danger)'
+                                          : 'var(--nt98-status-accent)',
                                     }}
                                   >
                                     <Nt98Icon name={m.micMuted ? 'mic-off' : 'mic'} />
-                                    <Show when={m.speakerDeafened}>
+                                    <Show when={m.speakerDeafened || (isRemote() && peerPref().muted)}>
                                       <Nt98Icon name="speaker-off" />
                                     </Show>
                                   </span>
@@ -1260,7 +1681,9 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
                                 >
                                   <div
                                     class={`nt98-participant-meter-fill ${
-                                      m.micMuted ? 'is-muted' : ''
+                                      m.micMuted || (isRemote() && peerPref().muted)
+                                        ? 'is-muted'
+                                        : ''
                                     }`}
                                     style={{ width: `${meterPct()}%` }}
                                   />
@@ -1337,20 +1760,79 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
         </Show>
       </div>
 
-      {/* Unified Per-Participant Avatar + Sound Meter Ribbon alongside active Video / Screen Tiles */}
-      <Show when={hasVideoTiles() && !focusedTileId() && displayParticipants().length > 0}>
+      {/* Unified Per-Participant Avatar + Sound Meter Ribbon alongside active Video / Screen Tiles
+          (auto-hides when stage body is vertically cramped < 196px at 960x600 @ 150%) */}
+      <Show
+        when={
+          hasVideoTiles() &&
+          !focusedTileId() &&
+          !stageBodyCompact() &&
+          displayParticipants().length > 0
+        }
+      >
         <div class="nt98-stage-voice-strip nt98-theater-participant-ribbon">
           <For each={displayParticipants()}>
             {(m) => {
+              const isRemote = () => m.handle !== localHandle();
+              const peerPref = () => getPeerAudioPref(m.handle);
               const meterPct = () => participantAudioPct(m);
-              const speakingNow = () => !m.micMuted && (m.speaking || meterPct() > 8);
+              const speakingNow = () =>
+                !m.micMuted && !peerPref().muted && (m.speaking || meterPct() > 8);
+              const openPeerMenuFromChip = (
+                x: number,
+                y: number,
+                trigger: HTMLElement | null,
+              ) => {
+                if (!isRemote()) return;
+                openPeerAudioMenu(
+                  m.handle,
+                  m.displayName || `@${m.handle}`,
+                  { x, y },
+                  trigger,
+                );
+              };
               return (
                 <div
                   class={`nt98-ribbon-participant-chip ${speakingNow() ? 'is-speaking' : ''}`}
+                  data-peer-handle={m.handle}
+                  role={isRemote() ? 'button' : undefined}
+                  tabIndex={isRemote() ? 0 : undefined}
+                  aria-label={
+                    isRemote()
+                      ? `${m.displayName || `@${m.handle}`} — click or press Enter to adjust 0–200% local volume or mute`
+                      : undefined
+                  }
+                  style={isRemote() ? { cursor: 'pointer' } : undefined}
+                  onClick={(e) => {
+                    if (!isRemote()) return;
+                    const r = e.currentTarget.getBoundingClientRect();
+                    openPeerMenuFromChip(
+                      e.clientX || r.left + 8,
+                      e.clientY || r.top,
+                      e.currentTarget,
+                    );
+                  }}
+                  onContextMenu={(e) => {
+                    if (!isRemote()) return;
+                    e.preventDefault();
+                    openPeerMenuFromChip(e.clientX, e.clientY, e.currentTarget);
+                  }}
+                  onKeyDown={(e) => {
+                    if (!isRemote()) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      const r = e.currentTarget.getBoundingClientRect();
+                      openPeerMenuFromChip(r.left + 8, r.top, e.currentTarget);
+                    }
+                  }}
                   data-tip-title={`${m.displayName || m.handle} (@${m.handle})`}
-                  data-tip={`${m.micMuted ? 'Mic muted' : 'Mic live'} · ${
-                    m.cameraOn ? 'Camera on' : 'Camera off'
-                  }${m.screenOn ? ' · Sharing screen' : ''}`}
+                  data-tip={`${m.micMuted ? 'Mic muted' : 'Mic live'}${
+                    isRemote()
+                      ? ` · Local ${peerPref().muted ? 'Muted' : `${peerPref().volumePct}%`}`
+                      : ''
+                  } · ${m.cameraOn ? 'Camera on' : 'Camera off'}${
+                    m.screenOn ? ' · Sharing screen' : ''
+                  }`}
                 >
                   <div class="nt98-ribbon-participant-top">
                     <div
@@ -1391,13 +1873,19 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
                         'align-items': 'center',
                         gap: '3px',
                         'flex-shrink': 0,
-                        color: m.micMuted
-                          ? 'var(--nt98-status-danger)'
-                          : 'var(--nt98-status-accent)',
+                        color:
+                          m.micMuted || (isRemote() && peerPref().muted)
+                            ? 'var(--nt98-status-danger)'
+                            : 'var(--nt98-status-accent)',
                       }}
                     >
+                      <Show when={isRemote() && (peerPref().muted || peerPref().volumePct !== 100)}>
+                        <span style={{ 'font-size': '0.62rem', 'font-weight': '700' }}>
+                          {peerPref().muted ? '0%' : `${peerPref().volumePct}%`}
+                        </span>
+                      </Show>
                       <Nt98Icon name={m.micMuted ? 'mic-off' : 'mic'} />
-                      <Show when={m.speakerDeafened}>
+                      <Show when={m.speakerDeafened || (isRemote() && peerPref().muted)}>
                         <Nt98Icon name="speaker-off" />
                       </Show>
                       <Show when={m.cameraOn}>
@@ -1418,7 +1906,9 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
                     aria-valuenow={meterPct()}
                   >
                     <div
-                      class={`nt98-participant-meter-fill ${m.micMuted ? 'is-muted' : ''}`}
+                      class={`nt98-participant-meter-fill ${
+                        m.micMuted || (isRemote() && peerPref().muted) ? 'is-muted' : ''
+                      }`}
                       style={{ width: `${meterPct()}%` }}
                     />
                   </div>
@@ -1428,6 +1918,7 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
           </For>
         </div>
       </Show>
+      <PeerAudioPopoverHost />
     </>
   );
 
@@ -1460,24 +1951,70 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
             data-tip-title="Drag Media Stage"
             data-tip="Drag this title bar to move the floating media stage anywhere over the app."
           >
-            <span class="nt98-float-title">▣ {stageTargetTitle()} — Floating</span>
+            <span class="nt98-float-title">
+              <Nt98Icon name="window" /> <span>{stageTargetTitle()} — Floating</span>
+            </span>
             <button
               type="button"
               class="win98-btn nt98-caption-btn"
+              aria-label="Dock floating media stage back"
               onPointerDown={(e) => e.stopPropagation()}
               onClick={() => updateLayoutConfig({ mediaStageDock: 'top', preset: 'custom' })}
               data-tip-title="Dock Back"
               data-tip="Snap the floating media stage back into the top dock."
             >
-              ▭
+              <Nt98Icon name="dock-return" />
             </button>
           </div>
           {stageInner()}
           <div
             class="nt98-float-resize"
+            role="separator"
+            tabIndex={0}
+            aria-label="Resize floating media stage (Arrow keys to resize, Enter to reset size)"
             onPointerDown={resizeFloat}
+            onKeyDown={(e) => {
+              const cur = floatRect();
+              const bounds = scaledMinBounds();
+              const minW = Math.max(300, bounds.centerMinW);
+              const minH = hasVideoTiles() ? bounds.stageVideoMinH : bounds.stageVoiceMinH;
+              const { w: vw, h: vh } = viewportSize();
+              if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                e.preventDefault();
+                updateLayoutConfig({
+                  mediaStageFloating: {
+                    ...cur,
+                    width: clamp(
+                      cur.width + (e.key === 'ArrowRight' ? 20 : -20),
+                      minW,
+                      Math.max(minW, vw - cur.x),
+                    ),
+                  },
+                  preset: 'custom',
+                });
+              } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault();
+                updateLayoutConfig({
+                  mediaStageFloating: {
+                    ...cur,
+                    height: clamp(
+                      cur.height + (e.key === 'ArrowDown' ? 20 : -20),
+                      minH,
+                      Math.max(minH, vh - cur.y),
+                    ),
+                  },
+                  preset: 'custom',
+                });
+              } else if (e.key === 'Enter' || e.key === 'Home') {
+                e.preventDefault();
+                updateLayoutConfig({
+                  mediaStageFloating: { ...cur, width: 560, height: 360 },
+                  preset: 'custom',
+                });
+              }
+            }}
             data-tip-title="Resize Media Stage"
-            data-tip="Drag the bottom-right corner to resize the floating media stage."
+            data-tip="Drag the bottom-right corner or use Arrow keys to resize the floating media stage."
           />
         </section>
       </Show>

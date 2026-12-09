@@ -3,10 +3,20 @@
    - Mounted globally in App.tsx (visible on both Desktop and Mobile whenever
      callSession().phase === 'incoming_ringing' || 'outgoing_ringing')
    - Plays a clean retro WebAudio dual-beep ring chime on incoming calls
+     (tracks ONLY `isSpeakerDeafened()` memo so mic/volume changes never
+     restart the AudioContext or double-chime!)
    - Strictly 0px corner geometry, zero blur shaders, Nt98Icon SVGs only
    ========================================================================== */
 
-import { type Component, Show, createEffect, createSignal, onCleanup } from 'solid-js';
+import {
+  type Component,
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  untrack,
+} from 'solid-js';
 import {
   acceptIncomingCall,
   callSession,
@@ -59,11 +69,13 @@ function playDualBeepChime(ctx: AudioContext, gainScale: number): void {
 }
 
 export const IncomingCallBanner: Component = () => {
+  let bannerRef: HTMLDivElement | undefined;
   const [ringSilenced, setRingSilenced] = createSignal(false);
 
   const phase = () => callSession().phase;
   const isRinging = () => phase() === 'incoming_ringing' || phase() === 'outgoing_ringing';
   const isIncoming = () => phase() === 'incoming_ringing';
+  const isSpeakerDeafened = createMemo(() => Boolean(deviceState().speakerDeafened));
 
   const peerLabel = () => {
     const s = callSession();
@@ -82,7 +94,7 @@ export const IncomingCallBanner: Component = () => {
 
   // Clean retro WebAudio dual-beep ring chime while incoming call is ringing
   createEffect(() => {
-    if (!isIncoming() || ringSilenced() || deviceState().speakerDeafened) {
+    if (!isIncoming() || ringSilenced() || isSpeakerDeafened()) {
       return;
     }
     const Ctor = resolveAudioContextCtor();
@@ -97,8 +109,9 @@ export const IncomingCallBanner: Component = () => {
     if (!ctx) return;
 
     const triggerChime = () => {
-      if (!ctx || deviceState().speakerDeafened || ringSilenced()) return;
-      const volScale = Math.max(0, Math.min(2, (deviceState().outputVolumePct ?? 100) / 100));
+      if (!ctx || untrack(isSpeakerDeafened) || untrack(ringSilenced)) return;
+      const dev = untrack(deviceState);
+      const volScale = Math.max(0, Math.min(2, (dev.outputVolumePct ?? 100) / 100));
       playDualBeepChime(ctx, volScale);
     };
 
@@ -127,14 +140,54 @@ export const IncomingCallBanner: Component = () => {
     });
   });
 
+  // Accessible alertdialog Escape dismissal (Decline incoming / Cancel outgoing) + polite focus
+  createEffect(() => {
+    if (!isRinging() || typeof window === 'undefined') return;
+    const prevActive = document.activeElement as HTMLElement | null;
+    const isTypingInField =
+      prevActive &&
+      (prevActive.tagName === 'INPUT' ||
+        prevActive.tagName === 'TEXTAREA' ||
+        prevActive.isContentEditable);
+    if (!isTypingInField) {
+      queueMicrotask(() => {
+        bannerRef?.querySelector<HTMLButtonElement>('button')?.focus();
+      });
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (isIncoming()) {
+          void declineIncomingCall();
+        } else {
+          hangUpCall();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    onCleanup(() => {
+      window.removeEventListener('keydown', onKeyDown);
+    });
+  });
+
   const btnStyle = () =>
     isMobileViewport()
-      ? ({ 'min-height': '44px', padding: '8px 12px', 'font-size': '13px', 'font-weight': '700' } as const)
+      ? ({
+          'min-height': 'var(--nt98-mobile-touch-min, 48px)',
+          'min-width': 'var(--nt98-mobile-touch-min, 48px)',
+          padding: '8px 12px',
+          'font-size': '13px',
+          'font-weight': '700',
+        } as const)
       : ({ padding: '4px 10px', 'font-size': '0.74rem', 'font-weight': '700' } as const);
 
   return (
     <Show when={isRinging()}>
       <div
+        ref={bannerRef}
         class={`nt98-call-ring-banner win98-window-frame ${
           isIncoming() ? 'is-incoming' : 'is-outgoing'
         } ${isMobileViewport() ? 'is-mobile' : 'is-desktop'}`}
@@ -176,7 +229,12 @@ export const IncomingCallBanner: Component = () => {
           </span>
         </div>
 
-        <div class="nt98-call-ring-actions">
+        <div
+          class="nt98-call-ring-actions"
+          style={
+            isMobileViewport() ? { gap: 'var(--nt98-mobile-touch-gap, 8px)' } : undefined
+          }
+        >
           <Show
             when={isIncoming()}
             fallback={
@@ -220,7 +278,12 @@ export const IncomingCallBanner: Component = () => {
                 class="win98-btn"
                 style={
                   isMobileViewport()
-                    ? { 'min-height': '44px', padding: '8px 10px', 'font-size': '12px' }
+                    ? {
+                        'min-height': 'var(--nt98-mobile-touch-min, 48px)',
+                        'min-width': 'var(--nt98-mobile-touch-min, 48px)',
+                        padding: '8px 10px',
+                        'font-size': '12px',
+                      }
                     : { padding: '4px 8px', 'font-size': '0.7rem' }
                 }
                 onClick={() => setRingSilenced(true)}

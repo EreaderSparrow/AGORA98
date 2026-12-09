@@ -133,6 +133,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
   let intersectionObserver: IntersectionObserver | null = null;
   const ackedReceiptIds = new Set<string>();
   let sendChildAction: ((type: string, payload?: unknown) => void) | null = null;
+  let pinnedBeforeClickThrough = false;
 
   const observePopoutMessageRow = (el: HTMLDivElement, channelId: string, messageId: string) => {
     if (!intersectionObserver) return;
@@ -173,22 +174,39 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
   };
 
   const applyWindowClickThrough = async (ignore: boolean) => {
-    setClickThrough(ignore);
-    if (ignore && !pinned()) {
-      setPinned(true);
-      void ipcSetAlwaysOnTop(true);
+    const wasClickThrough = clickThrough();
+    if (ignore) {
+      if (!wasClickThrough) {
+        pinnedBeforeClickThrough = pinned();
+      }
+      setClickThrough(true);
+      if (!pinned()) {
+        setPinned(true);
+        void ipcSetAlwaysOnTop(true);
+      }
+    } else {
+      setClickThrough(false);
+      setPinned(pinnedBeforeClickThrough);
+      void ipcSetAlwaysOnTop(pinnedBeforeClickThrough);
     }
+    const desiredAlwaysOnTop = ignore ? true : pinnedBeforeClickThrough;
     if (isTauriRuntime()) {
       try {
         const { invoke } = await import('@tauri-apps/api/core');
-        await invoke('set_window_click_through', { windowLabel, ignore });
+        await invoke('set_window_click_through', {
+          windowLabel,
+          ignore,
+          alwaysOnTop: desiredAlwaysOnTop,
+        });
         return;
       } catch {
         // Fallback to Tauri v2 Window API if custom IPC command is unavailable
       }
       try {
         const { getCurrentWindow } = await import('@tauri-apps/api/window');
-        await getCurrentWindow().setIgnoreCursorEvents(ignore);
+        const win = getCurrentWindow();
+        await win.setIgnoreCursorEvents(ignore);
+        await win.setAlwaysOnTop(desiredAlwaysOnTop);
       } catch {
         // Non-Tauri browser preview
       }
@@ -407,6 +425,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
 
   const togglePin = () => {
     const next = !pinned();
+    pinnedBeforeClickThrough = next;
     setPinned(next);
     // Keep Ghost Bar strictly user-controlled (never auto-force ghostBar when pinning!)
     void ipcSetAlwaysOnTop(next);

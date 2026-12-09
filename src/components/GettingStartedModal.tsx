@@ -1226,7 +1226,13 @@ export const GettingStartedModal: Component = () => {
                         </div>
                       }
                     >
-                      <div style={{ display: 'flex', 'flex-direction': 'column', gap: '6px' }}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          'flex-direction': 'column',
+                          gap: 'var(--nt98-mobile-touch-gap, 8px)',
+                        }}
+                      >
                         <a
                           href={GITHUB_LATEST_RELEASE_URL}
                           target="_blank"

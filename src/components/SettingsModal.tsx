@@ -5291,13 +5291,12 @@ export const SettingsModal: Component = () => {
                                           __NT98_ANDROID__?: { installPendingApk?: () => unknown };
                                         }
                                       ).__NT98_ANDROID__;
-                                      const hasDirectInstall =
-                                        typeof androidBridge?.installPendingApk === 'function';
-                                      androidBridge?.installPendingApk?.();
-                                      window.dispatchEvent(
-                                        new CustomEvent('nt98:apk-install-request'),
-                                      );
-                                      if (!hasDirectInstall) {
+                                      if (typeof androidBridge?.installPendingApk === 'function') {
+                                        androidBridge.installPendingApk();
+                                      } else {
+                                        window.dispatchEvent(
+                                          new CustomEvent('nt98:apk-install-request'),
+                                        );
                                         void handleInstallOrDownload();
                                       }
                                     }

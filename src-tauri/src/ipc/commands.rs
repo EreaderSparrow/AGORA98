@@ -86,6 +86,7 @@ pub mod direct {
     use std::process::{Command, Stdio};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    #[cfg(not(target_os = "android"))]
     use sha2::{Digest, Sha256};
     use zeroize::Zeroize;
 
@@ -108,7 +109,20 @@ pub mod direct {
         "https://github.com/EreaderSparrow/AGORA98/releases/latest";
     pub const GITHUB_RELEASES_API_URL: &str =
         "https://api.github.com/repos/EreaderSparrow/AGORA98/releases/latest";
-    const LOCAL_RELAY_ENDPOINT: &str = "http://127.0.0.1:8798";
+    const LOCAL_RELAY_ENDPOINT: &str = "http://127.0.0.1:4198";
+    const LEGACY_LOCAL_RELAY_ENDPOINT: &str = "http://127.0.0.1:8798";
+
+    #[cfg(target_os = "windows")]
+    fn configure_hidden_cmd(cmd: &mut Command) -> &mut Command {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn configure_hidden_cmd(cmd: &mut Command) -> &mut Command {
+        cmd
+    }
 
     #[inline]
     fn now_unix_ms() -> u64 {
@@ -261,7 +275,18 @@ pub mod direct {
         {
             let shared_dl = PathBuf::from("/storage/emulated/0/Download/AGORA98");
             if std::fs::create_dir_all(&shared_dl).is_ok() {
-                return shared_dl;
+                // Verify POSIX write access (Android 11+ Scoped Storage may deny writes inside shared Download/)
+                let probe = shared_dl.join(".nt98_write_probe");
+                if std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&probe)
+                    .is_ok()
+                {
+                    let _ = std::fs::remove_file(&probe);
+                    return shared_dl;
+                }
             }
         }
         if let Some(home) = std::env::var_os("HOME") {
@@ -323,6 +348,7 @@ pub mod direct {
         Ok(out)
     }
 
+    #[cfg(not(target_os = "android"))]
     fn bytes_to_hex_lower(bytes: &[u8]) -> String {
         let mut out = String::with_capacity(bytes.len() * 2);
         for b in bytes {
@@ -332,17 +358,15 @@ pub mod direct {
         out
     }
 
-    fn is_local_relay_healthy() -> bool {
-        let addr: SocketAddr = "127.0.0.1:8798".parse().expect("valid loopback addr");
+    fn is_relay_port_healthy(port: u16) -> bool {
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
         let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
             return false;
         };
         let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
         let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-        if stream
-            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:8798\r\nConnection: close\r\n\r\n")
-            .is_err()
-        {
+        let req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        if stream.write_all(req.as_bytes()).is_err() {
             return false;
         }
         let mut resp = [0u8; 512];
@@ -355,10 +379,43 @@ pub mod direct {
         }
     }
 
+    fn probe_active_local_relay_endpoint() -> Option<&'static str> {
+        if is_relay_port_healthy(4198) {
+            Some(LOCAL_RELAY_ENDPOINT)
+        } else if is_relay_port_healthy(8798) {
+            Some(LEGACY_LOCAL_RELAY_ENDPOINT)
+        } else {
+            None
+        }
+    }
+
+    fn is_node_runnable(path: &Path) -> bool {
+        let mut cmd = Command::new(path);
+        cmd.arg("-v")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_hidden_cmd(&mut cmd)
+            .status()
+            .map(|st| st.success())
+            .unwrap_or(false)
+    }
+
     fn resolve_node_binary() -> PathBuf {
-        for candidate in ["/opt/homebrew/bin/node", "/usr/local/bin/node"] {
+        if let Some(env_bin) = std::env::var_os("NT98_NODE_BIN") {
+            let p = PathBuf::from(env_bin);
+            if p.is_file() && is_node_runnable(&p) {
+                return p;
+            }
+        }
+        for candidate in [
+            "/opt/homebrew/opt/node@24/bin/node",
+            "/usr/local/opt/node@24/bin/node",
+            "/opt/homebrew/bin/node",
+            "/usr/local/bin/node",
+        ] {
             let p = Path::new(candidate);
-            if p.is_file() {
+            if p.is_file() && is_node_runnable(p) {
                 return p.to_path_buf();
             }
         }
@@ -388,6 +445,10 @@ pub mod direct {
     /// 1. Returns live OS process RSS memory, CPU usage, minimized GPU (`0.0%`),
     /// MLS group count, and SFrame key-ring epochs.
     pub fn get_runtime_telemetry(state: &Nt98AppState) -> Nt98Result<RuntimeTelemetryDto> {
+        #[cfg(target_os = "android")]
+        if let Some((running, screen_off, pss_mb)) = crate::android_jni::take_android_fgs_status() {
+            state.set_android_foreground_service(running, screen_off, pss_mb);
+        }
         Ok(state.runtime_telemetry())
     }
 
@@ -584,6 +645,121 @@ pub mod direct {
         Ok(state.p2p.list_active_transfers(&channel_id))
     }
 
+    #[cfg(not(target_os = "android"))]
+    fn http_get_bytes(
+        url: &str,
+        max_secs: u64,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, String> {
+        let timeout_str = max_secs.to_string();
+        let curl_bin = if cfg!(target_os = "windows") { "curl.exe" } else { "curl" };
+        let mut cmd = Command::new(curl_bin);
+        cmd.args(["-fsSL", "--max-time", &timeout_str]);
+        for (k, v) in extra_headers {
+            cmd.arg("-H").arg(format!("{k}: {v}"));
+        }
+        cmd.arg(url);
+        let curl_res = configure_hidden_cmd(&mut cmd).output();
+        match curl_res {
+            Ok(out) if out.status.success() => return Ok(out.stdout),
+            Ok(out) => {
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(if stderr.is_empty() {
+                        format!("GitHub Releases fetch exited with status {}", out.status)
+                    } else {
+                        stderr
+                    });
+                }
+                #[cfg(target_os = "windows")]
+                let _ = out;
+            }
+            Err(err) => {
+                #[cfg(not(target_os = "windows"))]
+                return Err(format!("Unable to invoke updater HTTP client: {err}"));
+                #[cfg(target_os = "windows")]
+                let _ = err;
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let mut hdr_entries = Vec::new();
+            for (k, v) in extra_headers {
+                let ek = k.replace('\'', "''");
+                let ev = v.replace('\'', "''");
+                hdr_entries.push(format!("'{ek}'='{ev}'"));
+            }
+            let ps_url = url.replace('\'', "''");
+            let ps_script = format!(
+                "$ProgressPreference='SilentlyContinue'; $h=@{{{}}; (Invoke-WebRequest -UseBasicParsing -TimeoutSec {max_secs} -Headers $h -Uri '{ps_url}').Content",
+                hdr_entries.join(";")
+            );
+            let mut ps = Command::new("powershell.exe");
+            ps.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
+            match configure_hidden_cmd(&mut ps).output() {
+                Ok(out) if out.status.success() => return Ok(out.stdout),
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(if stderr.is_empty() {
+                        format!("PowerShell HTTP fetch exited with status {}", out.status)
+                    } else {
+                        stderr
+                    });
+                }
+                Err(err) => {
+                    return Err(format!("Unable to invoke Windows HTTP client: {err}"));
+                }
+            }
+        }
+        #[allow(unreachable_code)]
+        Err("Updater HTTP fetch unavailable".to_string())
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn http_download_to_file(url: &str, dest_path: &Path, max_secs: u64) -> Result<(), String> {
+        let timeout_str = max_secs.to_string();
+        let curl_bin = if cfg!(target_os = "windows") { "curl.exe" } else { "curl" };
+        let mut cmd = Command::new(curl_bin);
+        cmd.args(["-fsSL", "--max-time", &timeout_str, "-o"])
+            .arg(dest_path)
+            .arg(url);
+        match configure_hidden_cmd(&mut cmd).status() {
+            Ok(st) if st.success() => return Ok(()),
+            Ok(st) => {
+                #[cfg(not(target_os = "windows"))]
+                return Err(format!("Installer download failed with exit status {st}"));
+                #[cfg(target_os = "windows")]
+                let _ = st;
+            }
+            Err(err) => {
+                #[cfg(not(target_os = "windows"))]
+                return Err(format!("Unable to invoke download tool: {err}"));
+                #[cfg(target_os = "windows")]
+                let _ = err;
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let ps_url = url.replace('\'', "''");
+            let ps_dest = dest_path.display().to_string().replace('\'', "''");
+            let ps_script = format!(
+                "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -UseBasicParsing -TimeoutSec {max_secs} -Uri '{ps_url}' -OutFile '{ps_dest}'"
+            );
+            let mut ps = Command::new("powershell.exe");
+            ps.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
+            match configure_hidden_cmd(&mut ps).status() {
+                Ok(st) if st.success() => return Ok(()),
+                Ok(st) => return Err(format!("PowerShell download failed with exit status {st}")),
+                Err(err) => return Err(format!("Unable to invoke download tool: {err}")),
+            }
+        }
+        #[allow(unreachable_code)]
+        Err("Installer download unavailable".to_string())
+    }
+
     /// 13. Checks GitHub Releases (`EreaderSparrow/AGORA98`) for a newer release,
     /// matches the native OS/arch installer asset, and optionally extracts the expected
     /// SHA-256 digest from `SHA256SUMS.txt`. Never fails hard when offline.
@@ -592,7 +768,7 @@ pub mod direct {
         let current = current_version
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| APP_VERSION.to_string());
-        let (platform_label, asset_suffix) = native_installer_target();
+        let (platform_label, _asset_suffix) = native_installer_target();
 
         if std::env::var_os("AGORA98_OFFLINE_UPDATE_CHECK").is_some() {
             return Ok(AppUpdateCheckResult {
@@ -610,23 +786,34 @@ pub mod direct {
             });
         }
 
-        let output = Command::new("curl")
-            .args([
-                "-fsSL",
-                "--max-time",
-                "6",
-                "-H",
-                "Accept: application/vnd.github+json",
-                "-H",
-                concat!("User-Agent: AGORA98/", env!("CARGO_PKG_VERSION")),
-                GITHUB_RELEASES_API_URL,
-            ])
-            .output();
+        #[cfg(target_os = "android")]
+        {
+            return Ok(AppUpdateCheckResult {
+                checked_at_ms,
+                current_version: current.clone(),
+                latest_version: current,
+                update_available: false,
+                release_url: GITHUB_LATEST_RELEASE_URL.to_string(),
+                release_notes: String::new(),
+                recommended_asset_name: None,
+                recommended_asset_url: None,
+                sha256_expected: None,
+                platform_label: platform_label.to_string(),
+                error: Some("ANDROID_USE_FETCH_UPDATER: delegate to JS/Android release check".to_string()),
+            });
+        }
 
-        let body_bytes = match output {
-            Ok(out) if out.status.success() => out.stdout,
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        #[cfg(not(target_os = "android"))]
+        let body_bytes = match http_get_bytes(
+            GITHUB_RELEASES_API_URL,
+            6,
+            &[
+                ("Accept", "application/vnd.github+json"),
+                ("User-Agent", concat!("AGORA98/", env!("CARGO_PKG_VERSION"))),
+            ],
+        ) {
+            Ok(bytes) => bytes,
+            Err(err_msg) => {
                 return Ok(AppUpdateCheckResult {
                     checked_at_ms,
                     current_version: current.clone(),
@@ -638,30 +825,13 @@ pub mod direct {
                     recommended_asset_url: None,
                     sha256_expected: None,
                     platform_label: platform_label.to_string(),
-                    error: Some(if stderr.is_empty() {
-                        format!("GitHub Releases fetch exited with status {}", out.status)
-                    } else {
-                        stderr
-                    }),
-                });
-            }
-            Err(err) => {
-                return Ok(AppUpdateCheckResult {
-                    checked_at_ms,
-                    current_version: current.clone(),
-                    latest_version: current,
-                    update_available: false,
-                    release_url: GITHUB_LATEST_RELEASE_URL.to_string(),
-                    release_notes: String::new(),
-                    recommended_asset_name: None,
-                    recommended_asset_url: None,
-                    sha256_expected: None,
-                    platform_label: platform_label.to_string(),
-                    error: Some(format!("Unable to invoke updater HTTP client: {err}")),
+                    error: Some(err_msg),
                 });
             }
         };
 
+        #[cfg(not(target_os = "android"))]
+        {
         let json: serde_json::Value = match serde_json::from_slice(&body_bytes) {
             Ok(v) => v,
             Err(err) => {
@@ -699,7 +869,7 @@ pub mod direct {
             .unwrap_or("")
             .to_string();
 
-        let suffix_lower = asset_suffix.to_ascii_lowercase();
+        let suffix_lower = _asset_suffix.to_ascii_lowercase();
         let mut recommended_asset_name: Option<String> = None;
         let mut recommended_asset_url: Option<String> = None;
         let mut sums_url: Option<String> = None;
@@ -725,15 +895,10 @@ pub mod direct {
         let mut sha256_expected: Option<String> = None;
         if let (Some(url), Some(asset_name)) = (sums_url.as_deref(), recommended_asset_name.as_deref()) {
             if is_allowed_release_url(url) {
-                if let Ok(out) = Command::new("curl")
-                    .args(["-fsSL", "--max-time", "6", url])
-                    .output()
-                {
-                    if out.status.success() {
-                        let sums_text = String::from_utf8_lossy(&out.stdout);
-                        let parsed = parse_sha256_sums(&sums_text);
-                        sha256_expected = parsed.get(asset_name).cloned();
-                    }
+                if let Ok(sums_bytes) = http_get_bytes(url, 6, &[]) {
+                    let sums_text = String::from_utf8_lossy(&sums_bytes);
+                    let parsed = parse_sha256_sums(&sums_text);
+                    sha256_expected = parsed.get(asset_name).cloned();
                 }
             }
         }
@@ -753,6 +918,7 @@ pub mod direct {
             platform_label: platform_label.to_string(),
             error: None,
         })
+        }
     }
 
     /// 14. Downloads a release installer asset from the allowlisted GitHub repository,
@@ -777,32 +943,27 @@ pub mod direct {
             });
         };
 
+        #[cfg(target_os = "android")]
+        {
+            let _ = (trimmed_url, safe_name, expected_sha256);
+            return Ok(UpdateInstallResult {
+                ok: false,
+                path_or_action: "ANDROID_OTA_DELEGATE_NATIVE_BRIDGE: use window.__NT98_ANDROID__.downloadAndInstallApk".to_string(),
+            });
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
         let update_dir = std::env::temp_dir().join("agora98-updates");
         std::fs::create_dir_all(&update_dir)?;
         let dest_path = update_dir.join(&safe_name);
 
-        let dl_status = Command::new("curl")
-            .args(["-fsSL", "--max-time", "120", "-o"])
-            .arg(&dest_path)
-            .arg(trimmed_url)
-            .status();
-
-        match dl_status {
-            Ok(st) if st.success() => {}
-            Ok(st) => {
-                let _ = std::fs::remove_file(&dest_path);
-                return Ok(UpdateInstallResult {
-                    ok: false,
-                    path_or_action: format!("Installer download failed with exit status {st}"),
-                });
-            }
-            Err(err) => {
-                let _ = std::fs::remove_file(&dest_path);
-                return Ok(UpdateInstallResult {
-                    ok: false,
-                    path_or_action: format!("Unable to invoke download tool: {err}"),
-                });
-            }
+        if let Err(err_msg) = http_download_to_file(trimmed_url, &dest_path, 120) {
+            let _ = std::fs::remove_file(&dest_path);
+            return Ok(UpdateInstallResult {
+                ok: false,
+                path_or_action: err_msg,
+            });
         }
 
         if let Some(expected) = expected_sha256
@@ -833,13 +994,13 @@ pub mod direct {
         }
         #[cfg(target_os = "windows")]
         {
-            let _ = Command::new("cmd")
-                .args(["/C", "start", ""])
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "start", ""])
                 .arg(&dest_path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+                .stderr(Stdio::null());
+            let _ = configure_hidden_cmd(&mut cmd).spawn();
         }
         #[cfg(target_os = "linux")]
         {
@@ -855,20 +1016,20 @@ pub mod direct {
             ok: true,
             path_or_action: dest_path.display().to_string(),
         })
+        }
     }
 
-    /// 15. Detects or launches the local zero-trust blind relay on `http://127.0.0.1:8798`
-    /// in a single click so users can self-host an instant private LAN/local server.
+    /// 15. Detects or launches the local zero-trust blind relay on `http://127.0.0.1:4198`
+    /// (also honoring any active legacy instance on `:8798`) so users can self-host an instant private LAN/local server.
     /// Stores any spawned child daemon handle in [`Nt98AppState`] for clean shutdown on `RunEvent::Exit`.
     pub fn one_click_setup_local_relay(state: &Nt98AppState) -> Nt98Result<LocalRelaySetupStatus> {
-        if is_local_relay_healthy() {
+        if let Some(active_endpoint) = probe_active_local_relay_endpoint() {
             state.set_blind_relay_connected(true);
             return Ok(LocalRelaySetupStatus {
                 supported_in_tauri: true,
                 running: true,
-                local_endpoint: LOCAL_RELAY_ENDPOINT.to_string(),
-                detail: "Local zero-trust blind relay is already active on http://127.0.0.1:8798"
-                    .to_string(),
+                local_endpoint: active_endpoint.to_string(),
+                detail: format!("Local zero-trust blind relay is already active on {active_endpoint}"),
             });
         }
 
@@ -893,35 +1054,36 @@ pub mod direct {
         };
 
         let existing_path = std::env::var("PATH").unwrap_or_default();
+        let node_prefix = "/opt/homebrew/opt/node@24/bin:/usr/local/opt/node@24/bin:/opt/homebrew/bin:/usr/local/bin";
         let augmented_path = if existing_path.is_empty() {
-            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_string()
+            format!("{node_prefix}:/usr/bin:/bin")
         } else {
-            format!("/opt/homebrew/bin:/usr/local/bin:{existing_path}")
+            format!("{node_prefix}:{existing_path}")
         };
 
-        let spawn_res = Command::new(resolve_node_binary())
-            .arg(&script_path)
+        let mut cmd = Command::new(resolve_node_binary());
+        cmd.arg(&script_path)
             .env("PATH", augmented_path)
             .env("NT98_HOST", "127.0.0.1")
-            .env("NT98_PORT", "8798")
+            .env("NT98_PORT", "4198")
             .env("HOST", "127.0.0.1")
-            .env("PORT", "8798")
+            .env("PORT", "4198")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+            .stderr(Stdio::null());
+        let spawn_res = configure_hidden_cmd(&mut cmd).spawn();
 
         match spawn_res {
             Ok(child) => {
                 state.store_local_relay_child(child);
                 for _ in 0..25 {
-                    if is_local_relay_healthy() {
+                    if is_relay_port_healthy(4198) {
                         state.set_blind_relay_connected(true);
                         return Ok(LocalRelaySetupStatus {
                             supported_in_tauri: true,
                             running: true,
                             local_endpoint: LOCAL_RELAY_ENDPOINT.to_string(),
-                            detail: "Started local zero-trust blind relay on http://127.0.0.1:8798"
+                            detail: "Started local zero-trust blind relay on http://127.0.0.1:4198"
                                 .to_string(),
                         });
                     }
@@ -931,7 +1093,7 @@ pub mod direct {
                     supported_in_tauri: true,
                     running: false,
                     local_endpoint: LOCAL_RELAY_ENDPOINT.to_string(),
-                    detail: "Launched local relay process, waiting for http://127.0.0.1:8798/health to respond."
+                    detail: "Launched local relay process, waiting for http://127.0.0.1:4198/health to respond."
                         .to_string(),
                 })
             }
@@ -1041,6 +1203,77 @@ pub mod direct {
             aborted: is_abort,
         })
     }
+
+    const NATIVE_VAULT_FILENAME: &str = "nt98-identity-vault.v1.json";
+    const NATIVE_VAULT_BAK_FILENAME: &str = "nt98-identity-vault.v1.json.bak";
+
+    fn valid_vault_json_bytes(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        serde_json::from_str::<serde_json::Value>(trimmed)
+            .map(|v| v.is_object())
+            .unwrap_or(false)
+    }
+
+    /// Reads persisted identity vault JSON from `vault_dir`, automatically falling back
+    /// to `.bak` when the primary file is absent or corrupt.
+    pub fn read_native_identity_vault_from_dir(vault_dir: &Path) -> Nt98Result<Option<String>> {
+        let primary = vault_dir.join(NATIVE_VAULT_FILENAME);
+        if let Ok(raw) = std::fs::read_to_string(&primary) {
+            if valid_vault_json_bytes(&raw) {
+                return Ok(Some(raw));
+            }
+        }
+        let bak = vault_dir.join(NATIVE_VAULT_BAK_FILENAME);
+        if let Ok(raw_bak) = std::fs::read_to_string(&bak) {
+            if valid_vault_json_bytes(&raw_bak) {
+                return Ok(Some(raw_bak));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Atomically writes `payload_json` into `vault_dir/nt98-identity-vault.v1.json` via
+    /// `.tmp` + `sync_all()` + `.bak` rotation so updates never lose user credentials mid-crash.
+    pub fn write_native_identity_vault_to_dir(
+        vault_dir: &Path,
+        payload_json: &str,
+    ) -> Nt98Result<bool> {
+        if !valid_vault_json_bytes(payload_json) {
+            return Ok(false);
+        }
+        std::fs::create_dir_all(vault_dir)?;
+        let primary = vault_dir.join(NATIVE_VAULT_FILENAME);
+        let bak = vault_dir.join(NATIVE_VAULT_BAK_FILENAME);
+        let tmp = vault_dir.join(format!("{NATIVE_VAULT_FILENAME}.tmp"));
+
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)?;
+            file.write_all(payload_json.as_bytes())?;
+            file.flush()?;
+            file.sync_all()?;
+        }
+
+        if primary.is_file() {
+            if let Ok(existing) = std::fs::read_to_string(&primary) {
+                if valid_vault_json_bytes(&existing) {
+                    let _ = std::fs::write(&bak, existing.as_bytes());
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if primary.exists() {
+            let _ = std::fs::remove_file(&primary);
+        }
+        std::fs::rename(&tmp, &primary)?;
+        Ok(true)
+    }
 }
 
 #[cfg(not(feature = "tauri-shell"))]
@@ -1048,7 +1281,7 @@ pub use direct::*;
 
 #[cfg(feature = "tauri-shell")]
 pub mod tauri_adapters {
-    use tauri::{AppHandle, Emitter, State};
+    use tauri::{AppHandle, Emitter, Manager, State};
 
     use super::{
         direct, AppUpdateCheckResult, LocalRelaySetupStatus, P2pDownloadChunkResultDto,
@@ -1237,6 +1470,52 @@ pub mod tauri_adapters {
     ) -> Nt98Result<P2pDownloadFinishDto> {
         direct::p2p_finish_download(&state, transfer_id, abort)
     }
+
+    #[tauri::command]
+    pub fn read_native_identity_vault(app_handle: AppHandle) -> Nt98Result<Option<String>> {
+        let Ok(app_dir) = app_handle.path().app_data_dir() else {
+            return Ok(None);
+        };
+        direct::read_native_identity_vault_from_dir(&app_dir.join("vault"))
+    }
+
+    #[tauri::command]
+    pub fn write_native_identity_vault(
+        app_handle: AppHandle,
+        payload_json: String,
+    ) -> Nt98Result<bool> {
+        let app_dir = app_handle.path().app_data_dir().map_err(|e| {
+            crate::error::Nt98Error::Io(format!("app_data_dir unavailable: {e}"))
+        })?;
+        direct::write_native_identity_vault_to_dir(&app_dir.join("vault"), &payload_json)
+    }
+
+    #[tauri::command]
+    pub fn set_window_click_through(
+        app_handle: AppHandle,
+        window_label: Option<String>,
+        ignore: bool,
+    ) -> Nt98Result<bool> {
+        #[cfg(not(target_os = "android"))]
+        {
+            let label = window_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("main");
+            let Some(win) = app_handle.get_webview_window(label) else {
+                return Ok(false);
+            };
+            let _ = win.set_ignore_cursor_events(ignore);
+            let _ = win.set_always_on_top(true);
+            return Ok(true);
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = (app_handle, window_label, ignore);
+            Ok(false)
+        }
+    }
 }
 
 #[cfg(feature = "tauri-shell")]
@@ -1411,10 +1690,45 @@ mod tests {
         std::env::remove_var("AGORA98_NO_SPAWN_RELAY");
 
         assert!(status.supported_in_tauri);
-        assert_eq!(status.local_endpoint, "http://127.0.0.1:8798");
+        assert_eq!(status.local_endpoint, "http://127.0.0.1:4198");
         let json = serde_json::to_value(&status).unwrap();
         assert!(json.get("supportedInTauri").is_some());
         assert!(json.get("localEndpoint").is_some());
+    }
+
+    #[test]
+    fn native_identity_vault_atomic_write_and_bak_recovery() {
+        let vault_dir = std::env::temp_dir().join(format!(
+            "nt98-vault-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(read_native_identity_vault_from_dir(&vault_dir).unwrap().is_none());
+
+        assert!(!write_native_identity_vault_to_dir(&vault_dir, "not-json").unwrap());
+        let v1 = r#"{"format":"agora98-identity-backup-v4","profile":{"handle":"alice"}}"#;
+        assert!(write_native_identity_vault_to_dir(&vault_dir, v1).unwrap());
+        assert_eq!(
+            read_native_identity_vault_from_dir(&vault_dir).unwrap().as_deref(),
+            Some(v1)
+        );
+
+        let v2 = r#"{"format":"agora98-identity-backup-v4","profile":{"handle":"alice2"}}"#;
+        assert!(write_native_identity_vault_to_dir(&vault_dir, v2).unwrap());
+        assert_eq!(
+            read_native_identity_vault_from_dir(&vault_dir).unwrap().as_deref(),
+            Some(v2)
+        );
+
+        // Corrupt primary vault file and verify automatic recovery from `.bak` (`v1`)
+        std::fs::write(vault_dir.join("nt98-identity-vault.v1.json"), b"{corrupt").unwrap();
+        assert_eq!(
+            read_native_identity_vault_from_dir(&vault_dir).unwrap().as_deref(),
+            Some(v1)
+        );
+        let _ = std::fs::remove_dir_all(&vault_dir);
     }
 
     #[test]

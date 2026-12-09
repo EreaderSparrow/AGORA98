@@ -329,6 +329,8 @@ export interface BlindWireEnvelope {
   epoch: number;
   payload_b64: string;
   seq?: number;
+  replayed?: boolean;
+  no_replay?: boolean;
   transfer_id?: string;
   chunk_index?: number;
   total_chunks?: number;

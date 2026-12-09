@@ -18,8 +18,10 @@ pub mod media;
 pub mod net;
 pub mod state;
 
+#[cfg(all(feature = "tauri-shell", not(target_os = "android")))]
+use tauri::Emitter;
 #[cfg(feature = "tauri-shell")]
-use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use tauri::{Manager, RunEvent, WindowEvent};
 
 #[cfg(feature = "tauri-shell")]
 use crate::ipc::commands::tauri_adapters::{
@@ -28,9 +30,10 @@ use crate::ipc::commands::tauri_adapters::{
     get_close_to_tray_enabled, get_platform_media_capabilities, get_runtime_telemetry,
     list_ephemeral_transfers, one_click_setup_local_relay, p2p_finish_download,
     p2p_open_download_target, p2p_write_download_chunk, quit_application,
-    rotate_channel_mls_epoch, send_keystroke_datagram, set_close_to_tray_enabled,
-    set_relay_connection_state, set_tray_suspension_mode, start_ephemeral_p2p_offer,
-    stop_uncapped_screenshare,
+    read_native_identity_vault, rotate_channel_mls_epoch, send_keystroke_datagram,
+    set_close_to_tray_enabled, set_relay_connection_state, set_tray_suspension_mode,
+    set_window_click_through, start_ephemeral_p2p_offer, stop_uncapped_screenshare,
+    write_native_identity_vault,
 };
 #[cfg(feature = "tauri-shell")]
 use crate::state::Nt98AppState;
@@ -235,48 +238,95 @@ pub fn run() {
             p2p_open_download_target,
             p2p_write_download_chunk,
             p2p_finish_download,
+            read_native_identity_vault,
+            write_native_identity_vault,
+            set_window_click_through,
         ])
         .build(tauri::generate_context!())
         .expect("Fatal error while building NT98 Tauri v2 application");
 
-    app.run(|app_handle, event| {
-        if matches!(event, RunEvent::Exit) {
+    app.run(|app_handle, event| match event {
+        RunEvent::Exit => {
             if let Some(state) = app_handle.try_state::<Nt98AppState>() {
                 state.terminate_local_relay_child();
             }
         }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } => {
+            if !has_visible_windows {
+                if let Some(state) = app_handle.try_state::<Nt98AppState>() {
+                    state.set_tray_suspended(false);
+                }
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                }
+                let _ = app_handle.emit("nt98://tray-suspension-changed", false);
+            }
+        }
+        _ => {}
     });
 }
 
-/// Android JNI bridge for `dev.nt98.console.Nt98VoiceForegroundService`
-/// (`nativeOnServiceStarted` / `nativeOnServiceStopped`). Records foreground-service status
-/// into a process-wide slot; `run()` can fold it into `Nt98AppState` via
-/// [`take_android_fgs_status`].
-#[cfg(all(target_os = "android", feature = "os-native-sys"))]
+/// Android JNI bridge for `io.nt98.console.Nt98VoiceForegroundService`
+/// (`nativeOnServiceStarted` / `nativeOnServiceStopped`, plus legacy `dev.nt98.console` aliases).
+/// Records foreground-service status into [`FGS_STATUS`]; `get_runtime_telemetry()` folds it into
+/// [`Nt98AppState`] via [`take_android_fgs_status`].
+#[cfg(target_os = "android")]
 pub mod android_jni {
-    use jni::objects::JObject;
-    use jni::sys::{jboolean, jfloat};
-    use jni::JNIEnv;
+    use core::ffi::c_void;
     use parking_lot::Mutex;
 
     pub static FGS_STATUS: Mutex<Option<(bool, bool, f32)>> = Mutex::new(None);
 
+    #[inline]
+    fn record_started(screen_off: u8, pss_mb: f32) {
+        *FGS_STATUS.lock() = Some((true, screen_off != 0, pss_mb));
+    }
+
+    #[inline]
+    fn record_stopped() {
+        *FGS_STATUS.lock() = Some((false, false, 0.0));
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_nt98_console_Nt98VoiceForegroundService_nativeOnServiceStarted(
+        _env: *mut c_void,
+        _this: *mut c_void,
+        screen_off: u8,
+        pss_mb: f32,
+    ) {
+        record_started(screen_off, pss_mb);
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_nt98_console_Nt98VoiceForegroundService_nativeOnServiceStopped(
+        _env: *mut c_void,
+        _this: *mut c_void,
+    ) {
+        record_stopped();
+    }
+
     #[no_mangle]
     pub extern "system" fn Java_dev_nt98_console_Nt98VoiceForegroundService_nativeOnServiceStarted(
-        _env: JNIEnv,
-        _this: JObject,
-        screen_off: jboolean,
-        pss_mb: jfloat,
+        _env: *mut c_void,
+        _this: *mut c_void,
+        screen_off: u8,
+        pss_mb: f32,
     ) {
-        *FGS_STATUS.lock() = Some((true, screen_off != 0, pss_mb));
+        record_started(screen_off, pss_mb);
     }
 
     #[no_mangle]
     pub extern "system" fn Java_dev_nt98_console_Nt98VoiceForegroundService_nativeOnServiceStopped(
-        _env: JNIEnv,
-        _this: JObject,
+        _env: *mut c_void,
+        _this: *mut c_void,
     ) {
-        *FGS_STATUS.lock() = Some((false, false, 0.0));
+        record_stopped();
     }
 
     /// Returns the latest `(running, screen_off, pss_mb)` reported by the service.

@@ -57,6 +57,7 @@ interface AndroidNotificationBridge {
   postNotification?: (tag: string, title: string, body: string, category: string) => void;
   cancelNotification?: (tag: string) => void;
   requestNotificationPermission?: () => boolean;
+  areNotificationsEnabled?: () => boolean;
 }
 
 function getAndroidNotifBridge(): AndroidNotificationBridge | null {
@@ -375,10 +376,12 @@ export function evaluateNotificationDecision(
   };
 }
 
-export function isDocumentBackgrounded(): boolean {
+export function isDocumentBackgrounded(opts?: { treatBlurAsBackground?: boolean }): boolean {
   if (typeof document === 'undefined') return false;
-  if (document.visibilityState === 'hidden' || document.hidden) return true;
-  if (typeof document.hasFocus === 'function' && !document.hasFocus()) return true;
+  if (document.visibilityState === 'hidden' || Boolean(document.hidden)) return true;
+  if (opts?.treatBlurAsBackground && typeof document.hasFocus === 'function' && !document.hasFocus()) {
+    return true;
+  }
   return false;
 }
 
@@ -510,6 +513,13 @@ export function stopIncomingCallRingtoneLoop(): void {
 export function getSystemNotificationPermission(): 'granted' | 'denied' | 'default' | 'unsupported' {
   const android = getAndroidNotifBridge();
   if (android && typeof android.postNotification === 'function') {
+    if (typeof android.areNotificationsEnabled === 'function') {
+      try {
+        return android.areNotificationsEnabled() ? 'granted' : 'denied';
+      } catch {
+        return 'denied';
+      }
+    }
     return 'granted';
   }
   if (typeof Notification === 'undefined') return 'unsupported';
@@ -521,10 +531,21 @@ export async function requestSystemNotificationPermission(): Promise<
 > {
   const android = getAndroidNotifBridge();
   if (android) {
+    let reqOk: boolean | undefined;
     try {
-      android.requestNotificationPermission?.();
+      reqOk = android.requestNotificationPermission?.();
     } catch {
-      /* ignore */
+      reqOk = undefined;
+    }
+    if (typeof android.areNotificationsEnabled === 'function') {
+      try {
+        return android.areNotificationsEnabled() ? 'granted' : 'denied';
+      } catch {
+        return 'denied';
+      }
+    }
+    if (typeof reqOk === 'boolean') {
+      return reqOk ? 'granted' : 'denied';
     }
     return 'granted';
   }

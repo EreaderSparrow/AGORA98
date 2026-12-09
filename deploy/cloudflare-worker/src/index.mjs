@@ -50,7 +50,7 @@ const textDecoder = new TextDecoder();
 const SECURITY_HEADERS = Object.freeze({
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
-  'access-control-allow-headers': 'content-type, authorization',
+  'access-control-allow-headers': 'content-type, authorization, last-event-id',
   'access-control-max-age': '600',
   'cache-control': 'no-store',
   'x-content-type-options': 'nosniff',
@@ -315,7 +315,7 @@ export class Agora98BlindRelayDO {
   }
 
   fanout(env) {
-    const frame = `event: envelope\ndata: ${JSON.stringify(env)}\n\n`;
+    const frame = `id: ${env.seq}\nevent: envelope\ndata: ${JSON.stringify(env)}\n\n`;
     let delivered = 0;
     for (const sub of this.subscribers) {
       if (sub.closed) continue;
@@ -481,7 +481,7 @@ export class Agora98BlindRelayDO {
     if (b.kind === 'keystroke_dg') this.counters.routed_datagrams++;
     if (b.kind === 'sframe_media') this.counters.routed_sframe_packets++;
 
-    if (REPLAYABLE_KINDS.has(b.kind)) {
+    if (REPLAYABLE_KINDS.has(b.kind) && b.no_replay !== true) {
       let arr = this.tagReplay.get(b.routing_tag_hex);
       if (arr) {
         this.tagReplay.delete(b.routing_tag_hex);
@@ -585,6 +585,14 @@ export class Agora98BlindRelayDO {
       return errorResponse(400, 'INVALID_TAGS');
     }
     const client = (url.searchParams.get('client') ?? '').slice(0, 128);
+    const excludeClient = client || (url.searchParams.get('exclude') ?? '').slice(0, 128);
+    const sinceQuery = Number(url.searchParams.get('since') ?? 0);
+    const lastEventId = Number(request?.headers?.get?.('last-event-id') ?? 0);
+    const sinceSeq = Math.max(
+      0,
+      Number.isFinite(sinceQuery) && sinceQuery > 0 ? Math.floor(sinceQuery) : 0,
+      Number.isFinite(lastEventId) && lastEventId > 0 ? Math.floor(lastEventId) : 0,
+    );
 
     const { readable, writable } = new TransformStream();
     const writer = writable.getWriter();
@@ -621,12 +629,12 @@ export class Agora98BlindRelayDO {
         const list = this.tagReplay.get(tag);
         if (!list) continue;
         for (const env of list) {
-          if (env.sender_nonce !== client) backlog.push(env);
+          if (env.sender_nonce !== excludeClient && env.seq > sinceSeq) backlog.push(env);
         }
       }
       backlog.sort((a, b) => a.seq - b.seq);
       for (const env of backlog) {
-        sub.write(`event: envelope\ndata: ${JSON.stringify(env)}\n\n`);
+        sub.write(`id: ${env.seq}\nevent: envelope\ndata: ${JSON.stringify({ ...env, replayed: true })}\n\n`);
       }
     }
     sub.timer = setInterval(() => sub.write(': keepalive\n\n'), this.keepaliveMs);
@@ -849,7 +857,7 @@ export default {
     }
     const pathname = new URL(request.url).pathname;
     const ns = env?.BLIND_RELAY_DO ?? env?.RELAY_HUB;
-    if ((method === 'GET' || method === 'POST') && pathname === '/v1/blind/ice-servers' && !ns) {
+    if ((method === 'GET' || method === 'POST') && pathname === '/v1/blind/ice-servers') {
       const ip = extractClientIp(request);
       const allowed = await allowRequest(ip, 'ice', env);
       if (!allowed) {

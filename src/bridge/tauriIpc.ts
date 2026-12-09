@@ -842,10 +842,13 @@ export async function ipcCheckAppUpdate(
 ): Promise<AppUpdateCheckResult> {
   if (isTauriRuntime()) {
     try {
-      return await invoke<AppUpdateCheckResult>('check_app_update', {
+      const rustRes = await invoke<AppUpdateCheckResult>('check_app_update', {
         currentVersion,
         current_version: currentVersion,
       });
+      if (rustRes && (rustRes.error === null || rustRes.error === undefined)) {
+        return rustRes;
+      }
     } catch {
       // Fallback to browser GitHub Releases API check
     }
@@ -1227,4 +1230,43 @@ export async function ipcP2pFinishDownload(
     totalWrittenBytes: entry?.writtenBytes ?? 0,
     aborted: isAbort,
   };
+}
+
+export async function ipcReadNativeIdentityVault(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const raw = await invoke<string | null>('read_native_identity_vault');
+    return typeof raw === 'string' && raw.trim().length > 0 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function ipcWriteNativeIdentityVault(payloadJson: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>('write_native_identity_vault', {
+      payloadJson,
+      payload_json: payloadJson,
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function ipcSetWindowClickThrough(
+  windowLabel: string,
+  ignore: boolean,
+): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  const label = windowLabel.trim() || 'main';
+  try {
+    return await invoke<boolean>('set_window_click_through', {
+      windowLabel: label,
+      window_label: label,
+      ignore: Boolean(ignore),
+    });
+  } catch {
+    return false;
+  }
 }

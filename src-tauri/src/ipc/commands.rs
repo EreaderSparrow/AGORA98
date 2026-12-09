@@ -1495,6 +1495,7 @@ pub mod tauri_adapters {
         app_handle: AppHandle,
         window_label: Option<String>,
         ignore: bool,
+        always_on_top: Option<bool>,
     ) -> Nt98Result<bool> {
         #[cfg(not(target_os = "android"))]
         {
@@ -1507,14 +1508,14 @@ pub mod tauri_adapters {
                 return Ok(false);
             };
             let _ = win.set_ignore_cursor_events(ignore);
-            let _ = win.set_always_on_top(ignore);
+            let _ = win.set_always_on_top(always_on_top.unwrap_or(ignore));
             #[cfg(target_os = "macos")]
             let _ = win.set_visible_on_all_workspaces(ignore);
             return Ok(true);
         }
         #[cfg(target_os = "android")]
         {
-            let _ = (app_handle, window_label, ignore);
+            let _ = (app_handle, window_label, ignore, always_on_top);
             Ok(false)
         }
     }

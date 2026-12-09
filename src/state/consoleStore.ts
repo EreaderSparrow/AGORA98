@@ -5276,8 +5276,29 @@ export async function rehydrateStoreFromStorage(): Promise<boolean> {
   if (!rawProfile) return false;
 
   const prevHandle = sanitizeHandle(userProfile().handle);
+  const prevRelayUrl = relayClient.getConfiguredRelayUrl();
   const recovered = loadInitialProfileState(resolveLocalHandle());
   if (!recovered.profile.handle) return false;
+
+  const handleChanged = prevHandle !== recovered.profile.handle;
+  if (handleChanged) {
+    if (
+      connectedVoiceRoomId() !== null ||
+      callSession().phase !== 'idle' ||
+      screenEngine?.active ||
+      localCameraStream() !== null
+    ) {
+      await hangUpCallInternal(false);
+    }
+    for (const wsId of [...installedWorkspaceSecrets.keys()]) {
+      relayClient.unregisterWorkspace(wsId);
+      installedWorkspaceSecrets.delete(wsId);
+    }
+    if (prevHandle) {
+      relayClient.unregisterWorkspace(friendInboxGroupId(prevHandle));
+    }
+    friendInboxSecretsByHandle.clear();
+  }
 
   const netCfg = loadPersistedNetworkConfig();
   for (const [wsId, ws] of Object.entries(netCfg.workspaces)) {
@@ -5314,8 +5335,14 @@ export async function rehydrateStoreFromStorage(): Promise<boolean> {
     if (localStorage.getItem(DEVICE_STORAGE_KEY)) {
       setDeviceState({ ...loadDeviceSelection(), cameraActive: false });
     }
-    if (prevHandle !== recovered.profile.handle) {
+    if (handleChanged) {
+      setActiveDmId(null);
+      setMemberDirectoryByServer({});
+      setPresenceByServer({});
+      setLiveTransfers([]);
+      setSimTransfers([]);
       setMessagesByChannel(createSeededMessages());
+      setFriendsRaw([]);
     }
     setServersRaw(nextServers);
   });
@@ -5334,22 +5361,13 @@ export async function rehydrateStoreFromStorage(): Promise<boolean> {
       relayClient.registerGroup(ch.id, ch.mlsEpoch, srv.id);
     }
   }
-  if (nextServers.length > 0 && !nextServers.some((s) => s.id === activeServerId())) {
+  if (nextServers.length > 0 && (handleChanged || !nextServers.some((s) => s.id === activeServerId()))) {
     selectServer(nextServers[0].id);
   } else if (nextServers.length === 0) {
     batch(() => {
       setActiveServerId(EMPTY_SERVER.id);
       setActiveChannelId(EMPTY_CHANNEL.id);
     });
-  }
-
-  if (localStorage.getItem(DMS_STORAGE_KEY)) {
-    loadPersistedDms();
-  } else {
-    dmServerOf = {};
-    dmOriginServerHint = {};
-    setDmEpochs({});
-    setDmThreadsAll([]);
   }
 
   if (typeof window !== 'undefined') {
@@ -5370,8 +5388,24 @@ export async function rehydrateStoreFromStorage(): Promise<boolean> {
 
   if (localStorage.getItem(DMS_STORAGE_KEY)) {
     loadPersistedDms();
+  } else {
+    dmServerOf = {};
+    dmOriginServerHint = {};
+    setDmEpochs({});
+    setDmThreadsAll([]);
   }
   await Promise.all([loadAllPersistedHistories(), loadPersistedMemberDirectories()]);
+
+  if (
+    netCfg.relayUrl &&
+    netCfg.relayUrl !== prevRelayUrl &&
+    (initialized || relayClient.isLive())
+  ) {
+    await relayClient.setRelayUrl(netCfg.relayUrl).catch(() => undefined);
+  }
+  if (relayClient.isLive()) {
+    await relayClient.flushSubscription().catch(() => false);
+  }
   return true;
 }
 
@@ -5454,6 +5488,23 @@ export function importIdentityBackupJson(rawJson: string): { ok: boolean; error?
         return { ok: false, error: 'Native vault profile entry is missing a valid handle.' };
       }
       if (typeof localStorage !== 'undefined') {
+        try {
+          const toRemove: string[] = [];
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (
+              k &&
+              k.startsWith('nt98.') &&
+              !VAULT_EXCLUDED_IMPORT_KEYS.has(k) &&
+              !(k in rawEntries)
+            ) {
+              toRemove.push(k);
+            }
+          }
+          for (const k of toRemove) localStorage.removeItem(k);
+        } catch {
+          /* ignore */
+        }
         for (const [k, v] of Object.entries(rawEntries)) {
           if (k.startsWith('nt98.') && !VAULT_EXCLUDED_IMPORT_KEYS.has(k) && typeof v === 'string') {
             try {

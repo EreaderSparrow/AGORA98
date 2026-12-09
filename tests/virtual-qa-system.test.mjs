@@ -37,17 +37,8 @@ import {
 const rd = (rel) => readFileSync(path.join(ROOT, rel), 'utf8');
 const STRICT = process.env.NT98_QA_STRICT === '1';
 
-/** QA #1 baseline defects (commit 8ee7808). Remove an id once its fix lands to make it a hard gate. */
-const KNOWN_BASELINE_DEFECTS = new Set([
-  'css-webkit-percent-height-chain',
-  'css-user-dock-5col-default-width',
-  'jsx-ref-before-show-srcobject',
-  'rust-android-ota-curl',
-  'semver-compare',
-  'updater-fail-closed',
-  'platform-asset-detection-macos-arm64',
-  'call-ring-timer-leak',
-]);
+/** QA #1 baseline defects (commit 8ee7808). All 8 fixed in Fix #1 — enforced as hard gates. */
+const KNOWN_BASELINE_DEFECTS = new Set([]);
 const gate = (id) => (!STRICT && KNOWN_BASELINE_DEFECTS.has(id) ? { todo: `known QA #1 baseline defect: ${id}` } : {});
 
 installNodeTsRuntime();
@@ -124,7 +115,7 @@ describe('Virtual QA v1 — SolidJS ref-before-Show analyzer + live reactive pro
   });
 
   test('live solid-js replay: SettingsModal setter order decides whether the preview <video> gets srcObject', async () => {
-    const solid = await import('solid-js');
+    const solid = await import('../node_modules/solid-js/dist/solid.js');
     const src = rd('src/components/SettingsModal.tsx');
     const startFn = src.slice(src.indexOf('const startCameraTest'), src.indexOf('const toggleCameraPreview'));
     const iStream = startFn.indexOf('setCameraPreviewStream(stream)');

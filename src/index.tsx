@@ -1,4 +1,5 @@
 import { render } from 'solid-js/web';
+import './bridge/identityVault';
 import './styles/tokens.css';
 import './styles/win98-black.css';
 import { App } from './App';

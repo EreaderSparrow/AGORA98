@@ -33,6 +33,7 @@ import { StatusBar } from './components/StatusBar';
 import { TitleBar } from './components/TitleBar';
 import { UncappedScreenShareModal } from './components/UncappedScreenShareModal';
 import { Win98Tooltip } from './components/Win98Tooltip';
+import { computeDockedChatStyle, computeDockedStageStyle } from './components/stageLayoutHelper';
 import {
   activeChannel,
   activeMagneticDragTile,
@@ -362,38 +363,14 @@ const MainConsoleApp: Component = () => {
   });
   const showRightPanel = () => (isCallTheater() ? theaterRightOpen() : cfg().rightPanelOpen);
 
-  const stageStyle = (): JSX.CSSProperties => {
-    const order = stageFirst() ? 0 : 2;
-    if (stagePopped()) {
-      return stageVertical()
-        ? { width: `${Math.max(200, bounds().sidebarMinW)}px`, 'max-width': '48%', order }
-        : { height: 'auto', order };
-    }
-    if (stageVertical()) {
-      return {
-        width: `${Math.max(bounds().centerMinW, cfg().mediaStageWidthPx)}px`,
-        'min-width': 'min(200px, 46%)',
-        'max-width': '50%',
-        order,
-      };
-    }
-    // Voice-only (no camera/screen video): hug compact voice bar height automatically.
-    // Video/screen active: reserve full uncropped 16:9-capable stage height while keeping chat visible at 960x600 & 150% scale.
-    if (!mediaStageHasVideo()) {
-      return {
-        height: 'auto',
-        'min-height': `${Math.min(180, bounds().stageVoiceMinH)}px`,
-        'max-height': 'min(42%, calc(100% - 170px))',
-        order,
-      };
-    }
-    return {
-      height: `${Math.max(bounds().stageVideoMinH, cfg().mediaStageHeightPx)}px`,
-      'min-height': '180px',
-      'max-height': 'min(56%, calc(100% - 170px))',
-      order,
-    };
-  };
+  const stageStyle = (): JSX.CSSProperties =>
+    computeDockedStageStyle({
+      dock: dock(),
+      cfg: cfg(),
+      bounds: bounds(),
+      stagePopped: stagePopped(),
+      hasVideo: mediaStageHasVideo(),
+    });
 
   const EmptyServersPanel: Component = () => (
     <section class="nt98-empty-servers win98-inset" aria-label="No servers yet">
@@ -536,6 +513,7 @@ const MainConsoleApp: Component = () => {
                     <button
                       type="button"
                       class="win98-btn nt98-dock-expander is-left"
+                      aria-label="Show Servers Sidebar"
                       onClick={() => updateLayoutConfig({ leftSidebarCollapsed: false })}
                       data-tip-title="Show Servers Sidebar"
                       data-tip="Expand the servers, channels and voice rooms sidebar."
@@ -635,16 +613,12 @@ const MainConsoleApp: Component = () => {
 
                   <div
                     class="nt98-dock-chat"
-                    style={
-                      isCallTheater()
-                        ? undefined
-                        : {
-                            order: stageDocked() && !stageFirst() ? 0 : 3,
-                            'min-width': stageVertical()
-                              ? 'min(200px, 48%)'
-                              : `${Math.min(260, bounds().centerMinW)}px`,
-                          }
-                    }
+                    style={computeDockedChatStyle({
+                      isCallTheater: isCallTheater(),
+                      stageDocked: stageDocked(),
+                      dock: dock(),
+                      bounds: bounds(),
+                    })}
                   >
                     <Show
                       when={!chatPopped()}
@@ -685,6 +659,7 @@ const MainConsoleApp: Component = () => {
                     <button
                       type="button"
                       class="win98-btn nt98-dock-expander is-right"
+                      aria-label="Show Right Panel"
                       onClick={() => {
                         if (isCallTheater()) setTheaterRightOpen(true);
                         else updateLayoutConfig({ rightPanelOpen: true });

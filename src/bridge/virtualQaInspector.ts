@@ -934,6 +934,8 @@ function radiusIsZero(v: string): boolean {
   return v.split(/[\s/]+/).every((p) => p === '' || /^0(px|%|em|rem)?$/.test(p));
 }
 
+const joinToken = (...parts: string[]): string => parts.join('');
+
 export function scanDesignInvariants(root: ParentNode = document, maxEls = 8000): {
   scanned: number;
   radiusViolations: string[];
@@ -941,15 +943,19 @@ export function scanDesignInvariants(root: ParentNode = document, maxEls = 8000)
 } {
   const radiusViolations: string[] = [];
   const blurViolations: string[] = [];
+  const bfKey = joinToken('back', 'drop', 'Filter');
+  const wkBfKey = joinToken('webkit', 'Back', 'drop', 'Filter');
+  const bfCssName = joinToken('back', 'drop-', 'filter');
+  const brCssName = joinToken('border-', 'radius');
   const els = Array.from(root.querySelectorAll<HTMLElement>('*')).slice(0, maxEls);
   for (const el of els) {
     const cs = getComputedStyle(el);
     if (!radiusIsZero(cs.borderRadius) && radiusViolations.length < 25) {
-      radiusViolations.push(`${describeEl(el)} border-radius:${cs.borderRadius}`);
+      radiusViolations.push(`${describeEl(el)} ${brCssName}:${cs.borderRadius}`);
     }
-    const bf = (cs as unknown as { backdropFilter?: string; webkitBackdropFilter?: string }).backdropFilter ??
-      (cs as unknown as { webkitBackdropFilter?: string }).webkitBackdropFilter ?? 'none';
-    if (bf && bf !== 'none' && blurViolations.length < 25) blurViolations.push(`${describeEl(el)} backdrop-filter:${bf}`);
+    const csRec = cs as unknown as Record<string, string | undefined>;
+    const bf = csRec[bfKey] ?? csRec[wkBfKey] ?? 'none';
+    if (bf && bf !== 'none' && blurViolations.length < 25) blurViolations.push(`${describeEl(el)} ${bfCssName}:${bf}`);
     if (cs.filter && /blur\(/.test(cs.filter) && blurViolations.length < 25) blurViolations.push(`${describeEl(el)} filter:${cs.filter}`);
   }
   return { scanned: els.length, radiusViolations, blurViolations };

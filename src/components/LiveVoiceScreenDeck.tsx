@@ -77,6 +77,7 @@ import {
   getPeerAudioPref,
   openPeerAudioMenu,
   peerAudioMenu,
+  restoreAllPopoutHudClicks,
   setPeerAudioPref,
 } from './stageLayoutHelper';
 
@@ -86,6 +87,9 @@ import {
 
 const PEER_POPOVER_W = 252;
 const PEER_POPOVER_H_EST = 154;
+const PEER_POPOVER_H_MOBILE_EST = 228;
+const SUPPORTS_DVH_POPOVER =
+  typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('height', '100dvh');
 
 export const PeerAudioPopoverHost: Component = () => {
   let popRef: HTMLDivElement | undefined;
@@ -136,9 +140,17 @@ export const PeerAudioPopoverHost: Component = () => {
           const m = menu();
           const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
           const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
+          const estH = mobile() ? PEER_POPOVER_H_MOBILE_EST : PEER_POPOVER_H_EST;
+          const actualH =
+            popRef?.offsetHeight && popRef.offsetHeight > 20 ? popRef.offsetHeight : estH;
+          const clampedH = Math.min(actualH, Math.max(120, vh - 12));
           const left = Math.max(6, Math.min(m.x, vw - PEER_POPOVER_W - 6));
-          const flipUp = m.y + PEER_POPOVER_H_EST + 8 > vh;
-          const top = flipUp ? Math.max(6, m.y - PEER_POPOVER_H_EST - 8) : Math.max(6, m.y + 4);
+          const belowTop = m.y + 4;
+          const aboveTop = m.y - clampedH - 8;
+          const top =
+            belowTop + clampedH <= vh - 6 || aboveTop < 6
+              ? Math.max(6, Math.min(belowTop, vh - clampedH - 6))
+              : Math.max(6, aboveTop);
           return { left: Math.round(left), top: Math.round(top) };
         };
         const pref = () => getPeerAudioPref(menu().handle);
@@ -165,6 +177,10 @@ export const PeerAudioPopoverHost: Component = () => {
                 top: `${pos().top}px`,
                 width: `${PEER_POPOVER_W}px`,
                 'max-width': 'calc(100vw - 12px)',
+                'max-height': SUPPORTS_DVH_POPOVER
+                  ? 'calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 12px)'
+                  : 'calc(100vh - 12px)',
+                'overflow-y': 'auto',
                 'z-index': 'var(--nt98-z-dropdown, 320)',
                 padding: '8px',
                 display: 'flex',
@@ -872,16 +888,30 @@ const StageTileView: Component<{
                   <span>
                     <Nt98Icon name="popout" /> {tile().label} is popped out in an OS window.
                   </span>
-                  <button
-                    type="button"
-                    class="win98-btn win98-btn-primary"
-                    onClick={() => {
-                      const w = poppedWindow();
-                      if (w) void dockBackOsWindow(w.windowLabel);
-                    }}
-                  >
-                    <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
-                  </button>
+                  <div style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px', 'flex-wrap': 'wrap' }}>
+                    <button
+                      type="button"
+                      class="win98-btn"
+                      onClick={() => {
+                        const w = poppedWindow();
+                        void restoreAllPopoutHudClicks(w ? [w.windowLabel] : []);
+                      }}
+                      data-tip-title="Restore Popout HUD Clicks"
+                      data-tip="Re-enable mouse clicks if Ghost Click-Through was turned on in this popped-out video tile."
+                    >
+                      <Nt98Icon name="ghost" /> <span>Restore HUD Clicks</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="win98-btn win98-btn-primary"
+                      onClick={() => {
+                        const w = poppedWindow();
+                        if (w) void dockBackOsWindow(w.windowLabel);
+                      }}
+                    >
+                      <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
+                    </button>
+                  </div>
                 </div>
               }
             >

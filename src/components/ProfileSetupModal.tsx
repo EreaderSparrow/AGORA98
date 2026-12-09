@@ -18,7 +18,7 @@ import {
   setProfileSetupModalOpen,
   userProfile,
 } from '../state/consoleStore';
-import { NT98_AVATAR_SWATCHES } from './Nt98Icons';
+import { NT98_AVATAR_SWATCHES, Nt98Icon } from './Nt98Icons';
 
 const FOCUSABLE_SELECTOR =
   'input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
@@ -295,12 +295,14 @@ export const ProfileSetupModal: Component = () => {
             class="nt98-titlebar"
             style={
               isMobileViewport()
-                ? { 'min-height': '46px', height: 'auto', padding: '4px 6px 4px 10px' }
+                ? { 'min-height': '48px', height: 'auto', padding: '4px 6px 4px 10px' }
                 : undefined
             }
           >
             <div class="nt98-titlebar-left">
-              <span class="nt98-pixel-icon">ID</span>
+              <span class="nt98-pixel-icon" aria-hidden="true">
+                ID
+              </span>
               <span class="nt98-titlebar-title">
                 {hasCompletedProfileSetup()
                   ? 'EDIT YOUR AGORA98 PROFILE'
@@ -314,10 +316,10 @@ export const ProfileSetupModal: Component = () => {
                 style={
                   isMobileViewport()
                     ? {
-                        width: '44px',
-                        'min-width': '44px',
-                        height: '44px',
-                        'min-height': '44px',
+                        width: '48px',
+                        'min-width': '48px',
+                        height: '48px',
+                        'min-height': '48px',
                         'font-size': '18px',
                       }
                     : undefined
@@ -327,7 +329,7 @@ export const ProfileSetupModal: Component = () => {
                 data-tip-title="Close Window"
                 data-tip="Close this profile dialog without saving unsaved edits."
               >
-                ×
+                <Nt98Icon name="x" />
               </button>
             </Show>
           </div>
@@ -410,7 +412,7 @@ export const ProfileSetupModal: Component = () => {
                       color: 'var(--nt98-ui-text)',
                       padding: isMobileViewport() ? '10px' : '0.4rem 0.55rem',
                       'font-size': isMobileViewport() ? '16px' : '0.82rem',
-                      'min-height': isMobileViewport() ? '44px' : undefined,
+                      'min-height': isMobileViewport() ? '48px' : undefined,
                       width: '100%',
                       'min-width': '0',
                     }}
@@ -469,7 +471,7 @@ export const ProfileSetupModal: Component = () => {
                         color: 'var(--nt98-ui-text)',
                         padding: isMobileViewport() ? '10px' : '0.4rem 0.55rem',
                         'font-size': isMobileViewport() ? '16px' : '0.82rem',
-                        'min-height': isMobileViewport() ? '44px' : undefined,
+                        'min-height': isMobileViewport() ? '48px' : undefined,
                         flex: '1',
                         'min-width': '0',
                       }}
@@ -521,7 +523,7 @@ export const ProfileSetupModal: Component = () => {
                       color: 'var(--nt98-ui-text)',
                       padding: isMobileViewport() ? '10px' : '0.4rem 0.55rem',
                       'font-size': isMobileViewport() ? '16px' : '0.78rem',
-                      'min-height': isMobileViewport() ? '44px' : undefined,
+                      'min-height': isMobileViewport() ? '48px' : undefined,
                       width: '100%',
                       'min-width': '0',
                     }}
@@ -559,7 +561,7 @@ export const ProfileSetupModal: Component = () => {
                         ? {
                             display: 'grid',
                             'grid-template-columns': 'repeat(2, minmax(0, 1fr))',
-                            gap: '6px',
+                            gap: 'var(--nt98-mobile-touch-gap, 8px)',
                           }
                         : { display: 'flex', gap: '6px', 'flex-wrap': 'wrap' }
                     }
@@ -575,7 +577,7 @@ export const ProfileSetupModal: Component = () => {
                             aria-pressed={selected()}
                             style={{
                               padding: isMobileViewport() ? '8px 6px' : '0.32rem 0.55rem',
-                              'min-height': isMobileViewport() ? '44px' : undefined,
+                              'min-height': isMobileViewport() ? '48px' : undefined,
                               'font-size': isMobileViewport() ? '12px' : '0.75rem',
                               border: selected()
                                 ? `1px solid ${swatch.hex}`
@@ -794,7 +796,7 @@ export const ProfileSetupModal: Component = () => {
                     width: '100%',
                     'justify-content': 'space-between',
                     padding: isMobileViewport() ? '8px 10px' : '0.35rem 0.55rem',
-                    'min-height': isMobileViewport() ? '44px' : undefined,
+                    'min-height': isMobileViewport() ? '48px' : undefined,
                     'font-size': isMobileViewport() ? '12px' : '0.76rem',
                     'white-space': 'normal',
                     'text-align': 'left',
@@ -804,7 +806,10 @@ export const ProfileSetupModal: Component = () => {
                   data-tip="Expand to import an existing AGORA98 identity backup JSON file from another device."
                 >
                   <span>Already have an Identity Backup JSON? Restore Here</span>
-                  <span>{restoreOpen() ? '▲ Hide' : '▼ Expand'}</span>
+                  <span>
+                    <Nt98Icon name={restoreOpen() ? 'chevron-up' : 'chevron-down'} />{' '}
+                    {restoreOpen() ? 'Hide' : 'Expand'}
+                  </span>
                 </button>
 
                 <Show when={restoreOpen()}>
@@ -812,7 +817,7 @@ export const ProfileSetupModal: Component = () => {
                     style={{
                       display: 'flex',
                       'flex-direction': 'column',
-                      gap: '6px',
+                      gap: '8px',
                       'margin-top': '8px',
                     }}
                   >
@@ -820,7 +825,7 @@ export const ProfileSetupModal: Component = () => {
                       style={{
                         display: 'flex',
                         'flex-direction': isMobileViewport() ? 'column' : 'row',
-                        gap: '6px',
+                        gap: '8px',
                         'align-items': isMobileViewport() ? 'stretch' : 'center',
                         'flex-wrap': 'wrap',
                       }}
@@ -829,7 +834,7 @@ export const ProfileSetupModal: Component = () => {
                         class="win98-btn"
                         style={
                           isMobileViewport()
-                            ? { 'min-height': '44px', width: '100%', 'font-size': '13px' }
+                            ? { 'min-height': '48px', width: '100%', 'font-size': '13px' }
                             : { 'font-size': '0.76rem' }
                         }
                         data-tip-title="Load Backup File"
@@ -855,6 +860,7 @@ export const ProfileSetupModal: Component = () => {
 
                     <textarea
                       class="nt98-text-input win98-inset"
+                      aria-label="Paste backup JSON to restore account"
                       rows={3}
                       spellcheck={false}
                       style={{
@@ -879,7 +885,7 @@ export const ProfileSetupModal: Component = () => {
                         class="win98-btn"
                         style={
                           isMobileViewport()
-                            ? { 'min-height': '44px', width: '100%', 'font-size': '13px' }
+                            ? { 'min-height': '48px', width: '100%', 'font-size': '13px' }
                             : { 'font-size': '0.76rem' }
                         }
                         onClick={handleRestoreBackup}
@@ -932,7 +938,7 @@ export const ProfileSetupModal: Component = () => {
                 style={{
                   display: 'flex',
                   'flex-direction': isMobileViewport() ? 'column-reverse' : 'row',
-                  gap: '6px',
+                  gap: isMobileViewport() ? 'var(--nt98-mobile-touch-gap, 8px)' : '6px',
                   width: isMobileViewport() ? '100%' : undefined,
                 }}
               >
@@ -942,7 +948,7 @@ export const ProfileSetupModal: Component = () => {
                     class="win98-btn"
                     style={
                       isMobileViewport()
-                        ? { 'min-height': '44px', width: '100%', 'font-size': '13px' }
+                        ? { 'min-height': '48px', width: '100%', 'font-size': '13px' }
                         : { padding: '0.35rem 0.75rem', 'font-size': '0.78rem' }
                     }
                     onClick={() => setProfileSetupModalOpen(false)}

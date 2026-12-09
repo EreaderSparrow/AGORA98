@@ -23,6 +23,7 @@ import { RemoteVoiceAudioSinks } from './components/MediaStreamVideo';
 import { MenuBar } from './components/MenuBar';
 import { MobileAppShell } from './components/MobileAppShell';
 import { InAppNotificationToasts } from './components/NotificationMuteMenu';
+import { Nt98Icon } from './components/Nt98Icons';
 import { PanelSplitter } from './components/PanelSplitter';
 import { PopoutShell } from './components/PopoutShell';
 import { ProfileSetupModal } from './components/ProfileSetupModal';
@@ -32,8 +33,13 @@ import { SettingsModal } from './components/SettingsModal';
 import { StatusBar } from './components/StatusBar';
 import { TitleBar } from './components/TitleBar';
 import { UncappedScreenShareModal } from './components/UncappedScreenShareModal';
+import { UserProfileHardwareDock } from './components/UserProfileHardwareDock';
 import { Win98Tooltip } from './components/Win98Tooltip';
-import { computeDockedChatStyle, computeDockedStageStyle } from './components/stageLayoutHelper';
+import {
+  computeDockedChatStyle,
+  computeDockedStageStyle,
+  restoreAllPopoutHudClicks,
+} from './components/stageLayoutHelper';
 import {
   activeChannel,
   activeMagneticDragTile,
@@ -244,10 +250,19 @@ const MainConsoleApp: Component = () => {
       }
     }
 
-    // Global UI Scale Zoom Shortcuts: Ctrl/Cmd + (+/=), (-), (0)
+    // Global UI Scale Zoom Shortcuts: Ctrl/Cmd + (+/=), (-), (0) + Popout HUD Click-Through Restore (Ctrl/Cmd+Shift+G)
     const onGlobalKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (e.shiftKey && e.key.toLowerCase() === 'g') {
+        const wins = poppedOutWindows();
+        if (wins.length > 0) {
+          e.preventDefault();
+          void restoreAllPopoutHudClicks(wins.map((w) => w.windowLabel));
+          setHoverStatusHint('Restored mouse clicks on popped-out Ghost HUD windows.');
+        }
+        return;
+      }
       if (e.key === '=' || e.key === '+') {
         e.preventDefault();
         setUiScale(Math.round((uiScale() + 0.1) * 100) / 100);
@@ -373,44 +388,121 @@ const MainConsoleApp: Component = () => {
     });
 
   const EmptyServersPanel: Component = () => (
-    <section class="nt98-empty-servers win98-inset" aria-label="No servers yet">
-      <div class="nt98-empty-servers-box win98-outset">
-        <strong style={{ color: 'var(--nt98-ui-text-bright)', 'font-size': '0.95rem' }}>
-          No servers yet
-        </strong>
-        <span style={{ color: 'var(--nt98-ui-muted)' }}>
-          Create your own private end-to-end encrypted server, or paste a friend&apos;s agora98://
-          invite link to join theirs. Nothing is stored in the cloud.
-        </span>
-        <div
-          style={{
-            display: 'flex',
-            gap: '6px',
-            'flex-wrap': 'wrap',
-            'justify-content': 'center',
-          }}
+    <div style={{ display: 'flex', flex: '1 1 0', 'min-width': 0, 'min-height': 0 }}>
+      <div
+        class="nt98-dock-left"
+        style={{
+          width: `${Math.max(bounds().sidebarMinW, cfg().leftSidebarWidthPx)}px`,
+          'min-width': `${Math.min(184, bounds().sidebarMinW)}px`,
+        }}
+      >
+        <aside
+          class="nt98-sidebar win98-outset-thin"
+          aria-label="Servers Sidebar"
+          style={{ 'justify-content': 'space-between' }}
         >
-          <button
-            type="button"
-            class="win98-btn win98-btn-primary"
-            onClick={() => openGettingStartedModal('create')}
-            data-tip-title="Create Server"
-            data-tip="Create a new private encrypted server with #general and a Voice Lounge in 1 click."
-          >
-            + Create Server
-          </button>
-          <button
-            type="button"
-            class="win98-btn"
-            onClick={() => openGettingStartedModal('join')}
-            data-tip-title="Join Server"
-            data-tip="Paste a friend's agora98:// invite link to join their server."
-          >
-            → Join Server
-          </button>
-        </div>
+          <div class="nt98-sidebar-empty win98-inset" style={{ flex: '1 1 0' }}>
+            <strong>No servers joined</strong>
+            <span>Create a private encrypted server or paste an invite link on the right.</span>
+          </div>
+          <UserProfileHardwareDock />
+        </aside>
       </div>
-    </section>
+
+      <div
+        style={{
+          display: 'flex',
+          'flex-direction': 'column',
+          flex: '1 1 0',
+          'min-width': 0,
+          'min-height': 0,
+          gap: '3px',
+        }}
+      >
+        <Show when={mediaStageHasContent() || stagePopped()}>
+          <div class="nt98-dock-stage" style={dock() === 'floating' ? undefined : stageStyle()}>
+            <Show
+              when={!stagePopped()}
+              fallback={
+                <div class="nt98-popped-out-banner win98-inset">
+                  <span>
+                    <Nt98Icon name="popout" /> Media Stage is popped out to its own OS window.
+                  </span>
+                  <div style={{ display: 'inline-flex', gap: '6px', 'flex-wrap': 'wrap' }}>
+                    <button
+                      type="button"
+                      class="win98-btn"
+                      data-testid="nt98-restore-clicks"
+                      onClick={() => {
+                        const w = stagePoppedWin();
+                        void restoreAllPopoutHudClicks(w ? [w.windowLabel] : []);
+                      }}
+                    >
+                      <Nt98Icon name="ghost" /> <span>Restore HUD Clicks</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="win98-btn win98-btn-primary"
+                      onClick={() => {
+                        const w = stagePoppedWin();
+                        if (w) void dockBackOsWindow(w.windowLabel);
+                      }}
+                    >
+                      <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
+                    </button>
+                  </div>
+                </div>
+              }
+            >
+              <LiveVoiceScreenDeck />
+            </Show>
+          </div>
+        </Show>
+
+        <section
+          class="nt98-empty-servers win98-inset"
+          aria-label="No servers yet"
+          style={{ flex: '1 1 0', 'min-height': 0 }}
+        >
+          <div class="nt98-empty-servers-box win98-outset">
+            <strong style={{ color: 'var(--nt98-ui-text-bright)', 'font-size': '0.95rem' }}>
+              No servers yet
+            </strong>
+            <span style={{ color: 'var(--nt98-ui-muted)' }}>
+              Create your own private end-to-end encrypted server, or paste a friend&apos;s agora98://
+              invite link to join theirs. Nothing is stored in the cloud.
+            </span>
+            <div
+              style={{
+                display: 'flex',
+                gap: '6px',
+                'flex-wrap': 'wrap',
+                'justify-content': 'center',
+              }}
+            >
+              <button
+                type="button"
+                class="win98-btn win98-btn-primary"
+                onClick={() => openGettingStartedModal('create')}
+                data-tip-title="Create Server"
+                data-tip="Create a new private encrypted server with #general and a Voice Lounge in 1 click."
+              >
+                <Nt98Icon name="plus" size={11} /> <span>Create Server</span>
+              </button>
+              <button
+                type="button"
+                class="win98-btn"
+                onClick={() => openGettingStartedModal('join')}
+                data-tip-title="Join Server"
+                data-tip="Paste a friend's agora98:// invite link to join their server."
+              >
+                <Nt98Icon name="chevron-right" size={11} /> <span>Join Server</span>
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
   );
 
   const rootStyle = (): JSX.CSSProperties => ({
@@ -518,7 +610,7 @@ const MainConsoleApp: Component = () => {
                       data-tip-title="Show Servers Sidebar"
                       data-tip="Expand the servers, channels and voice rooms sidebar."
                     >
-                      »
+                      <Nt98Icon name="chevron-right" size={11} />
                     </button>
                   }
                 >
@@ -561,17 +653,33 @@ const MainConsoleApp: Component = () => {
                         when={!stagePopped()}
                         fallback={
                           <div class="nt98-popped-out-banner win98-inset">
-                            <span>⧉ Media Stage is popped out to its own OS window.</span>
-                            <button
-                              type="button"
-                              class="win98-btn win98-btn-primary"
-                              onClick={() => {
-                                const w = stagePoppedWin();
-                                if (w) void dockBackOsWindow(w.windowLabel);
-                              }}
-                            >
-                              ↙ Click to Dock Back
-                            </button>
+                            <span>
+                              <Nt98Icon name="popout" /> Media Stage is popped out to its own OS
+                              window.
+                            </span>
+                            <div style={{ display: 'inline-flex', gap: '6px', 'flex-wrap': 'wrap' }}>
+                              <button
+                                type="button"
+                                class="win98-btn"
+                                data-testid="nt98-restore-clicks"
+                                onClick={() => {
+                                  const w = stagePoppedWin();
+                                  void restoreAllPopoutHudClicks(w ? [w.windowLabel] : []);
+                                }}
+                              >
+                                <Nt98Icon name="ghost" /> <span>Restore HUD Clicks</span>
+                              </button>
+                              <button
+                                type="button"
+                                class="win98-btn win98-btn-primary"
+                                onClick={() => {
+                                  const w = stagePoppedWin();
+                                  if (w) void dockBackOsWindow(w.windowLabel);
+                                }}
+                              >
+                                <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
+                              </button>
+                            </div>
                           </div>
                         }
                       >
@@ -624,21 +732,36 @@ const MainConsoleApp: Component = () => {
                       when={!chatPopped()}
                       fallback={
                         <div class="nt98-popped-out-banner nt98-popped-out-banner-full win98-inset">
-                          <strong>⧉ Chat Console is popped out in an OS window</strong>
+                          <strong>
+                            <Nt98Icon name="popout" /> Chat Console is popped out in an OS window
+                          </strong>
                           <span>
                             Messages, live typing previews, and read receipts are active in your
                             detached window.
                           </span>
-                          <button
-                            type="button"
-                            class="win98-btn win98-btn-primary"
-                            onClick={() => {
-                              const w = chatPoppedWin();
-                              if (w) void dockBackOsWindow(w.windowLabel);
-                            }}
-                          >
-                            ↙ Click to Dock Back
-                          </button>
+                          <div style={{ display: 'inline-flex', gap: '6px', 'flex-wrap': 'wrap' }}>
+                            <button
+                              type="button"
+                              class="win98-btn"
+                              data-testid="nt98-restore-clicks"
+                              onClick={() => {
+                                const w = chatPoppedWin();
+                                void restoreAllPopoutHudClicks(w ? [w.windowLabel] : []);
+                              }}
+                            >
+                              <Nt98Icon name="ghost" /> <span>Restore HUD Clicks</span>
+                            </button>
+                            <button
+                              type="button"
+                              class="win98-btn win98-btn-primary"
+                              onClick={() => {
+                                const w = chatPoppedWin();
+                                if (w) void dockBackOsWindow(w.windowLabel);
+                              }}
+                            >
+                              <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
+                            </button>
+                          </div>
                         </div>
                       }
                     >
@@ -667,7 +790,7 @@ const MainConsoleApp: Component = () => {
                       data-tip-title="Show Right Panel"
                       data-tip="Open the Members and P2P File Share panel."
                     >
-                      «
+                      <Nt98Icon name="chevron-left" size={11} />
                     </button>
                   }
                 >
@@ -710,7 +833,9 @@ const MainConsoleApp: Component = () => {
                       hoveredMagneticZone() === 'left' ? 'is-hovered' : ''
                     }`}
                   >
-                    <span>◧ Left Column</span>
+                    <span>
+                      <Nt98Icon name="chevron-left" size={12} /> Left Column
+                    </span>
                   </div>
                 </Show>
 
@@ -720,7 +845,8 @@ const MainConsoleApp: Component = () => {
                   }`}
                 >
                   <span>
-                    {activeMagneticDragTile() === 'files' ? '◨ Files Tab' : '◨ Right Column'}
+                    <Nt98Icon name="chevron-right" size={12} />{' '}
+                    {activeMagneticDragTile() === 'files' ? 'Files Tab' : 'Right Column'}
                   </span>
                 </div>
 
@@ -730,7 +856,9 @@ const MainConsoleApp: Component = () => {
                       hoveredMagneticZone() === 'top' ? 'is-hovered' : ''
                     }`}
                   >
-                    <span>⬒ Top Stage</span>
+                    <span>
+                      <Nt98Icon name="chevron-up" size={12} /> Top Stage
+                    </span>
                   </div>
 
                   <div
@@ -738,7 +866,9 @@ const MainConsoleApp: Component = () => {
                       hoveredMagneticZone() === 'bottom' ? 'is-hovered' : ''
                     }`}
                   >
-                    <span>⬓ Bottom Deck</span>
+                    <span>
+                      <Nt98Icon name="chevron-down" size={12} /> Bottom Deck
+                    </span>
                   </div>
                 </Show>
 
@@ -748,9 +878,8 @@ const MainConsoleApp: Component = () => {
                   }`}
                 >
                   <span>
-                    {activeMagneticDragTile() === 'files'
-                      ? '⊞ Split Members + Files'
-                      : '⊞ Center Swap'}
+                    <Nt98Icon name="window" size={12} />{' '}
+                    {activeMagneticDragTile() === 'files' ? 'Split Members + Files' : 'Center Swap'}
                   </span>
                 </div>
 
@@ -759,7 +888,9 @@ const MainConsoleApp: Component = () => {
                     hoveredMagneticZone() === 'popout' ? 'is-hovered' : ''
                   }`}
                 >
-                  <span>⧉ Pop Out OS Window</span>
+                  <span>
+                    <Nt98Icon name="popout" size={12} /> Pop Out OS Window
+                  </span>
                 </div>
               </div>
             </Show>

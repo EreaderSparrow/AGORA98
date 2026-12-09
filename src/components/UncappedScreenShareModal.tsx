@@ -171,7 +171,7 @@ export const UncappedScreenShareModal: Component = () => {
   const mobileChipBtnStyle = () =>
     isMobileViewport()
       ? ({
-          'min-height': '44px',
+          'min-height': '48px',
           padding: '8px 10px',
           'font-size': '13px',
           'white-space': 'normal',
@@ -224,12 +224,14 @@ export const UncappedScreenShareModal: Component = () => {
             class="nt98-titlebar"
             style={
               isMobileViewport()
-                ? { 'min-height': '46px', height: 'auto', padding: '4px 6px 4px 10px' }
+                ? { 'min-height': '48px', height: 'auto', padding: '4px 6px 4px 10px' }
                 : undefined
             }
           >
             <div class="nt98-titlebar-left">
-              <span class="nt98-pixel-icon">AV</span>
+              <span class="nt98-pixel-icon" aria-hidden="true">
+                AV
+              </span>
               <span class="nt98-titlebar-title">
                 START SCREEN SHARE // UNCAPPED HARDWARE STREAM
               </span>
@@ -240,10 +242,10 @@ export const UncappedScreenShareModal: Component = () => {
               style={
                 isMobileViewport()
                   ? {
-                      width: '44px',
-                      'min-width': '44px',
-                      height: '44px',
-                      'min-height': '44px',
+                      width: '48px',
+                      'min-width': '48px',
+                      height: '48px',
+                      'min-height': '48px',
                       'font-size': '18px',
                     }
                   : undefined
@@ -251,7 +253,7 @@ export const UncappedScreenShareModal: Component = () => {
               aria-label="Close Screen Share Launcher"
               onClick={() => setScreenShareModalOpen(false)}
             >
-              ×
+              <Nt98Icon name="x" />
             </button>
           </div>
 
@@ -272,7 +274,10 @@ export const UncappedScreenShareModal: Component = () => {
             {/* 1. Quick Resolution Picker */}
             <div class="nt98-fieldset">
               <div class="nt98-fieldset-title">1. Capture Resolution</div>
-              <div class="nt98-chip-row">
+              <div
+                class="nt98-chip-row"
+                style={isMobileViewport() ? { gap: 'var(--nt98-mobile-touch-gap, 8px)' } : undefined}
+              >
                 <For each={NT98_SCREEN_RES_PRESETS}>
                   {(preset) => {
                     const active = () =>
@@ -303,7 +308,10 @@ export const UncappedScreenShareModal: Component = () => {
             {/* 2. Quick Frame Rate Picker */}
             <div class="nt98-fieldset">
               <div class="nt98-fieldset-title">2. Frame Rate</div>
-              <div class="nt98-chip-row">
+              <div
+                class="nt98-chip-row"
+                style={isMobileViewport() ? { gap: 'var(--nt98-mobile-touch-gap, 8px)' } : undefined}
+              >
                 <For each={FPS_PRESETS}>
                   {(fps) => {
                     const active = () => screenShareConfig().fps === fps;
@@ -367,7 +375,7 @@ export const UncappedScreenShareModal: Component = () => {
                   class="win98-btn"
                   style={
                     isMobileViewport()
-                      ? { 'min-height': '44px', width: '100%', 'font-size': '13px' }
+                      ? { 'min-height': '48px', width: '100%', 'font-size': '13px' }
                       : { 'font-size': '0.75rem' }
                   }
                   onClick={() => {
@@ -419,7 +427,7 @@ export const UncappedScreenShareModal: Component = () => {
               style={{
                 display: 'flex',
                 'flex-direction': isMobileViewport() ? 'column' : 'row',
-                gap: '6px',
+                gap: isMobileViewport() ? 'var(--nt98-mobile-touch-gap, 8px)' : '6px',
                 width: isMobileViewport() ? '100%' : undefined,
                 'flex-shrink': '0',
               }}
@@ -476,7 +484,7 @@ export const UncappedScreenShareModal: Component = () => {
                 class="win98-btn"
                 style={
                   isMobileViewport()
-                    ? { 'min-height': '44px', width: '100%', 'font-size': '13px' }
+                    ? { 'min-height': '48px', width: '100%', 'font-size': '13px' }
                     : { padding: '0.35rem 0.75rem', 'font-size': '0.76rem' }
                 }
                 onClick={() => setScreenShareModalOpen(false)}

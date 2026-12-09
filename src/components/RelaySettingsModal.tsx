@@ -184,7 +184,7 @@ export const RelaySettingsModal: Component = () => {
   const mobileActionBtnStyle = (primary = false) =>
     isMobileViewport()
       ? ({
-          'min-height': primary ? '48px' : '44px',
+          'min-height': '48px',
           width: '100%',
           padding: '8px 12px',
           'font-size': primary ? '14px' : '13px',
@@ -239,12 +239,14 @@ export const RelaySettingsModal: Component = () => {
             class="nt98-titlebar"
             style={
               isMobileViewport()
-                ? { 'min-height': '46px', height: 'auto', padding: '4px 6px 4px 10px' }
+                ? { 'min-height': '48px', height: 'auto', padding: '4px 6px 4px 10px' }
                 : undefined
             }
           >
             <div class="nt98-titlebar-left">
-              <span class="nt98-pixel-icon">IN</span>
+              <span class="nt98-pixel-icon" aria-hidden="true">
+                IN
+              </span>
               <span class="nt98-titlebar-title">
                 INVITE TO SERVER // 256-BIT ENCRYPTED LINK
               </span>
@@ -255,10 +257,10 @@ export const RelaySettingsModal: Component = () => {
               style={
                 isMobileViewport()
                   ? {
-                      width: '44px',
-                      'min-width': '44px',
-                      height: '44px',
-                      'min-height': '44px',
+                      width: '48px',
+                      'min-width': '48px',
+                      height: '48px',
+                      'min-height': '48px',
                       'font-size': '18px',
                     }
                   : undefined
@@ -266,7 +268,7 @@ export const RelaySettingsModal: Component = () => {
               onClick={() => setRelayModalOpen(false)}
               aria-label="Close Invite Modal"
             >
-              ×
+              <Nt98Icon name="x" />
             </button>
           </div>
 
@@ -328,6 +330,7 @@ export const RelaySettingsModal: Component = () => {
                 style={{
                   'margin-top': '8px',
                   'flex-direction': isMobileViewport() ? 'column' : 'row',
+                  gap: isMobileViewport() ? 'var(--nt98-mobile-touch-gap, 8px)' : undefined,
                 }}
               >
                 <button
@@ -336,7 +339,13 @@ export const RelaySettingsModal: Component = () => {
                   style={mobileActionBtnStyle(true)}
                   onClick={() => void handleCopyInvite()}
                 >
-                  {copiedNotice() ? '✓ Invite Link Copied!' : 'Copy Invite Link'}
+                  {copiedNotice() ? (
+                    <>
+                      <Nt98Icon name="check" /> Invite Link Copied!
+                    </>
+                  ) : (
+                    'Copy Invite Link'
+                  )}
                 </button>
 
                 <button
@@ -431,7 +440,7 @@ export const RelaySettingsModal: Component = () => {
               style={
                 isMobileViewport()
                   ? {
-                      'min-height': '44px',
+                      'min-height': '48px',
                       'min-width': '88px',
                       padding: '8px 16px',
                       'font-weight': '700',

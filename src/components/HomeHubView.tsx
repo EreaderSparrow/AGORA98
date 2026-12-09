@@ -55,6 +55,7 @@ import {
   computeDockedStageStyle,
   isStageFirstOrder,
   isStageVerticalDock,
+  restoreAllPopoutHudClicks,
   shouldCollapseCallTheaterChat,
 } from './stageLayoutHelper';
 import { UserProfileHardwareDock } from './UserProfileHardwareDock';
@@ -499,16 +500,30 @@ export const HomeHubView: Component = () => {
                   <span>
                     <Nt98Icon name="popout" /> Media Stage is popped out to its own OS window.
                   </span>
-                  <button
-                    type="button"
-                    class="win98-btn win98-btn-primary"
-                    onClick={() => {
-                      const w = stagePoppedWin();
-                      if (w) void dockBackOsWindow(w.windowLabel);
-                    }}
-                  >
-                    <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
-                  </button>
+                  <div style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px', 'flex-wrap': 'wrap' }}>
+                    <button
+                      type="button"
+                      class="win98-btn"
+                      onClick={() => {
+                        const w = stagePoppedWin();
+                        void restoreAllPopoutHudClicks(w ? [w.windowLabel] : []);
+                      }}
+                      data-tip-title="Restore Popout HUD Clicks"
+                      data-tip="Re-enable mouse clicks if Ghost Click-Through was turned on in the popped-out stage."
+                    >
+                      <Nt98Icon name="ghost" /> <span>Restore HUD Clicks</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="win98-btn win98-btn-primary"
+                      onClick={() => {
+                        const w = stagePoppedWin();
+                        if (w) void dockBackOsWindow(w.windowLabel);
+                      }}
+                    >
+                      <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
+                    </button>
+                  </div>
                 </div>
               }
             >
@@ -1340,18 +1355,34 @@ export const HomeHubView: Component = () => {
                             Messages, live typing previews, and read receipts are active in your
                             detached DM window.
                           </span>
-                          <button
-                            type="button"
-                            class="win98-btn win98-btn-primary"
-                            onClick={() => {
-                              const w = poppedOutWindows().find(
-                                (win) => win.kind === 'chat' && win.targetId === thread().id,
-                              );
-                              if (w) void dockBackOsWindow(w.windowLabel);
-                            }}
-                          >
-                            <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
-                          </button>
+                          <div style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px', 'flex-wrap': 'wrap' }}>
+                            <button
+                              type="button"
+                              class="win98-btn"
+                              onClick={() => {
+                                const w = poppedOutWindows().find(
+                                  (win) => win.kind === 'chat' && win.targetId === thread().id,
+                                );
+                                void restoreAllPopoutHudClicks(w ? [w.windowLabel] : []);
+                              }}
+                              data-tip-title="Restore Popout HUD Clicks"
+                              data-tip="Re-enable mouse clicks if Ghost Click-Through was turned on in the popped-out DM window."
+                            >
+                              <Nt98Icon name="ghost" /> <span>Restore HUD Clicks</span>
+                            </button>
+                            <button
+                              type="button"
+                              class="win98-btn win98-btn-primary"
+                              onClick={() => {
+                                const w = poppedOutWindows().find(
+                                  (win) => win.kind === 'chat' && win.targetId === thread().id,
+                                );
+                                if (w) void dockBackOsWindow(w.windowLabel);
+                              }}
+                            >
+                              <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
+                            </button>
+                          </div>
                         </div>
                       }
                     >

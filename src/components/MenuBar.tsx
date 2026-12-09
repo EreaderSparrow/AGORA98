@@ -29,6 +29,7 @@ import {
   openGettingStartedModal,
   openSettingsModal,
   popOutPanelToOsWindow,
+  poppedOutWindows,
   profileSetupModalOpen,
   refreshHardwareDevices,
   refreshRelayInspect,
@@ -59,6 +60,7 @@ import {
 } from '../state/consoleStore';
 import { APP_VERSION, type MediaStageDockMode, type WorkspaceLayoutPresetId } from '../types/nt98';
 import { Nt98Icon } from './Nt98Icons';
+import { restoreAllPopoutHudClicks } from './stageLayoutHelper';
 
 type MenuKey = 'file' | 'view' | 'servers' | 'media' | 'tools' | 'help' | null;
 
@@ -248,8 +250,17 @@ export const MenuBar: Component = () => {
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && openMenu() !== null) {
+        const closingKey = openMenu();
         e.preventDefault();
+        e.stopPropagation();
         setOpenMenu(null);
+        if (closingKey) {
+          queueMicrotask(() => {
+            menubarRef
+              ?.querySelector<HTMLButtonElement>(`[data-menu-key="${closingKey}"]`)
+              ?.focus();
+          });
+        }
         return;
       }
 
@@ -389,6 +400,7 @@ export const MenuBar: Component = () => {
   }> = (p) => (
     <button
       type="button"
+      data-menu-key={p.k}
       class={`nt98-menu-trigger ${openMenu() === p.k ? 'is-open' : ''}`}
       aria-haspopup="menu"
       aria-expanded={openMenu() === p.k}
@@ -683,6 +695,27 @@ export const MenuBar: Component = () => {
                     onSelect={() =>
                       closeAndRun(() =>
                         void popOutPanelToOsWindow('stage', 'main', 'AGORA98 Voice & Video Stage'),
+                      )
+                    }
+                  />
+                </Show>
+                <Show when={poppedOutWindows().length > 0}>
+                  <MenuItem
+                    title={
+                      <>
+                        <Nt98Icon name="ghost" /> Restore Popout HUD Clicks
+                      </>
+                    }
+                    sub="Re-enable mouse clicks on Ghost Click-Through windows"
+                    hint={`${modPrefix}Shift+G`}
+                    tipTitle="Restore Popout HUD Clicks"
+                    tip="Turn off Ghost Click-Through across popped-out OS windows so their top bars can be clicked again."
+                    onSelect={() =>
+                      closeAndRun(
+                        () =>
+                          void restoreAllPopoutHudClicks(
+                            poppedOutWindows().map((w) => w.windowLabel),
+                          ),
                       )
                     }
                   />

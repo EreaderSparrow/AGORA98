@@ -80,6 +80,7 @@ describe('Fix #1 — Master Design System & Early-2000s Console Invariants', () 
     const files = [
       'src/styles/tokens.css',
       'src/styles/win98-black.css',
+      'src/App.tsx',
       'src/components/LiveVoiceScreenDeck.tsx',
       'src/components/SettingsModal.tsx',
       'src/components/HomeHubView.tsx',
@@ -91,6 +92,14 @@ describe('Fix #1 — Master Design System & Early-2000s Console Invariants', () 
       'src/components/ServerSidebar.tsx',
       'src/components/StatusBar.tsx',
       'src/components/PopoutShell.tsx',
+      'src/components/MenuBar.tsx',
+      'src/components/GuildRail.tsx',
+      'src/components/EphemeralTransferWidget.tsx',
+      'src/components/GettingStartedModal.tsx',
+      'src/components/ProfileSetupModal.tsx',
+      'src/components/RelaySettingsModal.tsx',
+      'src/components/CryptoInspectorModal.tsx',
+      'src/components/UncappedScreenShareModal.tsx',
       'src/components/Nt98Icons.tsx',
     ];
     for (const rel of files) {
@@ -177,7 +186,8 @@ describe('Fix #1 — Master Design System & Early-2000s Console Invariants', () 
     assert.match(css, /@container\s*\(\s*max-width:\s*192px\s*\)\s*\{\s*\.nt98-user-dock-controls/);
     assert.doesNotMatch(css, /:has\(\.nt98-mute-popover\)/);
     assert.match(css, /\.nt98-badge\s*\{[^}]*white-space:\s*nowrap;/);
-    assert.match(css, /\.nt98-statusbar\s*\{[^}]*minmax\(120px,\s*1\.1fr\)/);
+    assert.match(css, /\.nt98-statusbar\s*\{[^}]*minmax\(108px,\s*1\.1fr\)/);
+    assert.match(css, /\.nt98-statusbar\s*\{[^}]*min-height:\s*calc\(24px\s*\*\s*var\(--nt98-ui-scale,\s*1\)\);\s*height:\s*auto;/);
   });
 });
 
@@ -248,6 +258,15 @@ describe('Fix #1 — Stage Layout Helper, Per-Participant 0-200% Audio, Portal P
     assert.equal(helper.setPeerAudioPref('bob', { volumePct: 260 }).volumePct, 200);
     helper.setPeerAudioPref('bob', { volumePct: 100, muted: false });
     assert.deepEqual(JSON.parse(storage.get('nt98.peer_audio.v1')), {});
+
+    // Two-way engine -> UI sync: external write to nt98.peer_audio.v1 immediately updates getPeerAudioPref
+    globalThis.localStorage.setItem(
+      'nt98.peer_audio.v1',
+      JSON.stringify({ qa_peer: { volumePct: 145, muted: true } }),
+    );
+    assert.deepEqual(helper.getPeerAudioPref('@qa_peer'), { volumePct: 145, muted: true });
+    globalThis.localStorage.removeItem('nt98.peer_audio.v1');
+    assert.deepEqual(helper.getPeerAudioPref('qa_peer'), { volumePct: 100, muted: false });
   });
 
   test('LiveVoiceScreenDeck, NotificationMuteMenu, IncomingCallBanner, UserProfileHardwareDock, StatusBar & PopoutShell wire all Fix #1 & Competitor UX features', () => {
@@ -317,5 +336,85 @@ describe('Fix #1 — Stage Layout Helper, Per-Participant 0-200% Audio, Portal P
     assert.match(mobile, /aria-modal="true"/);
     assert.match(mobile, /nt98:apk-update-progress/);
     assert.match(mobile, /openPeerAudioMenu/);
+    assert.match(mobile, /__NT98_HANDLE_ANDROID_BACK__/);
+  });
+
+  test('Fix #2 UI & Cross-System Seams: WCAG 1.4.11 >=3:1 bevel/selected tokens, two-way peer-audio sync, popout click-through recovery, 8-phase OTA progress, StatusBar->Settings feedback, .nt98key vault seam & dock mirror error guard', () => {
+    const tokens = rd('src/styles/tokens.css');
+    assert.match(tokens, /--nt98-ui-bevel-hi:\s*#6a6a6a;/i);
+    assert.match(tokens, /--nt98-ui-selected-border:\s*#6e7670;/i);
+    assert.match(tokens, /--nt98-z-dropdown:\s*425;/);
+    assert.ok(
+      contrastRatio('#6a6a6a', '#1e1e1e') >= 3.0,
+      `--nt98-ui-bevel-hi on #1e1e1e must be >= 3.0:1 (got ${contrastRatio('#6a6a6a', '#1e1e1e').toFixed(2)})`,
+    );
+    assert.ok(
+      contrastRatio('#6e7670', '#202422') >= 3.0,
+      `--nt98-ui-selected-border on #202422 must be >= 3.0:1 (got ${contrastRatio('#6e7670', '#202422').toFixed(2)})`,
+    );
+
+    const helper = rd('src/components/stageLayoutHelper.ts');
+    assert.match(helper, /syncPeerAudioPrefsFromStorage/);
+    assert.match(helper, /PEER_AUDIO_EVENT\s*=\s*'nt98:peer-audio-update'/);
+    assert.match(helper, /window\.addEventListener\(PEER_AUDIO_EVENT/);
+    assert.match(helper, /addEventListener\('storage'/);
+    assert.match(helper, /POPOUT_BUS_CHANNEL_NAME\s*=\s*'nt98-popout-bus'/);
+    assert.match(helper, /export async function restoreAllPopoutHudClicks/);
+    assert.match(helper, /set_window_click_through/);
+
+    const app = rd('src/App.tsx');
+    assert.match(app, /restoreAllPopoutHudClicks/);
+    assert.match(app, /Restore HUD Clicks/);
+
+    const menuBar = rd('src/components/MenuBar.tsx');
+    assert.match(menuBar, /data-menu-key=/);
+    assert.match(menuBar, /Restore Popout HUD Clicks/);
+
+    const popout = rd('src/components/PopoutShell.tsx');
+    assert.match(popout, /BroadcastChannel\(POPOUT_BUS_CHANNEL_NAME\)/);
+    assert.match(popout, /<Show when=\{!isTauri\}>/);
+
+    for (const rel of [
+      'src/components/HomeHubView.tsx',
+      'src/components/ConsoleViewport.tsx',
+      'src/components/LiveVoiceScreenDeck.tsx',
+    ]) {
+      assert.match(rd(rel), /Restore HUD Clicks/, `${rel} must expose Restore HUD Clicks in popped-out banner`);
+    }
+
+    const statusBar = rd('src/components/StatusBar.tsx');
+    assert.doesNotMatch(statusBar, /void\s+installOrDownloadUpdate\([^)]*\)\.catch\(/);
+    assert.match(statusBar, /nt98:update-install-feedback/);
+
+    const settings = rd('src/components/SettingsModal.tsx');
+    assert.match(settings, /nt98:update-install-feedback/);
+    assert.match(settings, /rec\.ok\s*===\s*false\s*\|\|\s*rec\.invalidPassphrase/);
+    assert.match(settings, /if\s*\(\s*vaultRestoredDirectly\s*\)/);
+    assert.match(settings, /__NT98_REHYDRATE_STORE_FROM_STORAGE__/);
+    assert.match(settings, /permission_required/);
+    assert.match(settings, /installPendingApk/);
+    assert.match(settings, /data-testid="nt98-recovery-generate-24words"/);
+    assert.match(settings, /pttKeyCode:\s*'KeyV'/);
+
+    const mobile = rd('src/components/MobileAppShell.tsx');
+    assert.match(mobile, /permission_required/);
+    assert.match(mobile, /installPendingApk/);
+    assert.match(mobile, /__NT98_HANDLE_ANDROID_BACK__/);
+
+    const dock = rd('src/components/UserProfileHardwareDock.tsx');
+    assert.match(dock, /stopQuickMirror\(false\)/);
+    assert.match(dock, /if\s*\(\s*openPopover\(\)\s*!==\s*'camera'\s*\)/);
+    assert.match(dock, /aria-pressed=\{quickMirrorActive\(\)\}/);
+
+    for (const modalRel of [
+      'src/components/GettingStartedModal.tsx',
+      'src/components/ProfileSetupModal.tsx',
+      'src/components/RelaySettingsModal.tsx',
+      'src/components/CryptoInspectorModal.tsx',
+      'src/components/UncappedScreenShareModal.tsx',
+      'src/components/EphemeralTransferWidget.tsx',
+    ]) {
+      assert.doesNotMatch(rd(modalRel), /'44px'|'46px'/, `${modalRel} must use >= 48px mobile touch targets`);
+    }
   });
 });

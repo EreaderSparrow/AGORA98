@@ -7,6 +7,7 @@ import {
   openSettingsModal,
   relayStatus,
   runtimeTelemetry,
+  setHoverStatusHint,
   uiScale,
   updateCheckState,
   webrtcStats,
@@ -28,12 +29,33 @@ export const StatusBar: Component = () => {
   const scalePct = () => Math.round(uiScale() * 100);
   const updateCheckResult = updateCheckState;
 
-  const handleInstallReadyUpdate = (e: MouseEvent) => {
+  const handleInstallReadyUpdate = async (e: MouseEvent) => {
     e.stopPropagation();
     openSettingsModal('updates');
     const info = updateCheckResult();
-    if (info?.updateAvailable) {
-      void installOrDownloadUpdate(info).catch(() => undefined);
+    if (!info?.updateAvailable) return;
+    let feedback: { ok: boolean; verifiedSha256: boolean; actionTaken: string };
+    try {
+      const res = await installOrDownloadUpdate(info);
+      feedback = {
+        ok: Boolean(res.ok),
+        verifiedSha256: Boolean(res.verifiedSha256),
+        actionTaken: res.actionTaken,
+      };
+    } catch (err) {
+      feedback = {
+        ok: false,
+        verifiedSha256: false,
+        actionTaken: err instanceof Error ? err.message : 'Update verification or download failed.',
+      };
+    }
+    if (!feedback.ok) {
+      setHoverStatusHint(`Update blocked: ${feedback.actionTaken}`);
+    }
+    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(
+        new CustomEvent('nt98:update-install-feedback', { detail: feedback }),
+      );
     }
   };
 
@@ -142,7 +164,7 @@ export const StatusBar: Component = () => {
             class="win98-btn win98-btn-green nt98-tile-btn nt98-update-pill"
             data-testid="nt98-statusbar-update-install"
             style={{ 'min-width': 0, 'max-width': '100%' }}
-            onClick={handleInstallReadyUpdate}
+            onClick={(e) => void handleInstallReadyUpdate(e)}
             aria-label={`Update v${updateCheckResult()?.latestVersion ?? APP_VERSION} Ready — Install`}
           >
             <span class="nt98-ellipsis">

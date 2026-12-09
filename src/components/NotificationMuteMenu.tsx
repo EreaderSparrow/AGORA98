@@ -50,7 +50,9 @@ export interface NotificationMuteButtonProps {
 
 const MENU_MIN_W = 208;
 const MENU_EST_H_DESKTOP = 212;
-const MENU_EST_H_MOBILE = 340;
+const MENU_EST_H_MOBILE = 368;
+const SUPPORTS_DVH =
+  typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('height', '100dvh');
 
 export const NotificationMuteButton: Component<NotificationMuteButtonProps> = (props) => {
   let rootRef: HTMLDivElement | undefined;
@@ -256,7 +258,11 @@ export const NotificationMuteButton: Component<NotificationMuteButtonProps> = (p
               padding: mobile() ? '6px' : '4px',
               display: 'flex',
               'flex-direction': 'column',
-              gap: mobile() ? '6px' : '2px',
+              gap: mobile() ? 'var(--nt98-mobile-touch-gap, 8px)' : '2px',
+              'max-height': SUPPORTS_DVH
+                ? 'calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 12px)'
+                : 'calc(100vh - 12px)',
+              'overflow-y': 'auto',
               'background-color': 'var(--nt98-ui-panel)',
             }}
           >

@@ -254,7 +254,7 @@ interface VoiceUxPrefs {
 
 const DEFAULT_VOICE_UX_PREFS: VoiceUxPrefs = {
   inputMode: 'vad',
-  pttKeyCode: 'Space',
+  pttKeyCode: 'KeyV',
   pttReleaseDelayMs: 200,
   cueJoin: true,
   cueLeave: true,
@@ -302,7 +302,7 @@ function loadVoiceUxPrefs(): VoiceUxPrefs {
 }
 
 function formatKeyCodeFriendly(code: string): string {
-  if (!code) return 'Space';
+  if (!code) return 'V';
   if (code === 'Space') return 'Space';
   if (/^Key[A-Z]$/.test(code)) return code.slice(3);
   if (/^Digit[0-9]$/.test(code)) return code.slice(5);
@@ -348,59 +348,149 @@ interface EncryptedRecoveryKitV1 {
 interface IdentityVaultBridgeLike {
   exportEncrypted?: (...args: unknown[]) => unknown | Promise<unknown>;
   importEncrypted?: (...args: unknown[]) => unknown | Promise<unknown>;
+  generateRecoveryCode24Words?: () => string;
 }
 
 interface AndroidDownloadBridgeLike {
   saveRecoveryKitToDownloads?: (filename: string, base64: string) => unknown;
+  shareRecoveryKit?: (filename: string, content: string) => unknown;
+  installPendingApk?: () => unknown;
 }
 
-type ApkUpdatePhase = 'downloading' | 'verifying' | 'ready' | 'error';
+const FALLBACK_RECOVERY_WORDLIST_256: ReadonlyArray<string> = [
+  'able', 'acid', 'aged', 'also', 'amid', 'arch', 'army', 'atom',
+  'aunt', 'auto', 'away', 'axis', 'baby', 'back', 'bail', 'bake',
+  'ball', 'band', 'bank', 'barn', 'base', 'bath', 'beam', 'bean',
+  'bear', 'beat', 'beef', 'bell', 'belt', 'bend', 'best', 'bike',
+  'bird', 'bite', 'blue', 'boat', 'body', 'bold', 'bolt', 'bond',
+  'bone', 'book', 'boom', 'boot', 'born', 'boss', 'both', 'bowl',
+  'bulk', 'burn', 'bush', 'busy', 'byte', 'cafe', 'cage', 'cake',
+  'calm', 'camp', 'cane', 'cape', 'card', 'care', 'cart', 'case',
+  'cash', 'cast', 'cave', 'cell', 'chat', 'chef', 'chip', 'city',
+  'clad', 'clam', 'clan', 'clay', 'clip', 'club', 'coal', 'coat',
+  'code', 'coil', 'coin', 'cold', 'cone', 'cook', 'cool', 'copy',
+  'cord', 'core', 'cork', 'corn', 'cost', 'cozy', 'crew', 'crop',
+  'crow', 'cube', 'cure', 'curl', 'cyan', 'data', 'date', 'dawn',
+  'deal', 'dean', 'dear', 'debt', 'deck', 'deep', 'deer', 'demo',
+  'desk', 'dial', 'dice', 'diet', 'dime', 'dirt', 'disc', 'dish',
+  'dock', 'dome', 'door', 'dose', 'down', 'draw', 'drop', 'drum',
+  'dual', 'duck', 'duel', 'duke', 'dull', 'dune', 'dusk', 'duty',
+  'each', 'earn', 'ease', 'east', 'echo', 'edge', 'edit', 'else',
+  'emit', 'epic', 'even', 'ever', 'exam', 'exit', 'expo', 'face',
+  'fact', 'fade', 'fair', 'fall', 'fame', 'farm', 'fast', 'fate',
+  'fear', 'feat', 'feed', 'feel', 'fern', 'fest', 'file', 'fill',
+  'film', 'find', 'fine', 'fire', 'firm', 'fish', 'fist', 'flag',
+  'flat', 'flip', 'flow', 'flux', 'foam', 'foil', 'fold', 'folk',
+  'fond', 'font', 'food', 'foot', 'ford', 'fork', 'form', 'fort',
+  'four', 'free', 'frog', 'fuel', 'full', 'fund', 'fuse', 'gain',
+  'gale', 'game', 'gate', 'gear', 'gene', 'gift', 'glad', 'glow',
+  'goal', 'goat', 'gold', 'golf', 'good', 'grab', 'gray', 'grid',
+  'grin', 'grip', 'grow', 'gulf', 'halo', 'hand', 'hard', 'harm',
+  'harp', 'hash', 'hawk', 'haze', 'head', 'heal', 'heap', 'heat',
+  'helm', 'help', 'herb', 'herd', 'hero', 'high', 'hill', 'hint',
+  'hold', 'hole', 'home', 'hood', 'hook', 'hope', 'horn', 'host',
+  'hour', 'hull', 'hunt', 'icon', 'idea', 'idle', 'inch', 'info',
+] as const;
+
+type ApkUpdatePhase =
+  | 'starting'
+  | 'downloading'
+  | 'verifying'
+  | 'ready'
+  | 'installing'
+  | 'permission_required'
+  | 'done'
+  | 'error';
 
 interface ApkUpdateProgressDetail {
   phase: ApkUpdatePhase;
   receivedBytes?: number;
+  bytesDownloaded?: number;
   totalBytes?: number;
+  percent?: number;
   message?: string;
+  error?: string;
 }
 
 const APK_PROGRESS_SEGMENT_INDICES = Array.from({ length: 20 }, (_, idx) => idx);
 
 function computeApkProgressPct(p: ApkUpdateProgressDetail): number {
-  if (p.phase === 'verifying' || p.phase === 'ready') return 100;
   if (
-    typeof p.receivedBytes === 'number' &&
+    p.phase === 'verifying' ||
+    p.phase === 'ready' ||
+    p.phase === 'installing' ||
+    p.phase === 'permission_required' ||
+    p.phase === 'done'
+  ) {
+    return 100;
+  }
+  if (p.phase === 'starting') {
+    return 0;
+  }
+  if (p.phase === 'downloading') {
+    if (
+      typeof p.totalBytes === 'number' &&
+      p.totalBytes > 0 &&
+      typeof p.receivedBytes === 'number'
+    ) {
+      return Math.max(0, Math.min(100, Math.round((p.receivedBytes / p.totalBytes) * 100)));
+    }
+    if (typeof p.percent === 'number' && Number.isFinite(p.percent)) {
+      return Math.max(0, Math.min(100, Math.round(p.percent)));
+    }
+    return 0;
+  }
+  if (
     typeof p.totalBytes === 'number' &&
-    p.totalBytes > 0
+    p.totalBytes > 0 &&
+    typeof p.receivedBytes === 'number'
   ) {
     return Math.max(0, Math.min(100, Math.round((p.receivedBytes / p.totalBytes) * 100)));
+  }
+  if (typeof p.percent === 'number' && Number.isFinite(p.percent)) {
+    return Math.max(0, Math.min(100, Math.round(p.percent)));
   }
   return 0;
 }
 
 function formatApkPhaseText(p: ApkUpdateProgressDetail): string {
-  if (p.phase === 'verifying') {
-    return p.message && /sha-?256/i.test(p.message)
-      ? p.message
-      : p.message
-        ? `SHA-256 verifying... (${p.message})`
-        : 'SHA-256 verifying...';
-  }
-  if (p.phase === 'downloading') {
-    if (
-      typeof p.receivedBytes === 'number' &&
-      typeof p.totalBytes === 'number' &&
-      p.totalBytes > 0
-    ) {
-      const rxMb = (p.receivedBytes / (1024 * 1024)).toFixed(1);
-      const totMb = (p.totalBytes / (1024 * 1024)).toFixed(1);
-      return p.message || `Downloading APK... (${rxMb} / ${totMb} MB)`;
+  switch (p.phase) {
+    case 'starting':
+      return p.message || 'Starting verified APK download...';
+    case 'downloading': {
+      if (p.message) return p.message;
+      const pct = computeApkProgressPct(p);
+      if (
+        typeof p.receivedBytes === 'number' &&
+        typeof p.totalBytes === 'number' &&
+        p.totalBytes > 0
+      ) {
+        const rxMb = (p.receivedBytes / (1024 * 1024)).toFixed(1);
+        const totMb = (p.totalBytes / (1024 * 1024)).toFixed(1);
+        return `Downloading APK... ${pct}% (${rxMb} / ${totMb} MB)`;
+      }
+      if (typeof p.percent === 'number' && Number.isFinite(p.percent)) {
+        return `Downloading APK... ${pct}%`;
+      }
+      return 'Downloading APK...';
     }
-    return p.message || 'Downloading APK...';
+    case 'verifying':
+      return p.message || 'SHA-256 verifying...';
+    case 'ready':
+      return p.message || 'Verified APK ready to install (100%)';
+    case 'permission_required':
+      return (
+        p.message ||
+        'Allow "Install unknown apps" for AGORA98, then tap Install Verified Update'
+      );
+    case 'installing':
+      return p.message || 'Handing verified APK to Android PackageInstaller...';
+    case 'done':
+      return p.message || 'Verified APK handed off to Android installer (100%)';
+    case 'error':
+    default:
+      return p.error || p.message || 'Update error — verification or download failed';
   }
-  if (p.phase === 'ready') {
-    return p.message || 'SHA-256 verified — ready to install';
-  }
-  return p.message || 'Update error — verification or download failed';
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -603,6 +693,26 @@ function getAndroidDownloadBridge(): AndroidDownloadBridgeLike | null {
     : null;
 }
 
+function generateRecoveryKey24Words(): string {
+  const vault = getIdentityVaultBridge();
+  if (typeof vault?.generateRecoveryCode24Words === 'function') {
+    const generated = vault.generateRecoveryCode24Words();
+    if (typeof generated === 'string' && generated.trim().split(/[-\s]+/).length === 24) {
+      return generated.trim();
+    }
+  }
+  if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') {
+    throw new Error('CSPRNG (crypto.getRandomValues) unavailable in this environment.');
+  }
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  const words: string[] = [];
+  for (let i = 0; i < bytes.length; i += 1) {
+    words.push(FALLBACK_RECOVERY_WORDLIST_256[bytes[i]]);
+  }
+  return words.join('-');
+}
+
 function saveFileAndroidOrBlob(filename: string, content: string, mimeType: string): void {
   const androidBridge = getAndroidDownloadBridge();
   if (typeof androidBridge?.saveRecoveryKitToDownloads === 'function') {
@@ -679,6 +789,7 @@ export const SettingsModal: Component = () => {
   const [importPanelOpen, setImportPanelOpen] = createSignal<boolean>(true);
   const [importJsonText, setImportJsonText] = createSignal<string>('');
   const [recoveryPassphrase, setRecoveryPassphrase] = createSignal<string>('');
+  const [showRecoveryPassphrase, setShowRecoveryPassphrase] = createSignal<boolean>(false);
   const [recoveryBusy, setRecoveryBusy] = createSignal<boolean>(false);
   const [recoveryNotice, setRecoveryNotice] = createSignal<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
@@ -723,24 +834,72 @@ export const SettingsModal: Component = () => {
   onMount(() => {
     if (typeof window === 'undefined') return;
     const onApkProgress = (ev: Event) => {
-      const detail = (ev as CustomEvent<ApkUpdateProgressDetail | undefined>).detail;
+      const detail = (
+        ev as CustomEvent<
+          | (Partial<ApkUpdateProgressDetail> & {
+              phase?: ApkUpdatePhase;
+              bytesDownloaded?: number;
+              percent?: number;
+              error?: string;
+            })
+          | undefined
+        >
+      ).detail;
       if (!detail || typeof detail !== 'object' || !detail.phase) return;
+      const rawReceived = detail.receivedBytes ?? detail.bytesDownloaded;
+      const receivedBytes =
+        typeof rawReceived === 'number' && Number.isFinite(rawReceived)
+          ? Math.max(0, rawReceived)
+          : undefined;
+      const totalBytes =
+        typeof detail.totalBytes === 'number' && Number.isFinite(detail.totalBytes)
+          ? Math.max(0, detail.totalBytes)
+          : undefined;
+      const percent =
+        typeof detail.percent === 'number' && Number.isFinite(detail.percent)
+          ? detail.percent
+          : undefined;
+      const rawMessage = detail.error || detail.message;
+      const message =
+        typeof rawMessage === 'string' && rawMessage.trim().length > 0 ? rawMessage : undefined;
+      const error =
+        typeof detail.error === 'string' && detail.error.trim().length > 0
+          ? detail.error
+          : undefined;
       setApkProgress({
         phase: detail.phase,
-        receivedBytes:
-          typeof detail.receivedBytes === 'number' && Number.isFinite(detail.receivedBytes)
-            ? Math.max(0, detail.receivedBytes)
-            : undefined,
-        totalBytes:
-          typeof detail.totalBytes === 'number' && Number.isFinite(detail.totalBytes)
-            ? Math.max(0, detail.totalBytes)
-            : undefined,
-        message: typeof detail.message === 'string' ? detail.message : undefined,
+        receivedBytes,
+        totalBytes,
+        percent,
+        message,
+        error,
+      });
+    };
+    const onUpdateInstallFeedback = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          ok: boolean;
+          verifiedSha256: boolean;
+          actionTaken: string;
+        } | null>
+      ).detail;
+      if (!detail || typeof detail !== 'object') return;
+      setInstallFeedback({
+        ok: Boolean(detail.ok),
+        verifiedSha256: Boolean(detail.verifiedSha256),
+        actionTaken:
+          typeof detail.actionTaken === 'string' && detail.actionTaken.trim().length > 0
+            ? detail.actionTaken
+            : detail.ok
+              ? 'Verified update installer launched.'
+              : 'Update verification or download failed.',
       });
     };
     window.addEventListener('nt98:apk-update-progress', onApkProgress);
+    window.addEventListener('nt98:update-install-feedback', onUpdateInstallFeedback);
     onCleanup(() => {
       window.removeEventListener('nt98:apk-update-progress', onApkProgress);
+      window.removeEventListener('nt98:update-install-feedback', onUpdateInstallFeedback);
     });
   });
 
@@ -842,7 +1001,11 @@ export const SettingsModal: Component = () => {
           setVoiceUxPrefs(loadVoiceUxPrefs());
         });
       } else {
-        setPttCapturing(false);
+        batch(() => {
+          setRecoveryPassphrase('');
+          setShowRecoveryPassphrase(false);
+          setPttCapturing(false);
+        });
         stopAllHardwareTests();
       }
     }),
@@ -1077,9 +1240,58 @@ export const SettingsModal: Component = () => {
     return p;
   };
 
+  const encryptCurrentRecoveryKitPayload = async (
+    pass: string,
+    plainJson: string,
+  ): Promise<string> => {
+    let encryptedPayload: string | null = null;
+    const vault = getIdentityVaultBridge();
+    if (typeof vault?.exportEncrypted === 'function') {
+      try {
+        const vRes = await vault.exportEncrypted(pass, plainJson);
+        if (typeof vRes === 'string' && vRes.trim().length > 0) {
+          encryptedPayload = vRes;
+        } else if (vRes && typeof vRes === 'object') {
+          const rec = vRes as Record<string, unknown>;
+          const candidate = rec.payload ?? rec.kit ?? rec.data ?? rec.json;
+          if (typeof candidate === 'string' && candidate.trim().length > 0) {
+            encryptedPayload = candidate;
+          }
+        }
+      } catch {
+        encryptedPayload = null;
+      }
+    }
+    if (!encryptedPayload) {
+      encryptedPayload = await encryptRecoveryKitWebCrypto(plainJson, pass);
+    }
+    return encryptedPayload;
+  };
+
+  const handleGenerateRecovery24Words = () => {
+    try {
+      const words = generateRecoveryKey24Words();
+      batch(() => {
+        setRecoveryPassphrase(words);
+        setShowRecoveryPassphrase(true);
+        setRecoveryNotice({
+          kind: 'ok',
+          text: 'Generated 24-word recovery key. Copy and store it offline before exporting your .nt98key.',
+        });
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? `Could not generate 24-word recovery key: ${err.message}`
+          : 'Could not generate 24-word recovery key.';
+      setRecoveryNotice({ kind: 'err', text: msg });
+      setProfileNotice({ kind: 'err', text: msg });
+    }
+  };
+
   const handleExportBackupFile = async () => {
     setRecoveryNotice(null);
-    const pass = recoveryPassphrase();
+    const pass = recoveryPassphrase().trim();
     const handleSlug = userProfile().handle || 'backup';
     const plainJson = exportIdentityBackupJson();
 
@@ -1094,29 +1306,7 @@ export const SettingsModal: Component = () => {
 
     setRecoveryBusy(true);
     try {
-      let encryptedPayload: string | null = null;
-      const vault = getIdentityVaultBridge();
-      if (typeof vault?.exportEncrypted === 'function') {
-        try {
-          const vRes = await vault.exportEncrypted(pass, plainJson);
-          if (typeof vRes === 'string' && vRes.trim().length > 0) {
-            encryptedPayload = vRes;
-          } else if (vRes && typeof vRes === 'object') {
-            const rec = vRes as Record<string, unknown>;
-            const candidate = rec.payload ?? rec.kit ?? rec.data ?? rec.json;
-            if (typeof candidate === 'string' && candidate.trim().length > 0) {
-              encryptedPayload = candidate;
-            }
-          }
-        } catch {
-          encryptedPayload = null;
-        }
-      }
-
-      if (!encryptedPayload) {
-        encryptedPayload = await encryptRecoveryKitWebCrypto(plainJson, pass);
-      }
-
+      const encryptedPayload = await encryptCurrentRecoveryKitPayload(pass, plainJson);
       const filename = `agora98-recovery-${handleSlug}.nt98key`;
       saveFileAndroidOrBlob(filename, encryptedPayload, 'application/octet-stream');
       const okMsg = `Exported encrypted Recovery Kit (${filename}) with AES-256-GCM.`;
@@ -1134,27 +1324,76 @@ export const SettingsModal: Component = () => {
     }
   };
 
-  const handleImportBackup = async () => {
+  const handleShareRecoveryKit = async () => {
     setRecoveryNotice(null);
-    const raw = importJsonText().trim();
-    if (!raw) {
-      const msg = 'Paste backup JSON or choose a .nt98key / .json file first.';
+    const pass = recoveryPassphrase().trim();
+    if (!pass) {
+      const msg =
+        'Enter a passphrase or tap Generate 24-Word Key first to encrypt and share a .nt98key recovery kit.';
+      setRecoveryNotice({ kind: 'err', text: msg });
+      setProfileNotice({ kind: 'err', text: msg });
+      return;
+    }
+    const androidBridge = getAndroidDownloadBridge();
+    if (typeof androidBridge?.shareRecoveryKit !== 'function') {
+      const msg = 'Android native share sheet unavailable in this environment.';
       setRecoveryNotice({ kind: 'err', text: msg });
       setProfileNotice({ kind: 'err', text: msg });
       return;
     }
 
-    const pass = recoveryPassphrase();
+    setRecoveryBusy(true);
+    try {
+      const handleSlug = userProfile().handle || 'backup';
+      const plainJson = exportIdentityBackupJson();
+      const encryptedPayload = await encryptCurrentRecoveryKitPayload(pass, plainJson);
+      const filename = `agora98-recovery-${handleSlug}.nt98key`;
+      const shared = androidBridge.shareRecoveryKit(filename, encryptedPayload);
+      if (shared === false) {
+        const msg = 'Could not open Android share sheet for .nt98key recovery kit.';
+        setRecoveryNotice({ kind: 'err', text: msg });
+        setProfileNotice({ kind: 'err', text: msg });
+        return;
+      }
+      const okMsg = `Opened share sheet for encrypted Recovery Kit (${filename}).`;
+      setRecoveryNotice({ kind: 'ok', text: okMsg });
+      setProfileNotice({ kind: 'ok', text: okMsg });
+    } catch (err) {
+      const errMsg =
+        err instanceof Error
+          ? `Could not share recovery kit: ${err.message}`
+          : 'Could not share recovery kit.';
+      setRecoveryNotice({ kind: 'err', text: errMsg });
+      setProfileNotice({ kind: 'err', text: errMsg });
+    } finally {
+      setRecoveryBusy(false);
+    }
+  };
+
+  const failRecoveryImport = (text: string) => {
+    setRecoveryNotice({ kind: 'err', text });
+    setProfileNotice({ kind: 'err', text });
+  };
+
+  const handleImportBackup = async () => {
+    setRecoveryNotice(null);
+    const raw = importJsonText().trim();
+    if (!raw) {
+      failRecoveryImport('Paste backup JSON or choose a .nt98key / .json file first.');
+      return;
+    }
+
+    const rawPass = recoveryPassphrase();
+    const pass = rawPass.trim();
     const envelope = tryParseEncryptedKitEnvelope(raw);
     const vault = getIdentityVaultBridge();
     const looksEncrypted = Boolean(envelope) || (!raw.startsWith('{') && pass.length > 0);
 
     if (looksEncrypted) {
       if (!pass) {
-        const msg =
-          'This .nt98key recovery kit is encrypted — enter your passphrase above to unlock and restore.';
-        setRecoveryNotice({ kind: 'err', text: msg });
-        setProfileNotice({ kind: 'err', text: msg });
+        failRecoveryImport(
+          'This .nt98key recovery kit is encrypted — enter your passphrase above to unlock and restore.',
+        );
         return;
       }
 
@@ -1164,60 +1403,101 @@ export const SettingsModal: Component = () => {
         let vaultRestoredDirectly = false;
 
         if (typeof vault?.importEncrypted === 'function') {
+          let vOut: unknown;
           try {
-            const vOut = await vault.importEncrypted(raw, pass);
-            if (typeof vOut === 'string' && vOut.trim().length > 0) {
-              decryptedJson = vOut;
-            } else if (vOut === true) {
-              vaultRestoredDirectly = true;
-            } else if (vOut && typeof vOut === 'object') {
-              const rec = vOut as Record<string, unknown>;
-              const candidate =
-                rec.legacyBackupJson ??
-                rec.backupJson ??
-                rec.decryptedJson ??
-                rec.json ??
-                rec.payload ??
-                rec.data;
-              if (typeof candidate === 'string' && candidate.trim().length > 0) {
-                decryptedJson = candidate;
-              } else if (rec.ok === true) {
-                vaultRestoredDirectly = true;
-              }
+            vOut = await vault.importEncrypted(raw, pass);
+          } catch (vaultErr) {
+            failRecoveryImport(
+              vaultErr instanceof Error && vaultErr.message.trim().length > 0
+                ? vaultErr.message
+                : 'Incorrect passphrase or tampered .nt98key recovery kit.',
+            );
+            return;
+          }
+
+          if (typeof vOut === 'string' && vOut.trim().length > 0) {
+            decryptedJson = vOut;
+          } else if (vOut === true) {
+            vaultRestoredDirectly = true;
+          } else if (vOut === false) {
+            failRecoveryImport('Incorrect passphrase or tampered .nt98key recovery kit.');
+            return;
+          } else if (vOut && typeof vOut === 'object') {
+            const rec = vOut as Record<string, unknown>;
+            if (rec.ok === false || rec.invalidPassphrase) {
+              failRecoveryImport(
+                typeof rec.error === 'string' && rec.error.trim().length > 0
+                  ? rec.error
+                  : 'Incorrect passphrase or tampered .nt98key recovery kit.',
+              );
+              return;
             }
-          } catch {
-            decryptedJson = null;
+            const candidate =
+              rec.legacyBackupJson ??
+              rec.backupJson ??
+              rec.decryptedJson ??
+              rec.json ??
+              rec.payload ??
+              rec.data;
+            if (typeof candidate === 'string' && candidate.trim().length > 0) {
+              decryptedJson = candidate;
+            } else if (rec.ok === true) {
+              vaultRestoredDirectly = true;
+            }
           }
         }
 
         if (!decryptedJson && !vaultRestoredDirectly) {
           if (!envelope) {
-            const msg = 'Incorrect passphrase or unrecognized .nt98key recovery kit format.';
-            setRecoveryNotice({ kind: 'err', text: msg });
-            setProfileNotice({ kind: 'err', text: msg });
+            failRecoveryImport('Incorrect passphrase or unrecognized .nt98key recovery kit format.');
             return;
           }
           try {
             decryptedJson = await decryptRecoveryKitWebCrypto(envelope, pass);
           } catch {
-            const msg = 'Incorrect passphrase or corrupted .nt98key recovery kit.';
-            setRecoveryNotice({ kind: 'err', text: msg });
-            setProfileNotice({ kind: 'err', text: msg });
-            return;
+            if (rawPass !== pass) {
+              try {
+                decryptedJson = await decryptRecoveryKitWebCrypto(envelope, rawPass);
+              } catch {
+                decryptedJson = null;
+              }
+            }
+            if (!decryptedJson) {
+              failRecoveryImport('Incorrect passphrase or corrupted .nt98key recovery kit.');
+              return;
+            }
           }
         }
 
         if (decryptedJson) {
           const res = importIdentityBackupJson(decryptedJson);
           if (!res.ok) {
-            const msg = res.error || 'Decrypted recovery kit did not contain valid identity keys.';
-            setRecoveryNotice({ kind: 'err', text: msg });
-            setProfileNotice({ kind: 'err', text: msg });
+            failRecoveryImport(
+              res.error || 'Decrypted recovery kit did not contain valid identity keys.',
+            );
             return;
           }
         }
 
-        const p = syncDraftFromCurrentProfile();
+        if (vaultRestoredDirectly) {
+          if (typeof window !== 'undefined') {
+            (
+              window as unknown as {
+                __NT98_REHYDRATE_STORE_FROM_STORAGE__?: () => unknown;
+              }
+            ).__NT98_REHYDRATE_STORE_FROM_STORAGE__?.();
+          }
+        }
+
+        const p = userProfile();
+        batch(() => {
+          setProfName(p.displayName);
+          setProfHandle(p.handle);
+          setProfStatus(p.statusText);
+          setProfBio(p.bio ?? '');
+          setProfPresence(p.presenceStatus ?? 'online');
+          setProfColor(p.avatarColor);
+        });
         setImportJsonText('');
         const okMsg = `Restored encrypted recovery kit for ${p.displayName} (@${p.handle}).`;
         setRecoveryNotice({ kind: 'ok', text: okMsg });
@@ -1235,9 +1515,7 @@ export const SettingsModal: Component = () => {
       res = { ok: false, error: 'Invalid Identity Backup JSON.' };
     }
     if (!res.ok) {
-      const msg = res.error || 'Invalid Identity Backup JSON.';
-      setRecoveryNotice({ kind: 'err', text: msg });
-      setProfileNotice({ kind: 'err', text: msg });
+      failRecoveryImport(res.error || 'Invalid Identity Backup JSON.');
       return;
     }
     const p = syncDraftFromCurrentProfile();
@@ -2153,7 +2431,13 @@ export const SettingsModal: Component = () => {
                     </div>
 
                     {/* Optional Passphrase for Encrypted .nt98key Recovery Kit */}
-                    <div style={{ display: 'flex', 'flex-direction': 'column', gap: '4px' }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        'flex-direction': 'column',
+                        gap: isMobileViewport() ? MOBILE_TOUCH_GAP : '5px',
+                      }}
+                    >
                       <label
                         for="nt98-recovery-passphrase-input"
                         style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}
@@ -2162,23 +2446,80 @@ export const SettingsModal: Component = () => {
                         <code>.nt98key</code> with PBKDF2-SHA256 + AES-256-GCM; leave empty for plain{' '}
                         <code>.json</code>)
                       </label>
-                      <input
-                        id="nt98-recovery-passphrase-input"
-                        data-testid="nt98-recovery-passphrase"
-                        type="password"
-                        autocomplete="new-password"
-                        aria-label="Recovery Kit Encryption Passphrase (Optional)"
-                        class="nt98-text-input win98-inset"
-                        style={mobileTextInputStyle()}
-                        value={recoveryPassphrase()}
-                        onInput={(e) => {
-                          setRecoveryPassphrase(e.currentTarget.value);
-                          if (recoveryNotice()?.kind === 'err') setRecoveryNotice(null);
+                      <div
+                        style={{
+                          display: 'flex',
+                          'flex-direction': 'row',
+                          'flex-wrap': 'wrap',
+                          'align-items': 'center',
+                          gap: isMobileViewport() ? MOBILE_TOUCH_GAP : '6px',
                         }}
-                        placeholder="Optional passphrase for encrypted .nt98key recovery kit"
-                        data-tip-title="Recovery Kit Passphrase (Optional)"
-                        data-tip="Enter a passphrase to export or unlock an AES-256-GCM encrypted .nt98key recovery kit, or leave blank for unencrypted .json backup."
-                      />
+                      >
+                        <input
+                          id="nt98-recovery-passphrase-input"
+                          data-testid="nt98-recovery-passphrase"
+                          type={showRecoveryPassphrase() ? 'text' : 'password'}
+                          autocomplete="new-password"
+                          aria-label="Recovery Kit Encryption Passphrase (Optional)"
+                          class="nt98-text-input win98-inset"
+                          style={{
+                            ...mobileTextInputStyle(),
+                            flex: isMobileViewport() ? '1 1 0%' : '1 1 220px',
+                            width: 'auto',
+                            'min-width': '0',
+                          }}
+                          value={recoveryPassphrase()}
+                          onInput={(e) => {
+                            setRecoveryPassphrase(e.currentTarget.value);
+                            if (recoveryNotice()?.kind === 'err') setRecoveryNotice(null);
+                          }}
+                          placeholder="Optional passphrase or 24-word key for .nt98key recovery kit"
+                          data-tip-title="Recovery Kit Passphrase (Optional)"
+                          data-tip="Enter a passphrase or generate a 24-word key to export or unlock an AES-256-GCM encrypted .nt98key recovery kit, or leave blank for unencrypted .json backup."
+                        />
+                        <button
+                          type="button"
+                          data-testid="nt98-recovery-passphrase-toggle"
+                          aria-pressed={showRecoveryPassphrase()}
+                          aria-label={
+                            showRecoveryPassphrase()
+                              ? 'Hide Recovery Kit Passphrase'
+                              : 'Show Recovery Kit Passphrase'
+                          }
+                          class={`win98-btn ${showRecoveryPassphrase() ? 'is-active' : ''}`}
+                          style={
+                            isMobileViewport()
+                              ? {
+                                  'min-height': MOBILE_TOUCH_MIN,
+                                  'min-width': MOBILE_TOUCH_MIN,
+                                  padding: '8px 12px',
+                                  'font-size': '13px',
+                                  'flex-shrink': '0',
+                                }
+                              : { 'font-size': '0.76rem', 'flex-shrink': '0' }
+                          }
+                          onClick={() => setShowRecoveryPassphrase((v) => !v)}
+                          data-tip-title={showRecoveryPassphrase() ? 'Hide Passphrase' : 'Show Passphrase'}
+                          data-tip="Toggle passphrase or 24-word recovery key visibility."
+                        >
+                          {showRecoveryPassphrase() ? 'Hide' : 'Show'}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="nt98-recovery-generate-24words"
+                          class="win98-btn"
+                          style={
+                            isMobileViewport()
+                              ? mobileActionBtnStyle()
+                              : { 'font-size': '0.76rem', 'flex-shrink': '0' }
+                          }
+                          onClick={handleGenerateRecovery24Words}
+                          data-tip-title="Generate 24-Word Recovery Key"
+                          data-tip="Generate a 192-bit CSPRNG 24-word recovery key and reveal it so you can copy and store it offline."
+                        >
+                          Generate 24-Word Key
+                        </button>
+                      </div>
                     </div>
 
                     <div
@@ -2200,10 +2541,25 @@ export const SettingsModal: Component = () => {
                       >
                         {recoveryBusy()
                           ? 'Processing Recovery Kit...'
-                          : recoveryPassphrase().length > 0
+                          : recoveryPassphrase().trim().length > 0
                             ? 'Export Encrypted Recovery Kit (.nt98key)'
                             : 'Export Identity Backup (.json)'}
                       </button>
+
+                      <Show when={typeof getAndroidDownloadBridge()?.shareRecoveryKit === 'function'}>
+                        <button
+                          type="button"
+                          data-testid="nt98-recovery-share"
+                          class="win98-btn"
+                          style={mobileActionBtnStyle()}
+                          disabled={recoveryBusy()}
+                          onClick={() => void handleShareRecoveryKit()}
+                          data-tip-title="Share Encrypted .nt98key Recovery Kit"
+                          data-tip="Encrypt your identity vault into a .nt98key file and share it via Android Share Sheet."
+                        >
+                          Share .nt98key
+                        </button>
+                      </Show>
 
                       <button
                         type="button"
@@ -2247,6 +2603,20 @@ export const SettingsModal: Component = () => {
 
                     <Show when={importPanelOpen()}>
                       <div style={{ display: 'flex', 'flex-direction': 'column', gap: MOBILE_TOUCH_GAP, 'margin-top': '4px' }}>
+                        <div
+                          style={{
+                            'font-size': '11px',
+                            color: 'var(--nt98-ui-muted, #8a8a8a)',
+                            'line-height': '1.35',
+                          }}
+                        >
+                          <Nt98Icon name="lock" /> Importing an encrypted <code>.nt98key</code>? Enter
+                          its passphrase or 24-word key in{' '}
+                          <strong style={{ color: 'var(--nt98-ui-text, #dedede)' }}>
+                            Recovery Kit Passphrase
+                          </strong>{' '}
+                          above before applying.
+                        </div>
                         <div
                           style={{
                             display: 'flex',
@@ -2869,7 +3239,17 @@ export const SettingsModal: Component = () => {
                           ) {
                             e.preventDefault();
                             const nextMode = voiceUxPrefs().inputMode === 'vad' ? 'ptt' : 'vad';
+                            if (nextMode === 'vad') {
+                              setPttCapturing(false);
+                            }
                             updateVoiceUxPrefs({ inputMode: nextMode });
+                            const group = e.currentTarget as HTMLElement | null;
+                            const nextRadio = group?.querySelector<HTMLElement>(
+                              nextMode === 'vad'
+                                ? '[data-testid="nt98-voice-ux-mode-vad"]'
+                                : '[data-testid="nt98-voice-ux-mode-ptt"]',
+                            );
+                            nextRadio?.focus();
                           }
                         }}
                       >
@@ -2877,6 +3257,7 @@ export const SettingsModal: Component = () => {
                           type="button"
                           role="radio"
                           data-testid="nt98-voice-ux-mode-vad"
+                          tabIndex={voiceUxPrefs().inputMode === 'vad' ? 0 : -1}
                           aria-checked={voiceUxPrefs().inputMode === 'vad'}
                           class={`win98-btn ${voiceUxPrefs().inputMode === 'vad' ? 'win98-btn-green is-active' : ''}`}
                           style={mobileChipBtnStyle()}
@@ -2895,6 +3276,7 @@ export const SettingsModal: Component = () => {
                           type="button"
                           role="radio"
                           data-testid="nt98-voice-ux-mode-ptt"
+                          tabIndex={voiceUxPrefs().inputMode === 'ptt' ? 0 : -1}
                           aria-checked={voiceUxPrefs().inputMode === 'ptt'}
                           class={`win98-btn ${voiceUxPrefs().inputMode === 'ptt' ? 'win98-btn-green is-active' : ''}`}
                           style={mobileChipBtnStyle()}
@@ -2906,6 +3288,18 @@ export const SettingsModal: Component = () => {
                           <span>Push-to-Talk</span>
                         </button>
                       </div>
+                      <Show when={isMobileViewport()}>
+                        <div
+                          data-testid="nt98-voice-ux-mobile-ptt-note"
+                          style={{
+                            'font-size': '11px',
+                            color: 'var(--nt98-status-warn)',
+                            'line-height': '1.35',
+                          }}
+                        >
+                          Requires hardware keyboard on Android — Voice Activity is recommended on touchscreens.
+                        </div>
+                      </Show>
                     </div>
 
                     <Show when={voiceUxPrefs().inputMode === 'ptt'}>
@@ -4181,7 +4575,13 @@ export const SettingsModal: Component = () => {
                     </div>
 
                     {/* Custom Relay URL Input */}
-                    <div style={{ display: 'flex', 'flex-direction': 'column', gap: '5px' }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        'flex-direction': 'column',
+                        gap: isMobileViewport() ? 'var(--nt98-mobile-touch-gap, 8px)' : '5px',
+                      }}
+                    >
                       <label
                         for="nt98-custom-relay-url"
                         style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}
@@ -4802,25 +5202,19 @@ export const SettingsModal: Component = () => {
                         const blockColor = () =>
                           prog().phase === 'error'
                             ? 'var(--nt98-status-danger)'
-                            : prog().phase === 'verifying'
+                            : prog().phase === 'verifying' || prog().phase === 'permission_required'
                               ? 'var(--nt98-status-warn)'
                               : 'var(--nt98-status-accent)';
                         return (
                           <div
                             data-testid="nt98-apk-progress"
-                            role="progressbar"
-                            aria-label="Update Download and Verification Progress"
-                            aria-valuemin={0}
-                            aria-valuemax={100}
-                            aria-valuenow={pct()}
-                            aria-valuetext={`${pct()}% — ${phaseLabel()}`}
                             class="win98-inset"
                             style={{
                               padding: '8px 10px',
                               'background-color': 'var(--nt98-ui-bg, #060606)',
                               display: 'flex',
                               'flex-direction': 'column',
-                              gap: '6px',
+                              gap: isMobileViewport() ? MOBILE_TOUCH_GAP : '6px',
                             }}
                           >
                             <div
@@ -4845,6 +5239,12 @@ export const SettingsModal: Component = () => {
                               <strong style={{ color: blockColor() }}>{pct()}%</strong>
                             </div>
                             <div
+                              role="progressbar"
+                              aria-label="Update Download and Verification Progress"
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              aria-valuenow={pct()}
+                              aria-valuetext={`${pct()}% — ${phaseLabel()}`}
                               class="win98-inset"
                               style={{
                                 display: 'grid',
@@ -4872,7 +5272,13 @@ export const SettingsModal: Component = () => {
                                 )}
                               </For>
                             </div>
-                            <Show when={prog().phase === 'ready'}>
+                            <Show
+                              when={
+                                prog().phase === 'ready' ||
+                                prog().phase === 'permission_required' ||
+                                prog().phase === 'done'
+                              }
+                            >
                               <div>
                                 <button
                                   type="button"
@@ -4880,9 +5286,20 @@ export const SettingsModal: Component = () => {
                                   style={mobileActionBtnStyle(true)}
                                   onClick={() => {
                                     if (typeof window !== 'undefined') {
+                                      const androidBridge = (
+                                        window as unknown as {
+                                          __NT98_ANDROID__?: { installPendingApk?: () => unknown };
+                                        }
+                                      ).__NT98_ANDROID__;
+                                      const hasDirectInstall =
+                                        typeof androidBridge?.installPendingApk === 'function';
+                                      androidBridge?.installPendingApk?.();
                                       window.dispatchEvent(
                                         new CustomEvent('nt98:apk-install-request'),
                                       );
+                                      if (!hasDirectInstall) {
+                                        void handleInstallOrDownload();
+                                      }
                                     }
                                   }}
                                 >

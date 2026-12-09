@@ -149,14 +149,18 @@ export const IncomingCallBanner: Component = () => {
       (prevActive.tagName === 'INPUT' ||
         prevActive.tagName === 'TEXTAREA' ||
         prevActive.isContentEditable);
-    if (!isTypingInField) {
+    const hasOpenModal = Boolean(document.querySelector('.nt98-modal-window'));
+    if (!isTypingInField && !hasOpenModal) {
       queueMicrotask(() => {
-        bannerRef?.querySelector<HTMLButtonElement>('button')?.focus();
+        if (!document.querySelector('.nt98-modal-window')) {
+          bannerRef?.querySelector<HTMLButtonElement>('button')?.focus();
+        }
       });
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (document.querySelector('.nt98-modal-window')) return;
         e.preventDefault();
         e.stopPropagation();
         if (isIncoming()) {
@@ -192,7 +196,6 @@ export const IncomingCallBanner: Component = () => {
           isIncoming() ? 'is-incoming' : 'is-outgoing'
         } ${isMobileViewport() ? 'is-mobile' : 'is-desktop'}`}
         role="alertdialog"
-        aria-live="assertive"
         aria-label={
           isIncoming()
             ? `Incoming encrypted call from ${peerLabel()}`
@@ -202,7 +205,7 @@ export const IncomingCallBanner: Component = () => {
         <div class="nt98-call-ring-info">
           <span class="nt98-call-ring-pulse" aria-hidden="true" />
           <Nt98Icon name={callSession().withVideo ? 'video' : 'phone'} />
-          <div class="nt98-call-ring-text">
+          <div class="nt98-call-ring-text" aria-live="assertive">
             <Show
               when={isIncoming()}
               fallback={

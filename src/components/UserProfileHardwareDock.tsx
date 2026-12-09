@@ -77,7 +77,7 @@ export const UserProfileHardwareDock: Component = () => {
   let cameraCaretRef: HTMLButtonElement | undefined;
   let fallbackTimer: number | undefined;
 
-  const stopQuickMirror = () => {
+  const stopQuickMirror = (clearError = true) => {
     const owned = ownedMirrorStream();
     if (owned) {
       for (const tr of owned.getTracks()) {
@@ -91,7 +91,9 @@ export const UserProfileHardwareDock: Component = () => {
     batch(() => {
       setQuickMirrorActive(false);
       setOwnedMirrorStream(null);
-      setQuickMirrorError(null);
+      if (clearError) {
+        setQuickMirrorError(null);
+      }
     });
   };
 
@@ -112,13 +114,23 @@ export const UserProfileHardwareDock: Component = () => {
         ds.cameraResolution,
         ds.cameraFps,
       );
+      if (openPopover() !== 'camera') {
+        for (const tr of stream.getTracks()) {
+          try {
+            tr.stop();
+          } catch {
+            // Ignore track stop errors
+          }
+        }
+        return;
+      }
       batch(() => {
         setQuickMirrorActive(true);
         setOwnedMirrorStream(stream);
       });
     } catch (err) {
       setQuickMirrorError(err instanceof Error ? err.message : 'Unable to start camera pre-check.');
-      stopQuickMirror();
+      stopQuickMirror(false);
     }
   };
 
@@ -181,6 +193,10 @@ export const UserProfileHardwareDock: Component = () => {
     setOpenPopover(next);
     if (next !== null) {
       void refreshHardwareDevices(false);
+      queueMicrotask(() => {
+        const firstBtn = dockRef?.querySelector<HTMLButtonElement>('.nt98-device-popover button');
+        firstBtn?.focus();
+      });
     }
   };
 
@@ -221,15 +237,20 @@ export const UserProfileHardwareDock: Component = () => {
     const onFallbackEvent = (e: Event) => {
       const detail = (e as CustomEvent<{
         kind?: string;
+        label?: string;
         previousLabel?: string;
         nextLabel?: string;
         message?: string;
       }>).detail;
+      const kindName =
+        detail?.kind === 'videoinput'
+          ? 'Camera'
+          : detail?.kind === 'audiooutput'
+            ? 'Speaker'
+            : 'Audio device';
       const text =
         detail?.message ||
-        (detail?.previousLabel
-          ? `${detail.previousLabel} unplugged -> Switched to ${detail.nextLabel || 'Default'}`
-          : 'Headset unplugged -> Switched to Default');
+        `${kindName}${detail?.previousLabel ? ` (${detail.previousLabel})` : ''} unplugged -> Switched to ${detail?.nextLabel || detail?.label || 'Default'}`;
       showDeviceFallbackBanner(text);
     };
 
@@ -304,6 +325,7 @@ export const UserProfileHardwareDock: Component = () => {
                   type="button"
                   class={`win98-btn ${quickMirrorActive() ? 'win98-btn-danger is-active' : 'win98-btn-green'}`}
                   data-testid="nt98-dock-quick-mirror-check"
+                  aria-pressed={quickMirrorActive()}
                   style={{ padding: '1px 5px', 'font-size': '0.66rem' }}
                   onClick={() => void toggleQuickMirrorCheck()}
                 >
@@ -485,7 +507,7 @@ export const UserProfileHardwareDock: Component = () => {
               gap: '4px',
               'margin-top': '4px',
               'padding-top': '4px',
-              'border-top': '1px solid #262626',
+              'border-top': '1px solid var(--nt98-ui-bevel-mid)',
               'flex-shrink': 0,
             }}
           >

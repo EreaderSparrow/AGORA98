@@ -32,7 +32,8 @@ Every text token MUST pass **`>= 4.5:1`** normal text (`>= 7:1` primary) against
 | `--nt98-ui-muted` | `#9c9c9c` | Secondary metadata (`7.13:1` on `#0c0c0c`, `6.07:1` on `#1e1e1e`) |
 | `--nt98-ui-dim` | `#868686` | Placeholders/hints/empty states (`5.37:1` on `#0c0c0c`, `4.58:1` on `#1e1e1e`) |
 | `--nt98-ui-border-control` | `#6a6a6a` | Input/select/checkbox/fieldset borders (`3.08:1` on `#1e1e1e`, `3.62:1` on `#0c0c0c`) |
-| `--nt98-ui-bevel-hi` | `#5e5e5e` | Raised outer bevel top/left (`3.02:1` on `#0c0c0c`, `3.12:1` on `#060606`) |
+| `--nt98-ui-selected-border` | `#6e7670` | Active/selected row border (`3.22:1` on `#202422`, `4.01:1` on `#0c0c0c`) |
+| `--nt98-ui-bevel-hi` | `#6a6a6a` | Raised outer bevel top/left (`3.09:1` on `#1e1e1e`, `3.62:1` on `#0c0c0c`) |
 | `--nt98-ui-bevel-mid` | `#333333` | Structural inner divider |
 | `--nt98-ui-bevel-lo` | `#050505` | Deep sunken bevel bottom/right |
 | `--nt98-status-danger` | `#f26666` | Danger text & active alert (`5.45:1` on `#1e1e1e`; `#050505` badge ink = `6.67:1`) |
@@ -70,7 +71,7 @@ Every text token MUST pass **`>= 4.5:1`** normal text (`>= 7:1` primary) against
 ## 5. Desktop Shell Contract (`960x600` Min Window, `100%`–`150%` Scale)
 - **Hardware Dock:** Maintain the uniform 5-button grid (Mic | Spk | Cam | Screen | Settings) at default `248px` down to `192px` container width.
 - **Popovers & Menus:** Render all dropdown/context/mute popovers via `<Portal>` with `position: fixed`, viewport edge clamping/auto-flip, `ArrowUp`/`ArrowDown` roving focus, `stopPropagation()` on Escape, and focus restoration to the trigger button.
-- **Z-Index Ladder:** `--nt98-z-dropdown: 320` < `--nt98-z-modal: 420` < `--nt98-z-toast: 430` < `--nt98-z-tooltip: 500`.
+- **Z-Index Ladder:** `--nt98-z-modal: 420` < `--nt98-z-dropdown: 425` < `--nt98-z-toast: 430` < `--nt98-z-tooltip: 500`.
 - **Compact Labels & Badges:** `.nt98-badge` MUST use `white-space: nowrap; overflow: hidden; text-overflow: ellipsis;` (use `.nt98-badge-wrap` exclusively for multi-segment fingerprints/URLs).
 - **StatusBar & Theater Mode:** StatusBar grid columns must shrink gracefully via `fr`/`minmax` so the rightmost version/update cell never clips at `960px @ 150%`. Theater Mode stage keeps `min-width: min(260px, 55%)`.
 - **Focus & Single-Pointer Alternatives:** All focusable elements MUST expose a `2px solid var(--nt98-status-accent)` `:focus-visible` ring (`>= 3:1`). Every drag handle (`.nt98-tile-grip`, `.nt98-float-resize`, splitters) MUST support keyboard `Arrow` resize or a single-pointer reset/cycle button.

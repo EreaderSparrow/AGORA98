@@ -53,6 +53,7 @@ import { EphemeralTransferWidget } from './EphemeralTransferWidget';
 import { NotificationMuteButton } from './NotificationMuteMenu';
 import { Nt98Icon } from './Nt98Icons';
 import { P2pFileHubPanel } from './P2pFileHubPanel';
+import { restoreAllPopoutHudClicks } from './stageLayoutHelper';
 
 function memberInitials(displayName: string, handle: string): string {
   const src = (displayName || handle || 'A9').trim();
@@ -1011,16 +1012,30 @@ export const RightDockPanel: Component<RightDockPanelProps> = (props) => {
             <span>
               <Nt98Icon name="popout" /> P2P File Share is popped out in an OS window.
             </span>
-            <button
-              type="button"
-              class="win98-btn win98-btn-primary"
-              onClick={() => {
-                const w = filesPopoutWindow();
-                if (w) void dockBackOsWindow(w.windowLabel);
-              }}
-            >
-              <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
-            </button>
+            <div style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px', 'flex-wrap': 'wrap' }}>
+              <button
+                type="button"
+                class="win98-btn"
+                onClick={() => {
+                  const w = filesPopoutWindow();
+                  void restoreAllPopoutHudClicks(w ? [w.windowLabel] : []);
+                }}
+                data-tip-title="Restore Popout HUD Clicks"
+                data-tip="Re-enable mouse clicks if Ghost Click-Through was turned on in the popped-out file window."
+              >
+                <Nt98Icon name="ghost" /> <span>Restore HUD Clicks</span>
+              </button>
+              <button
+                type="button"
+                class="win98-btn win98-btn-primary"
+                onClick={() => {
+                  const w = filesPopoutWindow();
+                  if (w) void dockBackOsWindow(w.windowLabel);
+                }}
+              >
+                <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
+              </button>
+            </div>
           </div>
         }
       >

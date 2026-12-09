@@ -35,14 +35,14 @@
   --nt98-ui-control-hover: #272727;
   --nt98-ui-control-active: #101010;
   --nt98-ui-selected: #202422;
-  --nt98-ui-selected-border: #424844;
+  --nt98-ui-selected-border: #6e7670;
 
-  /* Neutral Win98 Pitch-Black Bevel Edges */
-  --nt98-ui-bevel-hi: #5e5e5e;
+  /* Neutral Win98 Pitch-Black Bevel Edges (>=3.09:1 on #1e1e1e control face) */
+  --nt98-ui-bevel-hi: #6a6a6a;
   --nt98-ui-bevel-mid: #333333;
   --nt98-ui-border-control: #6a6a6a;
   --nt98-ui-bevel-lo: #050505;
-  --nt98-bevel-light: #5e5e5e;
+  --nt98-bevel-light: #6a6a6a;
   --nt98-bevel-mid: #333333;
   --nt98-bevel-dark: #0a0a0a;
   --nt98-bevel-deep: #000000;
@@ -106,6 +106,7 @@
   --nt98-z-dropdown: 220;
   --nt98-z-magnetic: 260;
   --nt98-z-modal: 420;
+  --nt98-z-dropdown: 425;
   --nt98-z-toast: 430;
   --nt98-z-tooltip: 500;
   --nt98-z-suspended: 900;

@@ -1921,11 +1921,17 @@ select option {
 /* Status Bar (Clean 5-Cell Scale-Safe Bar — never clips rightmost cell at 960px @ 150%) */
 .nt98-statusbar {
   display: grid;
-  grid-template-columns: minmax(120px, 1.1fr) minmax(80px, 1.4fr) minmax(84px, auto) minmax(130px, auto) minmax(68px, auto);
+  grid-template-columns: minmax(108px, 1.1fr) minmax(60px, 1.2fr) minmax(76px, 0.7fr) minmax(112px, 1fr) minmax(72px, max-content);
   gap: 3px;
-  height: 24px;
+  min-height: calc(24px * var(--nt98-ui-scale, 1));
+  height: auto;
   flex-shrink: 0;
   user-select: none;
+}
+
+.nt98-statusbar > .nt98-status-cell:last-child {
+  max-width: clamp(120px, 24vw, 240px);
+  overflow: hidden;
 }
 
 .nt98-status-cell {
@@ -4126,7 +4132,9 @@ body.nt98-magnetic-dragging * {
 .nt98-version-pill:focus-visible,
 .nt98-update-pill:focus-visible,
 .nt98-macos-light-btn:focus-visible,
-.nt98-single-check:focus-visible {
+.nt98-single-check:focus-visible,
+.nt98-ribbon-participant-chip:focus-visible,
+.nt98-theater-participant-card:focus-visible {
   outline: 2px solid var(--nt98-status-accent);
   outline-offset: -2px;
 }

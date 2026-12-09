@@ -40,6 +40,9 @@ const MAX_RATE_BUCKETS = 4096;
 const MAX_TRANSFERS = 256;
 const TRANSFER_TTL_MS = 10 * 60 * 1000;
 const INSPECT_RING = 64;
+const MAX_REPLAY_TAGS = 256;
+const MAX_REPLAY_PER_TAG = 48;
+const REPLAYABLE_KINDS = new Set(['mls_app_msg', 'mls_commit']);
 const TAG_RE = /^[0-9a-f]{32}$/;
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const B64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
@@ -99,6 +102,7 @@ export function createBlindRelayServer(opts = {}) {
     highestCommitted: new Map(), // routing_tag_hex -> epoch
     ring: [], // opaque audit rows
     seenTags: new Map(), // routing tag -> last seq (opaque pseudonymous tags only)
+    tagReplay: new Map(), // routing tag -> bounded array of recent opaque ciphertext envelopes (RAM only)
     transfers: new Map(), // transfer_id -> { tag, total, chunks: Map<idx,{bao,ct:Buffer}>, createdAt }
     counters: {
       routed_envelopes: 0, routed_datagrams: 0, routed_sframe_packets: 0, routed_p2p_chunks: 0,
@@ -252,6 +256,20 @@ export function createBlindRelayServer(opts = {}) {
     state.counters.routed_envelopes++;
     if (b.kind === 'keystroke_dg') state.counters.routed_datagrams++;
     if (b.kind === 'sframe_media') state.counters.routed_sframe_packets++;
+    if (REPLAYABLE_KINDS.has(b.kind)) {
+      let arr = state.tagReplay.get(b.routing_tag_hex);
+      if (arr) {
+        state.tagReplay.delete(b.routing_tag_hex);
+      } else {
+        arr = [];
+        while (state.tagReplay.size >= MAX_REPLAY_TAGS) {
+          state.tagReplay.delete(state.tagReplay.keys().next().value);
+        }
+      }
+      arr.push(env);
+      if (arr.length > MAX_REPLAY_PER_TAG) arr.shift();
+      state.tagReplay.set(b.routing_tag_hex, arr);
+    }
     recordAudit(env, payload.length, payload);
     json(req, res, 200, { ok: true, seq: env.seq, delivered_to: fanout(env) });
   }
@@ -297,6 +315,20 @@ export function createBlindRelayServer(opts = {}) {
     const sub = { res, tags: new Set(tags), client };
     state.subscribers.add(sub);
     res.write('event: ready\ndata: {"ok":true}\n\n');
+    if (url.searchParams.get('replay') === '1') {
+      const backlog = [];
+      for (const tag of tags) {
+        const list = state.tagReplay.get(tag);
+        if (!list) continue;
+        for (const env of list) {
+          if (env.sender_nonce !== client) backlog.push(env);
+        }
+      }
+      backlog.sort((a, b) => a.seq - b.seq);
+      for (const env of backlog) {
+        if (!res.writableEnded) res.write(`event: envelope\ndata: ${JSON.stringify(env)}\n\n`);
+      }
+    }
     const hb = setInterval(() => { if (!res.writableEnded) res.write(': keepalive\n\n'); }, keepaliveMs);
     hb.unref();
     timers.add(hb);

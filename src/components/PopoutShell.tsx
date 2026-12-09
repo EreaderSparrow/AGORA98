@@ -614,11 +614,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
                       <MediaStreamVideo
                         stream={stream}
                         fit={fitMode()}
-                        muted={
-                          tileId.startsWith('self:') ||
-                          tileId.endsWith(':camera') ||
-                          snapshot().speakerDeafened
-                        }
+                        muted={true}
                         mirror={tileId === 'self:camera' && shouldMirrorCameraStream(stream)}
                       />
                       <span class="nt98-popout-tile-tag">{friendlyPopoutTileTag(tileId)}</span>

@@ -32,7 +32,15 @@ export type Nt98IconName =
   | 'flip'
   | 'popout'
   | 'pin'
-  | 'ghost';
+  | 'ghost'
+  | 'bell'
+  | 'bell-off'
+  | 'maximize'
+  | 'minimize'
+  | 'rotate'
+  | 'check'
+  | 'x'
+  | 'chevron-down';
 
 export interface Nt98IconProps {
   name: Nt98IconName;
@@ -217,6 +225,40 @@ export const Nt98Icon: Component<Nt98IconProps> = (props) => {
           <path d="M3.5 13.5V3.5h9v10l-2.2-1.6L8 13.5l-2.3-1.6-2.2 1.6z" />
           <rect x="5.5" y="6" width="1.4" height="1.4" fill="currentColor" stroke="none" />
           <rect x="9.1" y="6" width="1.4" height="1.4" fill="currentColor" stroke="none" />
+        </Match>
+
+        <Match when={props.name === 'bell'}>
+          <path d="M4.2 6.2V4.5h7.6v1.7l1.4 4.3v1H2.8v-1l1.4-4.3z" />
+          <path d="M6.5 13.5h3M8 2v2.5" />
+        </Match>
+
+        <Match when={props.name === 'bell-off'}>
+          <path d="M4.2 6.2V4.5h7.6v1.7l1.4 4.3v1H2.8v-1l1.4-4.3z" />
+          <path d="M6.5 13.5h3M2.5 2.5l11 11" />
+        </Match>
+
+        <Match when={props.name === 'maximize'}>
+          <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" />
+        </Match>
+
+        <Match when={props.name === 'minimize'}>
+          <path d="M6 2.5v3.5H2.5M10 2.5v3.5h3.5M10 13.5V10h3.5M6 13.5V10H2.5" />
+        </Match>
+
+        <Match when={props.name === 'rotate'}>
+          <path d="M3 8V4h8.5l-2-2M13 8v4H4.5l2 2" />
+        </Match>
+
+        <Match when={props.name === 'check'}>
+          <path d="M2.8 8.5l3.4 3.4 7-7.2" />
+        </Match>
+
+        <Match when={props.name === 'x'}>
+          <path d="M3.5 3.5l9 9M12.5 3.5l-9 9" />
+        </Match>
+
+        <Match when={props.name === 'chevron-down'}>
+          <path d="M4 6l4 4 4-4" />
         </Match>
       </Switch>
     </svg>

@@ -3,33 +3,41 @@ import {
   For,
   type JSX,
   Show,
+  createEffect,
   createMemo,
   createSignal,
 } from 'solid-js';
 import {
+  acceptFriendRequest,
+  acceptedFriendsList,
   activeDmId,
   addFriendByInviteOrHandle,
+  callActive,
+  callChatDrawerOpen,
   callFriend,
   connectedVoiceRoomId,
+  declineFriendRequest,
   dmThreadsAll,
   dockBackOsWindow,
   friendsList,
-  hangUpCall,
+  getFriendshipStatus,
   homeSubView,
+  isFriendAccepted,
   isPanelPoppedOut,
+  isPeerNotificationMuted,
   knownMembersAcrossServers,
   layoutConfig,
-  localCameraStream,
   localHandle,
   myFriendInviteUri,
   openFriendDm,
+  pendingIncomingFriends,
+  pendingOutgoingFriends,
   popOutPanelToOsWindow,
   poppedOutWindows,
   removeFriend,
   scaledMinBounds,
   seedRealLocalFile,
   selectHomeFriends,
-  toggleCameraActive,
   updateLayoutConfig,
 } from '../state/consoleStore';
 import type { FriendRecord, UserPresenceStatus } from '../types/nt98';
@@ -39,6 +47,7 @@ import {
   mediaStageHasContent,
   mediaStageHasVideo,
 } from './LiveVoiceScreenDeck';
+import { NotificationMuteButton } from './NotificationMuteMenu';
 import { Nt98Icon } from './Nt98Icons';
 import { PanelSplitter } from './PanelSplitter';
 import { UserProfileHardwareDock } from './UserProfileHardwareDock';
@@ -114,7 +123,7 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 
 export const HomeHubView: Component = () => {
   let fileInputRef: HTMLInputElement | undefined;
-  const [friendsTab, setFriendsTab] = createSignal<'online' | 'all' | 'add'>('all');
+  const [friendsTab, setFriendsTab] = createSignal<'online' | 'all' | 'pending' | 'add'>('all');
   const [friendInput, setFriendInput] = createSignal('');
   const [friendBanner, setFriendBanner] = createSignal<{ kind: 'ok' | 'err'; text: string } | null>(
     null,
@@ -129,6 +138,12 @@ export const HomeHubView: Component = () => {
   const stageDocked = () => dock() !== 'floating' && (mediaStageHasContent() || stagePopped());
   const stageVertical = () => dock() === 'left' || dock() === 'right';
   const stageFirst = () => dock() === 'top' || dock() === 'left';
+  const isCallTheater = () => callActive() && !stagePopped() && dock() !== 'floating';
+  const [theaterRightOpen, setTheaterRightOpen] = createSignal(false);
+  createEffect(() => {
+    if (!callActive()) setTheaterRightOpen(false);
+  });
+  const showRightPanel = () => (isCallTheater() ? theaterRightOpen() : cfg().rightPanelOpen);
 
   const stageStyle = (): JSX.CSSProperties => {
     const order = stageFirst() ? 0 : 2;
@@ -161,10 +176,16 @@ export const HomeHubView: Component = () => {
     };
   };
 
-  const onlineFriends = createMemo(() => friendsList().filter((f) => f.online));
-  const displayedFriends = createMemo(() =>
-    friendsTab() === 'online' ? onlineFriends() : friendsList(),
-  );
+  const onlineFriends = createMemo(() => acceptedFriendsList().filter((f) => f.online));
+  const pendingFriends = createMemo(() => [
+    ...pendingIncomingFriends(),
+    ...pendingOutgoingFriends(),
+  ]);
+  const displayedFriends = createMemo(() => {
+    if (friendsTab() === 'online') return onlineFriends();
+    if (friendsTab() === 'pending') return pendingFriends();
+    return friendsList();
+  });
 
   const friendHandleSet = createMemo(() => new Set(friendsList().map((f) => f.handle)));
   const suggestedServerMembers = createMemo(() =>
@@ -203,9 +224,13 @@ export const HomeHubView: Component = () => {
     const res = await addFriendByInviteOrHandle(raw);
     if (res.ok && res.friend) {
       setFriendInput('');
+      const st = res.friend.status ?? getFriendshipStatus(res.friend.handle);
       setFriendBanner({
         kind: 'ok',
-        text: `Added @${res.friend.handle} to your encrypted Friends list.`,
+        text:
+          st === 'accepted'
+            ? `@${res.friend.handle} is now an accepted friend — messaging and calls unlocked!`
+            : `Friend request sent to @${res.friend.handle}. Messaging and calls unlock once they accept.`,
       });
     } else {
       setFriendBanner({
@@ -296,8 +321,23 @@ export const HomeHubView: Component = () => {
                   <Nt98Icon name="users" />
                   <span>Friends</span>
                 </span>
-                <span style={{ 'font-size': '10px', color: 'var(--nt98-ui-muted)' }}>
-                  {onlineFriends().length}/{friendsList().length}
+                <span
+                  style={{
+                    display: 'inline-flex',
+                    'align-items': 'center',
+                    gap: '4px',
+                    'font-size': '10px',
+                    color: 'var(--nt98-ui-muted)',
+                  }}
+                >
+                  <Show when={pendingIncomingFriends().length > 0}>
+                    <span class="nt98-dm-unread" title="Incoming friend requests">
+                      {pendingIncomingFriends().length}
+                    </span>
+                  </Show>
+                  <span>
+                    {onlineFriends().length}/{acceptedFriendsList().length}
+                  </span>
                 </span>
               </button>
             </div>
@@ -404,6 +444,14 @@ export const HomeHubView: Component = () => {
                             'flex-shrink': 0,
                           }}
                         >
+                          <Show when={isPeerNotificationMuted(thread.peerHandle)}>
+                            <span
+                              style={{ color: 'var(--nt98-status-warn)', 'font-size': '10px' }}
+                              title="Notifications muted"
+                            >
+                              <Nt98Icon name="bell-off" />
+                            </span>
+                          </Show>
                           <Show when={inThisDmCall()}>
                             <span
                               style={{ color: 'var(--nt98-status-accent)', 'font-size': '10px' }}
@@ -443,12 +491,14 @@ export const HomeHubView: Component = () => {
 
       {/* CENTER: Persistent Media Stage Dock + (Active DM Conversation OR Friends View) */}
       <div
-        class="nt98-dock-center"
+        class={`nt98-dock-center ${isCallTheater() ? 'is-call-theater' : ''} ${
+          isCallTheater() && !callChatDrawerOpen() ? 'is-chat-collapsed' : ''
+        }`}
         data-dock={dock()}
         style={{ 'min-width': `${Math.min(280, bounds().centerMinW)}px` }}
       >
         <Show when={stageDocked()}>
-          <div class="nt98-dock-stage" style={stageStyle()}>
+          <div class="nt98-dock-stage" style={isCallTheater() ? undefined : stageStyle()}>
             <Show
               when={!stagePopped()}
               fallback={
@@ -473,7 +523,9 @@ export const HomeHubView: Component = () => {
             </Show>
           </div>
 
-          <Show when={!stagePopped() && (stageVertical() || mediaStageHasVideo())}>
+          <Show
+            when={!isCallTheater() && !stagePopped() && (stageVertical() || mediaStageHasVideo())}
+          >
             <PanelSplitter
               axis={stageVertical() ? 'x' : 'y'}
               measureSelector=".nt98-dock-stage"
@@ -499,13 +551,17 @@ export const HomeHubView: Component = () => {
         <section
           class="nt98-dock-chat nt98-home-main win98-outset-thin"
           aria-label="Home Workspace"
-          style={{
-            order: stageDocked() && !stageFirst() ? 0 : 3,
-            'min-width': stageVertical()
-              ? 'min(200px, 48%)'
-              : `${Math.min(260, bounds().centerMinW)}px`,
-            'background-color': 'var(--nt98-ui-panel)',
-          }}
+          style={
+            isCallTheater()
+              ? { 'background-color': 'var(--nt98-ui-panel)' }
+              : {
+                  order: stageDocked() && !stageFirst() ? 0 : 3,
+                  'min-width': stageVertical()
+                    ? 'min(200px, 48%)'
+                    : `${Math.min(260, bounds().centerMinW)}px`,
+                  'background-color': 'var(--nt98-ui-panel)',
+                }
+          }
         >
           <Show
             when={homeSubView() === 'dms' ? activeDmThread() : null}
@@ -568,7 +624,20 @@ export const HomeHubView: Component = () => {
                       }`}
                       onClick={() => setFriendsTab('all')}
                     >
-                      All Friends ({friendsList().length})
+                      All ({friendsList().length})
+                    </button>
+                    <button
+                      type="button"
+                      class={`win98-btn ${
+                        friendsTab() === 'pending'
+                          ? 'win98-btn-primary is-active'
+                          : pendingIncomingFriends().length > 0
+                            ? 'win98-btn-amber'
+                            : ''
+                      }`}
+                      onClick={() => setFriendsTab('pending')}
+                    >
+                      Pending ({pendingFriends().length})
                     </button>
                     <button
                       type="button"
@@ -752,133 +821,225 @@ export const HomeHubView: Component = () => {
                           }}
                         >
                           {friendsTab() === 'online'
-                            ? 'No friends are currently online.'
-                            : 'Your Friends list is empty. Click "+ Add Friend" above or add someone from your servers below!'}
+                            ? 'No accepted friends are currently online.'
+                            : friendsTab() === 'pending'
+                              ? 'No pending incoming or outgoing friend requests.'
+                              : 'Your Friends list is empty. Click "+ Add Friend" above or send a request to someone from your servers below!'}
                         </div>
                       }
                     >
                       <div style={{ display: 'flex', 'flex-direction': 'column', gap: '5px' }}>
                         <For each={displayedFriends()}>
-                          {(friend) => (
-                            <div
-                              class="win98-outset-thin"
-                              style={{
-                                display: 'flex',
-                                'align-items': 'center',
-                                'justify-content': 'space-between',
-                                'flex-wrap': 'wrap',
-                                gap: '8px',
-                                padding: '6px 8px',
-                              }}
-                            >
+                          {(friend) => {
+                            const fStatus = () =>
+                              friend.status ?? getFriendshipStatus(friend.handle);
+                            return (
                               <div
+                                class="win98-outset-thin"
                                 style={{
                                   display: 'flex',
                                   'align-items': 'center',
+                                  'justify-content': 'space-between',
+                                  'flex-wrap': 'wrap',
                                   gap: '8px',
-                                  'min-width': 0,
-                                  flex: '1 1 200px',
+                                  padding: '6px 8px',
                                 }}
                               >
                                 <div
                                   style={{
-                                    width: '28px',
-                                    height: '28px',
-                                    'background-color': friend.avatarColor || '#2bd968',
-                                    color: '#050505',
-                                    display: 'grid',
-                                    'place-items': 'center',
-                                    'font-weight': '800',
-                                    'font-size': '11px',
-                                    border: '1px solid var(--nt98-ui-bevel-hi)',
-                                    'flex-shrink': 0,
+                                    display: 'flex',
+                                    'align-items': 'center',
+                                    gap: '8px',
+                                    'min-width': 0,
+                                    flex: '1 1 200px',
                                   }}
                                 >
-                                  {monogramOf(friend.displayName, friend.handle)}
-                                </div>
-                                <div style={{ 'min-width': 0, flex: '1 1 0' }}>
                                   <div
                                     style={{
-                                      display: 'flex',
-                                      'align-items': 'center',
-                                      gap: '6px',
-                                      'font-size': '12px',
-                                      'font-weight': '700',
-                                      color: 'var(--nt98-ui-text-bright)',
+                                      width: '28px',
+                                      height: '28px',
+                                      'background-color': friend.avatarColor || '#2bd968',
+                                      color: '#050505',
+                                      display: 'grid',
+                                      'place-items': 'center',
+                                      'font-weight': '800',
+                                      'font-size': '11px',
+                                      border: '1px solid var(--nt98-ui-bevel-hi)',
+                                      'flex-shrink': 0,
                                     }}
                                   >
-                                    <StatusDotSvg
-                                      color={presenceDotColor(friend.presenceStatus, friend.online)}
-                                      size={9}
-                                    />
-                                    <span>{friend.displayName}</span>
-                                    <span
-                                      style={{ color: 'var(--nt98-ui-muted)', 'font-weight': '400' }}
+                                    {monogramOf(friend.displayName, friend.handle)}
+                                  </div>
+                                  <div style={{ 'min-width': 0, flex: '1 1 0' }}>
+                                    <div
+                                      style={{
+                                        display: 'flex',
+                                        'align-items': 'center',
+                                        'flex-wrap': 'wrap',
+                                        gap: '6px',
+                                        'font-size': '12px',
+                                        'font-weight': '700',
+                                        color: 'var(--nt98-ui-text-bright)',
+                                      }}
                                     >
-                                      @{friend.handle}
-                                    </span>
-                                  </div>
-                                  <div style={{ 'font-size': '10px', color: 'var(--nt98-ui-muted)' }}>
-                                    {friend.online ? 'Online' : 'Offline'}
-                                    {friend.statusText ? ` · ${friend.statusText}` : ''}
-                                  </div>
-                                  <Show when={friend.bio && friend.bio.trim().length > 0}>
+                                      <StatusDotSvg
+                                        color={presenceDotColor(
+                                          friend.presenceStatus,
+                                          friend.online,
+                                        )}
+                                        size={9}
+                                      />
+                                      <span>{friend.displayName}</span>
+                                      <span
+                                        style={{
+                                          color: 'var(--nt98-ui-muted)',
+                                          'font-weight': '400',
+                                        }}
+                                      >
+                                        @{friend.handle}
+                                      </span>
+                                      <Show when={fStatus() === 'pending_incoming'}>
+                                        <span class="nt98-badge nt98-badge-amber">
+                                          Incoming Request
+                                        </span>
+                                      </Show>
+                                      <Show when={fStatus() === 'pending_outgoing'}>
+                                        <span class="nt98-badge">Request Sent</span>
+                                      </Show>
+                                    </div>
                                     <div
                                       style={{
                                         'font-size': '10px',
-                                        color: 'var(--nt98-ui-dim)',
-                                        overflow: 'hidden',
-                                        'text-overflow': 'ellipsis',
-                                        'white-space': 'nowrap',
+                                        color: 'var(--nt98-ui-muted)',
                                       }}
-                                      title={friend.bio}
                                     >
-                                      {friend.bio}
+                                      {fStatus() === 'pending_incoming'
+                                        ? 'Accept friend request to enable messaging, file sharing, and calls'
+                                        : fStatus() === 'pending_outgoing'
+                                          ? 'Waiting for peer to accept your friend request'
+                                          : `${friend.online ? 'Online' : 'Offline'}${
+                                              friend.statusText ? ` · ${friend.statusText}` : ''
+                                            }`}
                                     </div>
+                                    <Show when={friend.bio && friend.bio.trim().length > 0}>
+                                      <div
+                                        style={{
+                                          'font-size': '10px',
+                                          color: 'var(--nt98-ui-dim)',
+                                          overflow: 'hidden',
+                                          'text-overflow': 'ellipsis',
+                                          'white-space': 'nowrap',
+                                        }}
+                                        title={friend.bio}
+                                      >
+                                        {friend.bio}
+                                      </div>
+                                    </Show>
+                                  </div>
+                                </div>
+
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    'align-items': 'center',
+                                    gap: '4px',
+                                    'flex-wrap': 'wrap',
+                                  }}
+                                >
+                                  <Show
+                                    when={fStatus() === 'accepted'}
+                                    fallback={
+                                      <Show
+                                        when={fStatus() === 'pending_incoming'}
+                                        fallback={
+                                          <>
+                                            <NotificationMuteButton
+                                              scope="peer"
+                                              targetId={friend.handle}
+                                              targetLabel={`@${friend.handle}`}
+                                              compact
+                                            />
+                                            <button
+                                              type="button"
+                                              class="win98-btn win98-btn-danger"
+                                              onClick={() => removeFriend(friend.handle)}
+                                              title={`Cancel friend request to @${friend.handle}`}
+                                            >
+                                              <Nt98Icon name="x" /> <span>Cancel Request</span>
+                                            </button>
+                                          </>
+                                        }
+                                      >
+                                        <button
+                                          type="button"
+                                          class="win98-btn win98-btn-primary"
+                                          onClick={() => void acceptFriendRequest(friend.handle)}
+                                        >
+                                          <Nt98Icon name="check" /> <span>Accept</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          class="win98-btn win98-btn-danger"
+                                          onClick={() => void declineFriendRequest(friend.handle)}
+                                        >
+                                          <Nt98Icon name="x" /> <span>Decline</span>
+                                        </button>
+                                        <NotificationMuteButton
+                                          scope="peer"
+                                          targetId={friend.handle}
+                                          targetLabel={`@${friend.handle}`}
+                                          compact
+                                        />
+                                      </Show>
+                                    }
+                                  >
+                                    <button
+                                      type="button"
+                                      class="win98-btn win98-btn-primary"
+                                      onClick={() => openFriendDm(friend.handle)}
+                                    >
+                                      <Nt98Icon name="chat" /> <span>Message</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="win98-btn"
+                                      onClick={() => void callFriend(friend.handle, false)}
+                                    >
+                                      <Nt98Icon name="phone" /> <span>Voice</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="win98-btn"
+                                      onClick={() => void callFriend(friend.handle, true)}
+                                    >
+                                      <Nt98Icon name="video" /> <span>Video</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="win98-btn"
+                                      onClick={() => handleSendFileToFriend(friend.handle)}
+                                    >
+                                      <Nt98Icon name="folder" /> <span>Send File</span>
+                                    </button>
+                                    <NotificationMuteButton
+                                      scope="peer"
+                                      targetId={friend.handle}
+                                      targetLabel={`@${friend.handle}`}
+                                      compact
+                                    />
+                                    <button
+                                      type="button"
+                                      class="win98-btn win98-btn-danger"
+                                      onClick={() => removeFriend(friend.handle)}
+                                      title={`Remove @${friend.handle}`}
+                                    >
+                                      × Remove
+                                    </button>
                                   </Show>
                                 </div>
                               </div>
-
-                              <div style={{ display: 'flex', gap: '4px', 'flex-wrap': 'wrap' }}>
-                                <button
-                                  type="button"
-                                  class="win98-btn win98-btn-primary"
-                                  onClick={() => openFriendDm(friend.handle)}
-                                >
-                                  <Nt98Icon name="chat" /> <span>Message</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  class="win98-btn"
-                                  onClick={() => void callFriend(friend.handle, false)}
-                                >
-                                  <Nt98Icon name="phone" /> <span>Voice</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  class="win98-btn"
-                                  onClick={() => void callFriend(friend.handle, true)}
-                                >
-                                  <Nt98Icon name="video" /> <span>Video</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  class="win98-btn"
-                                  onClick={() => handleSendFileToFriend(friend.handle)}
-                                >
-                                  <Nt98Icon name="folder" /> <span>Send File</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  class="win98-btn win98-btn-danger"
-                                  onClick={() => removeFriend(friend.handle)}
-                                  title={`Remove @${friend.handle}`}
-                                >
-                                  × Remove
-                                </button>
-                              </div>
-                            </div>
-                          )}
+                            );
+                          }}
                         </For>
                       </div>
                     </Show>
@@ -992,20 +1153,13 @@ export const HomeHubView: Component = () => {
                                     if (res.ok) {
                                       setFriendBanner({
                                         kind: 'ok',
-                                        text: `Added @${member.handle} from shared server.`,
+                                        text: `Sent friend request to @${member.handle}. Messaging and calls unlock once accepted.`,
                                       });
                                     }
                                   });
                                 }}
                               >
-                                + Add Friend
-                              </button>
-                              <button
-                                type="button"
-                                class="win98-btn"
-                                onClick={() => openFriendDm(member.handle)}
-                              >
-                                <Nt98Icon name="chat" /> <span>Message</span>
+                                <Nt98Icon name="user-plus" /> <span>+ Send Request</span>
                               </button>
                             </div>
                           </div>
@@ -1019,6 +1173,8 @@ export const HomeHubView: Component = () => {
           >
             {(thread) => {
               const isThisDmInCall = () => connectedVoiceRoomId() === thread().id;
+              const peerAccepted = () => isFriendAccepted(thread().peerHandle);
+              const peerFriendship = () => getFriendshipStatus(thread().peerHandle);
               return (
                 <div
                   style={{
@@ -1033,7 +1189,7 @@ export const HomeHubView: Component = () => {
                     overflow: 'hidden',
                   }}
                 >
-                  {/* DM Workspace Header — Call controls scoped strictly to connectedVoiceRoomId() === activeDmId() */}
+                  {/* DM Workspace Header — Redundant [In Call] [Video] [End] removed while in call (hardware & End live in bottom-left dock) */}
                   <div class="nt98-chan-header win98-outset-thin">
                     <div class="nt98-chan-header-info">
                       <StatusDotSvg
@@ -1064,38 +1220,14 @@ export const HomeHubView: Component = () => {
                     </div>
 
                     <div class="nt98-chan-header-actions nt98-toolbar-row">
-                      <Show
-                        when={!isThisDmInCall()}
-                        fallback={
-                          <>
-                            <span class="nt98-badge nt98-badge-green">
-                              <Nt98Icon name="speaker" /> <span>In Call</span>
-                            </span>
-                            <button
-                              type="button"
-                              class={`win98-btn ${
-                                localCameraStream() ? 'win98-btn-primary is-active' : ''
-                              }`}
-                              onClick={() => void toggleCameraActive()}
-                              data-tip-title={
-                                localCameraStream() ? 'Turn Off Camera' : 'Turn On Camera'
-                              }
-                              data-tip="Toggle your webcam video in this 1-on-1 encrypted call."
-                            >
-                              <Nt98Icon name="video" /> <span>Video</span>
-                            </button>
-                            <button
-                              type="button"
-                              class="win98-btn win98-btn-danger"
-                              onClick={() => hangUpCall()}
-                              data-tip-title="End DM Call"
-                              data-tip="Hang up this 1-on-1 encrypted call."
-                            >
-                              <Nt98Icon name="phone-off" /> <span>End</span>
-                            </button>
-                          </>
-                        }
-                      >
+                      <NotificationMuteButton
+                        scope="peer"
+                        targetId={thread().peerHandle}
+                        targetLabel={`@${thread().peerHandle}`}
+                        compact
+                      />
+
+                      <Show when={!isThisDmInCall() && peerAccepted()}>
                         <button
                           type="button"
                           class="win98-btn win98-btn-primary"
@@ -1134,6 +1266,61 @@ export const HomeHubView: Component = () => {
                       </button>
                     </div>
                   </div>
+
+                  {/* Friendship Acceptance Gate Banner when peer is not yet an accepted friend */}
+                  <Show when={!peerAccepted()}>
+                    <div
+                      class="win98-outset-thin"
+                      style={{
+                        display: 'flex',
+                        'align-items': 'center',
+                        'justify-content': 'space-between',
+                        'flex-wrap': 'wrap',
+                        gap: '8px',
+                        padding: '6px 10px',
+                        'background-color': 'var(--nt98-status-warn-bg)',
+                        'border-color': 'var(--nt98-status-warn-dim)',
+                        'font-size': '11px',
+                        color: 'var(--nt98-ui-text-bright)',
+                        'flex-shrink': 0,
+                      }}
+                    >
+                      <span>
+                        {peerFriendship() === 'pending_incoming'
+                          ? `@${thread().peerHandle} sent you a friend request. Accept to enable messaging, file sharing, and calls.`
+                          : peerFriendship() === 'pending_outgoing'
+                            ? `Friend request sent to @${thread().peerHandle}. Waiting for them to accept before messaging or calling.`
+                            : `You must be accepted friends with @${thread().peerHandle} before sending direct messages or calling.`}
+                      </span>
+                      <div style={{ display: 'flex', gap: '4px' }}>
+                        <Show when={peerFriendship() === 'pending_incoming'}>
+                          <button
+                            type="button"
+                            class="win98-btn win98-btn-primary"
+                            onClick={() => void acceptFriendRequest(thread().peerHandle)}
+                          >
+                            <Nt98Icon name="check" /> <span>Accept Request</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="win98-btn win98-btn-danger"
+                            onClick={() => void declineFriendRequest(thread().peerHandle)}
+                          >
+                            <Nt98Icon name="x" /> <span>Decline</span>
+                          </button>
+                        </Show>
+                        <Show when={peerFriendship() === 'none'}>
+                          <button
+                            type="button"
+                            class="win98-btn win98-btn-primary"
+                            onClick={() => void addFriendByInviteOrHandle(thread().peerHandle)}
+                          >
+                            <Nt98Icon name="user-plus" /> <span>+ Send Friend Request</span>
+                          </button>
+                        </Show>
+                      </div>
+                    </div>
+                  </Show>
 
                   {/* Embedded E2EE Chat Console */}
                   <div
@@ -1188,16 +1375,19 @@ export const HomeHubView: Component = () => {
         <LiveVoiceScreenDeck />
       </Show>
 
-      {/* RIGHT: Collapsible Participants & P2P File Share Dock in DM Mode */}
+      {/* RIGHT: Collapsible Participants & P2P File Share Dock in DM Mode (auto-collapsed during Call Theater Mode unless expanded) */}
       <Show when={isDmConversationActive() ? activeDmThread() : null}>
         {(thread) => (
           <Show
-            when={cfg().rightPanelOpen}
+            when={showRightPanel()}
             fallback={
               <button
                 type="button"
                 class="win98-btn nt98-dock-expander is-right"
-                onClick={() => updateLayoutConfig({ rightPanelOpen: true })}
+                onClick={() => {
+                  if (isCallTheater()) setTheaterRightOpen(true);
+                  else updateLayoutConfig({ rightPanelOpen: true });
+                }}
                 data-tip-title="Show Right Panel"
                 data-tip="Open the Participants and P2P File Share panel."
               >

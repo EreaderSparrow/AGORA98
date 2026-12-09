@@ -29,7 +29,7 @@ export const DEFAULT_DEVICE_STATE: DeviceSelectionState = {
   inputGainPct: 100,
   outputVolumePct: 100,
   cameraResolution: '1080p',
-  cameraFps: 30,
+  cameraFps: 60,
   rnnoiseEnabled: true,
   aecEnabled: true,
   agcEnabled: true,
@@ -184,7 +184,8 @@ export function normalizeDeviceState(raw: Partial<DeviceSelectionState> | null |
     src.cameraResolution === '720p' || src.cameraResolution === '1080p' || src.cameraResolution === '1440p'
       ? src.cameraResolution
       : DEFAULT_DEVICE_STATE.cameraResolution;
-  const fps: 30 | 60 = src.cameraFps === 60 ? 60 : 30;
+  const fps: 30 | 60 | 120 =
+    src.cameraFps === 120 ? 120 : src.cameraFps === 30 ? 30 : DEFAULT_DEVICE_STATE.cameraFps;
   return {
     micDeviceId: typeof src.micDeviceId === 'string' && src.micDeviceId.length > 0 ? src.micDeviceId : 'default',
     speakerDeviceId:
@@ -703,7 +704,7 @@ export class HardwareDeviceManager {
   async startCameraPreview(
     cameraDeviceId: string,
     resolution: '720p' | '1080p' | '1440p',
-    fps: 30 | 60,
+    fps: 30 | 60 | 120,
     opts?: CameraCaptureOptions,
   ): Promise<MediaStream> {
     const { width, height } = resolutionDimensions(resolution);
@@ -759,7 +760,7 @@ export class HardwareDeviceManager {
   async switchCameraFacingMode(
     facing: 'user' | 'environment',
     resolution: '720p' | '1080p' | '1440p' = '1080p',
-    fps: 30 | 60 = 30,
+    fps: 30 | 60 | 120 = 60,
     opts?: CameraCaptureOptions,
   ): Promise<MediaStream> {
     const { width, height } = resolutionDimensions(resolution);
@@ -816,7 +817,11 @@ export class HardwareDeviceManager {
     });
   }
 
-  private createFallbackCameraStream(width: number, height: number, fps: 30 | 60): MediaStream {
+  private createFallbackCameraStream(
+    width: number,
+    height: number,
+    fps: 30 | 60 | 120,
+  ): MediaStream {
     if (typeof document === 'undefined') {
       throw new Error('Camera preview unavailable in headless non-DOM runtime');
     }
@@ -942,7 +947,7 @@ export const deviceManager = new HardwareDeviceManager();
 export async function switchCameraFacingMode(
   facing: 'user' | 'environment',
   resolution: '720p' | '1080p' | '1440p' = '1080p',
-  fps: 30 | 60 = 30,
+  fps: 30 | 60 | 120 = 60,
   opts?: CameraCaptureOptions,
 ): Promise<MediaStream> {
   return deviceManager.switchCameraFacingMode(facing, resolution, fps, opts);

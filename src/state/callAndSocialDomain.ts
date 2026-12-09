@@ -81,6 +81,7 @@ export interface DeterministicIdentityBundle {
 
 export interface FriendHandshakeControlPayload {
   _ctrl: 'friend_handshake';
+  action?: 'request' | 'accept' | 'decline';
   from: string;
   to?: string;
   displayName: string;

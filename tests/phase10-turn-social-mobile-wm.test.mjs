@@ -939,7 +939,17 @@ describe('UI Lead Fixes 1–6: Desktop Min Window Lock, macOS Chrome, Desktop-On
     assert.match(css, /\.nt98-stage-floating-toolbar\.is-docked\s*\{[\s\S]*?position:\s*static;/);
 
     const stageSrc = rd('src/components/LiveVoiceScreenDeck.tsx');
-    assert.match(stageSrc, /<Show when=\{!focusedTileId\(\)\}>\s*\{renderCallControlsToolbar\(false\)\}\s*<\/Show>/);
+    assert.doesNotMatch(
+      stageSrc,
+      /renderCallControlsToolbar/,
+      'Bottom call controls bar must not appear inside docked main-window LiveVoiceScreenDeck',
+    );
+    const popoutSrc = rd('src/components/PopoutShell.tsx');
+    assert.match(
+      popoutSrc,
+      /nt98-popout-media-controls/,
+      'Bottom call controls bar appears exclusively when stage/tile is popped out into PopoutShell',
+    );
   });
 
   test('Fix 6: 16:9 (1920x1080) and native-ratio camera + screen share streams auto-fit 100% uncropped with zero vertical clipping across Desktop & Android', () => {

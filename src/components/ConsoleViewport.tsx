@@ -12,6 +12,7 @@ import {
 } from 'solid-js';
 import { roleLabelOf } from '../bridge/liveRelayClient';
 import {
+  acceptFriendRequest,
   activeChannel,
   activeChannelMessages,
   activeDmId,
@@ -20,10 +21,13 @@ import {
   combinedLiveStreams,
   commitFlightGhost,
   commitLocalMessage,
+  dmThreadsAll,
   dockBackOsWindow,
   ephemeralTransfers,
   friendsList,
+  getFriendshipStatus,
   handleLocalInputUpdate,
+  isFriendAccepted,
   isPanelPoppedOut,
   lastStaleDropBanner,
   layoutConfig,
@@ -46,6 +50,7 @@ import {
 } from '../state/consoleStore';
 import type { MediaStageDockMode, RightPanelTabId, ServerMemberRecord } from '../types/nt98';
 import { EphemeralTransferWidget } from './EphemeralTransferWidget';
+import { NotificationMuteButton } from './NotificationMuteMenu';
 import { Nt98Icon } from './Nt98Icons';
 import { P2pFileHubPanel } from './P2pFileHubPanel';
 
@@ -168,6 +173,13 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
   };
 
   const isDm = () => activeDmId() !== null;
+  const dmPeerAccepted = createMemo(() => {
+    const dmId = activeDmId();
+    if (!dmId) return true;
+    const thread = dmThreadsAll().find((t) => t.id === dmId);
+    if (!thread) return false;
+    return isFriendAccepted(thread.peerHandle);
+  });
 
   const cycleChatSplitOnKeyDown = (e: KeyboardEvent) => {
     if (e.key === 'Enter' || e.key === ' ') {
@@ -301,6 +313,12 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
           </div>
 
           <div class="nt98-chan-header-actions nt98-toolbar-row">
+            <NotificationMuteButton
+              scope="channel"
+              targetId={activeChannel().id}
+              targetLabel={`#${activeChannel().name}`}
+              compact
+            />
             <button
               type="button"
               class="win98-btn"
@@ -517,6 +535,7 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
         class="nt98-input-bar win98-outset-thin"
         onSubmit={(e) => {
           e.preventDefault();
+          if (!dmPeerAccepted()) return;
           void commitLocalMessage();
           inputRef?.focus();
         }}
@@ -529,15 +548,21 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
             ref={inputRef}
             type="text"
             class="nt98-console-input"
+            disabled={!dmPeerAccepted()}
             value={localDraft()}
             onInput={(e) => {
+              if (!dmPeerAccepted()) return;
               const target = e.currentTarget;
               void handleLocalInputUpdate(
                 target.value,
                 target.selectionStart ?? target.value.length,
               );
             }}
-            placeholder={`Message ${isDm() ? activeChannel().name : `#${activeChannel().name}`} as @${localHandle()} (Enter to send)...`}
+            placeholder={
+              !dmPeerAccepted()
+                ? 'Accept friend request before sending direct messages...'
+                : `Message ${isDm() ? activeChannel().name : `#${activeChannel().name}`} as @${localHandle()} (Enter to send)...`
+            }
             aria-label="Encrypted Chat Input"
             autocomplete="off"
             spellcheck={false}
@@ -547,8 +572,12 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
         <button
           type="button"
           class="win98-btn"
+          disabled={!dmPeerAccepted()}
           style={{ height: '1.95rem', padding: '0 0.55rem' }}
-          onClick={() => fileInputRef?.click()}
+          onClick={() => {
+            if (!dmPeerAccepted()) return;
+            fileInputRef?.click();
+          }}
           aria-label="Send Encrypted File"
           data-tip-title="Send Encrypted File (Direct P2P)"
           data-tip="Pick any file to stream directly peer-to-peer with zero cloud storage."
@@ -559,6 +588,7 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
         <button
           type="submit"
           class="win98-btn win98-btn-primary"
+          disabled={!dmPeerAccepted()}
           style={{ height: '1.95rem', padding: '0 0.85rem', 'font-weight': '700' }}
           data-tip-title="Send Message"
           data-tip="Slide your live message upward into the encrypted chat history (Enter)."
@@ -666,38 +696,77 @@ const MemberRowView: Component<{
         <span class={`nt98-role-badge ${roleClass()}`}>{roleLabel()}</span>
         <Show when={!isSelf()}>
           <div class="nt98-member-quick-actions">
-            <button
-              type="button"
-              class="win98-btn nt98-rightdock-dm-btn"
-              onClick={() => openFriendDm(m().handle)}
-              aria-label={`Direct Message @${m().handle}`}
-              data-tip-title={`Message @${m().handle}`}
-              data-tip="Open a private end-to-end encrypted Direct Message in Home."
+            <Show
+              when={isFriendAccepted(m().handle)}
+              fallback={
+                <Show
+                  when={getFriendshipStatus(m().handle) === 'pending_incoming'}
+                  fallback={
+                    <button
+                      type="button"
+                      class={`win98-btn nt98-rightdock-dm-btn ${
+                        props.addedFriendHandle() === m().handle ||
+                        getFriendshipStatus(m().handle) === 'pending_outgoing'
+                          ? 'win98-btn-primary is-active'
+                          : ''
+                      }`}
+                      disabled={getFriendshipStatus(m().handle) === 'pending_outgoing'}
+                      onClick={() => props.onAddFriend(m())}
+                      aria-label={`Send Friend Request to @${m().handle}`}
+                      data-tip-title={
+                        getFriendshipStatus(m().handle) === 'pending_outgoing'
+                          ? `Friend Request Pending (@${m().handle})`
+                          : `Send Friend Request to @${m().handle}`
+                      }
+                      data-tip={
+                        getFriendshipStatus(m().handle) === 'pending_outgoing'
+                          ? 'Waiting for peer to accept your friend request before messaging or calling.'
+                          : 'Send an encrypted friend request. Once accepted, private messaging and 1-on-1 calls unlock.'
+                      }
+                    >
+                      {getFriendshipStatus(m().handle) === 'pending_outgoing' ||
+                      props.addedFriendHandle() === m().handle ? (
+                        'Pending'
+                      ) : (
+                        <Nt98Icon name="user-plus" />
+                      )}
+                    </button>
+                  }
+                >
+                  <button
+                    type="button"
+                    class="win98-btn win98-btn-primary nt98-rightdock-dm-btn"
+                    onClick={() => void acceptFriendRequest(m().handle)}
+                    aria-label={`Accept Friend Request from @${m().handle}`}
+                    data-tip-title={`Accept @${m().handle}`}
+                    data-tip="Accept this incoming friend request to enable private messaging and calls."
+                  >
+                    <Nt98Icon name="check" />
+                  </button>
+                </Show>
+              }
             >
-              <Nt98Icon name="chat" />
-            </button>
-            <button
-              type="button"
-              class={`win98-btn nt98-rightdock-dm-btn ${
-                props.addedFriendHandle() === m().handle ? 'win98-btn-primary is-active' : ''
-              }`}
-              onClick={() => props.onAddFriend(m())}
-              aria-label={`Add @${m().handle} as Friend`}
-              data-tip-title={`Add Friend @${m().handle}`}
-              data-tip="Add this member to your persistent Friends list in Home."
-            >
-              {props.addedFriendHandle() === m().handle ? '✓' : <Nt98Icon name="user-plus" />}
-            </button>
-            <button
-              type="button"
-              class="win98-btn nt98-rightdock-dm-btn"
-              onClick={() => void callFriend(m().handle, false)}
-              aria-label={`Call @${m().handle}`}
-              data-tip-title={`Call @${m().handle}`}
-              data-tip="Start a direct end-to-end encrypted voice call with this member."
-            >
-              <Nt98Icon name="phone" />
-            </button>
+              <button
+                type="button"
+                class="win98-btn nt98-rightdock-dm-btn"
+                onClick={() => openFriendDm(m().handle)}
+                aria-label={`Direct Message @${m().handle}`}
+                data-tip-title={`Message @${m().handle}`}
+                data-tip="Open a private end-to-end encrypted Direct Message in Home."
+              >
+                <Nt98Icon name="chat" />
+              </button>
+              <button
+                type="button"
+                class="win98-btn nt98-rightdock-dm-btn"
+                onClick={() => void callFriend(m().handle, false)}
+                aria-label={`Call @${m().handle}`}
+                data-tip-title={`Call @${m().handle}`}
+                data-tip="Start a direct end-to-end encrypted voice call with this friend."
+              >
+                <Nt98Icon name="phone" />
+              </button>
+            </Show>
           </div>
         </Show>
       </div>

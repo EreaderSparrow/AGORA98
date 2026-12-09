@@ -17,12 +17,14 @@ import {
   RELAY_PRESET_URLS,
   activeChannel,
   activeMlsExporters,
+  activeNotificationMuteList,
   applyLayoutPreset,
   applyUncappedScreenShare,
   availableCameras,
   availableMics,
   availableSpeakers,
   callActive,
+  clearNotificationMute,
   closeSettingsModal,
   closeToTrayEnabled,
   connectToRelayEndpoint,
@@ -35,6 +37,7 @@ import {
   lastRelayProbe,
   layoutConfig,
   myFriendInviteUri,
+  notificationPrefs,
   openSettingsModal,
   platformMediaCaps,
   profileSetupModalOpen,
@@ -60,6 +63,7 @@ import {
   updateCheckState,
   updateChecking,
   updateDeviceState,
+  updateNotificationPrefs,
   updateUserPrefs,
   userPrefs,
   userProfile,
@@ -67,10 +71,18 @@ import {
   webrtcStats,
 } from '../state/consoleStore';
 import {
+  getSystemNotificationPermission,
+  playCallRingBurst,
+  playFriendRequestChime,
+  playMessageNotificationChime,
+  requestSystemNotificationPermission,
+} from '../state/notificationEngine';
+import {
   APP_VERSION,
   GITHUB_LATEST_RELEASE_URL,
   type AccentIntensity,
   type LocalRelaySetupStatus,
+  type NotificationSoundPolicy,
   type SettingsTabId,
   type SystemAudioLoopbackMode,
   type ThemePresetId,
@@ -115,20 +127,26 @@ const SETTINGS_TABS: ReadonlyArray<{
     tip: 'Pick your color theme, accent intensity, chat font sizes, font smoothing, and tooltips.',
   },
   {
-    id: 'network',
+    id: 'notifications',
     code: '05',
+    label: 'Notifications',
+    tip: 'Configure message chimes, incoming call ringtones, friend request alerts, OS background notifications, DND/Invisible silence, and active mutes.',
+  },
+  {
+    id: 'network',
+    code: '06',
     label: 'Servers & Network',
     tip: 'Check the 24/7 Cloud Relay status, connect a custom relay, or set up a private local relay.',
   },
   {
     id: 'gaming',
-    code: '06',
+    code: '07',
     label: 'Gaming & Performance',
     tip: 'Enable zero-GPU tray suspension, reduce animations, view live RAM/CPU/GPU usage, and open diagnostics.',
   },
   {
     id: 'updates',
-    code: '07',
+    code: '08',
     label: 'Updates & About',
     tip: 'Check for new AGORA98 releases, review release notes, and install updates in 1 click.',
   },
@@ -293,6 +311,7 @@ export const SettingsModal: Component = () => {
 
   // Tab 6: Gaming & Performance state
   const [diagOpen, setDiagOpen] = createSignal<boolean>(false);
+  const [osPermStatus, setOsPermStatus] = createSignal<string>(getSystemNotificationPermission());
 
   // Tab 7: Updates & About state
   const [installingUpdate, setInstallingUpdate] = createSignal<boolean>(false);
@@ -2001,7 +2020,7 @@ export const SettingsModal: Component = () => {
                       >
                         Frame Rate:
                       </span>
-                      <For each={[30, 60] as const}>
+                      <For each={[30, 60, 120] as const}>
                         {(fps) => (
                           <button
                             type="button"
@@ -2671,7 +2690,430 @@ export const SettingsModal: Component = () => {
                 </Match>
 
                 {/* ======================================================
-                    TAB 5: SERVERS & NETWORK
+                    TAB 5: NOTIFICATIONS & MUTE RULES
+                   ====================================================== */}
+                <Match when={settingsActiveTab() === 'notifications'}>
+                  <Show
+                    when={
+                      (userProfile().presenceStatus === 'dnd' ||
+                        userProfile().presenceStatus === 'invisible') &&
+                      notificationPrefs().suppressWhenDndOrInvisible
+                    }
+                  >
+                    <div class="nt98-rbac-verdict is-denied">
+                      <strong>
+                        <Nt98Icon name="bell-off" />{' '}
+                        {userProfile().presenceStatus === 'dnd'
+                          ? 'DO NOT DISTURB ACTIVE: '
+                          : 'INVISIBLE MODE ACTIVE: '}
+                      </strong>
+                      All message chimes, incoming call ringtones, and system notifications are
+                      currently silenced while your status is{' '}
+                      {userProfile().presenceStatus === 'dnd' ? 'Do Not Disturb' : 'Invisible'}.
+                    </div>
+                  </Show>
+
+                  {/* Master Alerts & System Notifications */}
+                  <div
+                    class="nt98-fieldset"
+                    style={{
+                      'background-color': 'var(--nt98-ui-panel, #0c0c0c)',
+                      'border-color': 'var(--nt98-ui-bevel-hi, #383838)',
+                      display: 'flex',
+                      'flex-direction': 'column',
+                      gap: '10px',
+                    }}
+                  >
+                    <div
+                      class="nt98-fieldset-title"
+                      style={{ color: 'var(--nt98-ui-text, #dedede)', margin: 0 }}
+                    >
+                      Notifications, Sounds &amp; Background Alerts
+                    </div>
+
+                    <label
+                      style={{
+                        display: 'inline-flex',
+                        'align-items': 'center',
+                        gap: '8px',
+                        'min-height': isMobileViewport() ? '44px' : undefined,
+                        'font-size': '12px',
+                        cursor: 'pointer',
+                        color: 'var(--nt98-ui-text, #dedede)',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={notificationPrefs().enabled}
+                        onChange={(e) =>
+                          updateNotificationPrefs({ enabled: e.currentTarget.checked })
+                        }
+                      />
+                      <span>Enable notifications for messages, calls, and friend requests</span>
+                    </label>
+
+                    <label
+                      style={{
+                        display: 'inline-flex',
+                        'align-items': 'center',
+                        gap: '8px',
+                        'min-height': isMobileViewport() ? '44px' : undefined,
+                        'font-size': '12px',
+                        cursor: 'pointer',
+                        color: 'var(--nt98-ui-text, #dedede)',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={notificationPrefs().suppressWhenDndOrInvisible}
+                        onChange={(e) =>
+                          updateNotificationPrefs({
+                            suppressWhenDndOrInvisible: e.currentTarget.checked,
+                          })
+                        }
+                      />
+                      <span>
+                        Silence 100% of notifications, chimes, and call rings when status is Do Not
+                        Disturb or Invisible
+                      </span>
+                    </label>
+
+                    <label
+                      style={{
+                        display: 'inline-flex',
+                        'align-items': 'center',
+                        gap: '8px',
+                        'min-height': isMobileViewport() ? '44px' : undefined,
+                        'font-size': '12px',
+                        cursor: 'pointer',
+                        color: 'var(--nt98-ui-text, #dedede)',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={notificationPrefs().osNotifications}
+                        onChange={(e) =>
+                          updateNotificationPrefs({
+                            osNotifications: e.currentTarget.checked,
+                          })
+                        }
+                      />
+                      <span>
+                        Show native background OS notifications (macOS, Windows, Linux &amp;
+                        Android)
+                      </span>
+                    </label>
+
+                    <div
+                      style={{
+                        display: 'flex',
+                        'align-items': 'center',
+                        gap: '8px',
+                        'flex-wrap': 'wrap',
+                      }}
+                    >
+                      <span class="nt98-badge">
+                        OS Permission: {osPermStatus().toUpperCase()}
+                      </span>
+                      <Show when={osPermStatus() !== 'granted'}>
+                        <button
+                          type="button"
+                          class="win98-btn win98-btn-primary"
+                          style={mobileChipBtnStyle()}
+                          onClick={() => {
+                            void requestSystemNotificationPermission().then((next) =>
+                              setOsPermStatus(next),
+                            );
+                          }}
+                        >
+                          <Nt98Icon name="bell" /> Grant OS Notification Permission
+                        </button>
+                      </Show>
+                    </div>
+
+                    <label
+                      style={{
+                        display: 'inline-flex',
+                        'align-items': 'center',
+                        gap: '8px',
+                        'min-height': isMobileViewport() ? '44px' : undefined,
+                        'font-size': '12px',
+                        cursor: 'pointer',
+                        color: 'var(--nt98-ui-text, #dedede)',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={notificationPrefs().voiceJoinLeaveCuesEnabled}
+                        onChange={(e) =>
+                          updateNotificationPrefs({
+                            voiceJoinLeaveCuesEnabled: e.currentTarget.checked,
+                          })
+                        }
+                      />
+                      <span>Play subtle audio cues when joining or leaving voice calls</span>
+                    </label>
+                  </div>
+
+                  {/* Sound & Ringtone Controls */}
+                  <div
+                    class="nt98-fieldset"
+                    style={{
+                      'background-color': 'var(--nt98-ui-panel, #0c0c0c)',
+                      'border-color': 'var(--nt98-ui-bevel-hi, #383838)',
+                      display: 'flex',
+                      'flex-direction': 'column',
+                      gap: '10px',
+                    }}
+                  >
+                    <div
+                      class="nt98-fieldset-title"
+                      style={{ color: 'var(--nt98-ui-text, #dedede)', margin: 0 }}
+                    >
+                      Message Chimes, Call Ringtones &amp; Friend Request Sounds
+                    </div>
+
+                    <div
+                      style={{
+                        display: 'flex',
+                        'flex-direction': 'column',
+                        gap: '5px',
+                      }}
+                    >
+                      <span style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
+                        Message Chime Policy
+                      </span>
+                      <div class="nt98-chip-row">
+                        <For
+                          each={
+                            [
+                              [
+                                'background_or_inactive',
+                                'Background or Inactive Chat (Recommended)',
+                              ],
+                              ['all', 'Every Unmuted Message'],
+                              ['off', 'Silent (No Message Chimes)'],
+                            ] as ReadonlyArray<readonly [NotificationSoundPolicy, string]>
+                          }
+                        >
+                          {([policyId, label]) => (
+                            <button
+                              type="button"
+                              class={`win98-btn ${
+                                notificationPrefs().messageSoundPolicy === policyId
+                                  ? 'win98-btn-green is-active'
+                                  : ''
+                              }`}
+                              style={mobileChipBtnStyle()}
+                              onClick={() =>
+                                updateNotificationPrefs({ messageSoundPolicy: policyId })
+                              }
+                            >
+                              {label}
+                            </button>
+                          )}
+                        </For>
+                        <button
+                          type="button"
+                          class="win98-btn"
+                          style={mobileChipBtnStyle()}
+                          onClick={() =>
+                            playMessageNotificationChime(deviceState().outputVolumePct)
+                          }
+                        >
+                          <Nt98Icon name="speaker" /> Test Message Sound
+                        </button>
+                      </div>
+                    </div>
+
+                    <div
+                      style={{
+                        display: 'flex',
+                        'align-items': 'center',
+                        'justify-content': 'space-between',
+                        'flex-wrap': 'wrap',
+                        gap: '8px',
+                      }}
+                    >
+                      <label
+                        style={{
+                          display: 'inline-flex',
+                          'align-items': 'center',
+                          gap: '8px',
+                          'min-height': isMobileViewport() ? '44px' : undefined,
+                          'font-size': '12px',
+                          cursor: 'pointer',
+                          color: 'var(--nt98-ui-text, #dedede)',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={notificationPrefs().callRingtoneEnabled}
+                          onChange={(e) =>
+                            updateNotificationPrefs({
+                              callRingtoneEnabled: e.currentTarget.checked,
+                            })
+                          }
+                        />
+                        <span>Play incoming call ringtone when a friend calls you</span>
+                      </label>
+                      <button
+                        type="button"
+                        class="win98-btn"
+                        style={mobileChipBtnStyle()}
+                        onClick={() => playCallRingBurst(deviceState().outputVolumePct)}
+                      >
+                        <Nt98Icon name="phone" /> Test Call Ringtone
+                      </button>
+                    </div>
+
+                    <div
+                      style={{
+                        display: 'flex',
+                        'align-items': 'center',
+                        'justify-content': 'space-between',
+                        'flex-wrap': 'wrap',
+                        gap: '8px',
+                      }}
+                    >
+                      <label
+                        style={{
+                          display: 'inline-flex',
+                          'align-items': 'center',
+                          gap: '8px',
+                          'min-height': isMobileViewport() ? '44px' : undefined,
+                          'font-size': '12px',
+                          cursor: 'pointer',
+                          color: 'var(--nt98-ui-text, #dedede)',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={notificationPrefs().friendRequestAlertEnabled}
+                          onChange={(e) =>
+                            updateNotificationPrefs({
+                              friendRequestAlertEnabled: e.currentTarget.checked,
+                            })
+                          }
+                        />
+                        <span>Notify and chime when someone sends or accepts a friend request</span>
+                      </label>
+                      <button
+                        type="button"
+                        class="win98-btn"
+                        style={mobileChipBtnStyle()}
+                        onClick={() => playFriendRequestChime(deviceState().outputVolumePct)}
+                      >
+                        <Nt98Icon name="user-plus" /> Test Request Chime
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Active Muted Friends / DMs / Servers / Channels */}
+                  <div
+                    class="nt98-fieldset"
+                    style={{
+                      'background-color': 'var(--nt98-ui-panel, #0c0c0c)',
+                      'border-color': 'var(--nt98-ui-bevel-hi, #383838)',
+                      display: 'flex',
+                      'flex-direction': 'column',
+                      gap: '8px',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        'align-items': 'center',
+                        'justify-content': 'space-between',
+                        'flex-wrap': 'wrap',
+                        gap: '8px',
+                      }}
+                    >
+                      <div
+                        class="nt98-fieldset-title"
+                        style={{ color: 'var(--nt98-ui-text, #dedede)', margin: 0 }}
+                      >
+                        Muted Friends, DMs, Servers &amp; Channels (
+                        {activeNotificationMuteList().length})
+                      </div>
+                      <Show when={activeNotificationMuteList().length > 1}>
+                        <button
+                          type="button"
+                          class="win98-btn"
+                          style={mobileChipBtnStyle()}
+                          onClick={() => {
+                            for (const entry of activeNotificationMuteList()) {
+                              clearNotificationMute(entry.muteKey);
+                            }
+                          }}
+                        >
+                          Unmute All
+                        </button>
+                      </Show>
+                    </div>
+
+                    <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
+                      Muting a friend in Friends automatically mutes their Direct Message (and vice
+                      versa). You can also mute entire servers or individual #channels from any
+                      header bell button.
+                    </div>
+
+                    <Show
+                      when={activeNotificationMuteList().length > 0}
+                      fallback={
+                        <div
+                          class="win98-inset"
+                          style={{
+                            padding: '10px',
+                            'font-size': '11px',
+                            color: 'var(--nt98-ui-muted)',
+                          }}
+                        >
+                          No friends, DMs, servers, or channels are currently muted.
+                        </div>
+                      }
+                    >
+                      <div style={{ display: 'flex', 'flex-direction': 'column', gap: '4px' }}>
+                        <For each={activeNotificationMuteList()}>
+                          {(entry) => (
+                            <div
+                              class="win98-inset"
+                              style={{
+                                display: 'flex',
+                                'align-items': 'center',
+                                'justify-content': 'space-between',
+                                'flex-wrap': 'wrap',
+                                gap: '8px',
+                                padding: '6px 8px',
+                                'font-size': '11px',
+                              }}
+                            >
+                              <div style={{ display: 'flex', 'flex-direction': 'column', gap: '2px' }}>
+                                <strong style={{ color: 'var(--nt98-ui-text-bright)' }}>
+                                  <Nt98Icon name="bell-off" /> {entry.label}
+                                </strong>
+                                <span style={{ color: 'var(--nt98-status-warn)' }}>
+                                  {entry.statusLabel}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                class="win98-btn win98-btn-primary"
+                                style={mobileChipBtnStyle()}
+                                onClick={() => clearNotificationMute(entry.muteKey)}
+                              >
+                                <Nt98Icon name="bell" /> Unmute
+                              </button>
+                            </div>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
+                </Match>
+
+                {/* ======================================================
+                    TAB 6: SERVERS & NETWORK
                    ====================================================== */}
                 <Match when={settingsActiveTab() === 'network'}>
                   {/* Active 24/7 Cloud Relay Card */}

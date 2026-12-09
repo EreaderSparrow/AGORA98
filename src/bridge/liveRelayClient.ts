@@ -1996,6 +1996,7 @@ export type WorkspaceControlPayload =
     }
   | {
       _ctrl: 'friend_handshake';
+      action?: 'request' | 'accept' | 'decline';
       from: string;
       to?: string;
       displayName: string;
@@ -3021,6 +3022,11 @@ export class LiveRelayClient {
     return { tags, map };
   }
 
+  /** Ensures the live SSE stream is subscribed to all registered workspace/channel routing tags right now. */
+  async flushSubscription(): Promise<boolean> {
+    return this.refreshSubscription(false);
+  }
+
   private async refreshSubscription(force = false): Promise<boolean> {
     if (!this.base || typeof EventSource === 'undefined') return false;
     if (this.refreshing) {
@@ -3032,7 +3038,7 @@ export class LiveRelayClient {
       const { tags, map } = await this.desiredTags();
       const sig = tags.slice().sort().join(',');
       if (!force && sig === this.subSig && this.es) return true;
-      const url = `${this.base}/v1/blind/stream?tags=${tags.join(',')}&client=${this.nonce}`;
+      const url = `${this.base}/v1/blind/stream?tags=${tags.join(',')}&client=${this.nonce}&replay=1`;
       const next = new EventSource(url);
       next.addEventListener('envelope', (ev) => {
         void this.onEnvelopeRaw((ev as MessageEvent<string>).data);

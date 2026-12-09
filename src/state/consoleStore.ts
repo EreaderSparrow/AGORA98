@@ -108,7 +108,9 @@ import {
   type EphemeralTransferDescriptor,
   type FloatingRect,
   type FriendRecord,
+  type FriendshipStatus,
   type HomeSubView,
+  type InAppNotificationToast,
   type KeystrokeTransportStats,
   type KeystrokeWireDissection,
   type LiveRelayStatus,
@@ -122,6 +124,8 @@ import {
   type MemberSeenEntry,
   type MlsExporterPreviewSet,
   type MobileTabId,
+  type NotificationMutePreset,
+  type NotificationPreferences,
   type Nt98Server,
   type Nt98TextChannel,
   type PlatformMediaCapabilities,
@@ -176,6 +180,25 @@ import {
   resolveCanonicalPairwiseDmSecret,
   unpackAppFallbackControlText,
 } from './callAndSocialDomain';
+import {
+  computeMuteExpiryMs,
+  dispatchSystemNotification,
+  evaluateNotificationDecision,
+  formatRemainingMuteLabel,
+  isDocumentBackgrounded,
+  isMuteEntryActive,
+  loadPersistedNotificationsState,
+  normalizeNotificationPrefs,
+  peerNotificationMuteKey,
+  playFriendRequestChime,
+  playMessageNotificationChime,
+  pruneExpiredMutes,
+  resolveDmOrChannelMuteKey,
+  savePersistedNotificationsState,
+  serverNotificationMuteKey,
+  startIncomingCallRingtoneLoop,
+  stopIncomingCallRingtoneLoop,
+} from './notificationEngine';
 
 /* ==========================================================================
    Persistent User Profile (`nt98.profile.v3`) & Preferences (`nt98.prefs.v3`)
@@ -920,7 +943,7 @@ const [screenShareConfig, setScreenShareConfig] = createSignal<UncappedScreenSha
   height: 1080,
   fps: 60,
   uncapped_vrr: false,
-  codec: 'Av1Hw',
+  codec: 'HevcHw',
   target_bitrate_kbps: 18000,
   max_bitrate_kbps: 45000,
   keyframe_interval_ms: 2000,
@@ -938,6 +961,261 @@ const [screenShareConfig, setScreenShareConfig] = createSignal<UncappedScreenSha
     agc_enabled: true,
   },
 });
+
+const INITIAL_NOTIFICATIONS_STATE = loadPersistedNotificationsState();
+const [notificationPrefs, setNotificationPrefs] = createSignal<NotificationPreferences>(
+  INITIAL_NOTIFICATIONS_STATE.prefs,
+);
+const [notificationMutes, setNotificationMutes] = createSignal<Record<string, number>>(
+  INITIAL_NOTIFICATIONS_STATE.mutes,
+);
+const [inAppToasts, setInAppToasts] = createSignal<InAppNotificationToast[]>([]);
+const [callChatDrawerOpen, setCallChatDrawerOpen] = createSignal<boolean>(true);
+
+export function toggleCallChatDrawer(): void {
+  setCallChatDrawerOpen((v) => !v);
+}
+
+export function dismissInAppToast(id: string): void {
+  setInAppToasts((prev) => prev.filter((t) => t.id !== id));
+}
+
+function pushInAppToast(toast: Omit<InAppNotificationToast, 'id' | 'createdAtMs'>): void {
+  const id = `toast-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+  const item: InAppNotificationToast = {
+    ...toast,
+    id,
+    createdAtMs: Date.now(),
+  };
+  setInAppToasts((prev) => [item, ...prev].slice(0, 4));
+  scheduleTransientTimer(() => {
+    dismissInAppToast(id);
+  }, 5500);
+}
+
+export function updateNotificationPrefs(patch: Partial<NotificationPreferences>): void {
+  const next = normalizeNotificationPrefs({ ...notificationPrefs(), ...patch });
+  setNotificationPrefs(next);
+  savePersistedNotificationsState({ prefs: next, mutes: notificationMutes() });
+  if (!next.enabled || !next.callRingtoneEnabled) {
+    stopIncomingCallRingtoneLoop();
+  }
+}
+
+function applyMuteKeyPreset(muteKey: string, preset: NotificationMutePreset): void {
+  if (!muteKey) return;
+  const now = Date.now();
+  const pruned = pruneExpiredMutes(notificationMutes(), now);
+  if (preset === 'off') {
+    delete pruned[muteKey];
+  } else {
+    const until = computeMuteExpiryMs(preset, now);
+    if (until === 0) delete pruned[muteKey];
+    else pruned[muteKey] = until;
+  }
+  setNotificationMutes({ ...pruned });
+  savePersistedNotificationsState({ prefs: notificationPrefs(), mutes: pruned });
+}
+
+export function setNotificationMuteForPeer(
+  handle: string,
+  preset: NotificationMutePreset,
+): void {
+  applyMuteKeyPreset(peerNotificationMuteKey(handle), preset);
+}
+
+export function setNotificationMuteForServer(
+  serverId: string,
+  preset: NotificationMutePreset,
+): void {
+  applyMuteKeyPreset(serverNotificationMuteKey(serverId), preset);
+}
+
+export function setNotificationMuteForChannel(
+  channelId: string,
+  preset: NotificationMutePreset,
+): void {
+  applyMuteKeyPreset(resolveDmOrChannelMuteKey(channelId, localHandle()), preset);
+}
+
+export function clearNotificationMute(muteKey: string): void {
+  applyMuteKeyPreset(muteKey, 'off');
+}
+
+export function isPeerNotificationMuted(handle: string): boolean {
+  void presenceClock();
+  const key = peerNotificationMuteKey(handle);
+  return Boolean(key && isMuteEntryActive(notificationMutes()[key], Date.now()));
+}
+
+export function peerNotificationMuteLabel(handle: string): string {
+  void presenceClock();
+  const key = peerNotificationMuteKey(handle);
+  return key ? formatRemainingMuteLabel(notificationMutes()[key], Date.now()) : '';
+}
+
+export function isServerNotificationMuted(serverId: string): boolean {
+  void presenceClock();
+  const key = serverNotificationMuteKey(serverId);
+  return Boolean(key && isMuteEntryActive(notificationMutes()[key], Date.now()));
+}
+
+export function serverNotificationMuteLabel(serverId: string): string {
+  void presenceClock();
+  const key = serverNotificationMuteKey(serverId);
+  return key ? formatRemainingMuteLabel(notificationMutes()[key], Date.now()) : '';
+}
+
+export function isChannelNotificationMuted(channelId: string): boolean {
+  void presenceClock();
+  const key = resolveDmOrChannelMuteKey(channelId, localHandle());
+  if (key && isMuteEntryActive(notificationMutes()[key], Date.now())) return true;
+  if (!channelId.startsWith('dm:')) {
+    const owner = servers().find((s) => s.textChannels.some((c) => c.id === channelId));
+    if (owner && isServerNotificationMuted(owner.id)) return true;
+  }
+  return false;
+}
+
+export function channelNotificationMuteLabel(channelId: string): string {
+  void presenceClock();
+  const key = resolveDmOrChannelMuteKey(channelId, localHandle());
+  const direct = key ? formatRemainingMuteLabel(notificationMutes()[key], Date.now()) : '';
+  if (direct) return direct;
+  if (!channelId.startsWith('dm:')) {
+    const owner = servers().find((s) => s.textChannels.some((c) => c.id === channelId));
+    if (owner) {
+      const srvLbl = serverNotificationMuteLabel(owner.id);
+      if (srvLbl) return `Server ${srvLbl}`;
+    }
+  }
+  return '';
+}
+
+export interface ActiveMuteSummaryItem {
+  muteKey: string;
+  kind: 'peer' | 'server' | 'channel';
+  label: string;
+  statusLabel: string;
+}
+
+export const activeNotificationMuteList = createMemo<ActiveMuteSummaryItem[]>(() => {
+  void presenceClock();
+  const now = Date.now();
+  const map = notificationMutes();
+  const items: ActiveMuteSummaryItem[] = [];
+  for (const [key, until] of Object.entries(map)) {
+    if (!isMuteEntryActive(until, now)) continue;
+    const statusLabel = formatRemainingMuteLabel(until, now);
+    if (key.startsWith('peer:')) {
+      const h = key.slice('peer:'.length);
+      items.push({ muteKey: key, kind: 'peer', label: `@${h} (Friend & DM)`, statusLabel });
+    } else if (key.startsWith('server:')) {
+      const sid = key.slice('server:'.length);
+      const srv = servers().find((s) => s.id === sid);
+      items.push({
+        muteKey: key,
+        kind: 'server',
+        label: srv ? `Server: ${srv.name}` : `Server (${sid})`,
+        statusLabel,
+      });
+    } else if (key.startsWith('channel:')) {
+      const cid = key.slice('channel:'.length);
+      let chName = cid;
+      for (const s of servers()) {
+        const ch = s.textChannels.find((c) => c.id === cid);
+        if (ch) {
+          chName = `#${ch.name} (${s.name})`;
+          break;
+        }
+      }
+      items.push({ muteKey: key, kind: 'channel', label: chName, statusLabel });
+    }
+  }
+  return items;
+});
+
+function triggerNotificationAlert(params: {
+  kind: 'message' | 'friend_request' | 'friend_accepted';
+  title: string;
+  body: string;
+  peerHandle?: string | null;
+  serverId?: string | null;
+  channelId?: string | null;
+}): void {
+  const isTargetViewed =
+    params.kind === 'message' && params.channelId
+      ? params.channelId.startsWith('dm:')
+        ? activeNavMode() === 'home' && homeSubView() === 'dms' && activeDmId() === params.channelId
+        : activeNavMode() === 'server' &&
+          !activeDmId() &&
+          activeChannel().id === params.channelId
+      : false;
+
+  const decision = evaluateNotificationDecision({
+    kind: params.kind,
+    prefs: notificationPrefs(),
+    mutes: notificationMutes(),
+    presenceStatus: userProfile().presenceStatus,
+    speakerDeafened: deviceState().speakerDeafened,
+    peerHandle: params.peerHandle,
+    serverId: params.serverId,
+    channelId: params.channelId,
+    myHandle: localHandle(),
+    isAppBackgrounded: isDocumentBackgrounded(),
+    isTargetCurrentlyViewed: isTargetViewed,
+  });
+
+  if (!decision.deliver) return;
+
+  if (decision.playSound) {
+    const vol = deviceState().outputVolumePct ?? 100;
+    if (params.kind === 'friend_request' || params.kind === 'friend_accepted') {
+      playFriendRequestChime(vol);
+    } else {
+      playMessageNotificationChime(vol);
+    }
+  }
+
+  if (decision.showOsNotification) {
+    dispatchSystemNotification({
+      tag: `nt98-${params.kind}-${params.channelId || params.peerHandle || 'general'}`,
+      title: params.title,
+      body: params.body,
+      category: params.kind === 'message' ? 'message' : 'friend',
+      onClick: () => {
+        if (params.channelId?.startsWith('dm:') && params.peerHandle) {
+          openFriendDm(params.peerHandle);
+        } else if (params.serverId && params.channelId) {
+          selectServer(params.serverId);
+          selectChannel(params.channelId);
+        } else if (params.kind === 'friend_request') {
+          selectHomeFriends();
+        }
+      },
+    });
+  }
+
+  if (decision.showInAppToast) {
+    pushInAppToast({
+      kind: params.kind,
+      title: params.title,
+      body: params.body,
+      targetChannelId: params.channelId ?? undefined,
+      serverId: params.serverId ?? undefined,
+      peerHandle: params.peerHandle ?? undefined,
+    });
+  }
+}
+
+export {
+  MUTE_PRESET_OPTIONS,
+  getSystemNotificationPermission,
+  playCallRingBurst,
+  playFriendRequestChime,
+  playMessageNotificationChime,
+  requestSystemNotificationPermission,
+} from './notificationEngine';
 
 const [mediaTelemetry, setMediaTelemetry] = createSignal<MediaTelemetrySnapshot>(
   protocolSim.mediaTelemetry,
@@ -2023,6 +2301,22 @@ function broadcastMemberRosterSync(serverId: string, force = false): void {
       statusText: rec.statusText,
     });
   }
+  const livePres = presenceByServer()[serverId] ?? {};
+  for (const pres of Object.values(livePres)) {
+    if (!pres || !pres.handle) continue;
+    const prev = membersMap.get(pres.handle);
+    membersMap.set(pres.handle, {
+      handle: pres.handle,
+      displayName: pres.displayName || prev?.displayName || pres.handle,
+      avatarColor: pres.avatarColor || prev?.avatarColor || '#2bd968',
+      role: prev?.role ?? roleLabelOf(pres.handle),
+      lastSeenMs: Math.max(pres.lastSeenMs || 0, prev?.lastSeenMs || 0, now),
+      publicKeyHex: pres.publicKeyHex || prev?.publicKeyHex,
+      dhPublicKeyHex: pres.dhPublicKeyHex || prev?.dhPublicKeyHex,
+      bio: pres.bio ?? prev?.bio,
+      statusText: pres.statusText ?? prev?.statusText,
+    });
+  }
   membersMap.set(localHandle(), {
     handle: localHandle(),
     displayName: prof.displayName,
@@ -2200,23 +2494,26 @@ async function preRegisterEcdhDmForKnownPeer(
 async function sendFriendHandshakeToPeer(
   peerHandle: string,
   overrideInboxSecret?: string,
+  action: 'request' | 'accept' | 'decline' = 'request',
 ): Promise<boolean> {
   const peer = sanitizeHandle(peerHandle);
   if (!peer || peer === localHandle() || !relayClient.isLive()) return false;
   const friend = friendsRaw().find((f) => f.handle === peer);
-  if (!friend || !friend.dmSecretB64Url) return false;
+  const dmId = friend?.dmChannelId ?? canonicalDmChannelId(localHandle(), peer);
+  const dmSecret = friend?.dmSecretB64Url ?? b64urlEncode(randomBytes(32));
   const inboxSecret = overrideInboxSecret ?? friendInboxSecretsByHandle.get(peer);
   const prof = userProfile();
   const payload: FriendHandshakeControlPayload = {
     _ctrl: 'friend_handshake',
+    action,
     from: localHandle(),
     to: peer,
     displayName: prof.displayName,
     avatarColor: prof.avatarColor || '#2bd968',
-    dmChannelId: friend.dmChannelId,
-    dmSecretB64Url: friend.dmSecretB64Url,
+    dmChannelId: dmId,
+    dmSecretB64Url: dmSecret,
     relayUrl:
-      friend.relayUrl ||
+      friend?.relayUrl ||
       relayStatus().baseUrl ||
       DEFAULT_PUBLIC_RELAY_URL ||
       CLOUD_DEFAULT_RELAY_URL,
@@ -2228,18 +2525,20 @@ async function sendFriendHandshakeToPeer(
     ts: Date.now(),
   };
 
+  let sentInbox = false;
   if (inboxSecret && inboxSecret.length >= 22) {
     const peerInboxId = friendInboxGroupId(peer);
     ensureRelayWorkspaceSecret(peerInboxId, inboxSecret, {
       name: `Peer Inbox @${peer}`,
-      relayUrl: friend.relayUrl || undefined,
+      relayUrl: friend?.relayUrl || undefined,
     });
     relayClient.registerGroup(peerInboxId, 1, peerInboxId);
     relayClient.registerGroup(ctrlGroupOf(peerInboxId), 1, peerInboxId);
-    return sendSocialControlEnvelope(ctrlGroupOf(peerInboxId), peerInboxId, payload);
+    sentInbox = await sendSocialControlEnvelope(ctrlGroupOf(peerInboxId), peerInboxId, payload);
   }
 
-  return sendSocialControlEnvelope(ctrlGroupOf(friend.dmChannelId), friend.dmChannelId, payload);
+  const sentDm = await sendSocialControlEnvelope(ctrlGroupOf(dmId), dmId, payload);
+  return sentInbox || sentDm;
 }
 
 const processedHandshakeDigests = new Map<string, number>();
@@ -2250,11 +2549,24 @@ async function handleFriendHandshake(hs: FriendHandshakeControlPayload): Promise
   if (!peer || peer === me) return;
   if (hs.to && sanitizeHandle(hs.to) !== me) return;
 
-  const digest = `${peer}|${hs.dmSecretB64Url}|${hs.dhPublicKeyHex ?? ''}`;
+  const action: 'request' | 'accept' | 'decline' =
+    hs.action === 'accept' || hs.action === 'decline' ? hs.action : 'request';
+  const digest = `${peer}|${action}|${hs.dmSecretB64Url}|${hs.dhPublicKeyHex ?? ''}`;
   const lastProcessed = processedHandshakeDigests.get(digest) ?? 0;
   const now = Date.now();
-  if (now - lastProcessed < 4_000) return;
+  if (now - lastProcessed < 3_500) return;
   processedHandshakeDigests.set(digest, now);
+
+  const existingFriend = friendsRaw().find((f) => f.handle === peer);
+
+  if (action === 'decline') {
+    if (existingFriend && existingFriend.status === 'pending_outgoing') {
+      setFriendsRaw((prev) => prev.filter((f) => f.handle !== peer));
+      persistFriendsSoon();
+      setHoverStatusHint(`@${peer} declined your friend request.`);
+    }
+    return;
+  }
 
   if (hs.inboxSecretB64Url && hs.inboxSecretB64Url.length >= 22) {
     friendInboxSecretsByHandle.set(peer, hs.inboxSecretB64Url);
@@ -2267,7 +2579,6 @@ async function handleFriendHandshake(hs: FriendHandshakeControlPayload): Promise
   }
 
   const dmId = canonicalDmChannelId(me, peer);
-  const existingFriend = friendsRaw().find((f) => f.handle === peer);
   const resolved = await resolveCanonicalPairwiseDmSecret({
     myBundle: localIdentityBundle,
     myHandle: me,
@@ -2293,18 +2604,37 @@ async function handleFriendHandshake(hs: FriendHandshakeControlPayload): Promise
 
   registerPairwiseDmWorkspace(dmId, peer, resolved.dmSecretB64Url, relayUrl);
 
+  const prevStatus: FriendshipStatus | null = existingFriend
+    ? (existingFriend.status ?? 'accepted')
+    : null;
+
+  // Determine next friendship state:
+  // - If already accepted, stays 'accepted'
+  // - If peer explicitly sent 'accept', OR we previously sent 'pending_outgoing' (mutual add!), becomes 'accepted'
+  // - Otherwise this is a brand-new incoming friend request -> 'pending_incoming' (requires user to click Accept!)
+  const isMutualOrAccepted =
+    prevStatus === 'accepted' || action === 'accept' || prevStatus === 'pending_outgoing';
+  const nextStatus: FriendshipStatus = isMutualOrAccepted ? 'accepted' : 'pending_incoming';
+  const becameAcceptedNow = nextStatus === 'accepted' && prevStatus !== 'accepted';
+  const isNewIncomingRequest = nextStatus === 'pending_incoming' && prevStatus !== 'pending_incoming';
+
   const live = findOnlinePresenceForHandle(peer);
-  const nextFriend: FriendRecord = {
+  const nextFriend: FriendRecord & { inboxSecretB64Url?: string } = {
     handle: peer,
     displayName: hs.displayName?.trim() || existingFriend?.displayName || peer,
     avatarColor: hs.avatarColor || existingFriend?.avatarColor || '#2bd968',
-    statusText: hs.statusText || existingFriend?.statusText || 'Friend (E2EE)',
+    statusText:
+      nextStatus === 'pending_incoming'
+        ? 'Incoming Friend Request'
+        : hs.statusText || existingFriend?.statusText || 'Friend (E2EE)',
     bio: hs.bio ?? existingFriend?.bio,
     publicKeyHex: hs.publicKeyHex || existingFriend?.publicKeyHex,
     dhPublicKeyHex: hs.dhPublicKeyHex || existingFriend?.dhPublicKeyHex,
     inboxTag: friendInboxGroupId(peer),
+    inboxSecretB64Url: hs.inboxSecretB64Url || friendInboxSecretsByHandle.get(peer),
     online: Boolean(live) || true,
     presenceStatus: live?.presenceStatus ?? existingFriend?.presenceStatus ?? 'online',
+    status: nextStatus,
     dmChannelId: dmId,
     dmSecretB64Url: resolved.dmSecretB64Url,
     relayUrl,
@@ -2317,9 +2647,35 @@ async function handleFriendHandshake(hs: FriendHandshakeControlPayload): Promise
     return exists ? prev.map((f) => (f.handle === peer ? nextFriend : f)) : [...prev, nextFriend];
   });
   persistFriendsSoon();
-  ensureDmThread(dmId, peer, dmId, nextFriend.displayName, nextFriend.avatarColor);
 
-  if (relayClient.isLive()) {
+  if (nextStatus === 'accepted') {
+    ensureDmThread(dmId, peer, dmId, nextFriend.displayName, nextFriend.avatarColor);
+  }
+
+  if (isNewIncomingRequest) {
+    setHoverStatusHint(
+      `New friend request from ${nextFriend.displayName} (@${peer}) — accept in Friends to message or call.`,
+    );
+    triggerNotificationAlert({
+      kind: 'friend_request',
+      title: 'New Friend Request',
+      body: `${nextFriend.displayName} (@${peer}) wants to connect on AGORA98.`,
+      peerHandle: peer,
+    });
+  } else if (becameAcceptedNow) {
+    setHoverStatusHint(
+      `@${peer} accepted your friend request! Private E2EE DMs and calls are now unlocked.`,
+    );
+    triggerNotificationAlert({
+      kind: 'friend_accepted',
+      title: 'Friend Request Accepted',
+      body: `${nextFriend.displayName} (@${peer}) accepted your friend request.`,
+      peerHandle: peer,
+      channelId: dmId,
+    });
+  }
+
+  if (relayClient.isLive() && nextStatus === 'accepted') {
     void relayClient.sendControlMessage(ctrlGroupOf(dmId), {
       _ctrl: 'presence_announce',
       workspaceId: dmId,
@@ -2328,14 +2684,85 @@ async function handleFriendHandshake(hs: FriendHandshakeControlPayload): Promise
     webrtcMesh.onRelayConnected(ctrlGroupOf(dmId));
     requestChannelHistory(dmId, dmId, true);
 
-    // If our tie-break / ECDH resolved a different canonical key (or this is a first-time add with return inbox), confirm back once
     if (
-      hs.inboxSecretB64Url &&
-      (!existingFriend || resolved.dmSecretB64Url !== hs.dmSecretB64Url)
+      (prevStatus === 'pending_outgoing' && action === 'request') ||
+      (hs.inboxSecretB64Url && resolved.dmSecretB64Url !== hs.dmSecretB64Url)
     ) {
-      void sendFriendHandshakeToPeer(peer, hs.inboxSecretB64Url);
+      void sendFriendHandshakeToPeer(peer, hs.inboxSecretB64Url, 'accept');
     }
   }
+}
+
+export function getFriendshipStatus(handle: string): FriendshipStatus | 'none' {
+  const clean = sanitizeHandle(handle);
+  if (!clean) return 'none';
+  const rec = friendsRaw().find((f) => f.handle === clean);
+  if (!rec) return 'none';
+  return rec.status ?? 'accepted';
+}
+
+export function isFriendAccepted(handle: string): boolean {
+  return getFriendshipStatus(handle) === 'accepted';
+}
+
+export async function acceptFriendRequest(handle: string): Promise<boolean> {
+  const peer = sanitizeHandle(handle);
+  if (!peer || peer === localHandle()) return false;
+  const existing = friendsRaw().find((f) => f.handle === peer);
+  if (!existing) return false;
+  const now = Date.now();
+  const updated: FriendRecord = {
+    ...existing,
+    status: 'accepted',
+    statusText:
+      existing.statusText === 'Incoming Friend Request' ||
+      existing.statusText === 'Friend Request Sent'
+        ? 'Friend (E2EE)'
+        : existing.statusText,
+    lastSeenMs: now,
+  };
+  setFriendsRaw((prev) => prev.map((f) => (f.handle === peer ? updated : f)));
+  persistFriendsSoon();
+  registerPairwiseDmWorkspace(
+    updated.dmChannelId,
+    peer,
+    updated.dmSecretB64Url,
+    updated.relayUrl,
+  );
+  ensureDmThread(
+    updated.dmChannelId,
+    peer,
+    updated.dmChannelId,
+    updated.displayName,
+    updated.avatarColor,
+  );
+
+  if (relayClient.isLive()) {
+    await relayClient.flushSubscription().catch(() => false);
+    await sendFriendHandshakeToPeer(peer, undefined, 'accept');
+    void relayClient.sendControlMessage(ctrlGroupOf(updated.dmChannelId), {
+      _ctrl: 'presence_announce',
+      workspaceId: updated.dmChannelId,
+      member: selfPresenceFor(updated.dmChannelId, true),
+    });
+    webrtcMesh.onRelayConnected(ctrlGroupOf(updated.dmChannelId));
+    requestChannelHistory(updated.dmChannelId, updated.dmChannelId, true);
+  }
+  setHoverStatusHint(`Accepted @${peer}'s friend request. You can now message and call.`);
+  return true;
+}
+
+export async function declineFriendRequest(handle: string): Promise<void> {
+  const peer = sanitizeHandle(handle);
+  if (!peer) return;
+  const existing = friendsRaw().find((f) => f.handle === peer);
+  if (existing && relayClient.isLive()) {
+    await sendFriendHandshakeToPeer(peer, undefined, 'decline').catch(() => false);
+  }
+  friendInboxSecretsByHandle.delete(peer);
+  setFriendsRaw((prev) => prev.filter((f) => f.handle !== peer));
+  persistFriendsSoon();
+  setHoverStatusHint(`Declined friend request from @${peer}.`);
 }
 
 async function loadPersistedFriends(): Promise<void> {
@@ -2382,17 +2809,24 @@ export const friendsList = createMemo<FriendRecord[]>(() => {
   const list = friendsRaw();
   return list
     .map((f) => {
+      const normalizedStatus: FriendshipStatus = f.status ?? 'accepted';
       const live = findOnlinePresenceForHandle(f.handle);
-      if (!live) return { ...f, online: false };
+      if (!live) return { ...f, status: normalizedStatus, online: false };
       const liveStatus =
         live.presenceStatus && live.presenceStatus !== 'invisible'
           ? normalizePresenceStatus(live.presenceStatus)
           : ('online' as UserPresenceStatus);
       return {
         ...f,
+        status: normalizedStatus,
         displayName: live.displayName || f.displayName,
         avatarColor: live.avatarColor || f.avatarColor,
-        statusText: live.statusText || f.statusText,
+        statusText:
+          normalizedStatus === 'pending_incoming'
+            ? 'Incoming Friend Request'
+            : normalizedStatus === 'pending_outgoing'
+              ? 'Friend Request Sent'
+              : live.statusText || f.statusText,
         bio: live.bio ?? f.bio,
         publicKeyHex: live.publicKeyHex || f.publicKeyHex,
         dhPublicKeyHex: live.dhPublicKeyHex || f.dhPublicKeyHex,
@@ -2402,10 +2836,27 @@ export const friendsList = createMemo<FriendRecord[]>(() => {
       };
     })
     .sort((a, b) => {
+      const aIncoming = a.status === 'pending_incoming' ? 0 : 1;
+      const bIncoming = b.status === 'pending_incoming' ? 0 : 1;
+      if (aIncoming !== bIncoming) return aIncoming - bIncoming;
       if (a.online !== b.online) return a.online ? -1 : 1;
       return a.displayName.localeCompare(b.displayName);
     });
 });
+
+export const acceptedFriendsList = createMemo<FriendRecord[]>(() =>
+  friendsList().filter((f) => (f.status ?? 'accepted') === 'accepted'),
+);
+
+export const pendingIncomingFriends = createMemo<FriendRecord[]>(() =>
+  friendsList().filter((f) => f.status === 'pending_incoming'),
+);
+
+export const pendingOutgoingFriends = createMemo<FriendRecord[]>(() =>
+  friendsList().filter((f) => f.status === 'pending_outgoing'),
+);
+
+export const pendingFriendRequestCount = createMemo<number>(() => pendingIncomingFriends().length);
 
 export const myFriendInviteUri = createMemo<string>(() => {
   const prof = userProfile();
@@ -2526,11 +2977,21 @@ export async function addFriendByInviteOrHandle(
       const finalColor = parsed.avatarColor || '#2bd968';
       const now = Date.now();
       const live = findOnlinePresenceForHandle(peer);
+      const wasAcceptedOrIncoming =
+        existingFriend &&
+        ((existingFriend.status ?? 'accepted') === 'accepted' ||
+          existingFriend.status === 'pending_incoming');
+      const nextStatus: FriendshipStatus = wasAcceptedOrIncoming ? 'accepted' : 'pending_outgoing';
+      const handshakeAction: 'request' | 'accept' =
+        existingFriend?.status === 'pending_incoming' ? 'accept' : 'request';
       const friend: (FriendRecord & { inboxSecretB64Url?: string }) = {
         handle: peer,
         displayName: finalDisplay,
         avatarColor: finalColor,
-        statusText: live?.statusText || 'Friend (E2EE)',
+        statusText:
+          nextStatus === 'pending_outgoing'
+            ? 'Friend Request Sent'
+            : live?.statusText || 'Friend (E2EE)',
         bio: live?.bio,
         publicKeyHex: parsed.publicKeyHex || live?.publicKeyHex || existingFriend?.publicKeyHex,
         dhPublicKeyHex: peerDhPub,
@@ -2538,6 +2999,7 @@ export async function addFriendByInviteOrHandle(
         inboxSecretB64Url: parsed.dmSecretB64Url,
         online: Boolean(live),
         presenceStatus: live?.presenceStatus ?? 'online',
+        status: nextStatus,
         dmChannelId: dmId,
         dmSecretB64Url: resolved.dmSecretB64Url,
         relayUrl: parsed.relayUrl,
@@ -2550,21 +3012,26 @@ export async function addFriendByInviteOrHandle(
         return exists ? prev.map((f) => (f.handle === peer ? friend : f)) : [...prev, friend];
       });
       persistFriendsSoon();
-      ensureDmThread(dmId, peer, dmId, finalDisplay, finalColor);
+      if (nextStatus === 'accepted') {
+        ensureDmThread(dmId, peer, dmId, finalDisplay, finalColor);
+      }
 
       if (parsed.relayUrl && relayStatus().mode !== 'LIVE') {
         await connectToRelayEndpoint(parsed.relayUrl).catch(() => undefined);
       }
 
       if (relayClient.isLive()) {
-        await sendFriendHandshakeToPeer(peer, parsed.dmSecretB64Url);
-        void relayClient.sendControlMessage(ctrlGroupOf(dmId), {
-          _ctrl: 'presence_announce',
-          workspaceId: dmId,
-          member: selfPresenceFor(dmId, true),
-        });
-        webrtcMesh.onRelayConnected(ctrlGroupOf(dmId));
-        requestChannelHistory(dmId, dmId, true);
+        await relayClient.flushSubscription().catch(() => false);
+        await sendFriendHandshakeToPeer(peer, parsed.dmSecretB64Url, handshakeAction);
+        if (nextStatus === 'accepted') {
+          void relayClient.sendControlMessage(ctrlGroupOf(dmId), {
+            _ctrl: 'presence_announce',
+            workspaceId: dmId,
+            member: selfPresenceFor(dmId, true),
+          });
+          webrtcMesh.onRelayConnected(ctrlGroupOf(dmId));
+          requestChannelHistory(dmId, dmId, true);
+        }
       }
 
       return { ok: true, friend };
@@ -2615,17 +3082,28 @@ export async function addFriendByInviteOrHandle(
   const now = Date.now();
   const live = findOnlinePresenceForHandle(peer);
   const finalDisplay = (displayName ?? '').trim() || shared.displayName || peer;
+  const wasAcceptedOrIncoming =
+    existingFriend &&
+    ((existingFriend.status ?? 'accepted') === 'accepted' ||
+      existingFriend.status === 'pending_incoming');
+  const nextStatus: FriendshipStatus = wasAcceptedOrIncoming ? 'accepted' : 'pending_outgoing';
+  const handshakeAction: 'request' | 'accept' =
+    existingFriend?.status === 'pending_incoming' ? 'accept' : 'request';
   const friend: FriendRecord = {
     handle: peer,
     displayName: finalDisplay,
     avatarColor: shared.avatarColor || '#2bd968',
-    statusText: shared.statusText || 'Shared Server Friend',
+    statusText:
+      nextStatus === 'pending_outgoing'
+        ? 'Friend Request Sent'
+        : shared.statusText || 'Shared Server Friend',
     bio: shared.bio,
     publicKeyHex: shared.publicKeyHex,
     dhPublicKeyHex: shared.dhPublicKeyHex,
     inboxTag: friendInboxGroupId(peer),
     online: Boolean(live),
     presenceStatus: live?.presenceStatus ?? 'online',
+    status: nextStatus,
     dmChannelId: dmId,
     dmSecretB64Url: resolved.dmSecretB64Url,
     relayUrl,
@@ -2638,19 +3116,22 @@ export async function addFriendByInviteOrHandle(
     return exists ? prev.map((f) => (f.handle === peer ? friend : f)) : [...prev, friend];
   });
   persistFriendsSoon();
-  ensureDmThread(dmId, peer, dmId, friend.displayName, friend.avatarColor);
+  if (nextStatus === 'accepted') {
+    ensureDmThread(dmId, peer, dmId, friend.displayName, friend.avatarColor);
+  }
 
   if (relayClient.isLive()) {
-    if (friendInboxSecretsByHandle.has(peer)) {
-      void sendFriendHandshakeToPeer(peer);
+    await relayClient.flushSubscription().catch(() => false);
+    await sendFriendHandshakeToPeer(peer, undefined, handshakeAction);
+    if (nextStatus === 'accepted') {
+      void relayClient.sendControlMessage(ctrlGroupOf(dmId), {
+        _ctrl: 'presence_announce',
+        workspaceId: dmId,
+        member: selfPresenceFor(dmId, true),
+      });
+      webrtcMesh.onRelayConnected(ctrlGroupOf(dmId));
+      requestChannelHistory(dmId, dmId, true);
     }
-    void relayClient.sendControlMessage(ctrlGroupOf(dmId), {
-      _ctrl: 'presence_announce',
-      workspaceId: dmId,
-      member: selfPresenceFor(dmId, true),
-    });
-    webrtcMesh.onRelayConnected(ctrlGroupOf(dmId));
-    requestChannelHistory(dmId, dmId, true);
   }
 
   return { ok: true, friend };
@@ -2721,16 +3202,18 @@ export function openFriendDm(handle: string): void {
 
   relayClient.setFocus({ active: dmId });
   if (relayClient.isLive()) {
-    if (friendInboxSecretsByHandle.has(peer)) {
-      void sendFriendHandshakeToPeer(peer);
+    if (isFriendAccepted(peer) && friendInboxSecretsByHandle.has(peer)) {
+      void sendFriendHandshakeToPeer(peer, undefined, 'accept');
     }
     webrtcMesh.onRelayConnected(ctrlGroupOf(dmId));
   }
   void syncExportersAndSFrameRing(dmId, dmEpochs()[dmId] ?? 1);
   void refreshChannelTransfers(dmId);
   void loadChannelHistory(dmId, dmId);
-  requestChannelHistory(dmId, dmId, true);
-  sendHistorySync(dmId, dmId, (messagesByChannel()[dmId] ?? []).slice(-HISTORY_SYNC_COUNT));
+  if (isFriendAccepted(peer)) {
+    requestChannelHistory(dmId, dmId, true);
+    sendHistorySync(dmId, dmId, (messagesByChannel()[dmId] ?? []).slice(-HISTORY_SYNC_COUNT));
+  }
 }
 
 /* ==========================================================================
@@ -2742,6 +3225,7 @@ let outgoingRingTimeout: ReturnType<typeof setTimeout> | null = null;
 let incomingRingWatchdog: ReturnType<typeof setTimeout> | null = null;
 
 function clearCallRingTimers(): void {
+  stopIncomingCallRingtoneLoop();
   if (outgoingRingInterval !== null) {
     clearInterval(outgoingRingInterval);
     outgoingRingInterval = null;
@@ -2769,6 +3253,18 @@ function resolvePeerDisplayName(peerHandle: string): string {
 export async function callFriend(handle: string, withVideo: boolean): Promise<void> {
   const clean = sanitizeHandle(handle);
   if (!clean || clean === localHandle()) return;
+
+  if (!isFriendAccepted(clean)) {
+    const st = getFriendshipStatus(clean);
+    setHoverStatusHint(
+      st === 'pending_incoming'
+        ? `Accept @${clean}'s friend request first before starting a call.`
+        : st === 'pending_outgoing'
+          ? `Waiting for @${clean} to accept your friend request before calling.`
+          : `Add @${clean} as a friend and wait for acceptance before calling.`,
+    );
+    return;
+  }
 
   const dmId = canonicalDmChannelId(localHandle(), clean);
   if (connectedVoiceRoomId() && connectedVoiceRoomId() !== dmId) {
@@ -2914,6 +3410,9 @@ function handleCallSignalControl(sig: CallSignalControlPayload): void {
 
   switch (sig._ctrl) {
     case 'call_ring': {
+      // Require an accepted friendship before allowing any peer to ring us directly
+      if (!isFriendAccepted(peer)) return;
+
       ensurePairwiseDmInstalledSync(peer);
       ensureDmThread(sig.roomId, peer, sig.roomId, sig.displayName);
 
@@ -2946,6 +3445,7 @@ function handleCallSignalControl(sig: CallSignalControlPayload): void {
         if (incomingRingWatchdog !== null) clearTimeout(incomingRingWatchdog);
         incomingRingWatchdog = setTimeout(() => {
           if (callSession().phase === 'incoming_ringing' && callSession().callId === sig.callId) {
+            stopIncomingCallRingtoneLoop();
             setCallSession({ ...IDLE_CALL_SESSION });
           }
         }, INCOMING_RING_WATCHDOG_MS);
@@ -2955,18 +3455,46 @@ function handleCallSignalControl(sig: CallSignalControlPayload): void {
       // Only surface incoming ring when idle (don't clobber an active call in another room)
       if (cur.phase === 'idle' && !connectedVoiceRoomId()) {
         clearCallRingTimers();
+        const callerName = sig.displayName?.trim() || resolvePeerDisplayName(peer);
+        const callDecision = evaluateNotificationDecision({
+          kind: 'call',
+          prefs: notificationPrefs(),
+          mutes: notificationMutes(),
+          presenceStatus: userProfile().presenceStatus,
+          speakerDeafened: deviceState().speakerDeafened,
+          peerHandle: peer,
+          channelId: sig.roomId,
+          myHandle: me,
+          isAppBackgrounded: isDocumentBackgrounded(),
+          isTargetCurrentlyViewed: false,
+        });
+
+        // When operator is on DND / Invisible or muted @peer, silence incoming ring & OS alert
         setCallSession({
           callId: sig.callId,
           phase: 'incoming_ringing',
           scope: 'dm-call',
           roomId: sig.roomId,
           peerHandle: peer,
-          peerDisplayName: sig.displayName?.trim() || resolvePeerDisplayName(peer),
+          peerDisplayName: callerName,
           withVideo: Boolean(sig.withVideo),
           startedAtMs: null,
         });
+        if (callDecision.playSound) {
+          startIncomingCallRingtoneLoop(() => deviceState().outputVolumePct ?? 100);
+        }
+        if (callDecision.showOsNotification) {
+          dispatchSystemNotification({
+            tag: 'nt98-incoming-call',
+            title: `Incoming ${sig.withVideo ? 'Video' : 'Voice'} Call`,
+            body: `${callerName} (@${peer}) is calling you on AGORA98.`,
+            category: 'call',
+            onClick: () => openFriendDm(peer),
+          });
+        }
         incomingRingWatchdog = setTimeout(() => {
           if (callSession().phase === 'incoming_ringing' && callSession().callId === sig.callId) {
+            stopIncomingCallRingtoneLoop();
             setCallSession({ ...IDLE_CALL_SESSION });
           }
         }, INCOMING_RING_WATCHDOG_MS);
@@ -3197,7 +3725,16 @@ function handlePresenceAnnounce(serverId: string, member: PresenceMemberState): 
     }));
   }
 
-  if (isOnline && !wasOnline) replyPresenceSoon(serverId);
+  if (isOnline && !wasOnline) {
+    replyPresenceSoon(serverId);
+    if (!isInternalNonServerWorkspaceId(serverId)) {
+      scheduleTransientTimer(() => {
+        broadcastMemberRosterSync(serverId, true);
+        resyncCustomChannelsToPeers(serverId);
+        proactivelyPushServerHistories(serverId);
+      }, 110 + Math.floor(Math.random() * 240));
+    }
+  }
 }
 
 function handlePresenceBye(serverId: string, handle: string): void {
@@ -3550,10 +4087,29 @@ function requestChannelHistory(serverId: string | null, channelId: string, force
   });
 }
 
-function requestAllHistories(serverId: string): void {
+function requestAllHistories(serverId: string, force = false): void {
   const srv = servers().find((s) => s.id === serverId);
   if (!srv) return;
-  for (const ch of srv.textChannels) requestChannelHistory(serverId, ch.id);
+  for (const ch of srv.textChannels) requestChannelHistory(serverId, ch.id, force);
+}
+
+const lastProactiveHistoryPushAt = new Map<string, number>();
+
+function proactivelyPushServerHistories(serverId: string): void {
+  if (!relayClient.isLive() || !serverId || isInternalNonServerWorkspaceId(serverId)) return;
+  const now = Date.now();
+  if (now - (lastProactiveHistoryPushAt.get(serverId) ?? 0) < 4_500) return;
+  lastProactiveHistoryPushAt.set(serverId, now);
+  const srv = servers().find((s) => s.id === serverId);
+  if (!srv) return;
+  for (const ch of srv.textChannels) {
+    const list = (messagesByChannel()[ch.id] ?? [])
+      .filter((m) => m.senderHandle !== 'agora98' && !m.id.startsWith('peer-msg-'))
+      .slice(-HISTORY_SYNC_COUNT);
+    if (list.length > 0) {
+      sendHistorySync(serverId, ch.id, list);
+    }
+  }
 }
 
 type HistorySyncMessage = { id: string; from: string; leaf: number; text: string; ts: number; epoch: number };
@@ -5337,14 +5893,21 @@ export async function joinWorkspaceFromInviteUri(
       relayUrl: parsed.relayUrl,
     });
 
-    selectServer(parsed.workspaceId);
-    await refreshActiveWorkspaceFingerprint(parsed.workspaceId);
-
     if (parsed.relayUrl && parsed.relayUrl !== relayStatus().baseUrl) {
       await connectToRelayEndpoint(parsed.relayUrl);
-    } else {
-      const ch = activeChannel();
-      await syncExportersAndSFrameRing(ch.id, ch.mlsEpoch);
+    }
+
+    selectServer(parsed.workspaceId);
+    await refreshActiveWorkspaceFingerprint(parsed.workspaceId);
+    const ch = activeChannel();
+    await syncExportersAndSFrameRing(ch.id, ch.mlsEpoch);
+
+    // Ensure SSE stream has subscribed to the newly joined server's tags (and received any relay RAM replay)
+    // BEFORE issuing forced presence + full multi-channel history & member roster requests.
+    if (relayClient.isLive()) {
+      await relayClient.flushSubscription().catch(() => false);
+      broadcastPresence(parsed.workspaceId, true);
+      requestAllHistories(parsed.workspaceId, true);
     }
 
     setInviteStatusBanner({
@@ -5389,12 +5952,17 @@ export function selectServer(serverId: string): void {
     void syncExportersAndSFrameRing(firstCh.id, firstCh.mlsEpoch, !connectedVoiceRoomId());
     void refreshChannelTransfers(firstCh.id);
   }
-  // Presence + catch-up for the server we just opened (second pass covers SSE re-subscription lag)
-  broadcastPresence(serverId, true);
-  requestAllHistories(serverId);
+  // Flush SSE subscription first so our tag stream is open before peers reply with history_sync & member_roster_sync
+  void (async () => {
+    if (relayClient.isLive()) {
+      await relayClient.flushSubscription().catch(() => false);
+    }
+    broadcastPresence(serverId, true);
+    requestAllHistories(serverId, true);
+  })();
   scheduleTransientTimer(() => {
     broadcastPresence(serverId, true);
-    requestAllHistories(serverId);
+    requestAllHistories(serverId, true);
   }, 1800);
 }
 
@@ -5772,6 +6340,7 @@ export async function startLiveUncappedScreenShare(
       height: nextConfig.height,
       fps: nextConfig.fps,
       targetBitrateKbps: nextConfig.target_bitrate_kbps,
+      shareSystemAudio: nextConfig.audio_loopback !== 'Disabled',
     });
     await syncExportersAndSFrameRing(mediaGrp.id, mediaGrp.epoch, true);
     const snap = await ipcConfigureUncappedScreenshare(nextConfig);
@@ -5830,6 +6399,7 @@ export async function startLiveUncappedScreenShare(
       height: nextConfig.height,
       fps: nextConfig.fps,
       targetBitrateKbps: nextConfig.target_bitrate_kbps,
+      shareSystemAudio: nextConfig.audio_loopback !== 'Disabled',
     });
   } catch (err) {
     screenEngine = null;
@@ -5883,6 +6453,7 @@ export async function applyUncappedScreenShare(
       height: nextConfig.height,
       fps: nextConfig.fps,
       targetBitrateKbps: nextConfig.target_bitrate_kbps,
+      shareSystemAudio: nextConfig.audio_loopback !== 'Disabled',
     });
     setLiveScreenStats((prev) => ({
       ...prev,
@@ -5956,6 +6527,12 @@ export async function handleLocalInputUpdate(
 
   const channel = activeChannel();
   if (!channel.id) return;
+  if (channel.id.startsWith('dm:')) {
+    const dmPeer = dmPeerOf(channel.id);
+    if (dmPeer && !isFriendAccepted(dmPeer)) {
+      return;
+    }
+  }
   if (relayClient.isLive()) {
     const sent = await relayClient.sendKeystroke(
       channel.id,
@@ -6026,6 +6603,20 @@ export async function commitLocalMessage(): Promise<void> {
   if (!channel.id) {
     setHoverStatusHint('Create or join a server first to send messages.');
     return;
+  }
+  if (channel.id.startsWith('dm:')) {
+    const dmPeer = dmPeerOf(channel.id);
+    if (dmPeer && !isFriendAccepted(dmPeer)) {
+      const st = getFriendshipStatus(dmPeer);
+      setHoverStatusHint(
+        st === 'pending_incoming'
+          ? `Accept @${dmPeer}'s friend request first before sending messages.`
+          : st === 'pending_outgoing'
+            ? `Waiting for @${dmPeer} to accept your friend request before messaging.`
+            : `Send a friend request and wait for @${dmPeer} to accept before messaging.`,
+      );
+      return;
+    }
   }
   const myHandle = localHandle();
   const myLeaf = localLeaf();
@@ -6420,6 +7011,13 @@ export async function seedRealLocalFile(file: File, targetChannelId?: string): P
   if (!ch.id) {
     setHoverStatusHint('Create or join a server (or open a DM) first to share files.');
     return;
+  }
+  if (ch.id.startsWith('dm:')) {
+    const dmPeer = dmPeerOf(ch.id);
+    if (dmPeer && !isFriendAccepted(dmPeer)) {
+      setHoverStatusHint(`Friend request with @${dmPeer} must be accepted before sharing files.`);
+      return;
+    }
   }
   const transferId = `p2p_${toHex(randomBytes(6))}`;
   const totalChunks = Math.max(1, Math.ceil(file.size / P2P_CHUNK_BYTES));
@@ -7019,6 +7617,8 @@ relayClient.setHandlers({
     if (m.groupId.startsWith('dm:')) {
       dmPeer = dmPeerOf(m.groupId);
       if (!dmPeer) return;
+      // Block unsolicited DM messages unless friendship has been accepted
+      if (!isFriendAccepted(dmPeer)) return;
       ensureDmThread(m.groupId, dmPeer, m.groupId);
     }
 
@@ -7044,6 +7644,23 @@ relayClient.setHandlers({
         unreadDelta: activeDmId() === m.groupId ? 0 : 1,
       });
     }
+    if (isNew && m.from !== localHandle() && m.from !== 'agora98') {
+      const ownerSrv = msgSrvId ? servers().find((s) => s.id === msgSrvId) : undefined;
+      const chObj = ownerSrv?.textChannels.find((c) => c.id === m.groupId);
+      const notifTitle = dmPeer
+        ? `@${m.from}`
+        : chObj && ownerSrv
+          ? `#${chObj.name} · ${ownerSrv.name}`
+          : `@${m.from}`;
+      triggerNotificationAlert({
+        kind: 'message',
+        title: notifTitle,
+        body: `${dmPeer ? '' : `@${m.from}: `}${m.text.slice(0, 180)}`,
+        peerHandle: dmPeer ?? m.from,
+        serverId: msgSrvId,
+        channelId: m.groupId,
+      });
+    }
   },
 
   onControlMessage: (groupId, payload) => {
@@ -7061,8 +7678,9 @@ relayClient.setHandlers({
           const targetWs = req.workspaceId || srvId;
           replyPresenceSoon(targetWs);
           if (!isInternalNonServerWorkspaceId(targetWs)) {
-            broadcastMemberRosterSync(targetWs);
+            broadcastMemberRosterSync(targetWs, true);
             resyncCustomChannelsToPeers(targetWs);
+            proactivelyPushServerHistories(targetWs);
           }
         }
         break;
@@ -7490,6 +8108,23 @@ export function initConsoleRuntime(): () => void {
         setActiveCallRoomId?: (id: string | null) => void;
       };
       meshRoomExt.setActiveCallRoomId?.(room);
+    });
+
+    // Silence any active call ringtone immediately if user switches to DND/Invisible, deafens, or leaves incoming_ringing
+    createEffect(() => {
+      const phase = callSession().phase;
+      const pStatus = userProfile().presenceStatus;
+      const deaf = deviceState().speakerDeafened;
+      const nPrefs = notificationPrefs();
+      if (
+        phase !== 'incoming_ringing' ||
+        deaf ||
+        !nPrefs.enabled ||
+        !nPrefs.callRingtoneEnabled ||
+        ((pStatus === 'dnd' || pStatus === 'invisible') && nPrefs.suppressWhenDndOrInvisible)
+      ) {
+        stopIncomingCallRingtoneLoop();
+      }
     });
 
     // Attach remote WebRTC voice tracks to RemoteVoicePlayer for 0..200% GainNode boost + live VU meters
@@ -8128,4 +8763,9 @@ export {
   setCryptoModalOpen,
   relayModalOpen,
   setRelayModalOpen,
+  notificationPrefs,
+  notificationMutes,
+  inAppToasts,
+  callChatDrawerOpen,
+  setCallChatDrawerOpen,
 };

@@ -1622,22 +1622,49 @@ export class ScreenShareEngine {
       if (!hasNativeDisplayMedia) {
         throw new Error('getDisplayMedia unavailable on this platform');
       }
-      stream = await navigator.mediaDevices.getDisplayMedia({
-        video: {
-          width: { ideal: cfg.width },
-          height: { ideal: cfg.height },
-          frameRate: { ideal: cfg.fps, max: cfg.fps },
-        },
-        audio: cfg.shareSystemAudio
-          ? {
-              echoCancellation: false,
-              noiseSuppression: false,
-              autoGainControl: false,
-            }
-          : false,
-      } as MediaStreamConstraints);
+      const videoConstraints: MediaTrackConstraints = {
+        width: { ideal: cfg.width },
+        height: { ideal: cfg.height },
+        frameRate: cfg.fps >= 60 ? { ideal: cfg.fps } : { ideal: cfg.fps, max: cfg.fps },
+      };
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: videoConstraints,
+          audio: cfg.shareSystemAudio
+            ? {
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
+              }
+            : false,
+        } as MediaStreamConstraints);
+      } catch (displayErr) {
+        const errName = (displayErr as Error)?.name ?? '';
+        // If user explicitly cancelled the OS picker, do not re-prompt; if WebView rejected display audio constraints, retry video-only
+        if (
+          !cfg.shareSystemAudio ||
+          errName === 'NotAllowedError' ||
+          errName === 'AbortError'
+        ) {
+          throw displayErr;
+        }
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: videoConstraints,
+          audio: false,
+        } as MediaStreamConstraints);
+      }
       this.source = 'DISPLAY';
       const t = stream.getVideoTracks()[0];
+      // macOS WKWebView ScreenCaptureKit often ignores initial getDisplayMedia width/height/frameRate until applyConstraints is called on the live track
+      try {
+        await t.applyConstraints({
+          width: { ideal: cfg.width },
+          height: { ideal: cfg.height },
+          frameRate: { ideal: cfg.fps },
+        });
+      } catch {
+        /* OS capture surface kept native dimensions/refresh */
+      }
       t.addEventListener('ended', () => {
         if (!this.stopped) this.ev.onEnded();
       });

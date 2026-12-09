@@ -36,7 +36,7 @@
       "tooltip": "NT98 Console — Gaming Zero-Overhead Mode (<45 MB RAM / <0.5% CPU)"
     },
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost https: http: wss: ws:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
+      "csp": "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob: mediastream:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost https: http: wss: ws:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
       "freezePrototype": true,
       "dangerousDisableAssetCspModification": false
     }

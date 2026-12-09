@@ -95,13 +95,18 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
     setAudioTrackCount(next?.getAudioTracks?.().length ?? 0);
     const el = videoEl;
     if (!el) return;
+    const mustMute = effectiveMuted() || autoplayForcedMute();
+    el.defaultMuted = mustMute;
+    el.muted = mustMute;
+    el.volume = effectiveVolume();
+    el.autoplay = true;
+    el.playsInline = true;
+    el.setAttribute('playsinline', '');
+    el.setAttribute('webkit-playsinline', '');
     if (el.srcObject !== next) {
       el.srcObject = next;
       setAutoplayForcedMute(false);
     }
-    el.muted = effectiveMuted() || autoplayForcedMute();
-    el.volume = effectiveVolume();
-    el.playsInline = true;
     if (next) {
       tryPlay();
       // Late-arriving tracks (WebRTC renegotiation) update audioTrackCount & restart playback
@@ -237,7 +242,9 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
   const [needsGestureUnlock, setNeedsGestureUnlock] = createSignal(false);
 
   const entry = createMemo(() =>
-    remoteMediaStreams().find((e) => e.tileId === props.tileId && e.kind === 'voice'),
+    remoteMediaStreams().find(
+      (e) => e.tileId === props.tileId && (e.kind === 'voice' || e.kind === 'screen'),
+    ),
   );
 
   const teardownLocalWebAudio = () => {
@@ -431,7 +438,11 @@ export const RemoteVoiceAudioSinks: Component = () => {
   const voiceTileIds = createMemo<string[]>(
     () =>
       remoteMediaStreams()
-        .filter((e) => e.kind === 'voice')
+        .filter(
+          (e) =>
+            e.kind === 'voice' ||
+            (e.kind === 'screen' && (e.stream?.getAudioTracks?.().length ?? 0) > 0),
+        )
         .map((e) => e.tileId),
     [],
     {

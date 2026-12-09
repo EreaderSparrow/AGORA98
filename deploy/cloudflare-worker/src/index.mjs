@@ -32,6 +32,9 @@ export const TRANSFER_TTL_MS = 10 * 60 * 1000;
 export const TURN_CREDENTIALS_CACHE_TTL_MS = 5 * 60 * 1000;
 export const INSPECT_RING = 64;
 export const MAX_RATE_BUCKETS = 4096;
+const MAX_REPLAY_TAGS = 256;
+const MAX_REPLAY_PER_TAG = 48;
+const REPLAYABLE_KINDS = new Set(['mls_app_msg', 'mls_commit']);
 export const DEFAULT_KEEPALIVE_MS = 15_000;
 export const DEFAULT_RATE_BURST = 300;
 export const DEFAULT_RATE_REFILL_PER_SEC = 150;
@@ -238,6 +241,7 @@ export class Agora98BlindRelayDO {
     this.highestCommitted = new Map(); // routing_tag_hex -> epoch
     this.ring = []; // opaque audit entries
     this.seenTags = new Map(); // routing_tag_hex -> last seq
+    this.tagReplay = new Map(); // routing_tag_hex -> bounded opaque ciphertext envelopes in RAM
     this.transfers = new Map(); // transfer_id -> { tag, total, chunks: Map<idx,{bao,ct:Uint8Array}>, createdAt }
     this.rateBuckets = new Map(); // sha256(salt || ip) -> { tokens, lastMs }
     this.counters = {
@@ -477,6 +481,21 @@ export class Agora98BlindRelayDO {
     if (b.kind === 'keystroke_dg') this.counters.routed_datagrams++;
     if (b.kind === 'sframe_media') this.counters.routed_sframe_packets++;
 
+    if (REPLAYABLE_KINDS.has(b.kind)) {
+      let arr = this.tagReplay.get(b.routing_tag_hex);
+      if (arr) {
+        this.tagReplay.delete(b.routing_tag_hex);
+      } else {
+        arr = [];
+        while (this.tagReplay.size >= MAX_REPLAY_TAGS) {
+          this.tagReplay.delete(this.tagReplay.keys().next().value);
+        }
+      }
+      arr.push(env);
+      if (arr.length > MAX_REPLAY_PER_TAG) arr.shift();
+      this.tagReplay.set(b.routing_tag_hex, arr);
+    }
+
     await this.recordAudit(env, payloadBytes.byteLength, payloadBytes);
     const deliveredTo = this.fanout(env);
     return jsonResponse(200, { ok: true, seq: env.seq, delivered_to: deliveredTo });
@@ -596,6 +615,20 @@ export class Agora98BlindRelayDO {
     writer.closed.then(sub.close, sub.close);
 
     sub.write('event: ready\ndata: {"ok":true}\n\n');
+    if (url.searchParams.get('replay') === '1') {
+      const backlog = [];
+      for (const tag of tags) {
+        const list = this.tagReplay.get(tag);
+        if (!list) continue;
+        for (const env of list) {
+          if (env.sender_nonce !== client) backlog.push(env);
+        }
+      }
+      backlog.sort((a, b) => a.seq - b.seq);
+      for (const env of backlog) {
+        sub.write(`event: envelope\ndata: ${JSON.stringify(env)}\n\n`);
+      }
+    }
     sub.timer = setInterval(() => sub.write(': keepalive\n\n'), this.keepaliveMs);
     sub.timer?.unref?.();
 

@@ -23,6 +23,8 @@ import {
   onMount,
 } from 'solid-js';
 import {
+  acceptFriendRequest,
+  acceptedFriendsList,
   acceptIncomingCall,
   activeChannel,
   activeChannelMessages,
@@ -46,6 +48,7 @@ import {
   createVoiceRoom,
   cryptoModalOpen,
   cycleAndroidAudioRoute,
+  declineFriendRequest,
   declineIncomingCall,
   deleteOrLeaveServer,
   deleteTextChannel,
@@ -55,6 +58,7 @@ import {
   ephemeralTransfers,
   flipMobileCamera,
   friendsList,
+  getFriendshipStatus,
   gettingStartedModalOpen,
   handleLocalInputUpdate,
   hangUpCall,
@@ -62,6 +66,7 @@ import {
   hasCompletedProfileSetup,
   hoverStatusHint,
   inviteStatusBanner,
+  isFriendAccepted,
   knownMembersAcrossServers,
   liveScreenStats,
   liveScreenStream,
@@ -78,6 +83,8 @@ import {
   openFriendDm,
   openGettingStartedModal,
   openSettingsModal,
+  pendingIncomingFriends,
+  pendingOutgoingFriends,
   profileSetupModalOpen,
   relayModalOpen,
   relayStatus,
@@ -127,6 +134,7 @@ import {
 } from '../types/nt98';
 import { EphemeralTransferWidget } from './EphemeralTransferWidget';
 import { MediaStreamVideo } from './MediaStreamVideo';
+import { NotificationMuteButton } from './NotificationMuteMenu';
 import { Nt98Icon, type Nt98IconName } from './Nt98Icons';
 import { P2pFileHubPanel } from './P2pFileHubPanel';
 
@@ -275,7 +283,11 @@ const PresenceDot: Component<{ color: string; size?: number }> = (props) => {
    Shared Mobile Chat Log + Inline P2P Transfers + Live Preview + 16px Composer
    (Used for both Full-Screen Mobile DM Chat and Full-Screen Channel Chat)
    ========================================================================== */
-const MobileChatStream: Component<{ placeholder: string; compactKeyboard?: boolean }> = (props) => {
+const MobileChatStream: Component<{
+  placeholder: string;
+  compactKeyboard?: boolean;
+  disabled?: boolean;
+}> = (props) => {
   let scrollRef: HTMLDivElement | undefined;
   let composerInputRef: HTMLInputElement | undefined;
   let fileInputRef: HTMLInputElement | undefined;
@@ -620,6 +632,7 @@ const MobileChatStream: Component<{ placeholder: string; compactKeyboard?: boole
       <form
         onSubmit={(e) => {
           e.preventDefault();
+          if (props.disabled) return;
           const keepFocus =
             Boolean(props.compactKeyboard) ||
             (typeof document !== 'undefined' && document.activeElement === composerInputRef);
@@ -640,9 +653,13 @@ const MobileChatStream: Component<{ placeholder: string; compactKeyboard?: boole
         <button
           type="button"
           class="win98-btn"
+          disabled={props.disabled}
           aria-label="Send Encrypted File"
           title="Send Encrypted File (Zero-Cache P2P)"
-          onClick={() => fileInputRef?.click()}
+          onClick={() => {
+            if (props.disabled) return;
+            fileInputRef?.click();
+          }}
           style={{
             'min-height': '48px',
             'min-width': '48px',
@@ -657,8 +674,10 @@ const MobileChatStream: Component<{ placeholder: string; compactKeyboard?: boole
           ref={composerInputRef}
           type="text"
           class="win98-inset"
+          disabled={props.disabled}
           value={localDraft()}
           onInput={(e) => {
+            if (props.disabled) return;
             const el = e.currentTarget;
             void handleLocalInputUpdate(el.value, el.selectionStart ?? el.value.length);
           }}
@@ -680,6 +699,7 @@ const MobileChatStream: Component<{ placeholder: string; compactKeyboard?: boole
         <button
           type="submit"
           class="win98-btn win98-btn-green"
+          disabled={props.disabled}
           onPointerDown={(e) => e.preventDefault()}
           onMouseDown={(e) => e.preventDefault()}
           style={{
@@ -733,8 +753,8 @@ export const MobileAppShell: Component = () => {
   const [messagesSubTab, setMessagesSubTab] = createSignal<'chats' | 'friends' | 'add'>('chats');
   const [dmChatOpen, setDmChatOpen] = createSignal(false);
 
-  // Friends sub-view state: defaults to 'all' so newly added offline friends are immediately visible
-  const [friendsFilter, setFriendsFilter] = createSignal<'all' | 'online'>('all');
+  // Friends sub-view state: defaults to 'all' so newly added offline friends & requests are immediately visible
+  const [friendsFilter, setFriendsFilter] = createSignal<'all' | 'online' | 'pending'>('all');
   const [confirmRemoveFriendHandle, setConfirmRemoveFriendHandle] = createSignal<string | null>(
     null,
   );
@@ -757,10 +777,116 @@ export const MobileAppShell: Component = () => {
   // Full-screen bottom sheets ('members' | 'files' | null)
   const [activeSheet, setActiveSheet] = createSignal<'members' | 'files' | null>(null);
 
-  // Call Stage Sheet video controls
+  // Call Stage Sheet video controls + Fullscreen Pinch-to-Zoom / Pan / Landscape Rotate viewer
   const [focusedCardId, setFocusedCardId] = createSignal<string | null>(null);
   const [videoFitByCard, setVideoFitByCard] = createSignal<Record<string, 'contain' | 'cover'>>({});
   const [videoDims, setVideoDims] = createSignal<Record<string, { w: number; h: number }>>({});
+  const [fullscreenCardId, setFullscreenCardId] = createSignal<string | null>(null);
+  const [fsZoom, setFsZoom] = createSignal<number>(1);
+  const [fsPan, setFsPan] = createSignal<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [fsRotateDeg, setFsRotateDeg] = createSignal<0 | 90 | 270>(0);
+  const [fsHudVisible, setFsHudVisible] = createSignal<boolean>(true);
+
+  const openStreamFullscreen = (cardId: string) => {
+    setFullscreenCardId(cardId);
+    setFsZoom(1);
+    setFsPan({ x: 0, y: 0 });
+    setFsRotateDeg(0);
+    setFsHudVisible(true);
+  };
+
+  const closeStreamFullscreen = () => {
+    setFullscreenCardId(null);
+    setFsZoom(1);
+    setFsPan({ x: 0, y: 0 });
+    setFsRotateDeg(0);
+  };
+
+  let fsPinchStartDist = 0;
+  let fsPinchStartZoom = 1;
+  let fsPanStartX = 0;
+  let fsPanStartY = 0;
+  let fsTouchOriginX = 0;
+  let fsTouchOriginY = 0;
+  let fsTouchMoved = false;
+  let fsLastTapAtMs = 0;
+
+  const clampFsZoom = (z: number) => Math.max(1, Math.min(5, Math.round(z * 100) / 100));
+
+  const clampFsPan = (x: number, y: number, zoom: number): { x: number; y: number } => {
+    if (zoom <= 1.02) return { x: 0, y: 0 };
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 400;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const maxX = Math.max(40, ((zoom - 1) * vw) / 2);
+    const maxY = Math.max(40, ((zoom - 1) * vh) / 2);
+    return {
+      x: Math.max(-maxX, Math.min(maxX, Math.round(x))),
+      y: Math.max(-maxY, Math.min(maxY, Math.round(y))),
+    };
+  };
+
+  const handleFsTouchStart = (e: TouchEvent) => {
+    if (e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      fsPinchStartDist = Math.max(8, Math.hypot(dx, dy));
+      fsPinchStartZoom = fsZoom();
+      fsTouchMoved = true;
+    } else if (e.touches.length === 1) {
+      fsTouchOriginX = e.touches[0].clientX;
+      fsTouchOriginY = e.touches[0].clientY;
+      fsPanStartX = fsPan().x;
+      fsPanStartY = fsPan().y;
+      fsTouchMoved = false;
+    }
+  };
+
+  const handleFsTouchMove = (e: TouchEvent) => {
+    if (e.touches.length === 2 && fsPinchStartDist > 0) {
+      e.preventDefault();
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.max(8, Math.hypot(dx, dy));
+      const nextZoom = clampFsZoom(fsPinchStartZoom * (dist / fsPinchStartDist));
+      setFsZoom(nextZoom);
+      setFsPan((cur) => clampFsPan(cur.x, cur.y, nextZoom));
+      fsTouchMoved = true;
+    } else if (e.touches.length === 1 && fsZoom() > 1.02) {
+      const dx = e.touches[0].clientX - fsTouchOriginX;
+      const dy = e.touches[0].clientY - fsTouchOriginY;
+      if (Math.hypot(dx, dy) > 6) {
+        fsTouchMoved = true;
+      }
+      e.preventDefault();
+      setFsPan(clampFsPan(fsPanStartX + dx, fsPanStartY + dy, fsZoom()));
+    } else if (e.touches.length === 1) {
+      const dx = e.touches[0].clientX - fsTouchOriginX;
+      const dy = e.touches[0].clientY - fsTouchOriginY;
+      if (Math.hypot(dx, dy) > 10) fsTouchMoved = true;
+    }
+  };
+
+  const handleFsTouchEnd = (e: TouchEvent) => {
+    if (e.touches.length === 0 && e.changedTouches.length === 1 && !fsTouchMoved) {
+      const now = Date.now();
+      if (now - fsLastTapAtMs < 280) {
+        fsLastTapAtMs = 0;
+        if (fsZoom() > 1.1) {
+          setFsZoom(1);
+          setFsPan({ x: 0, y: 0 });
+        } else {
+          setFsZoom(2.5);
+          setFsPan({ x: 0, y: 0 });
+        }
+      } else {
+        fsLastTapAtMs = now;
+        setFsHudVisible((v) => !v);
+      }
+    }
+    if (e.touches.length < 2) {
+      fsPinchStartDist = 0;
+    }
+  };
 
   // Dismissible top mobile status / error toast
   const [mobileToast, setMobileToast] = createSignal<{
@@ -977,6 +1103,7 @@ export const MobileAppShell: Component = () => {
   const hasMobileBackLayer = createMemo<boolean>(() => {
     if (profileSetupModalOpen()) return true;
     if (hasDismissibleModalOpen()) return true;
+    if (fullscreenCardId() !== null) return true;
     if (showCallStageSheet()) return true;
     if (activeSheet() !== null) return true;
     if (mobileActiveTab() === 'messages' && Boolean(dmChatOpen() && activeDmId())) return true;
@@ -1038,6 +1165,12 @@ export const MobileAppShell: Component = () => {
       }
 
       if (dismissTopModal()) {
+        syncMobileHistoryGuard();
+        return;
+      }
+
+      if (fullscreenCardId() !== null) {
+        closeStreamFullscreen();
         syncMobileHistoryGuard();
         return;
       }
@@ -1174,14 +1307,22 @@ export const MobileAppShell: Component = () => {
       .sort((a, b) => b.lastMessageAtMs - a.lastMessageAtMs),
   );
 
-  const totalUnreadDms = createMemo(() =>
-    dmThreadsAll().reduce((acc, t) => acc + (t.unreadCount || 0), 0),
+  const totalUnreadDms = createMemo(
+    () =>
+      dmThreadsAll().reduce((acc, t) => acc + (t.unreadCount || 0), 0) +
+      pendingIncomingFriends().length,
   );
 
-  const onlineFriends = createMemo(() => friendsList().filter((f) => f.online));
-  const filteredFriends = createMemo(() =>
-    friendsFilter() === 'online' ? onlineFriends() : friendsList(),
-  );
+  const onlineFriends = createMemo(() => acceptedFriendsList().filter((f) => f.online));
+  const pendingFriends = createMemo(() => [
+    ...pendingIncomingFriends(),
+    ...pendingOutgoingFriends(),
+  ]);
+  const filteredFriends = createMemo(() => {
+    if (friendsFilter() === 'online') return onlineFriends();
+    if (friendsFilter() === 'pending') return pendingFriends();
+    return friendsList();
+  });
 
   const suggestedServerMembers = createMemo(() => {
     const friendSet = new Set(friendsList().map((f) => f.handle.toLowerCase()));
@@ -1291,6 +1432,26 @@ export const MobileAppShell: Component = () => {
     return cards;
   });
 
+  // Stable string-ID memo so SolidJS <For> NEVER destroys/recreates <video> elements on telemetry ticks!
+  const callVideoCardIds = createMemo<string[]>(
+    () => callVideoCards().map((c) => c.id),
+    [],
+    { equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) },
+  );
+
+  const fullscreenCard = createMemo<MobileVideoCard | null>(() => {
+    const id = fullscreenCardId();
+    if (!id) return null;
+    return callVideoCards().find((c) => c.id === id) ?? null;
+  });
+
+  createEffect(() => {
+    const fsId = fullscreenCardId();
+    if (fsId && !callVideoCardIds().includes(fsId)) {
+      closeStreamFullscreen();
+    }
+  });
+
   createEffect(() => {
     const fid = focusedCardId();
     if (!fid) return;
@@ -1299,6 +1460,26 @@ export const MobileAppShell: Component = () => {
       setFocusedCardId(null);
     }
   });
+
+  const mobileLevelToPct = (linear: number): number => {
+    if (linear <= 1e-5) return 0;
+    const db = 20 * Math.log10(linear);
+    return Math.max(0, Math.min(100, Math.round(((db + 60) / 60) * 100)));
+  };
+
+  const mobileAudioPct = (p: MobileCallParticipant): number => {
+    if (p.micMuted) return 0;
+    if (p.handle === localHandle()) {
+      if (!liveVoiceStats().active) return 0;
+      return mobileLevelToPct(Math.max(liveVoiceStats().rmsL, liveVoiceStats().rmsR));
+    }
+    const raw = Math.max(
+      remoteVoicePeers()[p.handle]?.rms ?? 0,
+      webrtcCallTelemetry().peers[p.handle]?.rxAudioLevel ?? 0,
+    );
+    if (raw > 1e-5) return mobileLevelToPct(raw);
+    return p.speaking ? 36 : 0;
+  };
 
   // Real participant grid (including 1-on-1 DM peers AND server voice rooms!)
   const callParticipants = createMemo<MobileCallParticipant[]>(() => {
@@ -1463,9 +1644,13 @@ export const MobileAppShell: Component = () => {
     const res = await addFriendByInviteOrHandle(raw);
     if (res.ok) {
       setFriendInput('');
+      const st = res.friend?.status ?? getFriendshipStatus(res.friend?.handle ?? '');
       setFriendFeedback({
         ok: true,
-        text: `Added @${res.friend?.handle ?? 'friend'} to your encrypted Friends list.`,
+        text:
+          st === 'accepted'
+            ? `@${res.friend?.handle ?? 'friend'} accepted — messaging and calls unlocked!`
+            : `Friend request sent to @${res.friend?.handle ?? 'friend'}. Messaging and calls unlock once accepted.`,
       });
     } else {
       const errMsg = res.error || 'Could not add friend.';
@@ -1983,25 +2168,27 @@ export const MobileAppShell: Component = () => {
                                     </Show>
                                   </button>
 
-                                  <button
-                                    type="button"
-                                    class="win98-btn"
-                                    aria-label={`Voice call @${th.peerHandle}`}
-                                    title={`Voice call @${th.peerHandle}`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void startMobileFriendCall(th.peerHandle, false);
-                                    }}
-                                    style={{
-                                      'min-width': '44px',
-                                      'min-height': '44px',
-                                      padding: '0 10px',
-                                      'flex-shrink': '0',
-                                      'align-self': 'center',
-                                    }}
-                                  >
-                                    <Nt98Icon name="phone" size={16} />
-                                  </button>
+                                  <Show when={isFriendAccepted(th.peerHandle)}>
+                                    <button
+                                      type="button"
+                                      class="win98-btn"
+                                      aria-label={`Voice call @${th.peerHandle}`}
+                                      title={`Voice call @${th.peerHandle}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void startMobileFriendCall(th.peerHandle, false);
+                                      }}
+                                      style={{
+                                        'min-width': '44px',
+                                        'min-height': '44px',
+                                        padding: '0 10px',
+                                        'flex-shrink': '0',
+                                        'align-self': 'center',
+                                      }}
+                                    >
+                                      <Nt98Icon name="phone" size={16} />
+                                    </button>
+                                  </Show>
                                 </div>
                               );
                             }}
@@ -2009,12 +2196,12 @@ export const MobileAppShell: Component = () => {
                         </Show>
                       </Match>
 
-                      {/* SUB-VIEW 2: FRIENDS (defaults to 'all', with 'all' | 'online' toggle + multi-server suggestions) */}
+                      {/* SUB-VIEW 2: FRIENDS ('all' | 'online' | 'pending' + multi-server suggestions) */}
                       <Match when={messagesSubTab() === 'friends'}>
                         <div
                           style={{
                             display: 'grid',
-                            'grid-template-columns': 'repeat(2, minmax(0, 1fr))',
+                            'grid-template-columns': 'repeat(3, minmax(0, 1fr))',
                             gap: '6px',
                           }}
                         >
@@ -2023,24 +2210,42 @@ export const MobileAppShell: Component = () => {
                             class={`win98-btn ${friendsFilter() === 'all' ? 'win98-btn-green is-active' : ''}`}
                             style={{
                               'min-height': '44px',
-                              'font-size': scaledChromePx(12),
+                              'font-size': scaledChromePx(11),
                               'font-weight': '700',
                             }}
                             onClick={() => setFriendsFilter('all')}
                           >
-                            All Friends ({friendsList().length})
+                            All ({friendsList().length})
                           </button>
                           <button
                             type="button"
                             class={`win98-btn ${friendsFilter() === 'online' ? 'win98-btn-green is-active' : ''}`}
                             style={{
                               'min-height': '44px',
-                              'font-size': scaledChromePx(12),
+                              'font-size': scaledChromePx(11),
                               'font-weight': '700',
                             }}
                             onClick={() => setFriendsFilter('online')}
                           >
                             Online ({onlineFriends().length})
+                          </button>
+                          <button
+                            type="button"
+                            class={`win98-btn ${
+                              friendsFilter() === 'pending'
+                                ? 'win98-btn-green is-active'
+                                : pendingIncomingFriends().length > 0
+                                  ? 'win98-btn-amber'
+                                  : ''
+                            }`}
+                            style={{
+                              'min-height': '44px',
+                              'font-size': scaledChromePx(11),
+                              'font-weight': '700',
+                            }}
+                            onClick={() => setFriendsFilter('pending')}
+                          >
+                            Pending ({pendingFriends().length})
                           </button>
                         </div>
 
@@ -2057,152 +2262,202 @@ export const MobileAppShell: Component = () => {
                               }}
                             >
                               {friendsFilter() === 'online'
-                                ? 'No friends currently online. Switch to "All Friends" or "+ Add".'
-                                : 'No friends saved yet. Tap "+ Add" to paste an invite link or add someone from your servers below.'}
+                                ? 'No accepted friends currently online.'
+                                : friendsFilter() === 'pending'
+                                  ? 'No pending incoming or outgoing friend requests.'
+                                  : 'No friends saved yet. Tap "+ Add" to send a friend request via invite link or @handle.'}
                             </div>
                           }
                         >
                           <For each={filteredFriends()}>
-                            {(f) => (
-                              <div
-                                class="win98-outset-thin"
-                                style={{
-                                  padding: '10px',
-                                  'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
-                                  display: 'flex',
-                                  'flex-direction': 'column',
-                                  gap: '8px',
-                                }}
-                              >
+                            {(f) => {
+                              const fStatus = () => f.status ?? getFriendshipStatus(f.handle);
+                              return (
                                 <div
+                                  class="win98-outset-thin"
                                   style={{
+                                    padding: '10px',
+                                    'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
                                     display: 'flex',
-                                    'align-items': 'center',
-                                    gap: '10px',
-                                    'min-width': '0',
+                                    'flex-direction': 'column',
+                                    gap: '8px',
                                   }}
                                 >
                                   <div
                                     style={{
-                                      width: '38px',
-                                      height: '38px',
-                                      'background-color':
-                                        f.avatarColor || 'var(--nt98-status-accent, #2bd968)',
-                                      color: '#000000',
-                                      'font-weight': '700',
-                                      'font-size': scaledPx(13),
                                       display: 'flex',
                                       'align-items': 'center',
-                                      'justify-content': 'center',
-                                      'flex-shrink': '0',
+                                      'justify-content': 'space-between',
+                                      gap: '8px',
+                                      'min-width': '0',
                                     }}
                                   >
-                                    {initialsOf(f.displayName || f.handle)}
-                                  </div>
-                                  <div style={{ 'min-width': '0', flex: '1' }}>
                                     <div
                                       style={{
                                         display: 'flex',
                                         'align-items': 'center',
-                                        gap: '6px',
-                                        'font-weight': '700',
-                                        'font-size': scaledPx(14),
-                                        color: 'var(--nt98-ui-text-bright, #f2f2f2)',
+                                        gap: '10px',
+                                        'min-width': '0',
+                                        flex: '1',
                                       }}
                                     >
-                                      <PresenceDot
-                                        color={presenceColor(f.online, f.presenceStatus)}
-                                      />
-                                      <span
-                                        style={{
-                                          overflow: 'hidden',
-                                          'text-overflow': 'ellipsis',
-                                          'white-space': 'nowrap',
-                                        }}
-                                      >
-                                        {f.displayName || `@${f.handle}`}
-                                      </span>
-                                    </div>
-                                    <div
-                                      style={{
-                                        'font-size': scaledPx(12),
-                                        color: 'var(--nt98-ui-muted, #8a8a8a)',
-                                        overflow: 'hidden',
-                                        'text-overflow': 'ellipsis',
-                                        'white-space': 'nowrap',
-                                      }}
-                                    >
-                                      @{f.handle} ·{' '}
-                                      {f.statusText || (f.online ? 'Online' : 'Offline')}
-                                    </div>
-                                    <Show when={f.bio}>
                                       <div
                                         style={{
-                                          'font-size': scaledPx(11),
-                                          color: 'var(--nt98-ui-text, #dedede)',
-                                          'margin-top': '2px',
-                                          'word-break': 'break-word',
+                                          width: '38px',
+                                          height: '38px',
+                                          'background-color':
+                                            f.avatarColor || 'var(--nt98-status-accent, #2bd968)',
+                                          color: '#000000',
+                                          'font-weight': '700',
+                                          'font-size': scaledPx(13),
+                                          display: 'flex',
+                                          'align-items': 'center',
+                                          'justify-content': 'center',
+                                          'flex-shrink': '0',
                                         }}
                                       >
-                                        {f.bio}
+                                        {initialsOf(f.displayName || f.handle)}
                                       </div>
-                                    </Show>
-                                  </div>
-                                </div>
+                                      <div style={{ 'min-width': '0', flex: '1' }}>
+                                        <div
+                                          style={{
+                                            display: 'flex',
+                                            'align-items': 'center',
+                                            'flex-wrap': 'wrap',
+                                            gap: '6px',
+                                            'font-weight': '700',
+                                            'font-size': scaledPx(14),
+                                            color: 'var(--nt98-ui-text-bright, #f2f2f2)',
+                                          }}
+                                        >
+                                          <PresenceDot
+                                            color={presenceColor(f.online, f.presenceStatus)}
+                                          />
+                                          <span
+                                            style={{
+                                              overflow: 'hidden',
+                                              'text-overflow': 'ellipsis',
+                                              'white-space': 'nowrap',
+                                            }}
+                                          >
+                                            {f.displayName || `@${f.handle}`}
+                                          </span>
+                                          <Show when={fStatus() === 'pending_incoming'}>
+                                            <span class="nt98-badge nt98-badge-amber">
+                                              Incoming Request
+                                            </span>
+                                          </Show>
+                                          <Show when={fStatus() === 'pending_outgoing'}>
+                                            <span class="nt98-badge">Pending</span>
+                                          </Show>
+                                        </div>
+                                        <div
+                                          style={{
+                                            'font-size': scaledPx(12),
+                                            color: 'var(--nt98-ui-muted, #8a8a8a)',
+                                            overflow: 'hidden',
+                                            'text-overflow': 'ellipsis',
+                                            'white-space': 'nowrap',
+                                          }}
+                                        >
+                                          @{f.handle} ·{' '}
+                                          {fStatus() === 'pending_incoming'
+                                            ? 'Tap Accept to unlock chat & calls'
+                                            : fStatus() === 'pending_outgoing'
+                                              ? 'Waiting for peer to accept'
+                                              : f.statusText || (f.online ? 'Online' : 'Offline')}
+                                        </div>
+                                      </div>
+                                    </div>
 
-                                <div
-                                  style={{
-                                    display: 'grid',
-                                    'grid-template-columns': 'repeat(4, minmax(0, 1fr))',
-                                    gap: '5px',
-                                  }}
-                                >
-                                  <button
-                                    type="button"
-                                    class="win98-btn win98-btn-green"
-                                    style={{
-                                      'min-height': '44px',
-                                      'min-width': '0',
-                                      padding: '0 4px',
-                                      'font-size': scaledChromePx(11),
-                                      'font-weight': '700',
-                                    }}
-                                    onClick={() => openMobileFriendDm(f.handle)}
-                                  >
-                                    <Nt98Icon name="chat" size={13} />
-                                    <span>Message</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    class="win98-btn"
-                                    style={{
-                                      'min-height': '44px',
-                                      'min-width': '0',
-                                      padding: '0 4px',
-                                      'font-size': scaledChromePx(11),
-                                    }}
-                                    onClick={() => void startMobileFriendCall(f.handle, false)}
-                                  >
-                                    <Nt98Icon name="phone" size={13} />
-                                    <span>Voice</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    class="win98-btn"
-                                    style={{
-                                      'min-height': '44px',
-                                      'min-width': '0',
-                                      padding: '0 4px',
-                                      'font-size': scaledChromePx(11),
-                                    }}
-                                    onClick={() => void startMobileFriendCall(f.handle, true)}
-                                  >
-                                    <Nt98Icon name="video" size={13} />
-                                    <span>Video</span>
-                                  </button>
+                                    <NotificationMuteButton
+                                      scope="peer"
+                                      targetId={f.handle}
+                                      targetLabel={`@${f.handle}`}
+                                      compact
+                                    />
+                                  </div>
+
                                   <Show
-                                    when={confirmRemoveFriendHandle() === f.handle}
+                                    when={fStatus() === 'accepted'}
                                     fallback={
+                                      <Show
+                                        when={fStatus() === 'pending_incoming'}
+                                        fallback={
+                                          <button
+                                            type="button"
+                                            class="win98-btn win98-btn-danger"
+                                            style={{
+                                              'min-height': '44px',
+                                              'font-size': scaledChromePx(12),
+                                              'font-weight': '700',
+                                            }}
+                                            onClick={() => removeFriend(f.handle)}
+                                          >
+                                            <Nt98Icon name="x" size={13} />
+                                            <span>Cancel Friend Request</span>
+                                          </button>
+                                        }
+                                      >
+                                        <div
+                                          style={{
+                                            display: 'grid',
+                                            'grid-template-columns': 'repeat(2, minmax(0, 1fr))',
+                                            gap: '6px',
+                                          }}
+                                        >
+                                          <button
+                                            type="button"
+                                            class="win98-btn win98-btn-green"
+                                            style={{
+                                              'min-height': '46px',
+                                              'font-size': scaledChromePx(12),
+                                              'font-weight': '700',
+                                            }}
+                                            onClick={() => void acceptFriendRequest(f.handle)}
+                                          >
+                                            <Nt98Icon name="check" size={14} />
+                                            <span>Accept</span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            class="win98-btn win98-btn-danger"
+                                            style={{
+                                              'min-height': '46px',
+                                              'font-size': scaledChromePx(12),
+                                              'font-weight': '700',
+                                            }}
+                                            onClick={() => void declineFriendRequest(f.handle)}
+                                          >
+                                            <Nt98Icon name="x" size={14} />
+                                            <span>Decline</span>
+                                          </button>
+                                        </div>
+                                      </Show>
+                                    }
+                                  >
+                                    <div
+                                      style={{
+                                        display: 'grid',
+                                        'grid-template-columns': 'repeat(4, minmax(0, 1fr))',
+                                        gap: '5px',
+                                      }}
+                                    >
+                                      <button
+                                        type="button"
+                                        class="win98-btn win98-btn-green"
+                                        style={{
+                                          'min-height': '44px',
+                                          'min-width': '0',
+                                          padding: '0 4px',
+                                          'font-size': scaledChromePx(11),
+                                          'font-weight': '700',
+                                        }}
+                                        onClick={() => openMobileFriendDm(f.handle)}
+                                      >
+                                        <Nt98Icon name="chat" size={13} />
+                                        <span>Message</span>
+                                      </button>
                                       <button
                                         type="button"
                                         class="win98-btn"
@@ -2212,33 +2467,66 @@ export const MobileAppShell: Component = () => {
                                           padding: '0 4px',
                                           'font-size': scaledChromePx(11),
                                         }}
-                                        onClick={() => setConfirmRemoveFriendHandle(f.handle)}
+                                        onClick={() => void startMobileFriendCall(f.handle, false)}
                                       >
-                                        <span>Remove</span>
+                                        <Nt98Icon name="phone" size={13} />
+                                        <span>Voice</span>
                                       </button>
-                                    }
-                                  >
-                                    <button
-                                      type="button"
-                                      class="win98-btn win98-btn-danger"
-                                      style={{
-                                        'min-height': '44px',
-                                        'min-width': '0',
-                                        padding: '0 4px',
-                                        'font-size': scaledChromePx(11),
-                                        'font-weight': '700',
-                                      }}
-                                      onClick={() => {
-                                        setConfirmRemoveFriendHandle(null);
-                                        removeFriend(f.handle);
-                                      }}
-                                    >
-                                      <span>Confirm</span>
-                                    </button>
+                                      <button
+                                        type="button"
+                                        class="win98-btn"
+                                        style={{
+                                          'min-height': '44px',
+                                          'min-width': '0',
+                                          padding: '0 4px',
+                                          'font-size': scaledChromePx(11),
+                                        }}
+                                        onClick={() => void startMobileFriendCall(f.handle, true)}
+                                      >
+                                        <Nt98Icon name="video" size={13} />
+                                        <span>Video</span>
+                                      </button>
+                                      <Show
+                                        when={confirmRemoveFriendHandle() === f.handle}
+                                        fallback={
+                                          <button
+                                            type="button"
+                                            class="win98-btn"
+                                            style={{
+                                              'min-height': '44px',
+                                              'min-width': '0',
+                                              padding: '0 4px',
+                                              'font-size': scaledChromePx(11),
+                                            }}
+                                            onClick={() => setConfirmRemoveFriendHandle(f.handle)}
+                                          >
+                                            <span>Remove</span>
+                                          </button>
+                                        }
+                                      >
+                                        <button
+                                          type="button"
+                                          class="win98-btn win98-btn-danger"
+                                          style={{
+                                            'min-height': '44px',
+                                            'min-width': '0',
+                                            padding: '0 4px',
+                                            'font-size': scaledChromePx(11),
+                                            'font-weight': '700',
+                                          }}
+                                          onClick={() => {
+                                            setConfirmRemoveFriendHandle(null);
+                                            removeFriend(f.handle);
+                                          }}
+                                        >
+                                          <span>Confirm</span>
+                                        </button>
+                                      </Show>
+                                    </div>
                                   </Show>
                                 </div>
-                              </div>
-                            )}
+                              );
+                            }}
                           </For>
                         </Show>
 
@@ -2316,12 +2604,13 @@ export const MobileAppShell: Component = () => {
                                   <div style={{ display: 'flex', gap: '4px', 'flex-shrink': '0' }}>
                                     <button
                                       type="button"
-                                      class="win98-btn"
+                                      class="win98-btn win98-btn-green"
                                       style={{
                                         'min-height': '44px',
-                                        'min-width': '44px',
-                                        padding: '0 8px',
+                                        padding: '0 10px',
+                                        gap: '5px',
                                         'font-size': scaledChromePx(12),
+                                        'font-weight': '700',
                                       }}
                                       onClick={() =>
                                         void addFriendByInviteOrHandle(
@@ -2329,35 +2618,10 @@ export const MobileAppShell: Component = () => {
                                           m.displayName,
                                         )
                                       }
-                                      aria-label={`Add @${m.handle} as friend`}
+                                      aria-label={`Send friend request to @${m.handle}`}
                                     >
-                                      +
-                                    </button>
-                                    <button
-                                      type="button"
-                                      class="win98-btn win98-btn-green"
-                                      style={{
-                                        'min-height': '44px',
-                                        'min-width': '44px',
-                                        padding: '0 8px',
-                                      }}
-                                      onClick={() => openMobileFriendDm(m.handle)}
-                                      aria-label={`Message @${m.handle}`}
-                                    >
-                                      <Nt98Icon name="chat" size={14} />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      class="win98-btn"
-                                      style={{
-                                        'min-height': '44px',
-                                        'min-width': '44px',
-                                        padding: '0 8px',
-                                      }}
-                                      onClick={() => void startMobileFriendCall(m.handle, false)}
-                                      aria-label={`Call @${m.handle}`}
-                                    >
-                                      <Nt98Icon name="phone" size={14} />
+                                      <Nt98Icon name="user-plus" size={14} />
+                                      <span>+ Request</span>
                                     </button>
                                   </div>
                                 </div>
@@ -2586,49 +2850,121 @@ export const MobileAppShell: Component = () => {
                     </div>
                   </div>
 
-                  <div style={{ display: 'flex', gap: '4px', 'flex-shrink': '0' }}>
-                    <button
-                      type="button"
-                      class="win98-btn"
-                      style={{
-                        'min-height': '48px',
-                        'min-width': '44px',
-                        padding: '0 8px',
-                        'font-size': scaledChromePx(12),
-                      }}
-                      aria-label="Voice Call"
-                      title="Direct E2EE Voice Call"
-                      onClick={() => {
-                        const peer = activeDmPeerHandle();
-                        if (peer) void startMobileFriendCall(peer, false);
-                      }}
-                    >
-                      <Nt98Icon name="phone" size={16} />
-                    </button>
-                    <button
-                      type="button"
-                      class="win98-btn"
-                      style={{
-                        'min-height': '48px',
-                        'min-width': '44px',
-                        padding: '0 8px',
-                        'font-size': scaledChromePx(12),
-                      }}
-                      aria-label="Video Call"
-                      title="Direct E2EE Video Call"
-                      onClick={() => {
-                        const peer = activeDmPeerHandle();
-                        if (peer) void startMobileFriendCall(peer, true);
-                      }}
-                    >
-                      <Nt98Icon name="video" size={16} />
-                    </button>
+                  <div style={{ display: 'flex', 'align-items': 'center', gap: '4px', 'flex-shrink': '0' }}>
+                    <NotificationMuteButton
+                      scope="peer"
+                      targetId={activeDmPeerHandle()}
+                      targetLabel={`@${activeDmPeerHandle()}`}
+                      compact
+                    />
+                    <Show when={isFriendAccepted(activeDmPeerHandle())}>
+                      <button
+                        type="button"
+                        class="win98-btn"
+                        style={{
+                          'min-height': '48px',
+                          'min-width': '44px',
+                          padding: '0 8px',
+                          'font-size': scaledChromePx(12),
+                        }}
+                        aria-label="Voice Call"
+                        title="Direct E2EE Voice Call"
+                        onClick={() => {
+                          const peer = activeDmPeerHandle();
+                          if (peer) void startMobileFriendCall(peer, false);
+                        }}
+                      >
+                        <Nt98Icon name="phone" size={16} />
+                      </button>
+                      <button
+                        type="button"
+                        class="win98-btn"
+                        style={{
+                          'min-height': '48px',
+                          'min-width': '44px',
+                          padding: '0 8px',
+                          'font-size': scaledChromePx(12),
+                        }}
+                        aria-label="Video Call"
+                        title="Direct E2EE Video Call"
+                        onClick={() => {
+                          const peer = activeDmPeerHandle();
+                          if (peer) void startMobileFriendCall(peer, true);
+                        }}
+                      >
+                        <Nt98Icon name="video" size={16} />
+                      </button>
+                    </Show>
                   </div>
                 </header>
 
+                <Show when={!isFriendAccepted(activeDmPeerHandle())}>
+                  <div
+                    class="win98-outset-thin"
+                    style={{
+                      padding: '8px 10px',
+                      'background-color': 'var(--nt98-status-warn-bg)',
+                      'border-bottom': '1px solid var(--nt98-status-warn-dim)',
+                      display: 'flex',
+                      'flex-direction': 'column',
+                      gap: '6px',
+                      'font-size': scaledPx(12),
+                      color: 'var(--nt98-ui-text-bright)',
+                      'flex-shrink': '0',
+                    }}
+                  >
+                    <span>
+                      {getFriendshipStatus(activeDmPeerHandle()) === 'pending_incoming'
+                        ? `@${activeDmPeerHandle()} sent you a friend request. Accept to enable messaging, files, and calls.`
+                        : getFriendshipStatus(activeDmPeerHandle()) === 'pending_outgoing'
+                          ? `Friend request sent to @${activeDmPeerHandle()}. Waiting for acceptance.`
+                          : `Send and accept a friend request with @${activeDmPeerHandle()} before messaging or calling.`}
+                    </span>
+                    <div style={{ display: 'flex', gap: '6px' }}>
+                      <Show when={getFriendshipStatus(activeDmPeerHandle()) === 'pending_incoming'}>
+                        <button
+                          type="button"
+                          class="win98-btn win98-btn-green"
+                          style={{ flex: '1', 'min-height': '44px', 'font-weight': '700' }}
+                          onClick={() => void acceptFriendRequest(activeDmPeerHandle())}
+                        >
+                          <Nt98Icon name="check" size={14} />
+                          <span>Accept Request</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="win98-btn win98-btn-danger"
+                          style={{ 'min-height': '44px', padding: '0 12px', 'font-weight': '700' }}
+                          onClick={() => void declineFriendRequest(activeDmPeerHandle())}
+                        >
+                          Decline
+                        </button>
+                      </Show>
+                      <Show when={getFriendshipStatus(activeDmPeerHandle()) === 'none'}>
+                        <button
+                          type="button"
+                          class="win98-btn win98-btn-green"
+                          style={{ flex: '1', 'min-height': '44px', 'font-weight': '700' }}
+                          onClick={() =>
+                            void addFriendByInviteOrHandle(`@${activeDmPeerHandle()}`)
+                          }
+                        >
+                          <Nt98Icon name="user-plus" size={14} />
+                          <span>+ Send Friend Request</span>
+                        </button>
+                      </Show>
+                    </div>
+                  </div>
+                </Show>
+
                 <MobileChatStream
-                  placeholder={`Message @${activeDmPeerHandle() || 'peer'}...`}
+                  placeholder={
+                    isFriendAccepted(activeDmPeerHandle())
+                      ? `Message @${activeDmPeerHandle() || 'peer'}...`
+                      : 'Accept friend request to message...'
+                  }
                   compactKeyboard={keyboardOpen()}
+                  disabled={!isFriendAccepted(activeDmPeerHandle())}
                 />
               </div>
             </Show>
@@ -2877,8 +3213,8 @@ export const MobileAppShell: Component = () => {
                           </button>
                         </div>
 
-                        {/* Consolidated Server Invite & Two-Tap Leave Server */}
-                        <div style={{ display: 'flex', gap: '6px', 'flex-wrap': 'wrap' }}>
+                        {/* Consolidated Server Invite, Mute & Two-Tap Leave Server */}
+                        <div style={{ display: 'flex', 'align-items': 'center', gap: '6px', 'flex-wrap': 'wrap' }}>
                           <button
                             type="button"
                             class="win98-btn win98-btn-green"
@@ -2892,6 +3228,12 @@ export const MobileAppShell: Component = () => {
                           >
                             + Invite
                           </button>
+                          <NotificationMuteButton
+                            scope="server"
+                            targetId={activeServer().id}
+                            targetLabel={activeServer().name}
+                            align="left"
+                          />
                           <Show
                             when={confirmLeaveServer()}
                             fallback={
@@ -3470,7 +3812,13 @@ export const MobileAppShell: Component = () => {
                         {activeServer().name}
                       </div>
                     </div>
-                    <div style={{ display: 'flex', gap: '4px', 'flex-shrink': '0' }}>
+                    <div style={{ display: 'flex', 'align-items': 'center', gap: '4px', 'flex-shrink': '0' }}>
+                      <NotificationMuteButton
+                        scope="channel"
+                        targetId={activeChannel().id}
+                        targetLabel={`#${activeChannel().name}`}
+                        compact
+                      />
                       <button
                         type="button"
                         class="win98-btn"
@@ -3866,6 +4214,25 @@ export const MobileAppShell: Component = () => {
                   >
                     <Nt98Icon name="mic" size={15} />
                     <span>Audio, Camera &amp; DSP Settings</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="win98-btn"
+                    style={{
+                      width: '100%',
+                      'min-height': '48px',
+                      padding: '0 12px',
+                      display: 'flex',
+                      'align-items': 'center',
+                      'justify-content': 'flex-start',
+                      gap: '8px',
+                      'font-size': scaledPx(13),
+                      'text-align': 'left',
+                    }}
+                    onClick={() => openSettingsModal('notifications')}
+                  >
+                    <Nt98Icon name="bell" size={15} />
+                    <span>Notifications &amp; Mute Rules</span>
                   </button>
                   <button
                     type="button"
@@ -4324,11 +4691,12 @@ export const MobileAppShell: Component = () => {
               'background-color': 'var(--nt98-bg-abyss, #000000)',
             }}
           >
-            <Show when={callVideoCards().length > 0}>
-              <For each={callVideoCards()}>
-                {(card) => {
-                  const dim = () => videoDims()[card.id];
-                  const fitMode = () => videoFitByCard()[card.id] ?? 'contain';
+            <Show when={callVideoCardIds().length > 0}>
+              <For each={callVideoCardIds()}>
+                {(cardId) => {
+                  const card = createMemo(() => callVideoCards().find((c) => c.id === cardId));
+                  const dim = () => videoDims()[cardId];
+                  const fitMode = () => videoFitByCard()[cardId] ?? 'contain';
                   const aspectCss = () => {
                     const d = dim();
                     return d && d.w > 0 && d.h > 0 ? `${d.w} / ${d.h}` : '16 / 9';
@@ -4338,142 +4706,164 @@ export const MobileAppShell: Component = () => {
                     return d && d.w > 0 && d.h > 0 ? ` · ${d.w}×${d.h}` : '';
                   };
                   const isMultiUnfocused = () =>
-                    callVideoCards().length >= 2 && focusedCardId() !== card.id;
+                    callVideoCardIds().length >= 2 && focusedCardId() !== cardId;
 
                   return (
-                    <div
-                      class="win98-outset-thin"
-                      style={{
-                        'background-color': 'var(--nt98-bg-abyss, #000000)',
-                        border: '1px solid var(--nt98-ui-bevel-hi, #383838)',
-                        display: 'flex',
-                        'flex-direction': 'column',
-                        'flex-shrink': '0',
-                      }}
-                    >
-                      <div
-                        onClick={() =>
-                          setFocusedCardId((cur) => (cur === card.id ? null : card.id))
-                        }
-                        style={{
-                          width: '100%',
-                          'aspect-ratio': aspectCss(),
-                          'max-height': '56dvh',
-                          ...(isMultiUnfocused() ? { 'max-height': '34dvh' } : {}),
-                          'background-color': 'var(--nt98-bg-abyss, #000000)',
-                          position: 'relative',
-                          display: 'flex',
-                          'align-items': 'center',
-                          'justify-content': 'center',
-                          overflow: 'hidden',
-                          cursor: callVideoCards().length >= 2 ? 'pointer' : 'default',
-                        }}
-                      >
-                        <Show
-                          when={card.stream}
-                          fallback={
-                            <Show when={card.thumbUrl}>
-                              {(url) => (
-                                <img
-                                  src={url()}
-                                  alt={card.label}
-                                  style={{
-                                    width: '100%',
-                                    height: '100%',
-                                    'max-width': '100%',
-                                    'max-height': '100%',
-                                    'object-fit': fitMode(),
-                                  }}
+                    <Show when={card()}>
+                      {(c) => (
+                        <div
+                          class="win98-outset-thin"
+                          style={{
+                            'background-color': 'var(--nt98-bg-abyss, #000000)',
+                            border: '1px solid var(--nt98-ui-bevel-hi, #383838)',
+                            display: 'flex',
+                            'flex-direction': 'column',
+                            'flex-shrink': '0',
+                          }}
+                        >
+                          <div
+                            onClick={() =>
+                              setFocusedCardId((cur) => (cur === cardId ? null : cardId))
+                            }
+                            onDblClick={() => openStreamFullscreen(cardId)}
+                            style={{
+                              width: '100%',
+                              'aspect-ratio': aspectCss(),
+                              'max-height': '56dvh',
+                              ...(isMultiUnfocused() ? { 'max-height': '34dvh' } : {}),
+                              'background-color': 'var(--nt98-bg-abyss, #000000)',
+                              position: 'relative',
+                              display: 'flex',
+                              'align-items': 'center',
+                              'justify-content': 'center',
+                              overflow: 'hidden',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <Show
+                              when={c().stream}
+                              fallback={
+                                <Show when={c().thumbUrl}>
+                                  {(url) => (
+                                    <img
+                                      src={url()}
+                                      alt={c().label}
+                                      style={{
+                                        width: '100%',
+                                        height: '100%',
+                                        'max-width': '100%',
+                                        'max-height': '100%',
+                                        'object-fit': fitMode(),
+                                      }}
+                                    />
+                                  )}
+                                </Show>
+                              }
+                            >
+                              {(st) => (
+                                <MediaStreamVideo
+                                  stream={st()}
+                                  fit={fitMode()}
+                                  mirror={c().mirror}
+                                  muted={true}
+                                  onIntrinsicSize={(w, h) =>
+                                    setVideoDims((prev) => ({ ...prev, [cardId]: { w, h } }))
+                                  }
                                 />
                               )}
                             </Show>
-                          }
-                        >
-                          {(st) => (
-                            <MediaStreamVideo
-                              stream={st()}
-                              fit={fitMode()}
-                              mirror={card.mirror}
-                              muted={card.id.startsWith('local:') || card.kind === 'camera'}
-                              onIntrinsicSize={(w, h) =>
-                                setVideoDims((prev) => ({ ...prev, [card.id]: { w, h } }))
-                              }
-                            />
-                          )}
-                        </Show>
-                      </div>
+                          </div>
 
-                      <div
-                        style={{
-                          padding: '4px 8px',
-                          display: 'flex',
-                          'align-items': 'center',
-                          'justify-content': 'space-between',
-                          gap: '6px',
-                          'font-size': scaledPx(12),
-                          color: 'var(--nt98-status-accent, #00ff66)',
-                          'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
-                        }}
-                      >
-                        <span
-                          style={{
-                            overflow: 'hidden',
-                            'text-overflow': 'ellipsis',
-                            'white-space': 'nowrap',
-                          }}
-                        >
-                          {card.label}
-                          {resBadge()}
-                        </span>
-
-                        <div style={{ display: 'flex', gap: '4px', 'flex-shrink': '0' }}>
-                          <button
-                            type="button"
-                            class="win98-btn"
+                          <div
                             style={{
-                              'min-height': '40px',
-                              'min-width': '44px',
-                              padding: '0 8px',
-                              'font-size': scaledChromePx(11),
+                              padding: '4px 8px',
+                              display: 'flex',
+                              'align-items': 'center',
+                              'justify-content': 'space-between',
+                              gap: '6px',
+                              'font-size': scaledPx(12),
+                              color: 'var(--nt98-status-accent, #00ff66)',
+                              'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
                             }}
-                            onClick={() =>
-                              setVideoFitByCard((prev) => ({
-                                ...prev,
-                                [card.id]: fitMode() === 'contain' ? 'cover' : 'contain',
-                              }))
-                            }
-                            aria-label="Toggle video fit or fill"
                           >
-                            {fitMode() === 'contain' ? 'Fit' : 'Fill'}
-                          </button>
-
-                          <Show when={card.id === 'local:camera'}>
-                            <button
-                              type="button"
-                              class="win98-btn"
+                            <span
                               style={{
-                                'min-height': '40px',
-                                'min-width': '44px',
-                                padding: '0 8px',
-                                gap: '4px',
-                                'font-size': scaledChromePx(11),
+                                overflow: 'hidden',
+                                'text-overflow': 'ellipsis',
+                                'white-space': 'nowrap',
                               }}
-                              onClick={() => void flipMobileCamera()}
-                              aria-label="Flip front or rear camera"
                             >
-                              <Nt98Icon name="flip" size={13} />
-                              <span>Flip</span>
-                            </button>
-                          </Show>
+                              {c().label}
+                              {resBadge()}
+                            </span>
+
+                            <div style={{ display: 'flex', gap: '4px', 'flex-shrink': '0' }}>
+                              <button
+                                type="button"
+                                class="win98-btn"
+                                style={{
+                                  'min-height': '40px',
+                                  'min-width': '44px',
+                                  padding: '0 8px',
+                                  'font-size': scaledChromePx(11),
+                                }}
+                                onClick={() =>
+                                  setVideoFitByCard((prev) => ({
+                                    ...prev,
+                                    [cardId]: fitMode() === 'contain' ? 'cover' : 'contain',
+                                  }))
+                                }
+                                aria-label="Toggle video fit or fill"
+                              >
+                                {fitMode() === 'contain' ? 'Fit' : 'Fill'}
+                              </button>
+
+                              <button
+                                type="button"
+                                class="win98-btn win98-btn-green"
+                                style={{
+                                  'min-height': '40px',
+                                  'min-width': '44px',
+                                  padding: '0 8px',
+                                  gap: '4px',
+                                  'font-size': scaledChromePx(11),
+                                }}
+                                onClick={() => openStreamFullscreen(cardId)}
+                                aria-label={`Fullscreen & Zoom ${c().label}`}
+                              >
+                                <Nt98Icon name="maximize" size={13} />
+                                <span>Full</span>
+                              </button>
+
+                              <Show when={cardId === 'local:camera'}>
+                                <button
+                                  type="button"
+                                  class="win98-btn"
+                                  style={{
+                                    'min-height': '40px',
+                                    'min-width': '44px',
+                                    padding: '0 8px',
+                                    gap: '4px',
+                                    'font-size': scaledChromePx(11),
+                                  }}
+                                  onClick={() => void flipMobileCamera()}
+                                  aria-label="Flip front or rear camera"
+                                >
+                                  <Nt98Icon name="flip" size={13} />
+                                  <span>Flip</span>
+                                </button>
+                              </Show>
+                            </div>
+                          </div>
                         </div>
-                      </div>
-                    </div>
+                      )}
+                    </Show>
                   );
                 }}
               </For>
             </Show>
 
-            {/* Real Participant Grid (including 1-on-1 DM peers & server voice rooms) */}
+            {/* Real Participant Grid (with unified live per-participant sound meter on EVERY user!) */}
             <div
               style={{
                 display: 'grid',
@@ -4482,71 +4872,89 @@ export const MobileAppShell: Component = () => {
               }}
             >
               <For each={callParticipants()}>
-                {(p) => (
-                  <div
-                    class="win98-outset-thin"
-                    style={{
-                      padding: '14px 10px',
-                      'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
-                      border: p.speaking
-                        ? '2px solid var(--nt98-status-accent, #00ff66)'
-                        : '1px solid var(--nt98-ui-bevel-hi, #383838)',
-                      display: 'flex',
-                      'flex-direction': 'column',
-                      'align-items': 'center',
-                      gap: '8px',
-                      'min-width': '0',
-                    }}
-                  >
+                {(p) => {
+                  const meterPct = () => mobileAudioPct(p);
+                  const speakingNow = () => !p.micMuted && (p.speaking || meterPct() > 8);
+                  return (
                     <div
+                      class="win98-outset-thin"
                       style={{
-                        width: '48px',
-                        height: '48px',
-                        'background-color': p.avatarColor || 'var(--nt98-status-accent, #2bd968)',
-                        color: '#000000',
-                        'font-weight': '700',
-                        'font-size': scaledPx(16),
+                        padding: '14px 10px 10px',
+                        'background-color': 'var(--nt98-ui-panel, #0d0d0d)',
+                        border: speakingNow()
+                          ? '2px solid var(--nt98-status-accent, #00ff66)'
+                          : '1px solid var(--nt98-ui-bevel-hi, #383838)',
                         display: 'flex',
+                        'flex-direction': 'column',
                         'align-items': 'center',
-                        'justify-content': 'center',
+                        gap: '8px',
+                        'min-width': '0',
                       }}
                     >
-                      {initialsOf(p.displayName || p.handle)}
-                    </div>
-                    <div
-                      style={{
-                        'font-size': scaledPx(13),
-                        'font-weight': '700',
-                        color: 'var(--nt98-ui-text-bright, #f2f2f2)',
-                        overflow: 'hidden',
-                        'text-overflow': 'ellipsis',
-                        'white-space': 'nowrap',
-                        'max-width': '100%',
-                      }}
-                    >
-                      @{p.handle}
-                    </div>
-                    <div
-                      style={{
-                        'font-size': scaledPx(11),
-                        color: p.speaking
-                          ? 'var(--nt98-status-accent, #00ff66)'
-                          : 'var(--nt98-ui-muted, #8a8a8a)',
-                        display: 'inline-flex',
-                        'align-items': 'center',
-                        gap: '4px',
-                      }}
-                    >
-                      <Show
-                        when={p.micMuted}
-                        fallback={<>{p.speaking ? '● Speaking' : p.statusNote}</>}
+                      <div
+                        style={{
+                          width: '48px',
+                          height: '48px',
+                          'background-color':
+                            p.avatarColor || 'var(--nt98-status-accent, #2bd968)',
+                          color: '#000000',
+                          'font-weight': '700',
+                          'font-size': scaledPx(16),
+                          display: 'flex',
+                          'align-items': 'center',
+                          'justify-content': 'center',
+                        }}
                       >
-                        <Nt98Icon name="mic-off" size={12} />
-                        <span>Muted</span>
-                      </Show>
+                        {initialsOf(p.displayName || p.handle)}
+                      </div>
+                      <div
+                        style={{
+                          'font-size': scaledPx(13),
+                          'font-weight': '700',
+                          color: 'var(--nt98-ui-text-bright, #f2f2f2)',
+                          overflow: 'hidden',
+                          'text-overflow': 'ellipsis',
+                          'white-space': 'nowrap',
+                          'max-width': '100%',
+                        }}
+                      >
+                        @{p.handle}
+                      </div>
+                      <div
+                        style={{
+                          'font-size': scaledPx(11),
+                          color: speakingNow()
+                            ? 'var(--nt98-status-accent, #00ff66)'
+                            : 'var(--nt98-ui-muted, #8a8a8a)',
+                          display: 'inline-flex',
+                          'align-items': 'center',
+                          gap: '4px',
+                        }}
+                      >
+                        <Show
+                          when={p.micMuted}
+                          fallback={<>{speakingNow() ? 'Speaking' : p.statusNote}</>}
+                        >
+                          <Nt98Icon name="mic-off" size={12} />
+                          <span>Muted</span>
+                        </Show>
+                      </div>
+                      <div
+                        class="nt98-participant-meter"
+                        role="meter"
+                        aria-label={`@${p.handle} sound level`}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={meterPct()}
+                      >
+                        <div
+                          class={`nt98-participant-meter-fill ${p.micMuted ? 'is-muted' : ''}`}
+                          style={{ width: `${meterPct()}%` }}
+                        />
+                      </div>
                     </div>
-                  </div>
-                )}
+                  );
+                }}
               </For>
             </div>
           </div>
@@ -4740,6 +5148,274 @@ export const MobileAppShell: Component = () => {
       </Show>
 
       {/* ====================================================================
+          FULLSCREEN PINCH-TO-ZOOM, PAN & LANDSCAPE 90°-ROTATE STREAM VIEWER
+          (2-finger pinch 1x..5x, 1-finger pan when zoomed, double-tap 1x<->2.5x)
+         ==================================================================== */}
+      <Show when={fullscreenCard()}>
+        {(fsCard) => {
+          const fsFit = () => videoFitByCard()[fsCard().id] ?? 'contain';
+          const isLandscapeRotated = () => fsRotateDeg() === 90 || fsRotateDeg() === 270;
+          const transformCss = () => {
+            const p = fsPan();
+            const z = fsZoom();
+            const rot = fsRotateDeg();
+            return `translate3d(${p.x}px, ${p.y}px, 0px) scale(${z}) rotate(${rot}deg)`;
+          };
+
+          return (
+            <section
+              class="nt98-mobile-stream-fullscreen"
+              aria-label={`Fullscreen stream ${fsCard().label}`}
+              style={{
+                'padding-top': 'env(safe-area-inset-top, 0px)',
+                'padding-bottom': 'env(safe-area-inset-bottom, 0px)',
+              }}
+            >
+              <Show when={fsHudVisible()}>
+                <header
+                  class="win98-outset-thin"
+                  style={{
+                    position: 'absolute',
+                    top: 'env(safe-area-inset-top, 0px)',
+                    left: '0',
+                    right: '0',
+                    'z-index': '5',
+                    'min-height': '48px',
+                    padding: '6px 8px',
+                    display: 'flex',
+                    'align-items': 'center',
+                    'justify-content': 'space-between',
+                    gap: '6px',
+                    'background-color': 'rgba(10, 10, 10, 0.92)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    class="win98-btn"
+                    style={{
+                      'min-height': '44px',
+                      padding: '0 10px',
+                      gap: '5px',
+                      'font-size': scaledChromePx(12),
+                      'font-weight': '700',
+                    }}
+                    onClick={closeStreamFullscreen}
+                  >
+                    <Nt98Icon name="minimize" size={14} />
+                    <span>Exit</span>
+                  </button>
+
+                  <span
+                    style={{
+                      flex: '1',
+                      'min-width': '0',
+                      'font-size': scaledChromePx(12),
+                      'font-weight': '700',
+                      color: 'var(--nt98-status-accent, #00ff66)',
+                      overflow: 'hidden',
+                      'text-overflow': 'ellipsis',
+                      'white-space': 'nowrap',
+                      'text-align': 'center',
+                    }}
+                  >
+                    {fsCard().label} · {fsZoom().toFixed(1)}x
+                  </span>
+
+                  <button
+                    type="button"
+                    class={`win98-btn ${deviceState().speakerDeafened ? 'win98-btn-amber is-active' : ''}`}
+                    style={{
+                      'min-height': '44px',
+                      padding: '0 10px',
+                      gap: '4px',
+                      'font-size': scaledChromePx(12),
+                    }}
+                    onClick={() => toggleSpeakerDeafen()}
+                  >
+                    <Nt98Icon
+                      name={deviceState().speakerDeafened ? 'speaker-off' : 'speaker'}
+                      size={14}
+                    />
+                    <span>{deviceState().speakerDeafened ? 'Muted' : 'Audio'}</span>
+                  </button>
+                </header>
+              </Show>
+
+              <div
+                class="nt98-mobile-stream-canvas"
+                onTouchStart={handleFsTouchStart}
+                onTouchMove={handleFsTouchMove}
+                onTouchEnd={handleFsTouchEnd}
+                onDblClick={() => {
+                  if (fsZoom() > 1.1) {
+                    setFsZoom(1);
+                    setFsPan({ x: 0, y: 0 });
+                  } else {
+                    setFsZoom(2.5);
+                    setFsPan({ x: 0, y: 0 });
+                  }
+                }}
+              >
+                <div
+                  class="nt98-mobile-stream-transform"
+                  style={
+                    isLandscapeRotated()
+                      ? {
+                          width: '100dvh',
+                          height: '100dvw',
+                          left: '50%',
+                          top: '50%',
+                          right: 'auto',
+                          bottom: 'auto',
+                          transform: `translate(-50%, -50%) ${transformCss()}`,
+                        }
+                      : {
+                          transform: transformCss(),
+                        }
+                  }
+                >
+                  <Show
+                    when={fsCard().stream}
+                    fallback={
+                      <Show when={fsCard().thumbUrl}>
+                        {(url) => (
+                          <img
+                            src={url()}
+                            alt={fsCard().label}
+                            class={`nt98-stream-video ${
+                              fsFit() === 'cover' ? 'is-cover' : 'is-contain'
+                            }`}
+                            style={{ 'object-fit': fsFit() }}
+                          />
+                        )}
+                      </Show>
+                    }
+                  >
+                    {(st) => (
+                      <MediaStreamVideo
+                        stream={st()}
+                        fit={fsFit()}
+                        mirror={fsCard().mirror}
+                        muted={true}
+                      />
+                    )}
+                  </Show>
+                </div>
+              </div>
+
+              <Show when={fsHudVisible()}>
+                <footer
+                  class="win98-outset-thin"
+                  style={{
+                    position: 'absolute',
+                    bottom: 'env(safe-area-inset-bottom, 0px)',
+                    left: '0',
+                    right: '0',
+                    'z-index': '5',
+                    padding: '6px 8px',
+                    display: 'flex',
+                    'align-items': 'center',
+                    'justify-content': 'center',
+                    'flex-wrap': 'wrap',
+                    gap: '6px',
+                    'background-color': 'rgba(10, 10, 10, 0.92)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    class="win98-btn"
+                    style={{
+                      'min-height': '44px',
+                      padding: '0 10px',
+                      'font-size': scaledChromePx(12),
+                    }}
+                    onClick={() =>
+                      setVideoFitByCard((prev) => ({
+                        ...prev,
+                        [fsCard().id]: fsFit() === 'contain' ? 'cover' : 'contain',
+                      }))
+                    }
+                  >
+                    {fsFit() === 'contain' ? 'Fit Frame' : 'Fill Screen'}
+                  </button>
+
+                  <button
+                    type="button"
+                    class="win98-btn"
+                    style={{
+                      'min-height': '44px',
+                      padding: '0 10px',
+                      gap: '5px',
+                      'font-size': scaledChromePx(12),
+                    }}
+                    onClick={() =>
+                      setFsRotateDeg((cur) => (cur === 0 ? 90 : cur === 90 ? 270 : 0))
+                    }
+                  >
+                    <Nt98Icon name="rotate" size={14} />
+                    <span>Rotate 90°</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    class="win98-btn"
+                    style={{
+                      'min-height': '44px',
+                      'min-width': '44px',
+                      'font-size': scaledChromePx(14),
+                      'font-weight': '700',
+                    }}
+                    aria-label="Zoom out"
+                    onClick={() => {
+                      const next = clampFsZoom(fsZoom() - 0.5);
+                      setFsZoom(next);
+                      setFsPan((cur) => clampFsPan(cur.x, cur.y, next));
+                    }}
+                  >
+                    −
+                  </button>
+
+                  <button
+                    type="button"
+                    class={`win98-btn ${fsZoom() > 1.02 ? 'win98-btn-green' : ''}`}
+                    style={{
+                      'min-height': '44px',
+                      padding: '0 10px',
+                      'font-size': scaledChromePx(12),
+                    }}
+                    onClick={() => {
+                      setFsZoom(1);
+                      setFsPan({ x: 0, y: 0 });
+                    }}
+                  >
+                    1x Reset
+                  </button>
+
+                  <button
+                    type="button"
+                    class="win98-btn"
+                    style={{
+                      'min-height': '44px',
+                      'min-width': '44px',
+                      'font-size': scaledChromePx(14),
+                      'font-weight': '700',
+                    }}
+                    aria-label="Zoom in"
+                    onClick={() => {
+                      const next = clampFsZoom(fsZoom() + 0.5);
+                      setFsZoom(next);
+                    }}
+                  >
+                    +
+                  </button>
+                </footer>
+              </Show>
+            </section>
+          );
+        }}
+      </Show>
+
+      {/* ====================================================================
           FULL-SCREEN SLIDE-UP BOTTOM SHEETS (position: fixed; inset: 0; z-index: 80)
           Covers bottom nav cleanly for Server Members & Zero-Cache P2P Files!
          ==================================================================== */}
@@ -4898,48 +5574,86 @@ export const MobileAppShell: Component = () => {
                           </div>
                           <Show when={!isMe()}>
                             <div style={{ display: 'flex', gap: '4px', 'flex-shrink': '0' }}>
-                              <button
-                                type="button"
-                                class="win98-btn win98-btn-green"
-                                style={{
-                                  'min-height': '44px',
-                                  'min-width': '44px',
-                                  padding: '0 8px',
-                                }}
-                                onClick={() => openMobileFriendDm(m.handle)}
-                                aria-label={`Message @${m.handle}`}
-                              >
-                                <Nt98Icon name="chat" size={14} />
-                              </button>
-                              <button
-                                type="button"
-                                class="win98-btn"
-                                style={{
-                                  'min-height': '44px',
-                                  'min-width': '44px',
-                                  padding: '0 8px',
-                                  'font-size': scaledChromePx(12),
-                                }}
-                                onClick={() =>
-                                  void addFriendByInviteOrHandle(`@${m.handle}`, m.displayName)
+                              <Show
+                                when={isFriendAccepted(m.handle)}
+                                fallback={
+                                  <Show
+                                    when={getFriendshipStatus(m.handle) === 'pending_incoming'}
+                                    fallback={
+                                      <button
+                                        type="button"
+                                        class="win98-btn win98-btn-green"
+                                        disabled={getFriendshipStatus(m.handle) === 'pending_outgoing'}
+                                        style={{
+                                          'min-height': '44px',
+                                          padding: '0 8px',
+                                          gap: '4px',
+                                          'font-size': scaledChromePx(11),
+                                        }}
+                                        onClick={() =>
+                                          void addFriendByInviteOrHandle(
+                                            `@${m.handle}`,
+                                            m.displayName,
+                                          )
+                                        }
+                                        aria-label={`Send friend request to @${m.handle}`}
+                                      >
+                                        {getFriendshipStatus(m.handle) === 'pending_outgoing' ? (
+                                          <span>Pending</span>
+                                        ) : (
+                                          <>
+                                            <Nt98Icon name="user-plus" size={13} />
+                                            <span>+ Friend</span>
+                                          </>
+                                        )}
+                                      </button>
+                                    }
+                                  >
+                                    <button
+                                      type="button"
+                                      class="win98-btn win98-btn-green"
+                                      style={{
+                                        'min-height': '44px',
+                                        padding: '0 8px',
+                                        gap: '4px',
+                                        'font-size': scaledChromePx(11),
+                                        'font-weight': '700',
+                                      }}
+                                      onClick={() => void acceptFriendRequest(m.handle)}
+                                    >
+                                      <Nt98Icon name="check" size={13} />
+                                      <span>Accept</span>
+                                    </button>
+                                  </Show>
                                 }
-                                aria-label={`Add @${m.handle} as friend`}
                               >
-                                +
-                              </button>
-                              <button
-                                type="button"
-                                class="win98-btn"
-                                style={{
-                                  'min-height': '44px',
-                                  'min-width': '44px',
-                                  padding: '0 8px',
-                                }}
-                                onClick={() => void startMobileFriendCall(m.handle, false)}
-                                aria-label={`Call @${m.handle}`}
-                              >
-                                <Nt98Icon name="phone" size={14} />
-                              </button>
+                                <button
+                                  type="button"
+                                  class="win98-btn win98-btn-green"
+                                  style={{
+                                    'min-height': '44px',
+                                    'min-width': '44px',
+                                    padding: '0 8px',
+                                  }}
+                                  onClick={() => openMobileFriendDm(m.handle)}
+                                  aria-label={`Message @${m.handle}`}
+                                >
+                                  <Nt98Icon name="chat" size={14} />
+                                </button>
+                                <button
+                                  type="button"
+                                  class="win98-btn"
+                                  style={{
+                                    'min-height': '44px',
+                                    'min-width': '44px',
+                                    padding: '0 8px',
+                                  }}
+                                  onClick={() => void startMobileFriendCall(m.handle, false)}
+                                  aria-label={`Call @${m.handle}`}
+                                >
+                                  <Nt98Icon name="phone" size={14} />
+                                </button>
+                              </Show>
                             </div>
                           </Show>
                         </div>
@@ -5023,48 +5737,86 @@ export const MobileAppShell: Component = () => {
                             </div>
                           </div>
                           <div style={{ display: 'flex', gap: '4px', 'flex-shrink': '0' }}>
-                            <button
-                              type="button"
-                              class="win98-btn"
-                              style={{
-                                'min-height': '44px',
-                                'min-width': '44px',
-                                padding: '0 8px',
-                              }}
-                              onClick={() => openMobileFriendDm(m.handle)}
-                              aria-label={`Message @${m.handle}`}
-                            >
-                              <Nt98Icon name="chat" size={14} />
-                            </button>
-                            <button
-                              type="button"
-                              class="win98-btn"
-                              style={{
-                                'min-height': '44px',
-                                'min-width': '44px',
-                                padding: '0 8px',
-                                'font-size': scaledChromePx(12),
-                              }}
-                              onClick={() =>
-                                void addFriendByInviteOrHandle(`@${m.handle}`, m.displayName)
+                            <Show
+                              when={isFriendAccepted(m.handle)}
+                              fallback={
+                                <Show
+                                  when={getFriendshipStatus(m.handle) === 'pending_incoming'}
+                                  fallback={
+                                    <button
+                                      type="button"
+                                      class="win98-btn"
+                                      disabled={getFriendshipStatus(m.handle) === 'pending_outgoing'}
+                                      style={{
+                                        'min-height': '44px',
+                                        padding: '0 8px',
+                                        gap: '4px',
+                                        'font-size': scaledChromePx(11),
+                                      }}
+                                      onClick={() =>
+                                        void addFriendByInviteOrHandle(
+                                          `@${m.handle}`,
+                                          m.displayName,
+                                        )
+                                      }
+                                      aria-label={`Send friend request to @${m.handle}`}
+                                    >
+                                      {getFriendshipStatus(m.handle) === 'pending_outgoing' ? (
+                                        <span>Pending</span>
+                                      ) : (
+                                        <>
+                                          <Nt98Icon name="user-plus" size={13} />
+                                          <span>+ Friend</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  }
+                                >
+                                  <button
+                                    type="button"
+                                    class="win98-btn win98-btn-green"
+                                    style={{
+                                      'min-height': '44px',
+                                      padding: '0 8px',
+                                      gap: '4px',
+                                      'font-size': scaledChromePx(11),
+                                      'font-weight': '700',
+                                    }}
+                                    onClick={() => void acceptFriendRequest(m.handle)}
+                                  >
+                                    <Nt98Icon name="check" size={13} />
+                                    <span>Accept</span>
+                                  </button>
+                                </Show>
                               }
-                              aria-label={`Add @${m.handle} as friend`}
                             >
-                              +
-                            </button>
-                            <button
-                              type="button"
-                              class="win98-btn"
-                              style={{
-                                'min-height': '44px',
-                                'min-width': '44px',
-                                padding: '0 8px',
-                              }}
-                              onClick={() => void startMobileFriendCall(m.handle, false)}
-                              aria-label={`Call @${m.handle}`}
-                            >
-                              <Nt98Icon name="phone" size={14} />
-                            </button>
+                              <button
+                                type="button"
+                                class="win98-btn"
+                                style={{
+                                  'min-height': '44px',
+                                  'min-width': '44px',
+                                  padding: '0 8px',
+                                }}
+                                onClick={() => openMobileFriendDm(m.handle)}
+                                aria-label={`Message @${m.handle}`}
+                              >
+                                <Nt98Icon name="chat" size={14} />
+                              </button>
+                              <button
+                                type="button"
+                                class="win98-btn"
+                                style={{
+                                  'min-height': '44px',
+                                  'min-width': '44px',
+                                  padding: '0 8px',
+                                }}
+                                onClick={() => void startMobileFriendCall(m.handle, false)}
+                                aria-label={`Call @${m.handle}`}
+                              >
+                                <Nt98Icon name="phone" size={14} />
+                              </button>
+                            </Show>
                           </div>
                         </div>
                       )}

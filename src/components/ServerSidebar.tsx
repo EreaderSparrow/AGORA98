@@ -20,6 +20,7 @@ import {
   dockBackOsWindow,
   hangUpCall,
   hasAnyServer,
+  isChannelNotificationMuted,
   isPanelPoppedOut,
   liveVoiceStats,
   localHandle,
@@ -35,6 +36,7 @@ import {
   userProfile,
   voiceRoomOccupants,
 } from '../state/consoleStore';
+import { NotificationMuteButton } from './NotificationMuteMenu';
 import { Nt98Icon } from './Nt98Icons';
 import { UserProfileHardwareDock } from './UserProfileHardwareDock';
 
@@ -160,7 +162,7 @@ export const ServerSidebar: Component = () => {
           >
             E2EE · {activeServer().textChannels.length} ch · {onlineServerMembers().length} online
           </div>
-          <div class="nt98-chan-leave-row">
+          <div class="nt98-chan-leave-row" style={{ 'align-items': 'center' }}>
             <button
               type="button"
               class="win98-btn win98-btn-primary"
@@ -172,6 +174,14 @@ export const ServerSidebar: Component = () => {
               <span class="nt98-btn-label-full">+ Invite</span>
               <span class="nt98-btn-label-short">+ Inv</span>
             </button>
+
+            <NotificationMuteButton
+              scope="server"
+              targetId={activeServer().id}
+              targetLabel={activeServer().name}
+              compact
+              align="left"
+            />
 
             <Show
               when={confirmLeave()}
@@ -302,7 +312,21 @@ export const ServerSidebar: Component = () => {
                     data-tip={ch.topic}
                   >
                     <span class="nt98-ellipsis"># {ch.name}</span>
+                    <Show when={isChannelNotificationMuted(ch.id)}>
+                      <span
+                        style={{ color: 'var(--nt98-status-warn)', 'font-size': '10px' }}
+                        title="Channel notifications muted"
+                      >
+                        <Nt98Icon name="bell-off" />
+                      </span>
+                    </Show>
                   </button>
+                  <NotificationMuteButton
+                    scope="channel"
+                    targetId={ch.id}
+                    targetLabel={`#${ch.name}`}
+                    compact
+                  />
                   <Show when={idx() > 0}>
                     <Show
                       when={confirmDeleteId() === ch.id}

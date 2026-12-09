@@ -2,6 +2,7 @@ import {
   type Component,
   type JSX,
   Show,
+  createEffect,
   createSignal,
   onCleanup,
   onMount,
@@ -21,6 +22,7 @@ import {
 import { RemoteVoiceAudioSinks } from './components/MediaStreamVideo';
 import { MenuBar } from './components/MenuBar';
 import { MobileAppShell } from './components/MobileAppShell';
+import { InAppNotificationToasts } from './components/NotificationMuteMenu';
 import { PanelSplitter } from './components/PanelSplitter';
 import { PopoutShell } from './components/PopoutShell';
 import { ProfileSetupModal } from './components/ProfileSetupModal';
@@ -35,6 +37,8 @@ import {
   activeChannel,
   activeMagneticDragTile,
   activeNavMode,
+  callActive,
+  callChatDrawerOpen,
   commitMagneticTileDrop,
   crispPixelMode,
   dockBackOsWindow,
@@ -319,6 +323,12 @@ const MainConsoleApp: Component = () => {
   const stageDocked = () => dock() !== 'floating' && (mediaStageHasContent() || stagePopped());
   const stageVertical = () => dock() === 'left' || dock() === 'right';
   const stageFirst = () => dock() === 'top' || dock() === 'left';
+  const isCallTheater = () => callActive() && !stagePopped() && dock() !== 'floating';
+  const [theaterRightOpen, setTheaterRightOpen] = createSignal(false);
+  createEffect(() => {
+    if (!callActive()) setTheaterRightOpen(false);
+  });
+  const showRightPanel = () => (isCallTheater() ? theaterRightOpen() : cfg().rightPanelOpen);
 
   const stageStyle = (): JSX.CSSProperties => {
     const order = stageFirst() ? 0 : 2;
@@ -433,8 +443,9 @@ const MainConsoleApp: Component = () => {
         )}
       </Show>
 
-      {/* Global Incoming & Outgoing 1-on-1 Call Banner (Desktop & Mobile) */}
+      {/* Global Incoming & Outgoing 1-on-1 Call Banner + In-App Notification Toasts */}
       <IncomingCallBanner />
+      <InAppNotificationToasts />
 
       <Show
         when={!isMobileViewport()}
@@ -501,14 +512,19 @@ const MainConsoleApp: Component = () => {
                   />
                 </Show>
 
-                {/* CENTER: Media Stage dock + Chat console */}
+                {/* CENTER: Media Stage dock + Chat console (switches to Call Theater Mode when in call) */}
                 <div
-                  class="nt98-dock-center"
+                  class={`nt98-dock-center ${isCallTheater() ? 'is-call-theater' : ''} ${
+                    isCallTheater() && !callChatDrawerOpen() ? 'is-chat-collapsed' : ''
+                  }`}
                   data-dock={dock()}
                   style={{ 'min-width': `${Math.min(280, bounds().centerMinW)}px` }}
                 >
                   <Show when={stageDocked()}>
-                    <div class="nt98-dock-stage" style={stageStyle()}>
+                    <div
+                      class="nt98-dock-stage"
+                      style={isCallTheater() ? undefined : stageStyle()}
+                    >
                       <Show
                         when={!stagePopped()}
                         fallback={
@@ -530,7 +546,13 @@ const MainConsoleApp: Component = () => {
                         <LiveVoiceScreenDeck />
                       </Show>
                     </div>
-                    <Show when={!stagePopped() && (stageVertical() || mediaStageHasVideo())}>
+                    <Show
+                      when={
+                        !isCallTheater() &&
+                        !stagePopped() &&
+                        (stageVertical() || mediaStageHasVideo())
+                      }
+                    >
                       <PanelSplitter
                         axis={stageVertical() ? 'x' : 'y'}
                         measureSelector=".nt98-dock-stage"
@@ -559,12 +581,16 @@ const MainConsoleApp: Component = () => {
 
                   <div
                     class="nt98-dock-chat"
-                    style={{
-                      order: stageDocked() && !stageFirst() ? 0 : 3,
-                      'min-width': stageVertical()
-                        ? 'min(200px, 48%)'
-                        : `${Math.min(260, bounds().centerMinW)}px`,
-                    }}
+                    style={
+                      isCallTheater()
+                        ? undefined
+                        : {
+                            order: stageDocked() && !stageFirst() ? 0 : 3,
+                            'min-width': stageVertical()
+                              ? 'min(200px, 48%)'
+                              : `${Math.min(260, bounds().centerMinW)}px`,
+                          }
+                    }
                   >
                     <Show
                       when={!chatPopped()}
@@ -598,14 +624,17 @@ const MainConsoleApp: Component = () => {
                   <LiveVoiceScreenDeck />
                 </Show>
 
-                {/* RIGHT: Persistent Members & P2P File Share dock panel */}
+                {/* RIGHT: Persistent Members & P2P File Share dock panel (auto-collapsed during Call Theater Mode unless expanded) */}
                 <Show
-                  when={cfg().rightPanelOpen}
+                  when={showRightPanel()}
                   fallback={
                     <button
                       type="button"
                       class="win98-btn nt98-dock-expander is-right"
-                      onClick={() => updateLayoutConfig({ rightPanelOpen: true })}
+                      onClick={() => {
+                        if (isCallTheater()) setTheaterRightOpen(true);
+                        else updateLayoutConfig({ rightPanelOpen: true });
+                      }}
                       data-tip-title="Show Right Panel"
                       data-tip="Open the Members and P2P File Share panel."
                     >

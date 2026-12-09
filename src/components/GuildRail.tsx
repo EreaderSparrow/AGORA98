@@ -6,6 +6,7 @@ import {
   dmThreadsAll,
   friendsList,
   openGettingStartedModal,
+  pendingIncomingFriends,
   selectServer,
   servers,
   setActiveNavMode,
@@ -26,11 +27,14 @@ function serverMonogram(srv: Nt98Server): string {
 }
 
 export const GuildRail: Component = () => {
-  const totalUnreadDms = createMemo(() =>
-    dmThreadsAll().reduce((sum, t) => sum + Math.max(0, t.unreadCount || 0), 0),
+  const totalUnreadDms = createMemo(
+    () =>
+      dmThreadsAll().reduce((sum, t) => sum + Math.max(0, t.unreadCount || 0), 0) +
+      pendingIncomingFriends().length,
   );
   const onlineFriendsCount = createMemo(
-    () => friendsList().filter((f) => f.online).length,
+    () =>
+      friendsList().filter((f) => (f.status ?? 'accepted') === 'accepted' && f.online).length,
   );
 
   const serverHasVoice = (srv: Nt98Server): boolean => {

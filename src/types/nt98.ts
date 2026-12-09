@@ -505,9 +505,35 @@ export type SettingsTabId =
   | 'audio-video'
   | 'screenshare'
   | 'appearance'
+  | 'notifications'
   | 'network'
   | 'gaming'
   | 'updates';
+
+export type FriendshipStatus = 'pending_outgoing' | 'pending_incoming' | 'accepted';
+export type NotificationMutePreset = '15m' | '1h' | '4h' | '8h' | '24h' | 'forever' | 'off';
+export type NotificationSoundPolicy = 'background_or_inactive' | 'all' | 'off';
+
+export interface NotificationPreferences {
+  enabled: boolean;
+  osNotifications: boolean;
+  messageSoundPolicy: NotificationSoundPolicy;
+  callRingtoneEnabled: boolean;
+  friendRequestAlertEnabled: boolean;
+  voiceJoinLeaveCuesEnabled: boolean;
+  suppressWhenDndOrInvisible: boolean;
+}
+
+export interface InAppNotificationToast {
+  id: string;
+  kind: 'message' | 'call' | 'friend_request' | 'friend_accepted';
+  title: string;
+  body: string;
+  targetChannelId?: string;
+  serverId?: string;
+  peerHandle?: string;
+  createdAtMs: number;
+}
 
 export type ActiveNavMode = 'home' | 'server';
 export type HomeSubView = 'friends' | 'dms' | 'profile';
@@ -612,7 +638,7 @@ export interface DeviceSelectionState {
   inputGainPct: number;         // 0..200, default 100
   outputVolumePct: number;      // 0..200, default 100
   cameraResolution: '720p' | '1080p' | '1440p';
-  cameraFps: 30 | 60;
+  cameraFps: 30 | 60 | 120;
   rnnoiseEnabled: boolean;
   aecEnabled: boolean;
   agcEnabled: boolean;
@@ -748,6 +774,7 @@ export interface FriendRecord {
   inboxTag?: string;
   online: boolean;
   presenceStatus: UserPresenceStatus;
+  status?: FriendshipStatus;
   dmChannelId: string;
   dmSecretB64Url: string;
   relayUrl: string;

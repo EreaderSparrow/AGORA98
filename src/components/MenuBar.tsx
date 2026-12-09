@@ -916,6 +916,14 @@ export const MenuBar: Component = () => {
                 />
                 <div class="nt98-menu-sep" />
                 <MenuItem
+                  title="Notifications & Mute Rules..."
+                  sub="Message chimes, call ringtones, OS alerts & timed mutes"
+                  hint="Alerts"
+                  tipTitle="Notifications & Mute Rules"
+                  tip="Configure message chimes, incoming call ringtones, friend request alerts, Do Not Disturb silence, and active mutes."
+                  onSelect={() => closeAndRun(() => openSettingsModal('notifications'))}
+                />
+                <MenuItem
                   title="Network, Relay & TURN/NAT Settings..."
                   sub="Cloudflare / self-hosted relay & WebRTC NAT traversal"
                   hint="Network"

@@ -1,8 +1,14 @@
 package io.nt98.console
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -14,6 +20,9 @@ import android.webkit.WebView
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.annotation.Keep
+import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import dev.nt98.console.Nt98VoiceForegroundService
@@ -47,6 +56,7 @@ class MainActivity : TauriActivity() {
       WindowInsetsCompat.CONSUMED
     }
     ViewCompat.requestApplyInsets(content)
+    ensureAlertNotificationChannels()
   }
 
   @SuppressLint("JavascriptInterface")
@@ -299,11 +309,124 @@ class MainActivity : TauriActivity() {
     @Keep
     @JavascriptInterface
     fun setAudioRoute(route: String): String = activity.applyAudioRouteInternal(route)
+
+    @Keep
+    @JavascriptInterface
+    fun requestNotificationPermission(): Boolean = activity.requestPostNotificationsIfNeeded()
+
+    @Keep
+    @JavascriptInterface
+    fun postNotification(tag: String?, title: String?, body: String?, category: String?) {
+      activity.postAlertNotificationInternal(
+        tag ?: "nt98-alert",
+        title ?: "AGORA98",
+        body ?: "",
+        category ?: "message"
+      )
+    }
+
+    @Keep
+    @JavascriptInterface
+    fun cancelNotification(tag: String?) {
+      activity.cancelAlertNotificationInternal(tag ?: "nt98-alert")
+    }
+  }
+
+  internal fun ensureAlertNotificationChannels() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+    runCatching {
+      val msgChannel = NotificationChannel(
+        CHANNEL_MESSAGES,
+        "Encrypted Messages & Friend Requests",
+        NotificationManager.IMPORTANCE_HIGH
+      ).apply {
+        description = "Alerts for new end-to-end encrypted messages and friend requests"
+      }
+      val callChannel = NotificationChannel(
+        CHANNEL_CALLS,
+        "Incoming Encrypted Calls",
+        NotificationManager.IMPORTANCE_HIGH
+      ).apply {
+        description = "Alerts for incoming 1-on-1 encrypted voice and video calls"
+      }
+      nm.createNotificationChannel(msgChannel)
+      nm.createNotificationChannel(callChannel)
+    }
+  }
+
+  internal fun requestPostNotificationsIfNeeded(): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+    val granted = ContextCompat.checkSelfPermission(
+      this,
+      Manifest.permission.POST_NOTIFICATIONS
+    ) == PackageManager.PERMISSION_GRANTED
+    if (!granted) {
+      runOnUiThread {
+        runCatching {
+          ActivityCompat.requestPermissions(
+            this,
+            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+            REQ_POST_NOTIFICATIONS
+          )
+        }
+      }
+    }
+    return granted
+  }
+
+  internal fun postAlertNotificationInternal(
+    tag: String,
+    title: String,
+    body: String,
+    category: String
+  ) {
+    ensureAlertNotificationChannels()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      val granted = ContextCompat.checkSelfPermission(
+        this,
+        Manifest.permission.POST_NOTIFICATIONS
+      ) == PackageManager.PERMISSION_GRANTED
+      if (!granted) return
+    }
+    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+    runCatching {
+      val openIntent = Intent(this, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+      }
+      val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+      val pending = PendingIntent.getActivity(this, tag.hashCode(), openIntent, pendingFlags)
+      val isCall = category.trim().lowercase() == "call"
+      val channelId = if (isCall) CHANNEL_CALLS else CHANNEL_MESSAGES
+      val notif = NotificationCompat.Builder(this, channelId)
+        .setSmallIcon(android.R.drawable.stat_notify_chat)
+        .setContentTitle(title.take(96))
+        .setContentText(body.take(240))
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setCategory(
+          if (isCall) NotificationCompat.CATEGORY_CALL else NotificationCompat.CATEGORY_MESSAGE
+        )
+        .setAutoCancel(true)
+        .setContentIntent(pending)
+        .build()
+      nm.notify(tag, ALERT_NOTIFICATION_ID, notif)
+    }
+  }
+
+  internal fun cancelAlertNotificationInternal(tag: String) {
+    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+    runCatching {
+      nm.cancel(tag, ALERT_NOTIFICATION_ID)
+    }
   }
 
   companion object {
     const val ROUTE_SPEAKER = "speaker"
     const val ROUTE_EARPIECE = "earpiece"
     const val ROUTE_BLUETOOTH = "bluetooth"
+    private const val CHANNEL_MESSAGES = "nt98_e2ee_messages"
+    private const val CHANNEL_CALLS = "nt98_e2ee_calls"
+    private const val ALERT_NOTIFICATION_ID = 9802
+    private const val REQ_POST_NOTIFICATIONS = 9810
   }
 }

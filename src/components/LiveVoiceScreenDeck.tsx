@@ -23,12 +23,12 @@ import { shouldMirrorCameraStream } from '../bridge/deviceManager';
 import {
   availableCameras,
   callActive,
+  callChatDrawerOpen,
   callSession,
   connectedVoiceRoomId,
   deviceState,
   dockBackOsWindow,
   friendsList,
-  hangUpCall,
   isPanelPoppedOut,
   knownMembersAcrossServers,
   layoutConfig,
@@ -43,13 +43,12 @@ import {
   remoteScreenPeers,
   remoteVoicePeers,
   scaledMinBounds,
+  screenShareConfig,
   servers,
   setHoverStatusHint,
-  setScreenShareModalOpen,
   stopUncappedScreenShare,
+  toggleCallChatDrawer,
   toggleCameraActive,
-  toggleMicMute,
-  toggleSpeakerDeafen,
   uiScale,
   updateLayoutConfig,
   updateVideoTileLayout,
@@ -235,6 +234,7 @@ function resolveTile(id: string): StageTileData | null {
     const scr = liveScreenStream();
     if (!scr || !liveScreenStats().active) return null;
     const st = liveScreenStats();
+    const fpsVal = st.measuredFps > 0 ? Math.round(st.measuredFps) : screenShareConfig().fps;
     return {
       id,
       peerHandle: null,
@@ -243,7 +243,7 @@ function resolveTile(id: string): StageTileData | null {
       own: true,
       stream: scr,
       thumbUrl: null,
-      subtitle: `${st.width}×${st.height} @ ${st.measuredFps.toFixed(0)} FPS · ${(st.bitrateKbps / 1000).toFixed(1)} Mbps`,
+      subtitle: `${st.width}×${st.height} @ ${fpsVal} FPS · ${(st.bitrateKbps / 1000).toFixed(1)} Mbps`,
       muted: true,
       mirror: false,
     };
@@ -261,8 +261,9 @@ function resolveTile(id: string): StageTileData | null {
       own: false,
       stream: remote.stream,
       thumbUrl: null,
-      subtitle: `Live WebRTC ${kindLabel.toLowerCase()} · end-to-end encrypted`,
-      muted: remote.kind === 'camera' || !hasAudio,
+      subtitle: `Live WebRTC ${kindLabel.toLowerCase()}${hasAudio ? ' + audio' : ''} · end-to-end encrypted`,
+      // RemoteVoiceAudioSinks pumps both voice and screen-share audio tracks with gain/deafen/sink routing
+      muted: true,
       mirror: false,
     };
   }
@@ -455,15 +456,36 @@ const StageTileView: Component<{
       if (parts.length > 1) return parts.join(' · ');
     }
 
-    if (tile.own && peerMetrics && peerMetrics.txVideoBitrateKbps > 0) {
-      const w = dim?.w || peerMetrics.txWidth || 0;
-      const h = dim?.h || peerMetrics.txHeight || 0;
+    if (tile.own && tile.kind === 'screen') {
+      const st = liveScreenStats();
+      const w = dim?.w || st.width || peerMetrics?.txWidth || 0;
+      const h = dim?.h || st.height || peerMetrics?.txHeight || 0;
+      const fps = Math.round(st.measuredFps || screenShareConfig().fps || peerMetrics?.txFps || 0);
       const parts: string[] = [];
       if (w > 0 && h > 0) {
         parts.push(`${w}×${h} (${formatAspectLabel(w, h)})`);
       }
-      if (peerMetrics.txFps > 0) {
-        parts.push(`${Math.round(peerMetrics.txFps)} FPS`);
+      if (fps > 0) {
+        parts.push(`${fps} FPS`);
+      }
+      const kbps = Math.round(peerMetrics?.txVideoBitrateKbps || st.bitrateKbps || 0);
+      if (kbps > 0) {
+        parts.push(`TX ${kbps} kbps`);
+      }
+      if (peerMetrics?.videoCodec) parts.push(peerMetrics.videoCodec);
+      if (parts.length > 0) return parts.join(' · ');
+    }
+
+    if (tile.own && peerMetrics && peerMetrics.txVideoBitrateKbps > 0) {
+      const w = dim?.w || peerMetrics.txWidth || 0;
+      const h = dim?.h || peerMetrics.txHeight || 0;
+      const fps = Math.round(peerMetrics.txFps || deviceState().cameraFps || 0);
+      const parts: string[] = [];
+      if (w > 0 && h > 0) {
+        parts.push(`${w}×${h} (${formatAspectLabel(w, h)})`);
+      }
+      if (fps > 0) {
+        parts.push(`${fps} FPS`);
       }
       parts.push(`TX ${Math.round(peerMetrics.txVideoBitrateKbps)} kbps`);
       if (peerMetrics.videoCodec) parts.push(peerMetrics.videoCodec);
@@ -684,8 +706,6 @@ export interface LiveVoiceScreenDeckProps {
 export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) => {
   let stageBodyRef: HTMLDivElement | undefined;
   const [focusedTileId, setFocusedTileId] = createSignal<string | null>(null);
-  const [toolbarIdle, setToolbarIdle] = createSignal(false);
-  let idleTimer: number | undefined;
 
   const remoteVoiceList = createMemo(() => Object.values(remoteVoicePeers()));
   const floating = () => layoutConfig().mediaStageDock === 'floating';
@@ -833,26 +853,6 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
     }
   });
 
-  // Auto-fade consolidated stage toolbar after 2.4s idle over active video
-  const bumpToolbarActivity = () => {
-    setToolbarIdle(false);
-    if (idleTimer !== undefined) window.clearTimeout(idleTimer);
-    if (hasVideoTiles()) {
-      idleTimer = window.setTimeout(() => {
-        setToolbarIdle(true);
-      }, 2400);
-    }
-  };
-
-  createEffect(() => {
-    if (!hasVideoTiles()) {
-      setToolbarIdle(false);
-      if (idleTimer !== undefined) window.clearTimeout(idleTimer);
-    } else {
-      bumpToolbarActivity();
-    }
-  });
-
   const [viewportSize, setViewportSize] = createSignal<{ w: number; h: number }>({
     w: typeof window !== 'undefined' ? window.innerWidth : 1280,
     h: typeof window !== 'undefined' ? window.innerHeight : 800,
@@ -874,10 +874,6 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
       window.removeEventListener('keydown', onEsc);
       window.removeEventListener('resize', onWinResize);
     });
-  });
-
-  onCleanup(() => {
-    if (idleTimer !== undefined) window.clearTimeout(idleTimer);
   });
 
   const minFloatY = () => Math.round(Math.max(28, 28 * uiScale()) + 4);
@@ -947,127 +943,77 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
     return 'many';
   });
 
-  const renderCallControlsToolbar = (overlayMode: boolean) => (
-    <div
-      class={`nt98-stage-floating-toolbar ${overlayMode ? 'is-overlay' : 'is-docked'} nt98-toolbar-row win98-outset ${
-        overlayMode && toolbarIdle() ? 'is-idle' : ''
-      }`}
-      role="toolbar"
-      aria-label="Call Controls"
-      onMouseEnter={() => {
-        if (idleTimer !== undefined) window.clearTimeout(idleTimer);
-        setToolbarIdle(false);
-      }}
-      onMouseLeave={() => {
-        if (overlayMode) bumpToolbarActivity();
-      }}
-    >
-      <button
-        type="button"
-        class={`win98-btn ${deviceState().micMuted ? 'win98-btn-danger is-active' : ''}`}
-        aria-pressed={deviceState().micMuted}
-        onClick={toggleMicMute}
-        data-tip-title={deviceState().micMuted ? 'Unmute Microphone' : 'Mute Microphone'}
-        data-tip="Toggle your microphone audio."
-      >
-        <span class="nt98-btn-label-full">
-          <Nt98Icon name={deviceState().micMuted ? 'mic-off' : 'mic'} />{' '}
-          {deviceState().micMuted ? 'Unmute' : 'Mute'}
-        </span>
-        <span class="nt98-btn-label-short">
-          <Nt98Icon name={deviceState().micMuted ? 'mic-off' : 'mic'} />
-        </span>
-      </button>
+  // Unified participant roster (includes self + DM peer or server voice occupants, plus local-only preview fallback)
+  const displayParticipants = createMemo<PresenceMemberState[]>(() => {
+    const base = occupants();
+    if (base.length > 0) return base;
+    if (
+      !liveVoiceStats().active &&
+      !localCameraStream() &&
+      !liveScreenStats().active &&
+      remoteVoiceList().length === 0
+    ) {
+      return [];
+    }
+    const myH = localHandle();
+    const prof = userProfile();
+    const dev = deviceState();
+    const out: PresenceMemberState[] = [
+      {
+        handle: myH,
+        displayName: prof.displayName,
+        avatarColor: prof.avatarColor || '#2bd968',
+        online: true,
+        voiceRoomId: connectedVoiceRoomId(),
+        micMuted: dev.micMuted,
+        speakerDeafened: dev.speakerDeafened,
+        cameraOn: Boolean(localCameraStream()),
+        screenOn: liveScreenStats().active,
+        speaking: liveVoiceStats().gateOpen && !dev.micMuted,
+        lastSeenMs: Date.now(),
+      },
+    ];
+    for (const rp of remoteVoiceList()) {
+      if (rp.handle === myH) continue;
+      out.push({
+        handle: rp.handle,
+        displayName: `@${rp.handle}`,
+        avatarColor: '#38c6d9',
+        online: true,
+        voiceRoomId: connectedVoiceRoomId(),
+        micMuted: false,
+        speakerDeafened: false,
+        cameraOn: remoteMediaStreams().some(
+          (e) => e.peerHandle === rp.handle && e.kind === 'camera',
+        ),
+        screenOn: remoteMediaStreams().some(
+          (e) => e.peerHandle === rp.handle && e.kind === 'screen',
+        ),
+        speaking: rp.rms > 0.02,
+        lastSeenMs: Date.now(),
+      });
+    }
+    return out;
+  });
 
-      <button
-        type="button"
-        class={`win98-btn ${deviceState().speakerDeafened ? 'win98-btn-danger is-active' : ''}`}
-        aria-pressed={deviceState().speakerDeafened}
-        onClick={toggleSpeakerDeafen}
-        data-tip-title={deviceState().speakerDeafened ? 'Undeafen Audio' : 'Deafen Audio'}
-        data-tip="Mute or restore incoming voice playback."
-      >
-        <span class="nt98-btn-label-full">
-          <Nt98Icon name={deviceState().speakerDeafened ? 'speaker-off' : 'speaker'} />{' '}
-          {deviceState().speakerDeafened ? 'Undeafen' : 'Deafen'}
-        </span>
-        <span class="nt98-btn-label-short">
-          <Nt98Icon name={deviceState().speakerDeafened ? 'speaker-off' : 'speaker'} />
-        </span>
-      </button>
-
-      <button
-        type="button"
-        class={`win98-btn ${localCameraStream() ? 'win98-btn-primary is-active' : ''}`}
-        aria-pressed={Boolean(localCameraStream())}
-        onClick={() => void toggleCameraActive()}
-        data-tip-title={localCameraStream() ? 'Turn Off Camera' : 'Turn On Camera'}
-        data-tip="Toggle your encrypted webcam stream."
-      >
-        <span class="nt98-btn-label-full">
-          <Nt98Icon name="video" /> {localCameraStream() ? 'Cam: On' : 'Camera'}
-        </span>
-        <span class="nt98-btn-label-short">
-          <Nt98Icon name="video" />
-        </span>
-      </button>
-
-      <button
-        type="button"
-        class={`win98-btn ${liveScreenStats().active ? 'win98-btn-amber is-active' : ''}`}
-        aria-pressed={liveScreenStats().active}
-        onClick={() =>
-          liveScreenStats().active
-            ? void stopUncappedScreenShare()
-            : setScreenShareModalOpen(true)
-        }
-        data-tip-title={liveScreenStats().active ? 'Stop Screen Share' : 'Share Screen'}
-        data-tip="Broadcast or stop broadcasting your screen at up to 240 FPS."
-      >
-        <span class="nt98-btn-label-full">
-          <Nt98Icon name={liveScreenStats().active ? 'monitor-live' : 'monitor'} />{' '}
-          {liveScreenStats().active ? 'Stop Share' : 'Screen Share'}
-        </span>
-        <span class="nt98-btn-label-short">
-          <Nt98Icon name={liveScreenStats().active ? 'monitor-live' : 'monitor'} />
-        </span>
-      </button>
-
-      <button
-        type="button"
-        class="win98-btn"
-        onClick={() =>
-          void popOutPanelToOsWindow('stage', 'main', 'AGORA98 Voice & Video Stage')
-        }
-        data-tip-title="Pop Out Stage to OS Window"
-        data-tip="Detach the entire Voice & Video Stage into a separate always-on-top OS window with Ghost Bar."
-      >
-        <span class="nt98-btn-label-full">Pop Out ⧉</span>
-        <span class="nt98-btn-label-short">⧉</span>
-      </button>
-
-      <Show when={callActive()}>
-        <button
-          type="button"
-          class="win98-btn win98-btn-danger"
-          onClick={() => hangUpCall()}
-          data-tip-title="Disconnect Call"
-          data-tip="Leave the voice room and stop mic, camera, and screen share."
-        >
-          <span class="nt98-btn-label-full">
-            <Nt98Icon name="phone-off" /> Disconnect
-          </span>
-          <span class="nt98-btn-label-short">
-            <Nt98Icon name="phone-off" />
-          </span>
-        </button>
-      </Show>
-    </div>
-  );
+  // Consistent 0..100% live sound meter computed identically for EVERY participant (local & remote)
+  const participantAudioPct = (m: PresenceMemberState): number => {
+    if (m.micMuted) return 0;
+    if (m.handle === localHandle()) {
+      if (!liveVoiceStats().active) return 0;
+      return levelToPct(Math.max(liveVoiceStats().rmsL, liveVoiceStats().rmsR));
+    }
+    const raw = Math.max(
+      remoteVoicePeers()[m.handle]?.rms ?? 0,
+      webrtcCallTelemetry().peers[m.handle]?.rxAudioLevel ?? 0,
+    );
+    if (raw > 1e-5) return levelToPct(raw);
+    return m.speaking ? 36 : 0;
+  };
 
   const stageInner = () => (
     <>
-      {/* Stage Header: Magnetic Drag Handle + Call Target + Live WebRTC Transport/E2EE Telemetry (no self-echo Monitor button) */}
+      {/* Stage Header: Magnetic Drag Handle + Call Target + Live WebRTC Telemetry + Pop Out & Chat Drawer Toggle */}
       <div class="nt98-media-deck-header">
         <div
           style={{
@@ -1095,8 +1041,8 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
           </Show>
           <span class="nt98-dot is-online" aria-hidden="true" />
           <strong style={{ color: 'var(--nt98-ui-text-bright)' }}>{stageTargetTitle()}</strong>
-          <Show when={occupants().length > 0}>
-            <span class="nt98-badge nt98-badge-green">{occupants().length} in call</span>
+          <Show when={displayParticipants().length > 0}>
+            <span class="nt98-badge nt98-badge-green">{displayParticipants().length} in call</span>
           </Show>
         </div>
 
@@ -1171,101 +1117,45 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
               )}
             </Show>
           </Show>
+
+          <button
+            type="button"
+            class="win98-btn nt98-tile-btn"
+            onClick={() =>
+              void popOutPanelToOsWindow('stage', 'main', 'AGORA98 Voice & Video Stage')
+            }
+            data-tip-title="Pop Out Stage to OS Window"
+            data-tip="Detach the Voice & Video Stage into its own OS window with dedicated call controls, Pin On Top, and Ghost Bar."
+          >
+            <Nt98Icon name="popout" /> <span class="nt98-btn-label-full">Pop Out</span>
+          </button>
+
+          <Show when={callActive()}>
+            <Show when={!floating()}>
+              <button
+                type="button"
+                class={`win98-btn nt98-tile-btn ${
+                  callChatDrawerOpen() ? 'win98-btn-primary is-active' : ''
+                }`}
+                aria-pressed={callChatDrawerOpen()}
+                onClick={() => toggleCallChatDrawer()}
+                data-tip-title={callChatDrawerOpen() ? 'Hide Side Chat' : 'Show Side Chat'}
+                data-tip="Toggle the compact side chat drawer during an active call to give full width to video streams and participant avatars."
+              >
+                <Nt98Icon name="chat" />{' '}
+                <span class="nt98-btn-label-full">
+                  {callChatDrawerOpen() ? 'Hide Chat' : 'Chat'}
+                </span>
+              </button>
+            </Show>
+          </Show>
         </div>
       </div>
 
-      {/* Compact 1-Row Voice Telemetry Strip when Video/Screen Tiles are active */}
-      <Show
-        when={
-          hasVideoTiles() &&
-          !focusedTileId() &&
-          (liveVoiceStats().active || remoteVoiceList().length > 0 || occupants().length > 0)
-        }
-      >
-        <div
-          class={`nt98-stage-voice-strip ${
-            liveVoiceStats().gateOpen && !deviceState().micMuted ? 'is-speaking' : ''
-          }`}
-        >
-          <div class="nt98-stage-voice-strip-left">
-            <span
-              class={`nt98-badge ${
-                liveVoiceStats().active && !deviceState().micMuted ? 'nt98-badge-green' : ''
-              }`}
-            >
-              Voice · {deviceState().micMuted ? 'Muted' : liveVoiceStats().source}
-            </span>
-            <span class="nt98-stage-voice-strip-meta">
-              {liveVoiceStats().sampleRate / 1000} kHz ·{' '}
-              {deviceState().micMuted
-                ? 'Mic Muted'
-                : liveVoiceStats().gateOpen
-                  ? 'Speaking'
-                  : 'Quiet'}
-            </span>
-            <Show when={liveVoiceStats().active}>
-              <div class="nt98-stage-voice-mini-meters" aria-label="Microphone stereo level">
-                <span class="nt98-vu-label">L</span>
-                <div class="nt98-vu-track nt98-vu-track-mini">
-                  <div
-                    class="nt98-vu-fill"
-                    style={{ width: `${levelToPct(liveVoiceStats().rmsL)}%` }}
-                  />
-                </div>
-                <span class="nt98-vu-label">R</span>
-                <div class="nt98-vu-track nt98-vu-track-mini">
-                  <div
-                    class="nt98-vu-fill"
-                    style={{ width: `${levelToPct(liveVoiceStats().rmsR)}%` }}
-                  />
-                </div>
-              </div>
-            </Show>
-          </div>
-
-          <div class="nt98-stage-voice-strip-right">
-            <Show when={occupants().length > 0}>
-              <div class="nt98-stage-occupants">
-                <For each={occupants()}>
-                  {(m) => (
-                    <span
-                      class={`nt98-badge ${m.speaking ? 'nt98-badge-green' : ''}`}
-                      data-tip-title={`@${m.handle}`}
-                      data-tip={`${m.micMuted ? 'Mic muted' : 'Mic live'} · ${
-                        m.cameraOn ? 'Camera on' : 'Camera off'
-                      }${m.screenOn ? ' · Sharing screen' : ''}`}
-                    >
-                      {m.displayName || m.handle}
-                      <Show when={m.micMuted}>
-                        {' '}
-                        <Nt98Icon name="mic-off" label="Mic muted" />
-                      </Show>
-                      <Show when={m.cameraOn}>
-                        {' '}
-                        <Nt98Icon name="video" label="Camera on" />
-                      </Show>
-                      <Show when={m.screenOn}>
-                        {' '}
-                        <Nt98Icon name="monitor" label="Sharing screen" />
-                      </Show>
-                    </span>
-                  )}
-                </For>
-              </div>
-            </Show>
-            <span class="nt98-stage-voice-strip-meta">
-              {deviceState().voiceBitrateKbps} kbps Opus
-            </span>
-          </div>
-        </div>
-      </Show>
-
-      {/* Stage Video & Voice Canvas */}
+      {/* Stage Video & Participant Theater Canvas */}
       <div
         class={`nt98-stage-body ${hasVideoTiles() ? 'has-video' : 'is-voice-only'}`}
         ref={stageBodyRef}
-        onPointerMove={bumpToolbarActivity}
-        onMouseEnter={bumpToolbarActivity}
       >
         <Show
           when={focusedTileId()}
@@ -1290,221 +1180,118 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
                 </div>
               </Show>
 
-              <div
-                class={`nt98-media-deck-grid nt98-stage-grid ${
-                  hasVideoTiles() && !hasManualTileHeights() ? 'is-autofit' : ''
-                }`}
-                data-tile-count={hasVideoTiles() ? gridTileCountAttr() : 'voice'}
-              >
-                {/* Full-width Voice Participant Cards & VU Telemetry when no video/screen tiles are active */}
-                <Show
-                  when={
-                    !hasVideoTiles() &&
-                    (liveVoiceStats().active ||
-                      remoteVoiceList().length > 0 ||
-                      occupants().length > 0)
-                  }
-                >
-                  <div
-                    class={`nt98-media-pane ${
-                      liveVoiceStats().gateOpen && !deviceState().micMuted ? 'is-speaking' : ''
-                    }`}
-                  >
-                    <div class="nt98-media-pane-top">
-                      <div
-                        style={{
-                          display: 'flex',
-                          'align-items': 'center',
-                          gap: '6px',
-                          'flex-wrap': 'wrap',
-                        }}
-                      >
-                        <span
-                          class={`nt98-badge ${
-                            liveVoiceStats().active && !deviceState().micMuted
-                              ? 'nt98-badge-green'
-                              : ''
-                          }`}
-                        >
-                          Voice · {deviceState().micMuted ? 'Muted' : liveVoiceStats().source}
-                        </span>
-                        <span style={{ 'font-size': '0.68rem', color: 'var(--nt98-ui-muted)' }}>
-                          {liveVoiceStats().sampleRate / 1000} kHz ·{' '}
-                          {deviceState().micMuted
-                            ? 'Mic Muted'
-                            : liveVoiceStats().gateOpen
-                              ? 'Speaking'
-                              : 'Quiet'}
-                        </span>
-                      </div>
-                      <span style={{ 'font-size': '0.65rem', color: 'var(--nt98-ui-muted)' }}>
-                        {webrtcCallTelemetry().totalTxKbps > 0 || webrtcCallTelemetry().totalRxKbps > 0
-                          ? `TX ${Math.round(webrtcCallTelemetry().totalTxKbps)} · RX ${Math.round(webrtcCallTelemetry().totalRxKbps)} kbps · `
-                          : ''}
-                        {deviceState().voiceBitrateKbps} kbps Opus
-                      </span>
-                    </div>
-
-                    {/* Voice Participant Cards (synthesizes both 1-on-1 DM peers & Server Voice Room occupants) */}
-                    <Show when={occupants().length > 0}>
-                      <div class="nt98-stage-voice-cards">
-                        <For each={occupants()}>
+              <Show
+                when={hasVideoTiles()}
+                fallback={
+                  /* Spacious Call Theater Participant Avatar Stage when in voice-only mode */
+                  <Show when={displayParticipants().length > 0}>
+                    <div class="nt98-theater-voice-canvas">
+                      <div class="nt98-theater-avatar-grid">
+                        <For each={displayParticipants()}>
                           {(m) => {
                             const peerMetrics = () => webrtcCallTelemetry().peers[m.handle];
+                            const meterPct = () => participantAudioPct(m);
+                            const speakingNow = () => !m.micMuted && (m.speaking || meterPct() > 8);
                             return (
                               <div
-                                class={`nt98-stage-voice-card ${m.speaking ? 'is-speaking' : ''}`}
+                                class={`nt98-theater-participant-card ${
+                                  speakingNow() ? 'is-speaking' : ''
+                                }`}
                               >
-                                <span
-                                  class="nt98-stage-voice-card-avatar"
+                                <div
+                                  class="nt98-theater-avatar-box"
                                   style={{ 'background-color': m.avatarColor || '#2bd968' }}
                                 >
                                   {monogramOf(m.displayName, m.handle)}
-                                </span>
-                                <div class="nt98-stage-voice-card-meta">
+                                </div>
+
+                                <div class="nt98-theater-participant-name">
+                                  {m.displayName || `@${m.handle}`}
+                                </div>
+
+                                <div class="nt98-theater-participant-sub">
+                                  <span>@{m.handle}</span>
+                                  <span>·</span>
                                   <span
-                                    class="nt98-ellipsis"
                                     style={{
-                                      'font-size': '0.74rem',
-                                      'font-weight': '700',
-                                      color: 'var(--nt98-ui-text-bright)',
+                                      color: m.micMuted
+                                        ? 'var(--nt98-status-danger)'
+                                        : speakingNow()
+                                          ? 'var(--nt98-status-accent)'
+                                          : 'var(--nt98-ui-muted)',
                                     }}
                                   >
-                                    {m.displayName || `@${m.handle}`}
-                                  </span>
-                                  <span
-                                    class="nt98-ellipsis"
-                                    style={{
-                                      'font-size': '0.64rem',
-                                      color: m.speaking
-                                        ? 'var(--nt98-status-accent)'
-                                        : 'var(--nt98-ui-muted)',
-                                    }}
-                                  >
-                                    @{m.handle} ·{' '}
                                     {m.micMuted
-                                      ? 'Muted'
+                                      ? 'Mic Muted'
                                       : m.speakerDeafened
                                         ? 'Deafened'
-                                        : m.speaking
+                                        : speakingNow()
                                           ? 'Speaking'
                                           : m.voiceRoomId
                                             ? 'Connected'
                                             : 'Ringing...'}
-                                    <Show when={peerMetrics() && peerMetrics()!.rttMs > 0}>
-                                      {` · ${Math.round(peerMetrics()!.rttMs)} ms`}
+                                  </span>
+                                  <Show when={peerMetrics() && peerMetrics()!.rttMs > 0}>
+                                    <span>· {Math.round(peerMetrics()!.rttMs)} ms</span>
+                                  </Show>
+                                  <span
+                                    style={{
+                                      display: 'inline-flex',
+                                      gap: '3px',
+                                      color: m.micMuted
+                                        ? 'var(--nt98-status-danger)'
+                                        : 'var(--nt98-status-accent)',
+                                    }}
+                                  >
+                                    <Nt98Icon name={m.micMuted ? 'mic-off' : 'mic'} />
+                                    <Show when={m.speakerDeafened}>
+                                      <Nt98Icon name="speaker-off" />
                                     </Show>
                                   </span>
                                 </div>
-                                <span
-                                  style={{
-                                    display: 'inline-flex',
-                                    gap: '3px',
-                                    color: m.micMuted
-                                      ? 'var(--nt98-status-danger)'
-                                      : 'var(--nt98-status-accent)',
-                                    'flex-shrink': 0,
-                                  }}
+
+                                <div
+                                  class="nt98-participant-meter"
+                                  role="meter"
+                                  aria-label={`@${m.handle} sound level`}
+                                  aria-valuemin={0}
+                                  aria-valuemax={100}
+                                  aria-valuenow={meterPct()}
                                 >
-                                  <Nt98Icon name={m.micMuted ? 'mic-off' : 'mic'} />
-                                  <Show when={m.speakerDeafened}>
-                                    <Nt98Icon name="speaker-off" />
-                                  </Show>
-                                </span>
+                                  <div
+                                    class={`nt98-participant-meter-fill ${
+                                      m.micMuted ? 'is-muted' : ''
+                                    }`}
+                                    style={{ width: `${meterPct()}%` }}
+                                  />
+                                </div>
                               </div>
                             );
                           }}
                         </For>
                       </div>
-                    </Show>
-
-                    <Show when={liveVoiceStats().active}>
-                      <div class="nt98-vu-stack">
-                        <div class="nt98-vu-row">
-                          <span class="nt98-vu-label">L</span>
-                          <div class="nt98-vu-track">
-                            <div
-                              class="nt98-vu-fill"
-                              style={{ width: `${levelToPct(liveVoiceStats().rmsL)}%` }}
-                            />
-                            <div
-                              class="nt98-vu-peak"
-                              style={{
-                                left: `${Math.min(98, levelToPct(liveVoiceStats().peakL))}%`,
-                              }}
-                            />
-                          </div>
-                        </div>
-                        <div class="nt98-vu-row">
-                          <span class="nt98-vu-label">R</span>
-                          <div class="nt98-vu-track">
-                            <div
-                              class="nt98-vu-fill"
-                              style={{ width: `${levelToPct(liveVoiceStats().rmsR)}%` }}
-                            />
-                            <div
-                              class="nt98-vu-peak"
-                              style={{
-                                left: `${Math.min(98, levelToPct(liveVoiceStats().peakR))}%`,
-                              }}
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    </Show>
-
-                    <Show when={remoteVoiceList().length > 0}>
-                      <div class="nt98-remote-voice-list">
-                        <For each={remoteVoiceList()}>
-                          {(peer) => (
-                            <div class="nt98-vu-row">
-                              <span
-                                style={{
-                                  'min-width': '74px',
-                                  color:
-                                    peer.rms > 0.02
-                                      ? 'var(--nt98-status-accent)'
-                                      : 'var(--nt98-ui-text)',
-                                  'font-size': '0.66rem',
-                                }}
-                              >
-                                @{peer.handle}
-                              </span>
-                              <div class="nt98-vu-track">
-                                <div
-                                  class="nt98-vu-fill is-amber"
-                                  style={{ width: `${levelToPct(peer.rms)}%` }}
-                                />
-                              </div>
-                              <span
-                                style={{
-                                  'font-size': '0.64rem',
-                                  color: 'var(--nt98-ui-muted)',
-                                  'min-width': '48px',
-                                  'text-align': 'right',
-                                }}
-                              >
-                                {peer.rxPackets} rx
-                              </span>
-                            </div>
-                          )}
-                        </For>
-                      </div>
-                    </Show>
-                  </div>
-                </Show>
-
-                <For each={gridIds()}>
-                  {(id) => (
-                    <StageTileView
-                      id={id}
-                      bodyRef={() => stageBodyRef}
-                      focused={() => false}
-                      onToggleFocus={() => setFocusedTileId(id)}
-                    />
-                  )}
-                </For>
-              </div>
+                    </div>
+                  </Show>
+                }
+              >
+                <div
+                  class={`nt98-media-deck-grid nt98-stage-grid ${
+                    !hasManualTileHeights() ? 'is-autofit' : ''
+                  }`}
+                  data-tile-count={gridTileCountAttr()}
+                >
+                  <For each={gridIds()}>
+                    {(id) => (
+                      <StageTileView
+                        id={id}
+                        bodyRef={() => stageBodyRef}
+                        focused={() => false}
+                        onToggleFocus={() => setFocusedTileId(id)}
+                      />
+                    )}
+                  </For>
+                </div>
+              </Show>
 
               <Show when={dockRightIds().length > 0}>
                 <div class="nt98-stage-col is-right">
@@ -1548,16 +1335,98 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
             )}
           </For>
         </Show>
-
-        {/* Overlay Call Controls ONLY when a single video tile is expanded fullscreen ([⛶] Focus) */}
-        <Show when={Boolean(focusedTileId())}>
-          {renderCallControlsToolbar(true)}
-        </Show>
       </div>
 
-      {/* Docked Horizontal Call Controls Bar at the bottom of Media Stage in normal view (never overlaps video!) */}
-      <Show when={!focusedTileId()}>
-        {renderCallControlsToolbar(false)}
+      {/* Unified Per-Participant Avatar + Sound Meter Ribbon alongside active Video / Screen Tiles */}
+      <Show when={hasVideoTiles() && !focusedTileId() && displayParticipants().length > 0}>
+        <div class="nt98-stage-voice-strip nt98-theater-participant-ribbon">
+          <For each={displayParticipants()}>
+            {(m) => {
+              const meterPct = () => participantAudioPct(m);
+              const speakingNow = () => !m.micMuted && (m.speaking || meterPct() > 8);
+              return (
+                <div
+                  class={`nt98-ribbon-participant-chip ${speakingNow() ? 'is-speaking' : ''}`}
+                  data-tip-title={`${m.displayName || m.handle} (@${m.handle})`}
+                  data-tip={`${m.micMuted ? 'Mic muted' : 'Mic live'} · ${
+                    m.cameraOn ? 'Camera on' : 'Camera off'
+                  }${m.screenOn ? ' · Sharing screen' : ''}`}
+                >
+                  <div class="nt98-ribbon-participant-top">
+                    <div
+                      style={{
+                        display: 'inline-flex',
+                        'align-items': 'center',
+                        gap: '6px',
+                        'min-width': 0,
+                        overflow: 'hidden',
+                      }}
+                    >
+                      <span
+                        class="nt98-stage-voice-card-avatar"
+                        style={{
+                          width: '20px',
+                          height: '20px',
+                          'font-size': '0.58rem',
+                          'background-color': m.avatarColor || '#2bd968',
+                        }}
+                      >
+                        {monogramOf(m.displayName, m.handle)}
+                      </span>
+                      <span
+                        class="nt98-ellipsis"
+                        style={{
+                          'font-size': '0.7rem',
+                          'font-weight': '700',
+                          color: 'var(--nt98-ui-text-bright)',
+                        }}
+                      >
+                        {m.displayName || `@${m.handle}`}
+                      </span>
+                    </div>
+
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        'align-items': 'center',
+                        gap: '3px',
+                        'flex-shrink': 0,
+                        color: m.micMuted
+                          ? 'var(--nt98-status-danger)'
+                          : 'var(--nt98-status-accent)',
+                      }}
+                    >
+                      <Nt98Icon name={m.micMuted ? 'mic-off' : 'mic'} />
+                      <Show when={m.speakerDeafened}>
+                        <Nt98Icon name="speaker-off" />
+                      </Show>
+                      <Show when={m.cameraOn}>
+                        <Nt98Icon name="video" />
+                      </Show>
+                      <Show when={m.screenOn}>
+                        <Nt98Icon name="monitor" />
+                      </Show>
+                    </span>
+                  </div>
+
+                  <div
+                    class="nt98-participant-meter"
+                    role="meter"
+                    aria-label={`@${m.handle} sound level`}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={meterPct()}
+                  >
+                    <div
+                      class={`nt98-participant-meter-fill ${m.micMuted ? 'is-muted' : ''}`}
+                      style={{ width: `${meterPct()}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            }}
+          </For>
+        </div>
       </Show>
     </>
   );

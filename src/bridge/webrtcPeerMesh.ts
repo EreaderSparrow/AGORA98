@@ -1239,9 +1239,11 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     }
   }
 
-  private applyCodecPreferencesToTransceiver(pc: RTCPeerConnection, sender: RTCRtpSender): void {
-    const preferred = this.videoQuality.preferredCodec;
-    if (!preferred) return;
+  private applyCodecPreferencesToTransceiver(
+    pc: RTCPeerConnection,
+    sender: RTCRtpSender,
+    kind: MediaTrackKind = 'camera',
+  ): void {
     if (
       typeof RTCRtpSender === 'undefined' ||
       typeof RTCRtpSender.getCapabilities !== 'function' ||
@@ -1255,25 +1257,25 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
       const caps = RTCRtpSender.getCapabilities('video');
       if (!caps || !Array.isArray(caps.codecs) || caps.codecs.length === 0) return;
 
+      // Cross-platform hardware decode safety (macOS WKWebView VideoToolbox + Android MediaCodec + Windows/Linux):
+      // Camera streams ALWAYS prefer hardware H.264 / VP9 / VP8 so M1/M2 MacBooks & phones sustain 60 FPS without software AV1 stalls.
+      const preferred = this.videoQuality.preferredCodec;
       const wantedTokens =
-        preferred === 'Av1Hw'
-          ? ['video/av1']
-          : preferred === 'Vp9Hw'
-            ? ['video/vp9']
-            : ['video/h264', 'video/hevc', 'video/h265'];
+        kind === 'camera'
+          ? ['video/h264', 'video/vp9', 'video/vp8']
+          : preferred === 'Av1Hw'
+            ? ['video/av1', 'video/h264', 'video/vp9']
+            : preferred === 'Vp9Hw'
+              ? ['video/vp9', 'video/h264', 'video/vp8']
+              : ['video/h264', 'video/hevc', 'video/h265', 'video/vp9'];
 
-      const front: RTCRtpCodec[] = [];
-      const rest: RTCRtpCodec[] = [];
-      for (const codec of caps.codecs) {
-        const mime = String(codec.mimeType ?? '').toLowerCase();
-        if (wantedTokens.includes(mime)) {
-          front.push(codec);
-        } else {
-          rest.push(codec);
-        }
-      }
-      if (front.length > 0) {
-        transceiver.setCodecPreferences([...front, ...rest]);
+      const ranked = wantedTokens.flatMap((token) =>
+        caps.codecs.filter((c) => String(c.mimeType ?? '').toLowerCase() === token),
+      );
+      const rankedSet = new Set(ranked);
+      const rest = caps.codecs.filter((c) => !rankedSet.has(c));
+      if (ranked.length > 0) {
+        transceiver.setCodecPreferences([...ranked, ...rest]);
       }
     } catch {
       /* engine may restrict setCodecPreferences after negotiation or for unsupported codecs */
@@ -1341,7 +1343,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
         modifiedSdpTracks = true;
         this.attachSenderSframeTransformIfSupported(session, sender, t.kind);
         if (t.kind === 'video') {
-          this.applyCodecPreferencesToTransceiver(pc, sender);
+          this.applyCodecPreferencesToTransceiver(pc, sender, kind);
         }
         void this.tuneSender(sender, kind, t.kind, pc);
       } catch {
@@ -1363,7 +1365,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     pc?: RTCPeerConnection,
   ): Promise<void> {
     if (mediaKind === 'video' && pc) {
-      this.applyCodecPreferencesToTransceiver(pc, sender);
+      this.applyCodecPreferencesToTransceiver(pc, sender, kind);
     }
     if (sender.track && mediaKind === 'video') {
       this.applyVideoContentHint(sender.track, kind);
@@ -1646,10 +1648,20 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
       if (matchedStream && eligible) {
         if (prevKind && prevKind !== meta.kind && session.remoteTiles.get(prevKind) === matchedStream.id) {
           this.endRemoteTile(session, prevKind);
+          // If an audio transceiver was provisionally bound to 'voice' before being reclassified as 'screen' audio,
+          // immediately re-bind any remaining true 'voice' stream for this peer so voice playback is uninterrupted.
+          for (const [otherId, otherStream] of session.remoteStreams.entries()) {
+            if (
+              otherId !== matchedStream.id &&
+              session.remoteKinds.get(otherId) === prevKind &&
+              otherStream.getTracks().some((t) => t.readyState !== 'ended')
+            ) {
+              this.bindRemoteTile(session, prevKind, otherStream);
+              break;
+            }
+          }
         }
-        if (prevKind !== meta.kind || session.remoteTiles.get(meta.kind) !== matchedStream.id) {
-          this.bindRemoteTile(session, meta.kind, matchedStream);
-        }
+        this.bindRemoteTile(session, meta.kind, matchedStream);
       }
     }
 
@@ -1690,14 +1702,49 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
 
   private bindRemoteTile(session: PeerSession, kind: MediaTrackKind, stream: MediaStream): void {
     if (!this.isPeerEligibleForMedia(session)) return;
-    session.remoteTiles.set(kind, stream.id);
+
+    // When a screen share carries BOTH a video transceiver and a system-audio transceiver that arrived on
+    // distinct Unified Plan MediaStream objects, merge all live tracks mapped to `kind` into one composite
+    // MediaStream so the screen video track and screen audio track coexist without overwriting each other.
+    let finalStream: MediaStream = stream;
+    if (kind === 'screen' && typeof MediaStream !== 'undefined') {
+      const sameKindStreams = [...session.remoteStreams.values()].filter(
+        (s) =>
+          session.remoteKinds.get(s.id) === 'screen' &&
+          s.getTracks().some((t) => t.readyState !== 'ended'),
+      );
+      if (!sameKindStreams.includes(stream)) {
+        sameKindStreams.push(stream);
+      }
+      if (sameKindStreams.length > 1) {
+        const uniqueTracks = new Map<string, MediaStreamTrack>();
+        for (const s of sameKindStreams) {
+          for (const tr of s.getTracks()) {
+            if (tr.readyState !== 'ended') {
+              uniqueTracks.set(tr.id || `${tr.kind}:${uniqueTracks.size}`, tr);
+            }
+          }
+        }
+        const preferredBase =
+          sameKindStreams.find((s) => s.getVideoTracks().some((t) => t.readyState !== 'ended')) ?? stream;
+        const baseIds = new Set(preferredBase.getTracks().map((t) => t.id));
+        const allAlreadyInBase = [...uniqueTracks.values()].every((t) => baseIds.has(t.id));
+        if (allAlreadyInBase) {
+          finalStream = preferredBase;
+        } else {
+          finalStream = new MediaStream([...uniqueTracks.values()]);
+        }
+      }
+    }
+
+    session.remoteTiles.set(kind, finalStream.id);
     const peerHandle = session.remoteHandle;
     try {
       this.onRemoteTrack?.({
         tileId: `${peerHandle}:${kind}`,
         peerHandle,
         kind,
-        stream,
+        stream: finalStream,
         updatedAtMs: Date.now(),
       });
     } catch {

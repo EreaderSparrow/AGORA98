@@ -3708,24 +3708,54 @@ function serverIdOfCtrlGroup(groupId: string): string {
   return groupId.startsWith('ws-ctrl:') ? groupId.slice('ws-ctrl:'.length) : groupId;
 }
 
+const MAX_PRESENCE_SERVERS_PER_SWEEP = 14;
+let presenceServerSweepCursor = 0;
+
 function allActivePresenceWorkspaceIds(): string[] {
   const ids = new Set<string>();
-  for (const s of servers()) {
-    if (s.id) ids.add(s.id);
+  const activeSrvId = activeServerId();
+  const activeRoom = connectedVoiceRoomId();
+  const allSrvs = servers().filter((s) => Boolean(s.id));
+
+  if (activeSrvId && allSrvs.some((s) => s.id === activeSrvId)) {
+    ids.add(activeSrvId);
+  }
+  if (activeRoom && !activeRoom.startsWith('dm:')) {
+    const voiceSrv = allSrvs.find((s) => s.voiceRooms.some((v) => v.id === activeRoom));
+    if (voiceSrv?.id) ids.add(voiceSrv.id);
+  }
+
+  if (allSrvs.length <= MAX_PRESENCE_SERVERS_PER_SWEEP) {
+    for (const s of allSrvs) ids.add(s.id);
+  } else {
+    const budget = Math.max(1, MAX_PRESENCE_SERVERS_PER_SWEEP - ids.size);
+    const start = presenceServerSweepCursor % allSrvs.length;
+    presenceServerSweepCursor = (start + budget) % allSrvs.length;
+    for (let i = 0; i < allSrvs.length && ids.size < MAX_PRESENCE_SERVERS_PER_SWEEP; i++) {
+      ids.add(allSrvs[(start + i) % allSrvs.length].id);
+    }
+  }
+
+  if (activeRoom?.startsWith('dm:') && installedWorkspaceSecrets.has(activeRoom)) {
+    ids.add(activeRoom);
+  }
+  const curDm = activeDmId();
+  if (curDm && installedWorkspaceSecrets.has(curDm)) {
+    ids.add(curDm);
   }
   for (const f of friendsRaw()) {
-    if (f.dmChannelId && installedWorkspaceSecrets.has(f.dmChannelId)) {
+    if (
+      (f.status ?? 'accepted') === 'accepted' &&
+      f.dmChannelId &&
+      installedWorkspaceSecrets.has(f.dmChannelId)
+    ) {
       ids.add(f.dmChannelId);
     }
   }
   for (const t of dmThreadsAll()) {
-    if (t.id && installedWorkspaceSecrets.has(t.id)) {
+    if (t.id && installedWorkspaceSecrets.has(t.id) && ids.size < 28) {
       ids.add(t.id);
     }
-  }
-  const activeRoom = connectedVoiceRoomId();
-  if (activeRoom?.startsWith('dm:') && installedWorkspaceSecrets.has(activeRoom)) {
-    ids.add(activeRoom);
   }
   return [...ids];
 }
@@ -8093,7 +8123,11 @@ function onRelayBecameLive(): void {
       }
     }
     broadcastPresence(undefined, true);
-    for (const srv of servers()) requestAllHistories(srv.id);
+    const historySrvs = [
+      ...(srvId ? servers().filter((s) => s.id === srvId) : []),
+      ...servers().filter((s) => s.id && s.id !== srvId),
+    ].slice(0, 12);
+    for (const srv of historySrvs) requestAllHistories(srv.id);
   };
   // SSE re-subscription (incl. `ws-ctrl:*` & `friend-inbox:*`) settles a moment after the status flips
   scheduleTransientTimer(run, 400);

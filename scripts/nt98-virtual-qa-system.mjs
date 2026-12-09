@@ -1617,7 +1617,7 @@ export async function main(argv = process.argv.slice(2)) {
   log('▸ static structural invariants');
   checks.push(...tagAll(runStaticProbes(), 'static'));
 
-  const relay = createBlindRelayServer();
+  const relay = createBlindRelayServer({ rateLimit: { burst: 2000, refillPerSec: 1000 } });
   const { url: relayUrl, port: relayPort } = await relay.start(0, '127.0.0.1');
   log(`▸ local blind relay ${relayUrl}`);
   const targets = [];

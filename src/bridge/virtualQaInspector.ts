@@ -1,35 +1,34 @@
 /* ==========================================================================
-   AGORA98 / NT98 — Virtual QA & Pixel-Truth Inspector v2 (`?autotest=qa`)
+   AGORA98 / NT98 — Virtual QA & Pixel-Truth Inspector v3 (`?autotest=qa`)
    --------------------------------------------------------------------------
    Lazily loaded ONLY when `?autotest=qa` is present or `window.__NT98_QA_ENABLE__`
    is truthy (see App.tsx). Zero production startup overhead: every heavy
-   dependency (store, device manager, relay client, updater, vault, WebAudio)
-   is pulled in via dynamic `import()` from inside the probes.
+   dependency (store, device manager, relay client, updater, vault, WebAudio,
+   PopoutShell) is pulled in via dynamic `import()` from inside the probes.
 
-   v2 Probes (each returns structured `QaCheckResult`s, never throws):
+   v3 Launch-Gate Probes (each returns structured `QaCheckResult`s, never throws):
      a) Pixel-Truth Video Surface (`verifyVideoSurface`): Settings Tab 2
         `[data-testid="nt98-settings-camera-preview"] video`, Bottom-Dock Quick
-        Mirror Check + Device Hot-Swap Toast, Stage Camera + Screen Share across
-        BOTH Home Hub and Server view (`top`/`bottom`/`left`/`right`/`floating`/
-        `focused` + Call Theater Mode), and Mobile Call Sheet video cards.
-     b) Chat, Reconnect Anti-Flood & Social Console Mechanics: live Blind Relay
-        `KeystrokeDatagramV1`, backspace, commit, single ✓ receipt, `?replay=1` +
-        `?since=<seq>` reconnect 0-duplicate anti-flood, forged `'accept'`
-        friend-gate rejection, 1-on-1 DM call `presence_bye` cleanup, timed
-        mutes, and P2P Bao-verified file vanish.
-     c) UI Geometry, WCAG 2.2 AA Contrast & Stress Matrix: 0px corners, zero
-        blur, 4-theme WCAG contrast (`>= 4.5:1` text / `>= 3.0:1` borders),
-        `960x600 @ 150%` desktop scale stress, and `375x667` / `667x375` mobile
-        `>= 48px` touch targets & `>= 8px` control gaps.
-     d) Fix #1 Cross-Module Seam Probes: per-peer `0..200%` `RemoteVoicePlayer`
-        gain (`nt98.peer_audio.v1`), PTT `200ms` + granular Retro Cues schema
-        parity (`nt98.voice_ux.v1`), encrypted `.nt98key` Recovery Kit + wrong-
-        passphrase rejection + `localStorage.clear()` Native Vault self-heal
-        across 15+ key families, segmented 20-block `'nt98:apk-update-progress'`
-        bar, StatusBar mIRC update prompt, and Popout Ghost Click-Through HUD.
+        Mirror Check (+ simulated camera error preservation + mid-`await`
+        popover-close track stop + device hot-swap toast), Stage Camera + Screen
+        Share across Home Hub, Server View, AND `EmptyServersPanel` (0 servers),
+        all 5 dock positions (`top`/`bottom`/`left`/`right`/`floating`), Focused
+        Tile, Call Theater Mode, Popout Video Grid (`1`/`2`/`4`/`many`), and
+        Mobile Call Sheet + Rotated `90°`/`270°` Fullscreen Pinch-Zoom Viewer.
+     b) Chat, Bidirectional RFC 8032 Pure-JS <-> WebCrypto Ed25519 Receipt
+        Interop, Reconnect Anti-Flood & Social Console Mechanics.
+     c) UI Geometry, 4-Theme WCAG 2.2 AA Contrast (`>= 4.5:1` / `>= 3.0:1`),
+        `960x600 @ 150%` StatusBar/Dock/Stage Stress, and `375x667` + `915x364`
+        Mobile `>= 48px` Touch Targets, `>= 8px` Gaps (incl. 4 secondary modals
+        & `<Portal>` `NotificationMuteMenu`), and 11-step Android Back Stack.
+     d) OTA Updater (`fetchAllowedReleaseText` + 0-CORS `releaseNotes` fallback,
+        8-phase progress bar, StatusBar -> Settings Tab 7 install feedback) &
+        4-Layer Identity Vault (`nt98.vault_saved_at_ms` 5s LevelDB SIGKILL win,
+        Title-Cased/space 24-word `.nt98key`, stale-account purge, and live
+        `__NT98_REHYDRATE_STORE_FROM_STORAGE__` signal update).
    ========================================================================== */
 
-export const NT98_VIRTUAL_QA_VERSION = 'nt98-virtual-qa-v2';
+export const NT98_VIRTUAL_QA_VERSION = 'nt98-virtual-qa-v3';
 
 export type QaArea = 'video' | 'chat' | 'geometry' | 'updater' | 'identity' | 'seam' | 'env';
 export type QaSeverity = 'blocker' | 'major' | 'minor' | 'info';
@@ -206,10 +205,17 @@ export class QaCollector {
     title: string,
     severity: QaSeverity,
     fn: () => Promise<QaProbeOutcome> | QaProbeOutcome,
+    checkTimeoutMs = 22_000,
   ): Promise<QaCheckResult> {
     const t0 = Date.now();
+    let timer: ReturnType<typeof setTimeout> | null = null;
     try {
-      const out = await fn();
+      const out = await Promise.race<QaProbeOutcome>([
+        Promise.resolve().then(fn),
+        new Promise<QaProbeOutcome>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`check timed out after ${checkTimeoutMs}ms`)), checkTimeoutMs);
+        }),
+      ]);
       const durationMs = Date.now() - t0;
       if (out && typeof out === 'object' && !Array.isArray(out) && 'skip' in out) {
         return this.push({ id, area, title, status: 'skip', severity: 'info', details: out.skip, durationMs, metrics: out.metrics });
@@ -235,6 +241,8 @@ export class QaCollector {
         details: `probe threw: ${err instanceof Error ? err.message : String(err)}`,
         durationMs: Date.now() - t0,
       });
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
   }
 
@@ -365,7 +373,7 @@ export async function verifyVideoSurface(
   if (!hasDom()) return emptyVideoReport(label, ['no DOM in this runtime']);
   const minW = opts.minW ?? 64;
   const minH = opts.minH ?? 48;
-  const timeoutMs = opts.timeoutMs ?? 5000;
+  const timeoutMs = opts.timeoutMs ?? 3500;
   const frameGapMs = opts.frameGapMs ?? 140;
   const lumaMeanMin = opts.lumaMeanMin ?? 5;
   const lumaVarianceMin = opts.lumaVarianceMin ?? 25;
@@ -565,7 +573,7 @@ export function createSyntheticBarcodeStream(
   };
 }
 
-function createSyntheticAudioTrack(): MediaStreamTrack | null {
+function createSyntheticAudioTrack(cleanups?: Array<() => void>): MediaStreamTrack | null {
   const g = globalThis as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext };
   const Ctor = g.AudioContext ?? g.webkitAudioContext;
   if (!Ctor) return null;
@@ -577,7 +585,17 @@ function createSyntheticAudioTrack(): MediaStreamTrack | null {
     const dest = ctx.createMediaStreamDestination();
     osc.connect(gain).connect(dest);
     osc.start();
-    return dest.stream.getAudioTracks()[0] ?? null;
+    const tr = dest.stream.getAudioTracks()[0] ?? null;
+    cleanups?.push(() => {
+      try {
+        tr?.stop();
+      } catch {}
+      try {
+        osc.stop();
+      } catch {}
+      void ctx.close().catch(() => undefined);
+    });
+    return tr;
   } catch {
     return null;
   }
@@ -616,6 +634,7 @@ function installCaptureFallback(opts: { forceSynthetic: boolean; timeoutMs: numb
   const origGum = typeof md.getUserMedia === 'function' ? md.getUserMedia.bind(md) : null;
   const origGdm = typeof md.getDisplayMedia === 'function' ? md.getDisplayMedia.bind(md) : null;
   const synthetic: SyntheticStreamHandle[] = [];
+  const audioCleanups: Array<() => void> = [];
   const state: CaptureFallbackState = {
     usedSynthetic: { camera: 0, screen: 0, mic: 0 },
     restore: () => {
@@ -628,6 +647,7 @@ function installCaptureFallback(opts: { forceSynthetic: boolean; timeoutMs: numb
     },
     stopAll: () => {
       for (const s of synthetic) s.stop();
+      for (const fn of audioCleanups) fn();
     },
   };
 
@@ -641,7 +661,7 @@ function installCaptureFallback(opts: { forceSynthetic: boolean; timeoutMs: numb
     synthetic.push(h);
     state.usedSynthetic[kind] += 1;
     if (withAudio) {
-      const at = createSyntheticAudioTrack();
+      const at = createSyntheticAudioTrack(audioCleanups);
       if (at) {
         h.stream.addTrack(at);
         state.usedSynthetic.mic += 1;
@@ -661,7 +681,7 @@ function installCaptureFallback(opts: { forceSynthetic: boolean; timeoutMs: numb
       }
     }
     if (wantsVideo) return synth('camera', wantsAudio);
-    const at = createSyntheticAudioTrack();
+    const at = createSyntheticAudioTrack(audioCleanups);
     if (!at) throw new Error('synthetic audio unavailable');
     state.usedSynthetic.mic += 1;
     return new MediaStream([at]);
@@ -770,7 +790,7 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
       );
       const rep = await verifyVideoSurface(
         previewBox ? '[data-testid="nt98-settings-camera-preview"] video' : '#nt98-settings-tabpanel video',
-        { label: 'settings-camera-preview', minW: 96, minH: 54, timeoutMs: 6000 },
+        { label: 'settings-camera-preview', minW: 96, minH: 54, timeoutMs: 4500 },
       );
       const failures = [...rep.failures];
       if (!previewBox) failures.unshift('missing [data-testid="nt98-settings-camera-preview"] wrapper');
@@ -807,7 +827,7 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
           label: 'dock-quick-mirror-check',
           minW: 96,
           minH: 54,
-          timeoutMs: 6000,
+          timeoutMs: 4500,
         });
         const failures = [...rep.failures];
         const vid = document.querySelector<HTMLVideoElement>('[data-testid="nt98-dock-mirror-preview"] video');
@@ -826,6 +846,77 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
         return { failures, metrics: metrics as unknown as Record<string, unknown> };
       });
 
+      await col.run(
+        'dock-quick-mirror-error-and-abort',
+        'video',
+        'Bottom-dock Quick Mirror preserves camera error banner & stops late tracks when popover closes mid-await',
+        'major',
+        async () => {
+          const dm = await import('./deviceManager');
+          const origStartCam = dm.deviceManager.startCameraPreview.bind(dm.deviceManager);
+          const failures: string[] = [];
+          try {
+            // (1) Simulated hardware error must remain visible inside the popover (`stopQuickMirror(false)`)
+            dm.deviceManager.startCameraPreview = (async () => {
+              throw new Error('QA simulated camera busy');
+            }) as typeof dm.deviceManager.startCameraPreview;
+            const caret1 = Array.from(
+              document.querySelectorAll<HTMLButtonElement>('button[aria-label="Choose Camera Device"]'),
+            ).find((b) => b.getBoundingClientRect().width > 0);
+            if (!caret1) return 'Bottom-dock camera caret not rendered';
+            caret1.click();
+            const mirrorBtn1 = await waitFor(
+              () => document.querySelector<HTMLButtonElement>('[data-testid="nt98-dock-quick-mirror-check"]'),
+              1500,
+            );
+            if (!mirrorBtn1) return 'Quick Mirror Check button missing';
+            mirrorBtn1.click();
+            const errShown = await waitFor(() => {
+              const pop = document.querySelector('.nt98-device-popover');
+              return pop && (pop.textContent ?? '').includes('QA simulated camera busy') ? true : null;
+            }, 1500);
+            if (!errShown) {
+              failures.push('camera error banner was wiped instead of preserved in .nt98-device-popover');
+            }
+            if (mirrorBtn1.getAttribute('aria-pressed') === 'true') {
+              failures.push('Quick Mirror button stayed aria-pressed=true after startCameraPreview rejection');
+            }
+            window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+            await waitFor(() => !document.querySelector('.nt98-device-popover'), 1200);
+
+            // (2) Closing popover while startCameraPreview is still awaiting must immediately stop late tracks
+            const lateSynth = createSyntheticBarcodeStream({ width: 320, height: 180, fps: 15, label: 'LATE' });
+            let resolveLate!: (s: MediaStream) => void;
+            dm.deviceManager.startCameraPreview = (() =>
+              new Promise<MediaStream>((r) => {
+                resolveLate = r;
+              })) as typeof dm.deviceManager.startCameraPreview;
+            const caret2 = Array.from(
+              document.querySelectorAll<HTMLButtonElement>('button[aria-label="Choose Camera Device"]'),
+            ).find((b) => b.getBoundingClientRect().width > 0);
+            caret2?.click();
+            const mirrorBtn2 = await waitFor(
+              () => document.querySelector<HTMLButtonElement>('[data-testid="nt98-dock-quick-mirror-check"]'),
+              1500,
+            );
+            mirrorBtn2?.click();
+            await sleep(25);
+            window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+            await waitFor(() => !document.querySelector('.nt98-device-popover'), 1200);
+            resolveLate(lateSynth.stream);
+            await sleep(50);
+            const leakedLive = lateSynth.stream.getTracks().filter((t) => t.readyState === 'live').length;
+            if (leakedLive > 0) {
+              failures.push(`mid-await popover close leaked ${leakedLive} live camera track(s)`);
+            }
+            lateSynth.stop();
+          } finally {
+            dm.deviceManager.startCameraPreview = origStartCam;
+          }
+          return failures;
+        },
+      );
+
       await col.run('dock-device-fallback-toast', 'seam', 'Bottom-dock displays & dismisses nt98:device-fallback-notice hot-swap toast', 'major', async () => {
         window.dispatchEvent(
           new CustomEvent('nt98:device-fallback-notice', {
@@ -842,19 +933,34 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
         if (!txt.includes('USB Gaming Headset') || !txt.includes('System Default')) {
           failures.push(`unexpected fallback toast text "${txt}"`);
         }
-        toast.querySelector<HTMLButtonElement>('button[aria-label="Dismiss device notice"]')?.click();
+        // Also verify label-only videoinput fallback formatting
+        window.dispatchEvent(
+          new CustomEvent('nt98:device-fallback-notice', {
+            detail: { kind: 'videoinput', label: 'Built-in FaceTime HD' },
+          }),
+        );
+        await nextFrame();
+        const camTxt = (document.querySelector('[data-testid="nt98-device-fallback-toast"]')?.textContent ?? '').trim();
+        if (!/camera/i.test(camTxt) || !camTxt.includes('Built-in FaceTime HD')) {
+          failures.push(`unexpected videoinput label-only fallback toast "${camTxt}"`);
+        }
+        document
+          .querySelector<HTMLButtonElement>('[data-testid="nt98-device-fallback-toast"] button[aria-label="Dismiss device notice"]')
+          ?.click();
         const gone = await waitFor(
           () => !document.querySelector('[data-testid="nt98-device-fallback-toast"]'),
           1200,
         );
         if (!gone) failures.push('dismiss button did not clear device fallback toast');
-        return { failures, metrics: { text: txt } };
+        return { failures, metrics: { text: txt, cameraText: camTxt } };
       });
     }
 
     // 2) Local camera + screen share stage tiles
-    if (!cameraWasOn) await store.toggleCameraActive();
-    const camOn = await waitFor(() => store.localCameraStream(), 6000);
+    if (!cameraWasOn) {
+      await withTimeout(Promise.resolve(store.toggleCameraActive()), 6000, 'toggleCameraActive').catch(() => undefined);
+    }
+    const camOn = await waitFor(() => store.localCameraStream(), 5000);
     const camByStream = () => videoByStream(store.localCameraStream());
     const camSelector = '[data-tile-id="self:camera"] video';
     const screenSelector = '[data-tile-id="self:screen"] video';
@@ -873,10 +979,14 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
       const canScreen = allowFallback || typeof navigator.mediaDevices?.getDisplayMedia === 'function';
       let screenOn: MediaStream | null = null;
       if (canScreen) {
-        if (!screenWasOn) await store.startLiveUncappedScreenShare();
+        if (!screenWasOn) {
+          await withTimeout(Promise.resolve(store.startLiveUncappedScreenShare()), 6000, 'startLiveUncappedScreenShare').catch(
+            () => undefined,
+          );
+        }
         screenOn = await waitFor(
           () => (store.liveScreenStats().active ? store.liveScreenStream() : null),
-          6000,
+          5000,
         );
       }
 
@@ -910,6 +1020,56 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
           await nextFrame();
           return videoOutcome(await verifyVideoSurface(screenSelector, { label: 'stage-screen-home', ...minDims }));
         });
+      }
+
+      // 2c) EmptyServersPanel (0 servers joined, e.g. active 1-on-1 DM video call): HardwareDock + LiveVoiceScreenDeck persist
+      if (opts.seedThrowawayProfile || !store.hasAnyServer()) {
+        await col.run(
+          'stage-empty-servers-panel',
+          'video',
+          'EmptyServersPanel (0 servers): 5-button hardware dock & live camera/screen stage tiles remain mounted',
+          'blocker',
+          async () => {
+            const snapZero = snapshotStorage();
+            const failures: string[] = [];
+            const hadServers = store.hasAnyServer();
+            try {
+              if (hadServers) {
+                for (const s of [...store.servers()]) {
+                  store.deleteOrLeaveServer(s.id);
+                }
+              }
+              store.setActiveNavMode('server');
+              await nextFrame();
+              await nextFrame();
+              const emptyEl = await waitFor(() => document.querySelector('.nt98-empty-servers'), 2000);
+              if (!emptyEl) return '.nt98-empty-servers did not render when 0 servers are joined';
+              const dock = Array.from(document.querySelectorAll<HTMLElement>('.nt98-user-dock-controls')).find(
+                (d) => d.getBoundingClientRect().width > 0,
+              );
+              if (!dock) failures.push('EmptyServersPanel is missing UserProfileHardwareDock');
+              const repCam = await verifyVideoSurface(camSelector, {
+                label: 'stage-camera-empty-servers',
+                ...minDims,
+              });
+              for (const f of repCam.failures) failures.push(`camera: ${f}`);
+              if (screenOn) {
+                const repScr = await verifyVideoSurface(screenSelector, {
+                  label: 'stage-screen-empty-servers',
+                  ...minDims,
+                });
+                for (const f of repScr.failures) failures.push(`screen: ${f}`);
+              }
+              return { failures, metrics: { cameraLuma: repCam.lumaMean, cameraDelta: repCam.frameDelta } };
+            } finally {
+              if (hadServers) {
+                restoreStorage(snapZero);
+                await store.rehydrateStoreFromStorage();
+                await nextFrame();
+              }
+            }
+          },
+        );
       }
 
       // 3) Magnetic dock modes (top/bottom/left/right/floating) in BOTH Server view and Home Hub + Focused tile mode
@@ -952,9 +1112,9 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
         await col.run('stage-camera-call-theater', 'video', 'Call Theater Mode (Server + Home Hub): camera & screen tiles render live frames', 'blocker', async () => {
           store.setActiveNavMode('server');
           if (store.layoutConfig().mediaStageDock === 'floating') store.updateLayoutConfig({ mediaStageDock: 'top' });
-          await store.toggleVoiceRoom(room.id);
-          const joined = await waitFor(() => store.callActive(), 5000);
-          const theater = await waitFor(() => document.querySelector('.nt98-dock-center.is-call-theater'), 4000);
+          await withTimeout(Promise.resolve(store.toggleVoiceRoom(room.id)), 6000, 'toggleVoiceRoom').catch(() => undefined);
+          const joined = await waitFor(() => store.callActive(), 4500);
+          const theater = await waitFor(() => document.querySelector('.nt98-dock-center.is-call-theater'), 3500);
           const repCam = await verifyVideoSurface(camSelector, { label: 'stage-camera-call-theater', ...minDims });
           const failures = [...repCam.failures];
           if (!joined) failures.unshift(`voice room join failed (hint: ${store.hoverStatusHint() || 'n/a'})`);
@@ -970,7 +1130,7 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
           if (!homeTheater) failures.push('Home Hub .nt98-dock-center.is-call-theater missing during active call');
           const repHome = await verifyVideoSurface(camSelector, { label: 'home-camera-call-theater', ...minDims });
           for (const f of repHome.failures) failures.push(`home-theater: ${f}`);
-          await store.leaveVoiceRoom();
+          await withTimeout(Promise.resolve(store.leaveVoiceRoom()), 3500, 'leaveVoiceRoom').catch(() => undefined);
           const { failures: _f, ...metrics } = repCam;
           void _f;
           return { failures, metrics: metrics as unknown as Record<string, unknown> };
@@ -979,8 +1139,159 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
         col.skip('stage-camera-call-theater', 'video', 'Call Theater Mode camera tile', 'no voice room available / disabled');
       }
 
+      // 5) Popout Video Grid (1 / 2 / 4 / many) + Cross-Window Ghost Click-Through BroadcastChannel Unlock
+      await col.run(
+        'popout-video-grid-1-2-4-many',
+        'video',
+        'PopoutShell stage video grid (data-tile-count 1/2/4/many) renders live frames & restores Ghost Click-Through via BroadcastChannel',
+        'blocker',
+        async () => {
+          const solidWeb = await import('solid-js/web');
+          const solid = await import('solid-js');
+          const popMgrMod = await import('./popoutWindowManager');
+          const popShellMod = await import('../components/PopoutShell');
+          const helperMod = await import('../components/stageLayoutHelper');
+
+          const host = document.createElement('div');
+          host.setAttribute('data-testid', 'nt98-qa-popout-host');
+          Object.assign(host.style, {
+            position: 'fixed',
+            left: '24px',
+            top: '24px',
+            width: '680px',
+            height: '440px',
+            zIndex: '9998',
+            backgroundColor: '#000000',
+          });
+          document.body.appendChild(host);
+
+          let capturedHandlers: {
+            onSnapshot: (s: import('./popoutWindowManager').PopoutSyncSnapshot) => void;
+            onRemoteStream: (tileId: string, stream: MediaStream) => void;
+            onForceClose: () => void;
+          } | null = null;
+          const origConnect = popMgrMod.popoutManager.connectAsPopoutChild.bind(popMgrMod.popoutManager);
+          popMgrMod.popoutManager.connectAsPopoutChild = ((label, handlers) => {
+            if (label.includes('qa-v3-popout')) {
+              capturedHandlers = handlers;
+            }
+            return origConnect(label, handlers);
+          }) as typeof popMgrMod.popoutManager.connectAsPopoutChild;
+
+          const extraStreams: SyntheticStreamHandle[] = [];
+          let disposeRoot: (() => void) | null = null;
+          const failures: string[] = [];
+          const gridMetrics: Record<string, unknown> = {};
+          try {
+            disposeRoot = solidWeb.render(
+              () =>
+                solid.createComponent(popShellMod.PopoutShell, {
+                  kind: 'stage',
+                  targetId: 'qa-v3-popout',
+                  title: 'QA Popout Stage',
+                }),
+              host,
+            );
+            await nextFrame();
+            if (!capturedHandlers) return 'PopoutShell did not register connectAsPopoutChild handlers';
+            const handlers: {
+              onSnapshot: (s: import('./popoutWindowManager').PopoutSyncSnapshot) => void;
+              onRemoteStream: (tileId: string, stream: MediaStream) => void;
+            } = capturedHandlers;
+            handlers.onSnapshot({
+              activeChannelName: '#qa',
+              messages: [],
+              liveTypers: [],
+              transfers: [],
+              callActive: true,
+              micMuted: false,
+              speakerDeafened: false,
+              cameraActive: true,
+              screenActive: true,
+              uiScale: 1,
+              themePreset: 'balanced',
+              accentIntensity: 'subtle',
+            });
+
+            const tileSpecs: Array<[string, '1' | '2' | '4' | 'many', number]> = [
+              ['self:camera', '1', 1],
+              ['self:screen', '2', 2],
+              ['peer1:camera', '4', 3],
+              ['peer2:camera', '4', 4],
+              ['peer3:screen', 'many', 5],
+            ];
+            for (const [tileId, expectedAttr, expectedCells] of tileSpecs) {
+              const sh = createSyntheticBarcodeStream({ width: 320, height: 180, fps: 24, label: tileId });
+              extraStreams.push(sh);
+              handlers.onRemoteStream(tileId, sh.stream);
+              await nextFrame();
+              const grid = await waitFor(
+                () => host.querySelector<HTMLElement>('.nt98-popout-video-grid'),
+                1500,
+              );
+              if (!grid) {
+                failures.push(`${tileId}: .nt98-popout-video-grid missing`);
+                break;
+              }
+              const gotAttr = grid.getAttribute('data-tile-count');
+              const cells = host.querySelectorAll('.nt98-popout-video-cell').length;
+              gridMetrics[`count_${expectedCells}`] = { attr: gotAttr, cells };
+              if (gotAttr !== expectedAttr) {
+                failures.push(`${expectedCells} tiles: data-tile-count="${gotAttr}" !== "${expectedAttr}"`);
+              }
+              if (cells !== expectedCells) {
+                failures.push(`${expectedCells} tiles: rendered ${cells} .nt98-popout-video-cell elements`);
+              }
+              if (expectedCells === 1 || expectedCells === 2 || expectedCells === 4 || expectedCells === 5) {
+                const rep = await verifyVideoSurface(
+                  () => {
+                    const vids = Array.from(host.querySelectorAll<HTMLVideoElement>('.nt98-popout-video-cell video'));
+                    return vids[vids.length - 1] ?? null;
+                  },
+                  { label: `popout-grid-${expectedAttr}`, minW: 80, minH: 45, frameGapMs: 90, timeoutMs: 3000 },
+                );
+                for (const f of rep.failures) failures.push(`grid[${expectedAttr}/${expectedCells}]: ${f}`);
+              }
+            }
+
+            // Verify Ghost Click-Through toggle + cross-window BroadcastChannel('nt98-popout-bus') restoreAllPopoutHudClicks()
+            window.dispatchEvent(
+              new KeyboardEvent('keydown', { key: 'G', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }),
+            );
+            const bannerOn = await waitFor(
+              () => ((host.textContent ?? '').includes('Click-Through ON') ? true : null),
+              1200,
+            );
+            if (!bannerOn) {
+              failures.push('Ctrl+Shift+G did not activate Ghost Click-Through banner in PopoutShell');
+            } else {
+              await helperMod.restoreAllPopoutHudClicks(['popout-stage-qa-v3-popout']);
+              const bannerCleared = await waitFor(
+                () => (!(host.textContent ?? '').includes('Click-Through ON') ? true : null),
+                1500,
+              );
+              if (!bannerCleared) {
+                failures.push('restoreAllPopoutHudClicks() failed to clear PopoutShell Ghost Click-Through state');
+              }
+            }
+          } finally {
+            popMgrMod.popoutManager.connectAsPopoutChild = origConnect;
+            try {
+              disposeRoot?.();
+            } catch {
+              /* ignore */
+            }
+            for (const s of extraStreams) s.stop();
+            host.remove();
+          }
+          return { failures, metrics: gridMetrics };
+        },
+      );
+
       if (!screenWasOn && store.liveScreenStats().active) {
-        await store.stopUncappedScreenShare();
+        await withTimeout(Promise.resolve(store.stopUncappedScreenShare()), 3500, 'stopUncappedScreenShare').catch(
+          () => undefined,
+        );
       }
     } else {
       // Mobile shell (`?mobile=1`): camera/screen cards live in the expanded call stage sheet.
@@ -988,8 +1299,8 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
       const room = store.activeServer()?.voiceRooms?.[0];
       if (store.hasAnyServer() && room) {
         await col.run('mobile-call-camera-card', 'video', 'Mobile call sheet: local camera card renders live frames', 'blocker', async () => {
-          await store.toggleVoiceRoom(room.id);
-          const joined = await waitFor(() => store.callActive(), 5000);
+          await withTimeout(Promise.resolve(store.toggleVoiceRoom(room.id)), 6000, 'toggleVoiceRoom').catch(() => undefined);
+          const joined = await waitFor(() => store.callActive(), 4500);
           if (!joined) return `voice room join failed (hint: ${store.hoverStatusHint() || 'n/a'})`;
           store.setMobileCallSheetExpanded(true);
           await nextFrame();
@@ -997,18 +1308,104 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
             await verifyVideoSurface(() => camByStream() ?? pickVisibleVideo('.nt98-mobile-shell video'), { label: 'mobile-call-camera', ...minDims }),
           );
         });
+        await col.run(
+          'mobile-fullscreen-rotate-pinch-viewer',
+          'video',
+          'Mobile Fullscreen Pinch-Zoom Viewer: live frames, 90°/270° rotate, 1.5x zoom/reset & Android Back exit without call drop',
+          'blocker',
+          async () => {
+            const cardEl = await waitFor(
+              () =>
+                document.querySelector<HTMLElement>(
+                  '[data-testid^="nt98-mobile-video-card-"], .nt98-mobile-shell [data-tile-id="self:camera"]',
+                ),
+              2500,
+            );
+            if (!cardEl) return 'mobile video card [data-testid^="nt98-mobile-video-card-"] not found';
+            cardEl.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, detail: 2 }));
+            const viewer = await waitFor(
+              () => document.querySelector<HTMLElement>('[data-testid="nt98-mobile-fullscreen-viewer"]'),
+              2000,
+            );
+            if (!viewer) return 'double-click on mobile video card did not mount [data-testid="nt98-mobile-fullscreen-viewer"]';
+            const rep0 = await verifyVideoSurface('[data-testid="nt98-mobile-fullscreen-viewer"] video', {
+              label: 'mobile-fullscreen-0deg',
+              minW: 96,
+              minH: 54,
+              frameGapMs: 90,
+            });
+            const failures = [...rep0.failures];
+            const tfEl = viewer.querySelector<HTMLElement>('.nt98-mobile-stream-transform');
+            clickButtonByText(viewer, 'Rotate 90°');
+            await nextFrame();
+            const tf90 = tfEl?.style.transform ?? '';
+            if (!tf90.includes('rotate(90deg)')) {
+              failures.push(`1st Rotate 90° did not apply rotate(90deg) (got "${tf90}")`);
+            }
+            const rep90 = await verifyVideoSurface('[data-testid="nt98-mobile-fullscreen-viewer"] video', {
+              label: 'mobile-fullscreen-90deg',
+              minW: 54,
+              minH: 54,
+              frameGapMs: 80,
+              minViewportRatio: 0.35,
+            });
+            for (const f of rep90.failures) failures.push(`90deg: ${f}`);
+
+            clickButtonByText(viewer, 'Rotate 90°');
+            await nextFrame();
+            const tf270 = tfEl?.style.transform ?? '';
+            if (!tf270.includes('rotate(270deg)')) {
+              failures.push(`2nd Rotate 90° did not apply rotate(270deg) (got "${tf270}")`);
+            }
+            clickButtonByText(viewer, 'Rotate 90°');
+            await nextFrame();
+
+            viewer.querySelector<HTMLButtonElement>('button[aria-label="Zoom in"]')?.click();
+            await nextFrame();
+            if (!(viewer.textContent ?? '').includes('1.5x') || !(tfEl?.style.transform ?? '').includes('scale(1.5)')) {
+              failures.push(`Zoom in (+) did not step zoom to 1.5x (transform="${tfEl?.style.transform ?? ''}")`);
+            }
+            clickButtonByText(viewer, '1x Reset');
+            await nextFrame();
+            if (!(viewer.textContent ?? '').includes('1.0x')) {
+              failures.push('1x Reset did not restore 1.0x zoom');
+            }
+
+            const backFn = (window as unknown as { __NT98_HANDLE_ANDROID_BACK__?: () => boolean }).__NT98_HANDLE_ANDROID_BACK__;
+            if (typeof backFn === 'function') {
+              const consumed = backFn();
+              await nextFrame();
+              if (!consumed) failures.push('__NT98_HANDLE_ANDROID_BACK__ returned false while fullscreen viewer was open');
+              if (document.querySelector('[data-testid="nt98-mobile-fullscreen-viewer"]')) {
+                failures.push('__NT98_HANDLE_ANDROID_BACK__ did not close fullscreen viewer');
+                clickButtonByText(viewer, 'Exit');
+              }
+              if (!store.callActive()) {
+                failures.push('__NT98_HANDLE_ANDROID_BACK__ dropped active voice/video call when exiting fullscreen');
+              }
+            } else {
+              clickButtonByText(viewer, 'Exit');
+            }
+            await nextFrame();
+            return { failures, metrics: { tf90, tf270, lumaMean: rep0.lumaMean } };
+          },
+        );
         await col.run('mobile-call-screen-card', 'video', 'Mobile call sheet: local screen-share card renders live frames', 'blocker', async () => {
           if (!allowFallback && typeof navigator.mediaDevices?.getDisplayMedia !== 'function') {
             return { skip: 'getDisplayMedia unavailable and fallback disabled' };
           }
-          await store.startLiveUncappedScreenShare();
-          const ok = await waitFor(() => store.liveScreenStream() && store.liveScreenStats().active, 6000);
+          await withTimeout(Promise.resolve(store.startLiveUncappedScreenShare()), 6000, 'startLiveUncappedScreenShare').catch(
+            () => undefined,
+          );
+          const ok = await waitFor(() => store.liveScreenStream() && store.liveScreenStats().active, 5000);
           if (!ok) return `screen share did not start (hint: ${store.hoverStatusHint() || 'n/a'})`;
           const rep = await verifyVideoSurface(
             () => videoByStream(store.liveScreenStream()) ?? pickVisibleVideo('.nt98-mobile-shell video'),
             { label: 'mobile-call-screen', ...minDims },
           );
-          await store.stopUncappedScreenShare();
+          await withTimeout(Promise.resolve(store.stopUncappedScreenShare()), 3500, 'stopUncappedScreenShare').catch(
+            () => undefined,
+          );
           return videoOutcome(rep);
         });
       } else {
@@ -1016,7 +1413,7 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
       }
       if (store.callActive()) {
         store.setMobileCallSheetExpanded(false);
-        await store.leaveVoiceRoom();
+        await withTimeout(Promise.resolve(store.leaveVoiceRoom()), 3500, 'leaveVoiceRoom').catch(() => undefined);
       }
     }
 
@@ -1032,8 +1429,14 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
       col.skip('stage-remote-webrtc', 'video', 'Remote WebRTC video tile', 'no remote peer video in this session (run full mode with 2 devices in one call)');
     }
   } finally {
-    if (!screenWasOn && store.liveScreenStats().active) await store.stopUncappedScreenShare();
-    if (!cameraWasOn && store.localCameraStream()) await store.toggleCameraActive();
+    if (!screenWasOn && store.liveScreenStats().active) {
+      await withTimeout(Promise.resolve(store.stopUncappedScreenShare()), 3500, 'stopUncappedScreenShare').catch(
+        () => undefined,
+      );
+    }
+    if (!cameraWasOn && store.localCameraStream()) {
+      await withTimeout(Promise.resolve(store.toggleCameraActive()), 3500, 'toggleCameraActive').catch(() => undefined);
+    }
     if (store.layoutConfig().mediaStageDock !== startedDock) store.updateLayoutConfig({ mediaStageDock: startedDock });
     if (store.activeNavMode() !== startedNav) store.setActiveNavMode(startedNav);
     if (store.settingsModalOpen()) store.closeSettingsModal();
@@ -1312,8 +1715,22 @@ async function probeDesktopScale150Stress(col: QaCollector, store: StoreModule):
       const statusBar = document.querySelector<HTMLElement>('.nt98-statusbar');
       if (statusBar) {
         const sb = statusBar.getBoundingClientRect();
+        metrics.statusBar = [round(sb.width), round(sb.height), statusBar.scrollWidth, statusBar.clientWidth];
         if (sb.bottom > window.innerHeight + 2 || sb.height < 16) {
           failures.push(`150% scale: statusbar clipped (bottom=${round(sb.bottom)}, vh=${window.innerHeight}, h=${round(sb.height)})`);
+        }
+        if (statusBar.scrollWidth > statusBar.clientWidth + 2) {
+          failures.push(`150% scale: statusbar horizontal overflow (scrollWidth=${statusBar.scrollWidth} > clientWidth=${statusBar.clientWidth})`);
+        }
+        const sbCells = Array.from(statusBar.querySelectorAll<HTMLElement>('.nt98-status-cell')).filter(
+          (c) => c.getBoundingClientRect().width > 0,
+        );
+        for (const cell of sbCells) {
+          const cr = cell.getBoundingClientRect();
+          if (cr.bottom > sb.bottom + 2 || cr.top < sb.top - 2 || cr.height < 15) {
+            failures.push(`150% scale: statusbar cell vertically clipped (h=${round(cr.height)}px)`);
+            break;
+          }
         }
       }
 
@@ -1483,7 +1900,7 @@ async function probeMobileTouchTargets(col: QaCollector, store: StoreModule | nu
     const vh = window.innerHeight;
     return Array.from(
       document.querySelectorAll<HTMLElement>(
-        '.nt98-shell.is-mobile button:not([disabled]), .nt98-shell.is-mobile [role="tab"], .nt98-shell.is-mobile select:not([disabled]), .nt98-shell.is-mobile a[href], [role="dialog"] button:not([disabled]), [role="dialog"] [role="tab"]',
+        '.nt98-shell.is-mobile button:not([disabled]), .nt98-shell.is-mobile [role="tab"], .nt98-shell.is-mobile select:not([disabled]), .nt98-shell.is-mobile a[href], [role="dialog"] button:not([disabled]), [role="dialog"] [role="tab"], [role="menu"] button:not([disabled]), [role="menu"] [role="menuitem"]:not([disabled])',
       ),
     ).filter((el) => {
       if (el.getAttribute('data-testid') === 'nt98-qa-autotest-banner') return false;
@@ -1497,6 +1914,7 @@ async function probeMobileTouchTargets(col: QaCollector, store: StoreModule | nu
   const startedTab = store?.mobileActiveTab() ?? 'messages';
   const sizeOffenders: string[] = [];
   const gapOffenders: string[] = [];
+  const popoverOverflowOffenders: string[] = [];
   let checkedCount = 0;
   let pairCount = 0;
 
@@ -1548,19 +1966,68 @@ async function probeMobileTouchTargets(col: QaCollector, store: StoreModule | nu
         await sleep(30);
         await auditView(`tab:${tab}`);
       }
-      store.openSettingsModal('profile');
-      await sleep(40);
-      await auditView('settings:profile');
-      store.openSettingsModal('audio-video');
-      await sleep(40);
-      await auditView('settings:audio-video');
+
+      // Open NotificationMuteMenu (<Portal> [data-testid="nt98-mute-popover"]) on servers tab and verify >=48px, >=8px gaps & viewport fit
+      store.setMobileActiveTab('servers');
+      await sleep(30);
+      const muteTrigger = document.querySelector<HTMLButtonElement>('.nt98-mute-menu-wrap button');
+      if (muteTrigger) {
+        muteTrigger.click();
+        const pop = await waitFor(() => document.querySelector<HTMLElement>('[data-testid="nt98-mute-popover"]'), 1000);
+        if (pop) {
+          await auditView('popover:notification-mute');
+          const pr = pop.getBoundingClientRect();
+          if (pr.top < -1 || pr.bottom > window.innerHeight + 1.5 || pr.left < -1 || pr.right > window.innerWidth + 1.5) {
+            popoverOverflowOffenders.push(
+              `NotificationMuteMenu clipped outside ${window.innerWidth}x${window.innerHeight} (rect=${round(pr.left)},${round(pr.top)}..${round(pr.right)},${round(pr.bottom)})`,
+            );
+          }
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+          await sleep(25);
+        }
+      }
+
+      // Settings modal tabs (profile, audio-video, notifications, updates)
+      for (const sTab of ['profile', 'audio-video', 'notifications', 'updates'] as const) {
+        store.openSettingsModal(sTab);
+        await sleep(40);
+        await auditView(`settings:${sTab}`);
+      }
       store.closeSettingsModal();
+
+      // Secondary modals (Crypto, Relay, Screen Share, Getting Started tabs create + setup)
+      for (const [mLabel, openFn, closeFn] of [
+        ['modal:crypto', () => store.setCryptoModalOpen(true), () => store.setCryptoModalOpen(false)],
+        ['modal:relay', () => store.setRelayModalOpen(true), () => store.setRelayModalOpen(false)],
+        ['modal:screenshare', () => store.setScreenShareModalOpen(true), () => store.setScreenShareModalOpen(false)],
+        ['modal:getting-started', () => store.openGettingStartedModal('create'), () => store.closeGettingStartedModal()],
+        ['modal:getting-started-setup', () => store.openGettingStartedModal('setup'), () => store.closeGettingStartedModal()],
+      ] as Array<[string, () => void, () => void]>) {
+        openFn();
+        await sleep(40);
+        await auditView(mLabel);
+        const dlg = document.querySelector<HTMLElement>('[role="dialog"]');
+        if (dlg) {
+          const dr = dlg.getBoundingClientRect();
+          if (dr.right > window.innerWidth + 2 || dr.bottom > window.innerHeight + 2) {
+            popoverOverflowOffenders.push(
+              `${mLabel} overflows ${window.innerWidth}x${window.innerHeight} (bottom=${round(dr.bottom)}, right=${round(dr.right)})`,
+            );
+          }
+        }
+        closeFn();
+        await sleep(20);
+      }
     } else {
       await auditView('mobile');
     }
   } finally {
     if (store) {
       if (store.settingsModalOpen()) store.closeSettingsModal();
+      store.setCryptoModalOpen(false);
+      store.setRelayModalOpen(false);
+      store.setScreenShareModalOpen(false);
+      store.closeGettingStartedModal();
       store.setMobileActiveTab(startedTab);
     }
   }
@@ -1575,10 +2042,10 @@ async function probeMobileTouchTargets(col: QaCollector, store: StoreModule | nu
     metrics: { viewport: `${window.innerWidth}x${window.innerHeight}`, pairsChecked: pairCount, offenders: gapOffenders.length },
   }));
 
-  await col.run('mobile-safe-areas', 'geometry', 'Mobile chrome bars do not overlap content & stay inside viewport', 'major', () => {
+  await col.run('mobile-safe-areas', 'geometry', 'Mobile chrome bars, modals & popovers stay inside viewport without clipping', 'major', () => {
     const shell = document.querySelector<HTMLElement>('.nt98-mobile-shell');
     if (!shell) return '.nt98-mobile-shell not rendered';
-    const failures: string[] = [];
+    const failures = [...popoverOverflowOffenders];
     const sr = shell.getBoundingClientRect();
     if (sr.width > window.innerWidth + 1) failures.push(`horizontal overflow: shell ${round(sr.width)}px > viewport ${window.innerWidth}px`);
     const tablist = shell.querySelector<HTMLElement>('[role="tablist"]');
@@ -1588,6 +2055,153 @@ async function probeMobileTouchTargets(col: QaCollector, store: StoreModule | nu
     }
     return failures;
   });
+
+  if (store) {
+    await probeMobileAndroidBackStack(col, store);
+  }
+}
+
+async function probeMobileAndroidBackStack(col: QaCollector, store: StoreModule): Promise<void> {
+  await col.run(
+    'mobile-android-back-11-step-stack',
+    'seam',
+    'window.__NT98_HANDLE_ANDROID_BACK__ pops peerAudio -> modals -> sheets -> drill-downs -> tabs -> root false',
+    'major',
+    async () => {
+      const back = (window as unknown as { __NT98_HANDLE_ANDROID_BACK__?: () => boolean }).__NT98_HANDLE_ANDROID_BACK__;
+      if (typeof back !== 'function') {
+        return 'window.__NT98_HANDLE_ANDROID_BACK__ is not registered by MobileAppShell';
+      }
+      const helper = await import('../components/stageLayoutHelper');
+      const startedTab = store.mobileActiveTab();
+      const failures: string[] = [];
+      let stepsVerified = 0;
+      try {
+        // Normalize down to root (Messages -> Chats, no modals/sheets)
+        store.setMobileActiveTab('messages');
+        await nextFrame();
+        for (let guard = 0; guard < 12; guard++) {
+          if (!back()) break;
+          await nextFrame();
+        }
+        if (back() !== false) {
+          failures.push('at root (Messages -> Chats), __NT98_HANDLE_ANDROID_BACK__() did not return false');
+        } else {
+          stepsVerified += 1;
+        }
+
+        // Layer: Open NotificationMuteMenu (<Portal> [data-testid="nt98-mute-popover"]) on Servers tab must dismiss BEFORE popping Servers tab
+        store.setMobileActiveTab('servers');
+        await nextFrame();
+        const muteTrig = document.querySelector<HTMLButtonElement>('.nt98-mute-menu-wrap button');
+        if (muteTrig) {
+          muteTrig.click();
+          const mutePop = await waitFor(() => document.querySelector('[data-testid="nt98-mute-popover"]'), 800);
+          if (mutePop) {
+            const consumedMute = back();
+            await nextFrame();
+            if (!consumedMute || document.querySelector('[data-testid="nt98-mute-popover"]')) {
+              failures.push('back() did not close open NotificationMuteMenu [data-testid="nt98-mute-popover"] first');
+              window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+              await nextFrame();
+            } else if (store.mobileActiveTab() !== 'servers') {
+              failures.push('back() while NotificationMuteMenu was open popped Servers tab instead of only closing the mute menu');
+              store.setMobileActiveTab('servers');
+              await nextFrame();
+            } else {
+              stepsVerified += 1;
+            }
+          }
+        }
+
+        // Layer: Non-root primary tab ('you' -> 'messages') + Servers channel drill-down + bottom sheet
+        store.setMobileActiveTab('servers');
+        await nextFrame();
+        if (store.hasAnyServer()) {
+          // Drill into first text channel on mobile Servers tab
+          const chName = store.activeChannel()?.name;
+          const chBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('.nt98-mobile-shell button')).find((b) =>
+            chName ? (b.textContent ?? '').includes(chName) : (b.textContent ?? '').includes('general'),
+          );
+          if (chBtn) {
+            chBtn.click();
+            await nextFrame();
+            // Open Members or Files bottom sheet if trigger exists
+            const membersBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('.nt98-mobile-shell button')).find(
+              (b) => /members/i.test(b.getAttribute('aria-label') ?? b.textContent ?? ''),
+            );
+            if (membersBtn) {
+              membersBtn.click();
+              await nextFrame();
+              if (!back()) failures.push('back() returned false instead of closing Members bottom sheet');
+              else stepsVerified += 1;
+              await nextFrame();
+            }
+            if (!back()) failures.push('back() returned false instead of closing Server channel chat drill-down');
+            else stepsVerified += 1;
+            await nextFrame();
+          }
+        }
+        if (!back() || store.mobileActiveTab() !== 'messages') {
+          failures.push(`back() from Servers tab did not return to Messages tab (active=${store.mobileActiveTab()})`);
+        } else {
+          stepsVerified += 1;
+        }
+
+        // Layer: Messages sub-tab ('Friends' / 'Add' -> 'Chats')
+        const subTabBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('.nt98-mobile-shell button')).find((b) =>
+          /add friend|\bfriends\b/i.test((b.textContent ?? '').trim()),
+        );
+        if (subTabBtn) {
+          subTabBtn.click();
+          await nextFrame();
+          if (!back()) failures.push('back() returned false on Messages non-chats sub-tab');
+          else stepsVerified += 1;
+          await nextFrame();
+        }
+
+        // Layer: Stacked modals + PeerAudioPopover priority (PeerAudioPopover -> CryptoModal -> SettingsModal -> Root false)
+        store.openSettingsModal('profile');
+        store.setCryptoModalOpen(true);
+        helper.openPeerAudioMenu('qabackpeer', 'QA Back Peer', { x: 100, y: 100 });
+        await nextFrame();
+
+        if (!back() || helper.peerAudioMenu() !== null) {
+          failures.push('step 2 priority failed: back() did not dismiss PeerAudioMenu first');
+        } else {
+          stepsVerified += 1;
+        }
+        if (!store.cryptoModalOpen() || !store.settingsModalOpen()) {
+          failures.push('dismissing PeerAudioMenu prematurely closed underlying modals');
+        }
+        if (!back() || store.cryptoModalOpen()) {
+          failures.push('step 3a failed: back() did not dismiss top CryptoModal');
+        } else {
+          stepsVerified += 1;
+        }
+        if (!store.settingsModalOpen()) {
+          failures.push('dismissing CryptoModal prematurely closed underlying SettingsModal');
+        }
+        if (!back() || store.settingsModalOpen()) {
+          failures.push('step 3b failed: back() did not dismiss SettingsModal');
+        } else {
+          stepsVerified += 1;
+        }
+        await nextFrame();
+        if (back() !== false) {
+          failures.push('after popping all overlays & sub-tabs, back() did not return false at root');
+        } else {
+          stepsVerified += 1;
+        }
+      } finally {
+        helper.closePeerAudioMenu(false);
+        store.setCryptoModalOpen(false);
+        if (store.settingsModalOpen()) store.closeSettingsModal();
+        store.setMobileActiveTab(startedTab);
+      }
+      return { failures, metrics: { stepsVerified } };
+    },
+  );
 }
 
 /* --------------------------------------------------------------------------
@@ -1741,6 +2355,98 @@ export async function probeUpdater(col: QaCollector, opts: { runtime: 'webview' 
   // invoke-failure fallback path, hence minor severity.
   await col.run('platform-asset-detection-macos-arm64', 'updater', 'JS fallback installer detection on Apple Silicon WKWebView (UA says "Intel Mac OS X")', 'minor', () =>
     runMatrix(QA_PLATFORM_UA_MATRIX.filter((r) => r.id === 'macos-arm64-wkwebview')),
+  );
+
+  await col.run(
+    'android-native-sha256sums-and-0cors-fallback',
+    'updater',
+    'checkAppUpdate resolves SHA256SUMS.txt via __NT98_ANDROID__.fetchAllowedReleaseText & 0-CORS releaseNotes fallback when WebView fetch fails CORS',
+    'blocker',
+    async () => {
+      const det = up.detectRecommendedInstaller();
+      const assetName = det.fallbackAsset;
+      const digestNative = '1a2b3c4d'.repeat(8);
+      const digestNotes = '9f8e7d6c'.repeat(8);
+      const sumsUrl = 'https://github.com/agora98/nt98-console/releases/download/v0.6.0/SHA256SUMS.txt';
+
+      const g = globalThis as unknown as {
+        __NT98_ANDROID__?: Record<string, unknown>;
+        window?: { __NT98_ANDROID__?: Record<string, unknown> };
+      };
+      const prevG = g.__NT98_ANDROID__;
+      const prevW = g.window?.__NT98_ANDROID__;
+      const failures: string[] = [];
+
+      const mkCorsFetch = (releaseBody: string): typeof fetch =>
+        (async (input: RequestInfo | URL) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (url.includes('SHA256SUMS')) {
+            throw new TypeError('Failed to fetch (GitHub 302 -> objects.githubusercontent.com CORS)');
+          }
+          return new Response(
+            JSON.stringify({
+              tag_name: 'v0.6.0',
+              html_url: 'https://github.com/agora98/nt98-console/releases/tag/v0.6.0',
+              body: releaseBody,
+              assets: [
+                {
+                  name: assetName,
+                  browser_download_url: `https://github.com/agora98/nt98-console/releases/download/v0.6.0/${assetName}`,
+                },
+                {
+                  name: 'SHA256SUMS.txt',
+                  browser_download_url: sumsUrl,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }) as unknown as typeof fetch;
+
+      try {
+        // (1) Android native allowlisted fetcher wins with 0 CORS calls
+        let nativeFetchedUrl = '';
+        const bridgeWithNative = {
+          ...(prevG ?? prevW ?? {}),
+          fetchAllowedReleaseText: (u: string) => {
+            nativeFetchedUrl = u;
+            return `${digestNative}  ${assetName}\n`;
+          },
+        };
+        g.__NT98_ANDROID__ = bridgeWithNative;
+        if (g.window) g.window.__NT98_ANDROID__ = bridgeWithNative;
+
+        const r1 = await up.checkAppUpdate('0.5.2', mkCorsFetch('Release v0.6.0'));
+        if (nativeFetchedUrl !== sumsUrl) {
+          failures.push(`fetchAllowedReleaseText was not called with ${sumsUrl} (got "${nativeFetchedUrl}")`);
+        }
+        if (r1.sha256Expected !== digestNative) {
+          failures.push(`native fetchAllowedReleaseText sha256Expected="${r1.sha256Expected}" !== "${digestNative}"`);
+        }
+
+        // (2) 0-CORS releaseNotes fallback when native bridge is unavailable/empty AND fetch(SHA256SUMS.txt) throws CORS
+        const bridgeEmpty = {
+          ...(prevG ?? prevW ?? {}),
+          fetchAllowedReleaseText: () => '',
+        };
+        g.__NT98_ANDROID__ = bridgeEmpty;
+        if (g.window) g.window.__NT98_ANDROID__ = bridgeEmpty;
+
+        const notesBody = `### SHA-256 Release Checksums (\`SHA256SUMS.txt\`)\n\n\`\`\`text\n${digestNotes}  ${assetName}\n\`\`\`\n`;
+        const r2 = await up.checkAppUpdate('0.5.2', mkCorsFetch(notesBody));
+        if (r2.sha256Expected !== digestNotes) {
+          failures.push(`0-CORS releaseNotes fallback sha256Expected="${r2.sha256Expected}" !== "${digestNotes}"`);
+        }
+      } finally {
+        if (prevG === undefined) delete g.__NT98_ANDROID__;
+        else g.__NT98_ANDROID__ = prevG;
+        if (g.window) {
+          if (prevW === undefined) delete g.window.__NT98_ANDROID__;
+          else g.window.__NT98_ANDROID__ = prevW;
+        }
+      }
+      return failures;
+    },
   );
 }
 
@@ -1933,8 +2639,130 @@ export async function probeChatMechanics(col: QaCollector, opts: ChatProbeOption
       if (checks !== 1) failures.push(`badge "${r.badge}" has ${checks} checkmarks (must be exactly one ✓)`);
       if (!/^✓ \d{2}:\d{2}:\d{2}$/.test(r.badge)) failures.push(`badge "${r.badge}" not "✓ HH:MM:SS"`);
       if (r.readerHandle !== b.handle) failures.push(`receipt reader ${r.readerHandle} !== ${b.handle}`);
+      if (!r.signed) failures.push('receipt was not Ed25519 signed (signed=false)');
       return { failures, metrics: { badge: r.badge, signed: r.signed } };
     });
+
+    await col.run(
+      'bidirectional-ed25519-fallback-live-relay',
+      'chat',
+      'Live Blind Relay: WebCrypto Ed25519 peer <-> NotSupportedError pure-JS RFC 8032 peer bidirectional ✓ receipts & forgery rejection',
+      'blocker',
+      async () => {
+        const subtle = crypto.subtle as SubtleCrypto & {
+          importKey: typeof crypto.subtle.importKey;
+          verify: typeof crypto.subtle.verify;
+        };
+        const origImportKey = subtle.importKey.bind(subtle);
+        const origVerify = subtle.verify.bind(subtle);
+
+        const seedDesktopHex = Array.from(hexBytes(32))
+          .map((x) => x.toString(16).padStart(2, '0'))
+          .join('');
+        const seedAndroidHex = Array.from(hexBytes(32))
+          .map((x) => x.toString(16).padStart(2, '0'))
+          .join('');
+        await a.setIdentitySeed(seedDesktopHex);
+
+        let androidBundle!: Awaited<ReturnType<typeof relay.deriveIdentityKeyBundle>>;
+        try {
+          subtle.importKey = (async (...args: Parameters<SubtleCrypto['importKey']>) => {
+            const alg = args[2] as { name?: string } | string;
+            const name = typeof alg === 'string' ? alg : alg?.name;
+            if (name === 'Ed25519') {
+              throw new DOMException('Algorithm Ed25519 is not supported', 'NotSupportedError');
+            }
+            return origImportKey(...args);
+          }) as typeof crypto.subtle.importKey;
+          androidBundle = await relay.deriveIdentityKeyBundle(seedAndroidHex);
+        } finally {
+          subtle.importKey = origImportKey;
+        }
+
+        const receiptsAndroid: Array<{ messageId: string; badge: string; readerHandle: string; signed: boolean }> = [];
+        const d = mk(`qaandroid${tag}`);
+        d.setIdentityBundle(androidBundle);
+        d.setHandlers({
+          onReceipt: (r) =>
+            receiptsAndroid.push({
+              messageId: r.messageId,
+              badge: r.badge,
+              readerHandle: r.readerHandle,
+              signed: r.signed,
+            }),
+        });
+        const pd = await d.setRelayUrl(relayUrl);
+        if (!pd.ok) return `android133 peer probe failed: ${pd.error ?? ''}`;
+        d.start();
+        if (!(await waitFor(() => d.isLive(), 5000))) return 'android133 peer never went live';
+        await sleep(120);
+        await d.sendHello();
+        await a.sendHello();
+        await sleep(120);
+
+        const failures: string[] = [];
+        if (androidBundle.edPrivateKey !== null) {
+          failures.push('simulated Android Chromium 133 bundle still had non-null CryptoKey edPrivateKey');
+        }
+
+        // Direction 1: Android pure-JS RFC 8032 signs receipt -> Desktop WebCrypto verifies
+        const msgId1 = `qa-ed-d2a-${tag}`;
+        await a.sendAppMessage(ch, msgId1, 'desktop-to-android', Date.now());
+        await d.sendReceipt(ch, msgId1, Date.now());
+        const r1 = await waitFor(() => receiptsA.find((x) => x.messageId === msgId1), 3000);
+        if (!r1) failures.push('Desktop peer never received pure-JS RFC 8032 signed receipt from Android peer');
+        else if (!r1.signed) failures.push('pure-JS RFC 8032 receipt arrived with signed=false');
+
+        // Direction 2: Desktop WebCrypto signs receipt -> Android verifies under Ed25519 NotSupportedError
+        const msgId2 = `qa-ed-a2d-${tag}`;
+        await d.sendAppMessage(ch, msgId2, 'android-to-desktop', Date.now());
+        try {
+          subtle.importKey = (async (...args: Parameters<SubtleCrypto['importKey']>) => {
+            const alg = args[2] as { name?: string } | string;
+            const name = typeof alg === 'string' ? alg : alg?.name;
+            if (name === 'Ed25519') {
+              throw new DOMException('Algorithm Ed25519 is not supported', 'NotSupportedError');
+            }
+            return origImportKey(...args);
+          }) as typeof crypto.subtle.importKey;
+          subtle.verify = (async (...args: Parameters<SubtleCrypto['verify']>) => {
+            const alg = args[0] as { name?: string } | string;
+            const name = typeof alg === 'string' ? alg : alg?.name;
+            if (name === 'Ed25519') {
+              throw new DOMException('Algorithm Ed25519 is not supported', 'NotSupportedError');
+            }
+            return origVerify(...args);
+          }) as typeof crypto.subtle.verify;
+          await a.sendReceipt(ch, msgId2, Date.now());
+          const r2 = await waitFor(() => receiptsAndroid.find((x) => x.messageId === msgId2), 3000);
+          if (!r2) failures.push('Android NotSupportedError peer never accepted WebCrypto Ed25519 receipt from Desktop');
+          else if (!r2.signed) failures.push('Desktop -> Android receipt arrived with signed=false');
+        } finally {
+          subtle.importKey = origImportKey;
+          subtle.verify = origVerify;
+        }
+
+        // Direction 3: Forged / 1-bit tampered Ed25519 signature over live relay MUST be dropped
+        const origSign = androidBundle.signBytes;
+        const forgedMsgId = `qa-ed-forged-${tag}`;
+        try {
+          androidBundle.signBytes = async (bytes: Uint8Array) => {
+            const real = await origSign(bytes);
+            const bad = real.slice();
+            bad[0] ^= 0x80;
+            return bad;
+          };
+          await d.sendReceipt(ch, forgedMsgId, Date.now());
+          await sleep(250);
+          if (receiptsA.some((x) => x.messageId === forgedMsgId)) {
+            failures.push('forged 1-bit corrupted Ed25519 viewport_receipt signature was accepted!');
+          }
+        } finally {
+          androidBundle.signBytes = origSign;
+        }
+        return failures;
+      },
+    );
 
     await col.run('late-join-history-replay', 'chat', 'Late joiner receives prior encrypted message (replayed:true), drops ephemeral _ctrl, and ?since=<seq> reconnect delivers 0 duplicates', 'major', async () => {
       const cMsgs: Array<{ id: string; text: string; replayed: boolean }> = [];
@@ -2068,9 +2896,20 @@ async function probeLiveForgedAcceptAndDmCallDisconnect(
         if (!hasDom() && store.relayStatus().mode !== 'LIVE') {
           disposeRuntime = store.initConsoleRuntime();
         }
+        const normRelay = relayUrl.replace(/\/+$/, '');
         const probeRes = await store.connectToRelayEndpoint(relayUrl);
         if (!probeRes.ok) return `store failed to connect to ${relayUrl}: ${probeRes.error ?? ''}`;
-        await waitFor(() => store.relayStatus().mode === 'LIVE', 5000);
+        let onTargetRelay = await waitFor(
+          () => store.relayStatus().mode === 'LIVE' && (store.relayStatus().baseUrl ?? '').replace(/\/+$/, '') === normRelay,
+          3500,
+        );
+        if (!onTargetRelay) {
+          await store.connectToRelayEndpoint(relayUrl);
+          onTargetRelay = await waitFor(
+            () => store.relayStatus().mode === 'LIVE' && (store.relayStatus().baseUrl ?? '').replace(/\/+$/, '') === normRelay,
+            3500,
+          );
+        }
         await sleep(150);
 
         const myInvite = relay.parseFriendInviteUri(store.myFriendInviteUri());
@@ -2421,24 +3260,30 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
   const relayMod = await import('./liveRelayClient');
   const store = await loadStore();
 
-  // 0) Android Chromium 133 / WebCrypto-Ed25519-unavailable ViewportRenderReceiptV1 interop
+  // 0) Android Chromium 133 / WebCrypto-Ed25519-unavailable ViewportRenderReceiptV1 interop & forgery rejection
   await col.run(
     'receipt-ed25519-fallback-interop',
     'seam',
-    'ViewportRenderReceiptV1 signature interop when WebCrypto Ed25519 is unavailable (Android Chromium 133 WebView)',
+    'ViewportRenderReceiptV1 RFC 8032 pure-JS <-> WebCrypto Ed25519 signature interop & forgery rejection',
     'blocker',
     async () => {
       const subtle = crypto.subtle as SubtleCrypto & {
         importKey: typeof crypto.subtle.importKey;
+        verify: typeof crypto.subtle.verify;
       };
       const origImportKey = subtle.importKey.bind(subtle);
-      const uniqueSeedHex = Array.from(hexBytes(32))
+      const origVerify = subtle.verify.bind(subtle);
+      const seedA = Array.from(hexBytes(32))
+        .map((x) => x.toString(16).padStart(2, '0'))
+        .join('');
+      const seedB = Array.from(hexBytes(32))
         .map((x) => x.toString(16).padStart(2, '0'))
         .join('');
       const failures: string[] = [];
-      let fallbackBundle: Awaited<ReturnType<typeof relayMod.deriveIdentityKeyBundle>> | null = null;
+
+      const nativeBundleB = await relayMod.deriveIdentityKeyBundle(seedB);
+      let fallbackBundleA!: Awaited<ReturnType<typeof relayMod.deriveIdentityKeyBundle>>;
       try {
-        // Simulate Android 14/15 System WebView (Chromium 133) where WebCrypto Ed25519 throws NotSupportedError
         subtle.importKey = (async (...args: Parameters<SubtleCrypto['importKey']>) => {
           const alg = args[2] as { name?: string } | string;
           const name = typeof alg === 'string' ? alg : alg?.name;
@@ -2447,21 +3292,248 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
           }
           return origImportKey(...args);
         }) as typeof crypto.subtle.importKey;
-        fallbackBundle = await relayMod.deriveIdentityKeyBundle(uniqueSeedHex);
+        fallbackBundleA = await relayMod.deriveIdentityKeyBundle(seedA);
       } finally {
         subtle.importKey = origImportKey;
       }
 
-      // If edPrivateKey is null (Android Chromium 133), signReceiptBody currently attaches fallbackBundle.publicKeyHex +
-      // symmetric HMAC-SHA256 bytes, which verifyEd25519Signature rejects on BOTH Desktop and Android (dropping 100% of ✓ receipts!).
-      if (fallbackBundle && fallbackBundle.edPrivateKey === null) {
-        const msg = new TextEncoder().encode(JSON.stringify({ message_id: 'qa-rcpt', display_badge: '✓ 12:00:00' }));
-        const sig = await fallbackBundle.signBytes(msg);
-        const desktopAccepted = await relayMod.verifyEd25519Signature(fallbackBundle.publicKeyHex, msg, sig);
-        if (!desktopAccepted) {
+      const msg = new TextEncoder().encode(JSON.stringify({ message_id: 'qa-rcpt', display_badge: '✓ 12:00:00' }));
+      const sigPure = await fallbackBundleA.signBytes(msg);
+      const desktopAccepted = await relayMod.verifyEd25519Signature(fallbackBundleA.publicKeyHex, msg, sigPure);
+      if (!desktopAccepted) {
+        failures.push('WebCrypto/default verifyEd25519Signature rejected pure-JS RFC 8032 signature');
+      }
+
+      const sigNativeB = await nativeBundleB.signBytes(msg);
+      try {
+        subtle.importKey = (async (...args: Parameters<SubtleCrypto['importKey']>) => {
+          const alg = args[2] as { name?: string } | string;
+          const name = typeof alg === 'string' ? alg : alg?.name;
+          if (name === 'Ed25519') {
+            throw new DOMException('Algorithm Ed25519 is not supported', 'NotSupportedError');
+          }
+          return origImportKey(...args);
+        }) as typeof crypto.subtle.importKey;
+        subtle.verify = (async (...args: Parameters<SubtleCrypto['verify']>) => {
+          const alg = args[0] as { name?: string } | string;
+          const name = typeof alg === 'string' ? alg : alg?.name;
+          if (name === 'Ed25519') {
+            throw new DOMException('Algorithm Ed25519 is not supported', 'NotSupportedError');
+          }
+          return origVerify(...args);
+        }) as typeof crypto.subtle.verify;
+
+        const androidAccepted = await relayMod.verifyEd25519Signature(nativeBundleB.publicKeyHex, msg, sigNativeB);
+        if (!androidAccepted) {
+          failures.push('pure-JS RFC 8032 verifyEd25519Signature rejected native WebCrypto Ed25519 signature');
+        }
+        const tampered = sigNativeB.slice();
+        tampered[9] ^= 0x01;
+        if (await relayMod.verifyEd25519Signature(nativeBundleB.publicKeyHex, msg, tampered)) {
+          failures.push('pure-JS RFC 8032 verifyEd25519Signature accepted a 1-bit tampered signature');
+        }
+        if (await relayMod.verifyEd25519Signature(fallbackBundleA.publicKeyHex, msg, sigNativeB)) {
+          failures.push('pure-JS RFC 8032 verifyEd25519Signature accepted a signature under the wrong public key');
+        }
+      } finally {
+        subtle.importKey = origImportKey;
+        subtle.verify = origVerify;
+      }
+
+      const tamperedPure = sigPure.slice();
+      tamperedPure[31] ^= 0x04;
+      if (await relayMod.verifyEd25519Signature(fallbackBundleA.publicKeyHex, msg, tamperedPure)) {
+        failures.push('verifyEd25519Signature accepted tampered pure-JS signature');
+      }
+      return failures;
+    },
+  );
+
+  // 0b) Pure-JS RFC 8032 small-order 8-torsion public key rejection parity with WebCrypto Ed25519
+  await col.run(
+    'ed25519-small-order-pubkey-rejection',
+    'seam',
+    'Pure-JS RFC 8032 verifyEd25519Signature rejects 8-torsion small-order public keys ((0,1) & (0,-1)) matching WebCrypto',
+    'major',
+    async () => {
+      const subtle = crypto.subtle as SubtleCrypto & {
+        importKey: typeof crypto.subtle.importKey;
+        verify: typeof crypto.subtle.verify;
+      };
+      const origImportKey = subtle.importKey.bind(subtle);
+      const origVerify = subtle.verify.bind(subtle);
+      const msg = new TextEncoder().encode('nt98-small-order-check');
+      // trivial signature R = (0, 1) [01 00..00], S = 0 [00..00]
+      const trivialSig = new Uint8Array(64);
+      trivialSig[0] = 0x01;
+      const identityPubHex = `01${'00'.repeat(31)}`; // (0, 1) order 1
+      const order2PubHex = `ec${'ff'.repeat(30)}7f`; // (0, -1) order 2
+      const failures: string[] = [];
+      try {
+        subtle.importKey = (async (...args: Parameters<SubtleCrypto['importKey']>) => {
+          const alg = args[2] as { name?: string } | string;
+          const name = typeof alg === 'string' ? alg : alg?.name;
+          if (name === 'Ed25519') {
+            throw new DOMException('Algorithm Ed25519 is not supported', 'NotSupportedError');
+          }
+          return origImportKey(...args);
+        }) as typeof crypto.subtle.importKey;
+        subtle.verify = (async (...args: Parameters<SubtleCrypto['verify']>) => {
+          const alg = args[0] as { name?: string } | string;
+          const name = typeof alg === 'string' ? alg : alg?.name;
+          if (name === 'Ed25519') {
+            throw new DOMException('Algorithm Ed25519 is not supported', 'NotSupportedError');
+          }
+          return origVerify(...args);
+        }) as typeof crypto.subtle.verify;
+
+        if (await relayMod.verifyEd25519Signature(identityPubHex, msg, trivialSig)) {
+          failures.push('pure-JS ed25519VerifyPure accepted order-1 identity public key (0,1) with trivial signature');
+        }
+        if (await relayMod.verifyEd25519Signature(order2PubHex, msg, trivialSig)) {
+          failures.push('pure-JS ed25519VerifyPure accepted order-2 torsion public key (0,-1) with trivial signature');
+        }
+      } finally {
+        subtle.importKey = origImportKey;
+        subtle.verify = origVerify;
+      }
+      return failures;
+    },
+  );
+
+  // 0c) LiveRelayClient.start() vs setRelayUrl() concurrent connectCycle() cancellation check
+  await col.run(
+    'relay-start-vs-setrelayurl-race',
+    'seam',
+    'LiveRelayClient.start() followed immediately by setRelayUrl() cancels stale start() connectCycle without overwriting LIVE -> SIM',
+    'major',
+    async () => {
+      const g = globalThis as unknown as { fetch: typeof fetch; EventSource?: typeof EventSource };
+      const origFetch = g.fetch;
+      const OrigEventSource = g.EventSource;
+      const client = new relayMod.LiveRelayClient(`qarace${Date.now().toString(36).slice(-4)}`);
+      let lastBaseUrl: string | null = null;
+      let lastMode: string | null = null;
+      client.setHandlers({
+        onStatus: (st) => {
+          lastBaseUrl = st.baseUrl;
+          lastMode = st.mode;
+        },
+      });
+      const localFastRelay = 'http://127.0.0.1:65431';
+      const failures: string[] = [];
+      try {
+        g.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (url.includes('/__nt98_qa_report')) {
+            return origFetch(input, init);
+          }
+          if (url.startsWith(localFastRelay)) {
+            if (url.includes('/health')) {
+              return new Response(
+                JSON.stringify({
+                  ok: true,
+                  service: 'nt98-blind-relay',
+                  version: '0.5.2',
+                  active_subscribers: 1,
+                  routed_envelopes: 0,
+                  routed_datagrams: 0,
+                  routed_sframe_packets: 0,
+                  routed_p2p_chunks: 0,
+                  cas_epoch_conflicts_rejected: 0,
+                  memory_rss_mb: 12,
+                }),
+                {
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                },
+              );
+            }
+            if (url.includes('/v1/blind/inspect')) {
+              return new Response(
+                JSON.stringify({
+                  ok: true,
+                  active_routing_tags: [],
+                  recent_opaque_envelopes: [],
+                  zero_plaintext_verified: true,
+                }),
+                {
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                },
+              );
+            }
+            return new Response(JSON.stringify({ ok: true, seq: 1 }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          // Default public/local fallback probe from start() takes 60ms per candidate and fails offline
+          await sleep(60);
+          throw new TypeError('offline default relay');
+        }) as unknown as typeof fetch;
+
+        class FastMockEventSource {
+          readonly url: string = '';
+          readyState = 1;
+          onerror: ((ev: Event) => void) | null = null;
+          onopen: ((ev: Event) => void) | null = null;
+          onmessage: ((ev: MessageEvent) => void) | null = null;
+          private closed = false;
+
+          constructor(esUrl: string | URL) {
+            const s = String(esUrl);
+            if (!s.startsWith(localFastRelay) && OrigEventSource) {
+              return new OrigEventSource(esUrl) as unknown as FastMockEventSource;
+            }
+            this.url = s;
+            setTimeout(() => {
+              if (!this.closed) this.onopen?.({ type: 'open' } as Event);
+            }, 2);
+          }
+
+          addEventListener(type: string, listener: (ev: MessageEvent<string>) => void): void {
+            if (type === 'ready' && !this.closed) {
+              setTimeout(() => {
+                if (!this.closed) listener({ type: 'ready', data: '{}' } as MessageEvent<string>);
+              }, 4);
+            }
+          }
+
+          removeEventListener(): void {
+            /* noop */
+          }
+
+          close(): void {
+            this.closed = true;
+            this.readyState = 2;
+          }
+        }
+        g.EventSource = FastMockEventSource as unknown as typeof EventSource;
+
+        client.start();
+        const res = await client.setRelayUrl(localFastRelay);
+        if (!res.ok) failures.push(`setRelayUrl(${localFastRelay}) returned ok=false`);
+        const wentLive = await waitFor(() => client.isLive(), 1000, 20);
+        if (!wentLive) {
+          failures.push(`setRelayUrl(${localFastRelay}) did not reach LIVE state before start() race completed`);
+        }
+        // Wait for the earlier unawaited start() connectCycle() (60ms * up to 4 candidates = <=240ms) to finish
+        await sleep(360);
+        if (!client.isLive() || lastBaseUrl !== localFastRelay || lastMode !== 'LIVE') {
           failures.push(
-            'WebCrypto Ed25519-unavailable fallback (Android Chromium 133): deriveIdentityKeyBundle sets edPrivateKey=null and signs viewport_receipt with symmetric HMAC-SHA256 + pub, which verifyEd25519Signature rejects on both Android and Desktop (100% of ✓ read receipts dropped on Android!)',
+            `stale start() connectCycle overwrote LIVE setRelayUrl state (isLive=${client.isLive()}, mode=${lastMode ?? 'null'}, baseUrl=${lastBaseUrl ?? 'null'})`,
           );
+        }
+      } finally {
+        try {
+          client.stop();
+        } catch {
+          /* ignore */
+        }
+        g.fetch = origFetch;
+        if (OrigEventSource !== undefined) {
+          g.EventSource = OrigEventSource;
         }
       }
       return failures;
@@ -2520,8 +3592,27 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
           );
         }
 
-        // Reset-to-100% + bare storage/recovery re-hydration check:
-        // stageLayoutHelper deletes default 100%/unmuted entries from localStorage['nt98.peer_audio.v1'].
+        // UI 100% reset check: setPeerAudioPref(100, false) must purge key from storage & reset engine + GainNode to 1.0
+        helper.setPeerAudioPref(handle, { volumePct: 100, muted: false });
+        if (typeof localStorage !== 'undefined') {
+          const rawMap = JSON.parse(localStorage.getItem('nt98.peer_audio.v1') ?? '{}') as Record<string, unknown>;
+          if (handle in rawMap) {
+            failures.push('100%/unmuted reset did not purge default entry from nt98.peer_audio.v1');
+          }
+        }
+        const specReset = media.getPeerAudioGainSpec(handle);
+        if (specReset.volumePct !== 100 || specReset.muted !== false) {
+          failures.push(`100% reset left getPeerAudioGainSpec at ${specReset.volumePct}% muted=${specReset.muted}`);
+        }
+        if (typeof window === 'undefined') {
+          // Pure Node has no window CustomEvent listener; playing next packet must read the reset 1.0 gain
+          player.setPeerVolume(handle, specReset.volumePct, specReset.muted);
+        }
+        if (Math.abs(peerGain.value - 1.0) > 0.02) {
+          failures.push(`100% reset left live GainNode at ${round(peerGain.value, 3)}`);
+        }
+
+        // Bare storage/recovery clear re-hydration check
         media.setPeerAudioGain(handle, 175, true);
         if (typeof localStorage !== 'undefined') {
           localStorage.setItem('nt98.peer_audio.v1', '{}');
@@ -2544,14 +3635,15 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
     },
   );
 
-  // 2) PTT (200ms release delay) & Retro Console Audio Cues (`nt98.voice_ux.v1` + `nt98:voice-ux-update`)
+  // 2) PTT (200ms release delay + VoiceEngine isPttTransmitting KeyV gate) & Retro Console Audio Cues
   await col.run(
     'voice-ux-ptt-cues',
     'seam',
-    'SettingsModal <-> liveMediaWebAudio nt98.voice_ux.v1 schema compatibility (PTT 200ms + granular cueJoin/cueLeave/cueMute)',
+    'SettingsModal <-> liveMediaWebAudio nt98.voice_ux.v1 schema, PTT KeyV 200ms hold gate & granular cueJoin/cueLeave/cueMute',
     'major',
     async () => {
       const snap = snapshotStorage();
+      let ve: InstanceType<typeof media.VoiceEngine> | null = null;
       const failures: string[] = [];
       try {
         // Exact payload written by SettingsModal.tsx updateVoiceUxPrefs() when user sets PTT KeyV 200ms and unchecks Mute chimes (`cueMute: false`)
@@ -2584,6 +3676,25 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
           failures.push('matchesPttKeyEvent failed on Space');
         }
 
+        // Verify VoiceEngine PTT isPttTransmitting() fallback gate & 200ms release hold delay
+        ve = new media.VoiceEngine({ onMeter: () => undefined, onFrame: () => undefined });
+        if (ve.isPttTransmitting() !== false) {
+          failures.push('VoiceEngine.isPttTransmitting() was true while PTT KeyV was NOT held (fallback frames would leak!)');
+        }
+        ve.setPttPressed(true);
+        if (ve.isPttTransmitting() !== true) {
+          failures.push('VoiceEngine.isPttTransmitting() stayed false after setPttPressed(true)');
+        }
+        ve.setPttPressed(false);
+        await sleep(50);
+        if (ve.isPttTransmitting() !== true) {
+          failures.push('VoiceEngine.isPttTransmitting() dropped before 200ms PTT release delay elapsed');
+        }
+        await sleep(200);
+        if (ve.isPttTransmitting() !== false) {
+          failures.push('VoiceEngine.isPttTransmitting() stayed true after 200ms PTT release delay expired');
+        }
+
         // Granular per-cue check: cueJoin=true MUST play 'join', while cueMute=false MUST suppress 'mute'!
         const joinCtx = createInspectableMockAudioContext();
         const playedJoin = await media.playRetroSoundCue('join', { ctx: joinCtx.ctx });
@@ -2607,6 +3718,11 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
           }
         }
       } finally {
+        try {
+          await ve?.stop();
+        } catch {
+          /* ignore */
+        }
         restoreStorage(snap);
       }
       return failures;
@@ -2625,6 +3741,7 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
         __NT98_ANDROID__?: Record<string, unknown>;
         window?: {
           __NT98_ANDROID__?: Record<string, unknown>;
+          __NT98_REHYDRATE_STORE_FROM_STORAGE__?: () => Promise<boolean> | boolean;
           dispatchEvent?: (ev: unknown) => boolean;
           addEventListener?: () => void;
           removeEventListener?: () => void;
@@ -2633,6 +3750,7 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
       const prevAndroidGlobal = g.__NT98_ANDROID__;
       const createdTempWindow = typeof g.window === 'undefined';
       const prevAndroidWin = g.window?.__NT98_ANDROID__;
+      const prevRehydrateHook = g.window?.__NT98_REHYDRATE_STORE_FROM_STORAGE__;
       let mockNativeVaultJson = '';
       const mockBridge = {
         ...(prevAndroidGlobal ?? {}),
@@ -2656,6 +3774,8 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
         };
       } else if (g.window) {
         g.window.__NT98_ANDROID__ = mockBridge;
+        // Suppress live signal rehydration while synthetic probe keys are in storage; tested dedicatedly below
+        g.window.__NT98_REHYDRATE_STORE_FROM_STORAGE__ = () => false;
       }
 
       const failures: string[] = [];
@@ -2685,8 +3805,8 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
         }
 
         // Flush to Native Vault, wipe localStorage completely, and verify self-heal restores all 16 keys!
-        const synced = await vault.syncToNativeVaultNow();
-        if (!synced || !mockNativeVaultJson) {
+        const synced = await vault.syncToNativeVaultNow({ allowLabSession: true, force: true });
+        if (!synced.ok || !mockNativeVaultJson) {
           failures.push('syncToNativeVaultNow() did not persist snapshot to native vault bridge');
         }
         localStorage.clear();
@@ -2695,6 +3815,7 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
         const healed = await vault.selfHealStorageFromNativeVault({ allowLabSession: true });
         if (!healed.restored) failures.push(`selfHealStorageFromNativeVault() returned restored=false (source=${healed.source})`);
         for (const [k, want] of Object.entries(seededEntries)) {
+          if (k === vault.VAULT_SAVED_AT_STORAGE_KEY) continue;
           const got = localStorage.getItem(k);
           if (got !== want) {
             failures.push(`self-heal mismatch on key "${k}" (got=${got === null ? 'null' : 'diff'})`);
@@ -2709,7 +3830,7 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
           failures.push('encrypted .nt98key leaked plaintext storage values');
         }
 
-        const wrongRes = await vault.importEncrypted(kit, 'wrong-passphrase-attempt',);
+        const wrongRes = await vault.importEncrypted(kit, 'wrong-passphrase-attempt');
         if (wrongRes.ok || !wrongRes.invalidPassphrase) {
           failures.push(`wrong passphrase was not rejected with invalidPassphrase=true (ok=${wrongRes.ok})`);
         }
@@ -2738,6 +3859,8 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
         } else if (g.window) {
           if (prevAndroidWin === undefined) delete g.window.__NT98_ANDROID__;
           else g.window.__NT98_ANDROID__ = prevAndroidWin;
+          if (prevRehydrateHook === undefined) delete g.window.__NT98_REHYDRATE_STORE_FROM_STORAGE__;
+          else g.window.__NT98_REHYDRATE_STORE_FROM_STORAGE__ = prevRehydrateHook;
         }
         restoreStorage(snap);
       }
@@ -2745,12 +3868,168 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
     },
   );
 
-  // 4) In-WebView UI Seam Probe: Segmented 20-block `nt98:apk-update-progress` bar across all 6 MainActivity.kt phases
+  // 3b) Fix #2 Vault Torture Probe: 5s LevelDB SIGKILL watermark win, Title-Case/space 24-word .nt98key, stale-account purge & live signal rehydrate
+  await col.run(
+    'leveldb-watermark-phrase-purge-rehydrate',
+    'identity',
+    '5s LevelDB SIGKILL nt98.vault_saved_at_ms newer-vault win, Title-Case/space 24-word decrypt, stale-key purge & live __NT98_REHYDRATE_STORE_FROM_STORAGE__',
+    'blocker',
+    async () => {
+      if (typeof localStorage === 'undefined') return { skip: 'localStorage unavailable' };
+      const snap = snapshotStorage();
+      const g = globalThis as unknown as {
+        __NT98_ANDROID__?: Record<string, unknown>;
+        window?: {
+          __NT98_ANDROID__?: Record<string, unknown>;
+          __NT98_REHYDRATE_STORE_FROM_STORAGE__?: () => Promise<boolean> | boolean;
+          dispatchEvent?: (ev: unknown) => boolean;
+          addEventListener?: () => void;
+          removeEventListener?: () => void;
+        };
+      };
+      const prevAndroidGlobal = g.__NT98_ANDROID__;
+      const createdTempWindow = typeof g.window === 'undefined';
+      const prevAndroidWin = g.window?.__NT98_ANDROID__;
+      let mockVaultJson = '';
+      const mockBridge = {
+        ...(prevAndroidGlobal ?? {}),
+        readIdentityVaultJson: () => mockVaultJson,
+        writeIdentityVaultJson: (payload: string) => {
+          mockVaultJson = String(payload ?? '');
+          return true;
+        },
+        clearIdentityVault: () => {
+          mockVaultJson = '';
+          return true;
+        },
+      };
+      g.__NT98_ANDROID__ = mockBridge;
+      if (createdTempWindow) {
+        g.window = {
+          __NT98_ANDROID__: mockBridge,
+          __NT98_REHYDRATE_STORE_FROM_STORAGE__: store ? () => store.rehydrateStoreFromStorage() : undefined,
+          dispatchEvent: () => true,
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+        };
+      } else if (g.window) {
+        g.window.__NT98_ANDROID__ = mockBridge;
+        if (store && typeof g.window.__NT98_REHYDRATE_STORE_FROM_STORAGE__ !== 'function') {
+          g.window.__NT98_REHYDRATE_STORE_FROM_STORAGE__ = () => store.rehydrateStoreFromStorage();
+        }
+      }
+
+      const failures: string[] = [];
+      try {
+        const baseProfileRaw = localStorage.getItem('nt98.profile.v3');
+        const baseProfile: Record<string, unknown> = baseProfileRaw
+          ? (JSON.parse(baseProfileRaw) as Record<string, unknown>)
+          : { userId: 'usr-qa', handle: 'qabase', displayName: 'QA Base', avatarColor: '#2bd968', setupDone: true };
+
+        // (a) 5s LevelDB SIGKILL lag: localStorage has OLDER profile (savedAt=1_000), Native Vault has NEWER profile (savedAt=5_000)
+        const newerProfile: Record<string, unknown> = { ...baseProfile, handle: 'qasigkillfresh', displayName: 'Fresh Before SIGKILL', setupDone: true };
+        mockVaultJson = JSON.stringify({
+          format: 'agora98-native-vault-v1',
+          version: 1,
+          appVersion: '0.5.2',
+          savedAtMs: 5_000,
+          handle: 'qasigkillfresh',
+          userId: String(newerProfile.userId ?? 'usr-qa'),
+          entries: {
+            'nt98.profile.v3': JSON.stringify(newerProfile),
+            'nt98.vault_saved_at_ms': '5000',
+          },
+        });
+        localStorage.setItem(
+          'nt98.profile.v3',
+          JSON.stringify({ ...baseProfile, handle: 'qasigkillstale', displayName: 'Stale LevelDB' }),
+        );
+        localStorage.setItem('nt98.vault_saved_at_ms', '1000');
+
+        const syncRestore = vault.restoreFromNativeVaultSync({ allowLabSession: true });
+        if (!syncRestore.restored || syncRestore.handle !== 'qasigkillfresh') {
+          failures.push(`5s LevelDB SIGKILL guard failed: newer native vault (5000 > 1000) did not overwrite stale localStorage (restored=${syncRestore.restored}, handle=${syncRestore.handle})`);
+        }
+
+        // Verify reverse: newer localStorage (savedAt=9_000 > vault 5_000) MUST NOT be clobbered by older disk vault
+        localStorage.setItem(
+          'nt98.profile.v3',
+          JSON.stringify({ ...baseProfile, handle: 'qanewerlocal', displayName: 'Newer Local' }),
+        );
+        localStorage.setItem('nt98.vault_saved_at_ms', '9000');
+        const noClobber = vault.restoreFromNativeVaultSync({ allowLabSession: true });
+        if (noClobber.restored) {
+          failures.push('restoreFromNativeVaultSync clobbered newer localStorage (9000 > 5000)');
+        }
+
+        // (b) Title-Cased + space/newline-separated 24-word .nt98key decrypt + (c) stale-account key purge + (d) live signal rehydrate
+        const rehydrateProfile = {
+          ...baseProfile,
+          handle: 'qarehydratelive',
+          displayName: 'QA Rehydrated Live',
+          setupDone: true,
+        };
+        localStorage.setItem('nt98.profile.v3', JSON.stringify(rehydrateProfile));
+        localStorage.removeItem('nt98.enc_hist.v4:ch-foreign-stale-account');
+        const words24 = vault.generateRecoveryCode24Words();
+        const pureVaultKit = await vault.exportRecoveryKit({ passphrase: words24, legacyBackupJson: null });
+
+        // Now dirty localStorage with a different active account + foreign leftover encrypted history/member keys
+        localStorage.setItem(
+          'nt98.profile.v3',
+          JSON.stringify({ ...baseProfile, handle: 'qaoldaccount', displayName: 'Old Account' }),
+        );
+        localStorage.setItem('nt98.enc_hist.v4:ch-foreign-stale-account', 'foreign-ciphertext-must-be-purged');
+        localStorage.setItem('nt98.members.v5:srv-foreign-stale-account', '{"old":{}}');
+        if (store) await store.rehydrateStoreFromStorage();
+
+        // Format the 24-word recovery key in Title Case with spaces, tabs, and newlines (user copy-paste from paper/notes)
+        const messyTitleCaseWords = `  ${words24
+          .split(/[-\s]+/)
+          .map((w, idx) => `${w.charAt(0).toUpperCase()}${w.slice(1)}${idx % 6 === 5 ? '\n' : '   '}`)
+          .join('')} `;
+        const imp = await vault.importRecoveryKit(pureVaultKit, messyTitleCaseWords, { syncNativeVault: false });
+        await sleep(30);
+        if (!imp.ok) {
+          failures.push(`Title-Cased/space-separated 24-word .nt98key failed to decrypt: ${imp.error ?? 'unknown'}`);
+        }
+        if (localStorage.getItem('nt98.enc_hist.v4:ch-foreign-stale-account') !== null) {
+          failures.push('stale foreign account key nt98.enc_hist.v4:* was NOT purged on .nt98key import');
+        }
+        if (localStorage.getItem('nt98.members.v5:srv-foreign-stale-account') !== null) {
+          failures.push('stale foreign account key nt98.members.v5:* was NOT purged on .nt98key import');
+        }
+        if (store) {
+          if (store.userProfile().handle !== 'qarehydratelive' || store.userProfile().displayName !== 'QA Rehydrated Live') {
+            failures.push(
+              `__NT98_REHYDRATE_STORE_FROM_STORAGE__ did not update live consoleStore signals (got handle="${store.userProfile().handle}", displayName="${store.userProfile().displayName}")`,
+            );
+          }
+        }
+      } finally {
+        if (prevAndroidGlobal === undefined) delete g.__NT98_ANDROID__;
+        else g.__NT98_ANDROID__ = prevAndroidGlobal;
+        if (createdTempWindow) {
+          delete g.window;
+        } else if (g.window) {
+          if (prevAndroidWin === undefined) delete g.window.__NT98_ANDROID__;
+          else g.window.__NT98_ANDROID__ = prevAndroidWin;
+        }
+        restoreStorage(snap);
+        if (store) {
+          await store.rehydrateStoreFromStorage();
+        }
+      }
+      return failures;
+    },
+  );
+
+  // 4) In-WebView UI Seam Probes: All 8 OTA progress bar phases + StatusBar -> Settings Tab 7 install feedback
   if (hasDom() && store) {
     await col.run(
       'apk-progress-segmented-bar',
       'seam',
-      'Segmented 20-block nt98:apk-update-progress bar handles downloading/bytesDownloaded/verifying/ready/permission_required/done/error',
+      'Segmented 20-block nt98:apk-update-progress bar handles all 8 phases (starting -> downloading -> verifying -> ready -> installing -> permission_required -> done -> error)',
       'major',
       async () => {
         const mobile = store.isMobileViewport();
@@ -2767,39 +4046,123 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
           const emit = async (detail: Record<string, unknown>) => {
             window.dispatchEvent(new CustomEvent('nt98:apk-update-progress', { detail }));
             await nextFrame();
-            await sleep(25);
+            await sleep(20);
             return document.querySelector<HTMLElement>('[data-testid="nt98-apk-progress"]');
           };
 
+          const pStart = await emit({ phase: 'starting', receivedBytes: 0, totalBytes: 0 });
+          if (!pStart) return '[data-testid="nt98-apk-progress"] did not mount on nt98:apk-update-progress';
+          if (pStart.getAttribute('role') === 'progressbar') {
+            failures.push('outer [data-testid="nt98-apk-progress"] wrapper has role="progressbar" (must be strictly on inner 20-block track)');
+          }
+          const barStart = pStart.querySelector('[role="progressbar"]');
+          if (!barStart || barStart.getAttribute('aria-valuenow') !== '0') {
+            failures.push(`phase="starting": inner progressbar aria-valuenow=${barStart?.getAttribute('aria-valuenow')}, expected 0`);
+          }
+
           const p50 = await emit({ phase: 'downloading', receivedBytes: 5_242_880, totalBytes: 10_485_760 });
-          if (!p50) return '[data-testid="nt98-apk-progress"] did not mount on nt98:apk-update-progress';
-          const bar50 = p50.getAttribute('role') === 'progressbar' ? p50 : p50.querySelector('[role="progressbar"]');
+          const bar50 = p50?.querySelector('[role="progressbar"]');
           if (bar50?.getAttribute('aria-valuenow') !== '50') {
             failures.push(`downloading 5/10MB: aria-valuenow=${bar50?.getAttribute('aria-valuenow')}, expected 50`);
           }
 
-          // Payload using `bytesDownloaded` + `percent` without `receivedBytes`
           const p75 = await emit({ phase: 'downloading', bytesDownloaded: 7_864_320, totalBytes: 10_485_760, percent: 75 });
-          const bar75 = p75?.getAttribute('role') === 'progressbar' ? p75 : p75?.querySelector('[role="progressbar"]');
+          const bar75 = p75?.querySelector('[role="progressbar"]');
           if (bar75?.getAttribute('aria-valuenow') !== '75') {
             failures.push(`bytesDownloaded/percent-only payload: aria-valuenow=${bar75?.getAttribute('aria-valuenow')}, expected 75`);
           }
 
-          // Native MainActivity.kt terminal phases `permission_required` & `done`
-          for (const terminalPhase of ['permission_required', 'done'] as const) {
-            const el = await emit({ phase: terminalPhase, receivedBytes: 0, totalBytes: 0 });
-            const bar = el?.getAttribute('role') === 'progressbar' ? el : el?.querySelector('[role="progressbar"]');
+          for (const fullPhase of ['verifying', 'ready', 'installing', 'permission_required', 'done'] as const) {
+            const el = await emit({ phase: fullPhase, receivedBytes: 0, totalBytes: 0 });
+            const bar = el?.querySelector('[role="progressbar"]');
             const txt = (el?.textContent ?? '').trim();
             if (bar?.getAttribute('aria-valuenow') !== '100') {
-              failures.push(`phase="${terminalPhase}" dropped aria-valuenow to ${bar?.getAttribute('aria-valuenow')} instead of 100`);
+              failures.push(`phase="${fullPhase}" aria-valuenow=${bar?.getAttribute('aria-valuenow')} !== 100`);
+            }
+            if (bar && bar.children.length !== 20) {
+              failures.push(`phase="${fullPhase}" rendered ${bar.children.length} blocks instead of 20`);
             }
             if (/update error|downloading apk/i.test(txt)) {
-              failures.push(`phase="${terminalPhase}" mislabeled in UI as "${txt.slice(0, 70)}"`);
+              failures.push(`phase="${fullPhase}" mislabeled in UI as "${txt.slice(0, 70)}"`);
             }
+            if (fullPhase === 'ready' || fullPhase === 'permission_required') {
+              const hasInstallBtn = Array.from(el?.querySelectorAll('button') ?? []).some((b) =>
+                /install/i.test(b.textContent ?? ''),
+              );
+              if (!hasInstallBtn) {
+                failures.push(`phase="${fullPhase}" missing [Install] / [Install Verified Update] retry button`);
+              }
+            }
+          }
+
+          const pErr = await emit({ phase: 'error', error: 'QA SHA-256 verification failed' });
+          if (!((pErr?.textContent ?? '').includes('QA SHA-256 verification failed'))) {
+            failures.push('phase="error" did not display detail.error text');
+          }
+
+          // Verify clicking [Install] / [Install Verified Update] invokes __NT98_ANDROID__.installPendingApk ONCE (not twice via duplicate event + direct call)
+          const upMod = await import('./autoUpdater');
+          const unsubNoop = upMod.onApkUpdateProgress(() => undefined); // ensures global nt98:apk-install-request listener is armed
+          const w = window as unknown as { __NT98_ANDROID__?: Record<string, unknown> };
+          const prevBr = w.__NT98_ANDROID__;
+          let installCalls = 0;
+          w.__NT98_ANDROID__ = {
+            ...(prevBr ?? {}),
+            installPendingApk: () => {
+              installCalls += 1;
+              return true;
+            },
+          };
+          try {
+            const pReady = await emit({ phase: 'ready', receivedBytes: 1024, totalBytes: 1024 });
+            const installBtn = Array.from(pReady?.querySelectorAll<HTMLButtonElement>('button') ?? []).find((b) =>
+              /install/i.test(b.textContent ?? ''),
+            );
+            installBtn?.click();
+            await nextFrame();
+            if (installCalls !== 1) {
+              failures.push(
+                `clicking [Install] on nt98-apk-progress invoked __NT98_ANDROID__.installPendingApk() ${installCalls} times (expected 1)`,
+              );
+            }
+          } finally {
+            unsubNoop();
+            if (prevBr === undefined) delete w.__NT98_ANDROID__;
+            else w.__NT98_ANDROID__ = prevBr;
           }
         } finally {
           if (store.settingsModalOpen()) store.closeSettingsModal();
           if (mobile) store.setMobileActiveTab(origTab);
+        }
+        return failures;
+      },
+    );
+
+    await col.run(
+      'statusbar-to-settings-update-feedback',
+      'seam',
+      'StatusBar -> Settings Tab 7 nt98:update-install-feedback renders SHA-256 / install error feedback inside Updates tab',
+      'major',
+      async () => {
+        const failures: string[] = [];
+        try {
+          store.openSettingsModal('updates');
+          await nextFrame();
+          const marker = `QA-SHA256-BLOCKED-${Date.now().toString(36)}`;
+          window.dispatchEvent(
+            new CustomEvent('nt98:update-install-feedback', {
+              detail: { ok: false, verifiedSha256: false, actionTaken: marker },
+            }),
+          );
+          const shown = await waitFor(() => {
+            const panel = document.getElementById('nt98-settings-tabpanel');
+            return panel && (panel.textContent ?? '').includes(marker) ? true : null;
+          }, 1500);
+          if (!shown) {
+            failures.push('Settings Tab 7 did not display actionTaken message from nt98:update-install-feedback');
+          }
+        } finally {
+          if (store.settingsModalOpen()) store.closeSettingsModal();
         }
         return failures;
       },
@@ -2876,16 +4239,26 @@ export async function runFullInAppVirtualQaSuite(opts: QaSuiteOptions = {}): Pro
   const col = new QaCollector(opts.onProgress);
   const areas = new Set<QaArea>(opts.areas ?? ['updater', 'identity', 'seam', 'geometry', 'video', 'chat']);
   const relayUrl = await resolveRelayUrl(opts);
+  const preserveLiveAccount = hasDom() && !opts.seedThrowawayProfile;
+  const liveAccountSnap = preserveLiveAccount ? snapshotStorage() : null;
   await prepareQaEnvironment(col, opts, relayUrl);
 
-  if (areas.has('updater')) await probeUpdater(col, { runtime: 'webview' });
-  if (areas.has('identity')) await probeIdentityVault(col);
-  if (areas.has('seam')) await probeFix1Seams(col);
-  if (areas.has('geometry')) await probeGeometry(col);
-  if (areas.has('video')) await probeVideoSurfaces(col, opts);
-  if (areas.has('chat')) {
-    if (relayUrl) await probeChatMechanics(col, { relayUrl, mutateSocial: opts.mutateSocial });
-    else col.skip('chat-live-relay', 'chat', 'Live relay chat mechanics', 'no relay URL configured (pass ?relay=)');
+  try {
+    if (areas.has('updater')) await probeUpdater(col, { runtime: 'webview' });
+    if (areas.has('identity')) await probeIdentityVault(col);
+    if (areas.has('seam')) await probeFix1Seams(col);
+    if (areas.has('geometry')) await probeGeometry(col);
+    if (areas.has('video')) await probeVideoSurfaces(col, opts);
+    if (areas.has('chat')) {
+      if (relayUrl) await probeChatMechanics(col, { relayUrl, mutateSocial: opts.mutateSocial });
+      else col.skip('chat-live-relay', 'chat', 'Live relay chat mechanics', 'no relay URL configured (pass ?relay=)');
+    }
+  } finally {
+    if (preserveLiveAccount && liveAccountSnap) {
+      restoreStorage(liveAccountSnap);
+      const st = await loadStore();
+      if (st) await st.rehydrateStoreFromStorage().catch(() => false);
+    }
   }
 
   const summary = col.summary();

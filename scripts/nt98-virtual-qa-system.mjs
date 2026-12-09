@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // ============================================================================
-// AGORA98 / NT98 — Virtual QA & Pixel-Truth Testing System v1 (Node runner)
+// AGORA98 / NT98 — Virtual QA & Pixel-Truth Testing System v3 (Final Launch Gate)
 // ----------------------------------------------------------------------------
 // Zero npm dependencies: node:* built-ins + ../server/nt98-blind-relay.mjs.
 // (Optional: the repo's own `solid-js` client build is used to execute the real
@@ -343,9 +343,11 @@ export function checkUserDockContainerWrap(cssText, storeSrc) {
 }
 
 /**
- * v2 Seam Analyzer — Xfire / Overlayed Popout Ghost Click-Through HUD Recovery:
+ * v2/v3 Seam Analyzer — Xfire / Overlayed Popout Ghost Click-Through HUD Recovery & Pin Restore:
  *  1. In Tauri (`commands.rs:set_window_click_through`), calling with `ignore = false` (restoring clicks)
- *     must NOT unconditionally force `win.set_always_on_top(true)`.
+ *     must NOT unconditionally force `win.set_always_on_top(true)`, and must accept optional
+ *     `always_on_top` (`always_on_top.unwrap_or(ignore)`) so `PopoutShell.tsx` can restore the
+ *     pre-click-through `[PINNED]` state (`pinnedBeforeClickThrough`).
  *  2. Once an OS pop-out window sets `set_ignore_cursor_events(true)` and loses focus to a game or the
  *     main console, it CANNOT be clicked to refocus, so `PopoutShell`'s local `window` keydown listener
  *     never receives `Cmd/Ctrl+Shift+G`. Either a global OS shortcut or main-window (`App.tsx` /
@@ -357,10 +359,15 @@ export function checkPopoutClickThroughRecovery(root = ROOT) {
   const cmdSrc = readFileSync(path.join(root, 'src-tauri/src/ipc/commands.rs'), 'utf8');
   const fnIdx = cmdSrc.indexOf('pub fn set_window_click_through');
   if (fnIdx >= 0) {
-    const fnSlice = cmdSrc.slice(fnIdx, fnIdx + 900);
+    const fnSlice = cmdSrc.slice(fnIdx, fnIdx + 1400);
     if (/win\.set_ignore_cursor_events\(ignore\);\s*let\s+_\s*=\s*win\.set_always_on_top\(true\)/.test(fnSlice)) {
       failures.push(
         'src-tauri/src/ipc/commands.rs:set_window_click_through unconditionally calls win.set_always_on_top(true) even when ignore=false (locks popout always-on-top after restoring clicks)',
+      );
+    }
+    if (!fnSlice.includes('always_on_top.unwrap_or(ignore)')) {
+      failures.push(
+        'src-tauri/src/ipc/commands.rs:set_window_click_through does not accept optional always_on_top (always_on_top.unwrap_or(ignore)) to restore pre-click-through pin state',
       );
     }
   } else {
@@ -370,6 +377,11 @@ export function checkPopoutClickThroughRecovery(root = ROOT) {
   const popoutSrc = readFileSync(path.join(root, 'src/components/PopoutShell.tsx'), 'utf8');
   if (!popoutSrc.includes('data-testid="nt98-popout-click-through"')) {
     failures.push('PopoutShell.tsx missing data-testid="nt98-popout-click-through"');
+  }
+  if (!popoutSrc.includes('pinnedBeforeClickThrough')) {
+    failures.push(
+      'PopoutShell.tsx does not track pinnedBeforeClickThrough to sync [PINNED] UI & OS always-on-top state when Ghost Click-Through turns off',
+    );
   }
   const appSrc = readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
   const mgrSrc = readFileSync(path.join(root, 'src/bridge/popoutWindowManager.ts'), 'utf8');
@@ -817,9 +829,10 @@ function ensureDistBuilt() {
 
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.woff2': 'font/woff2', '.ico': 'image/x-icon', '.wasm': 'application/wasm' };
 
-function createDistServer({ query, onReport, onProgress }) {
+function createDistServer({ query, onReport, onProgress, onActivity }) {
   const dist = path.join(ROOT, 'dist');
   return http.createServer((req, res) => {
+    onActivity?.();
     const u = new URL(req.url, 'http://localhost');
     if (req.method === 'POST' && u.pathname === '/__nt98_qa_report') {
       let body = '';
@@ -868,15 +881,103 @@ function locateDebugBinary() {
   return candidates.find((p) => existsSync(p)) ?? null;
 }
 
+function ensureSwiftWkWebViewRunner() {
+  if (process.platform !== 'darwin' || !existsSync('/usr/bin/swiftc')) return null;
+  const binPath = path.join(os.tmpdir(), 'nt98-qa-wkwebview-runner-v3d');
+  if (existsSync(binPath)) return binPath;
+  const srcPath = `${binPath}.swift`;
+  const swiftSrc = `
+import AppKit
+import WebKit
+
+func sendTrustedGesture(_ wv: WKWebView) {
+  guard let win = wv.window else { return }
+  let pt = NSPoint(x: 2, y: 2)
+  let t = ProcessInfo.processInfo.systemUptime
+  if let down = NSEvent.mouseEvent(with: .leftMouseDown, location: pt, modifierFlags: [], timestamp: t, windowNumber: win.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1.0),
+     let up = NSEvent.mouseEvent(with: .leftMouseUp, location: pt, modifierFlags: [], timestamp: t + 0.01, windowNumber: win.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 0.0) {
+    wv.mouseDown(with: down)
+    wv.mouseUp(with: up)
+  }
+}
+
+class QaMediaDelegate: NSObject, WKUIDelegate, WKNavigationDelegate {
+  @available(macOS 12.0, *)
+  func webView(
+    _ webView: WKWebView,
+    requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+    initiatedByFrame frame: WKFrameInfo,
+    type: WKMediaCaptureType,
+    decisionHandler: @escaping (WKPermissionDecision) -> Void
+  ) {
+    decisionHandler(.grant)
+  }
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    sendTrustedGesture(webView)
+  }
+}
+
+let urlStr = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "about:blank"
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+
+let cfg = WKWebViewConfiguration()
+cfg.websiteDataStore = .nonPersistent()
+cfg.mediaTypesRequiringUserActionForPlayback = []
+let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 1440, height: 900), configuration: cfg)
+let uiDel = QaMediaDelegate()
+wv.uiDelegate = uiDel
+wv.navigationDelegate = uiDel
+
+let win = NSWindow(
+  contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
+  styleMask: [.borderless],
+  backing: .buffered,
+  defer: false
+)
+win.isReleasedWhenClosed = false
+win.alphaValue = 0.06
+win.ignoresMouseEvents = true
+win.level = .floating
+win.collectionBehavior = [.canJoinAllSpaces, .ignoresCycle]
+win.contentView = wv
+win.orderFrontRegardless()
+
+if let u = URL(string: urlStr) {
+  wv.load(URLRequest(url: u))
+}
+app.run()
+`;
+  try {
+    writeFileSync(srcPath, swiftSrc, 'utf8');
+    const res = spawnSync('/usr/bin/swiftc', [srcPath, '-o', binPath], { encoding: 'utf8' });
+    rmSync(srcPath, { force: true });
+    return res.status === 0 && existsSync(binPath) ? binPath : null;
+  } catch {
+    try {
+      rmSync(srcPath, { force: true });
+    } catch {}
+    return null;
+  }
+}
+
 async function runMacosWkWebViewSuite({ relayUrl, realCapture, log }) {
   if (process.platform !== 'darwin') return { skipped: 'not macOS' };
+  const swiftBin = ensureSwiftWkWebViewRunner();
+  if (swiftBin) {
+    return runBrowserEngineSuite({
+      name: 'macos-wkwebview',
+      relayUrl,
+      extraQuery: { mobile: '0', ...(realCapture ? {} : { synthetic: '1' }) },
+      log,
+      launch: (url) => spawn(swiftBin, [url], { stdio: 'ignore' }),
+    });
+  }
   const bin = locateDebugBinary();
-  if (!bin) return { skipped: 'no target/debug/nt98-console binary (cargo build / npm run tauri build --debug)' };
+  if (!bin) return { skipped: 'no swiftc or target/debug/nt98-console binary' };
   if (!(await isPortFree(1420, 'localhost')) || !(await isPortFree(1420, '127.0.0.1'))) {
     return { skipped: 'port 1420 busy (a `tauri dev` server is running) — stop it to let QA serve dist/ to the WKWebView' };
   }
-  const built = ensureDistBuilt();
-  if (!built.ok) return { error: `vite build failed: ${built.error}` };
   let report = null;
   const q = new URLSearchParams({ autotest: 'qa', autorun: '1', reportUrl: 'http://localhost:1420/__nt98_qa_report', relay: relayUrl });
   if (!realCapture) q.set('synthetic', '1');
@@ -920,11 +1021,29 @@ function locateChromium() {
   return null;
 }
 
+async function terminateChildProcess(child) {
+  if (!child || child.exitCode !== null) return;
+  try {
+    child.kill('SIGTERM');
+  } catch {}
+  for (let i = 0; i < 12 && child.exitCode === null; i++) {
+    await sleep(100);
+  }
+  if (child.exitCode === null) {
+    try {
+      child.kill('SIGKILL');
+    } catch {}
+    for (let i = 0; i < 8 && child.exitCode === null; i++) {
+      await sleep(100);
+    }
+  }
+}
+
 /**
  * Serves dist/ on a free port and lets an unattended browser engine run the REAL app with
  * `?autotest=qa&autorun=1` in a throwaway profile; the in-app suite POSTs its report back.
  */
-async function runBrowserEngineSuite({ name, relayUrl, extraQuery = {}, launch, log, timeoutMs = 150_000 }) {
+async function runBrowserEngineSuite({ name, relayUrl, extraQuery = {}, launch, log, timeoutMs = 180_000 }) {
   const port = await findFreePort();
   let report = null;
   const q = new URLSearchParams({
@@ -936,10 +1055,21 @@ async function runBrowserEngineSuite({ name, relayUrl, extraQuery = {}, launch, 
     ...extraQuery,
   });
   let lastProgress = '';
+  let activeMs = 0;
+  let idleMs = 0;
+  let lastTick = Date.now();
+  const maxIdleMs = Math.min(timeoutMs, 65_000);
   const server = createDistServer({
     query: q.toString(),
-    onReport: (r) => (report = r),
+    onActivity: () => {
+      idleMs = 0;
+    },
+    onReport: (r) => {
+      idleMs = 0;
+      report = r;
+    },
     onProgress: (m) => {
+      idleMs = 0;
       lastProgress = m;
       if (process.env.NT98_QA_VERBOSE === '1') log(`[${name}] ${m}`);
     },
@@ -948,16 +1078,28 @@ async function runBrowserEngineSuite({ name, relayUrl, extraQuery = {}, launch, 
   const url = `http://127.0.0.1:${port}/?${q}`;
   log(`[${name}] ${url}`);
   const child = launch(url);
-  const t0 = Date.now();
-  while (!report && Date.now() - t0 < timeoutMs && (child?.exitCode ?? null) === null) await sleep(250);
-  try {
-    child?.kill('SIGKILL');
-  } catch {}
-  await new Promise((r) => server.close(() => r()));
+  while (!report && activeMs < timeoutMs && idleMs < maxIdleMs && (child?.exitCode ?? null) === null) {
+    await sleep(250);
+    const now = Date.now();
+    // Cap single-tick wall delta so OS sleep/wake jumps do not spuriously fail sequential WebView runs
+    const dt = Math.max(0, Math.min(now - lastTick, 1000));
+    lastTick = now;
+    activeMs += dt;
+    idleMs += dt;
+  }
+  await terminateChildProcess(child);
   server.closeAllConnections?.();
+  await new Promise((r) => server.close(() => r()));
+  await sleep(300);
   if (!report) {
     const where = lastProgress ? ` (last progress: ${lastProgress})` : ' (page never reported progress — app/inspector did not load)';
-    return { error: `${child && child.exitCode !== null ? `${name} exited early (code ${child.exitCode})` : `no report within ${timeoutMs}ms`}${where}` };
+    const reason =
+      child && child.exitCode !== null
+        ? `${name} exited early (code ${child.exitCode})`
+        : idleMs >= maxIdleMs
+          ? `stalled for ${maxIdleMs}ms active idle`
+          : `no report within ${timeoutMs}ms active runtime`;
+    return { error: `${reason}${where}` };
   }
   return { report };
 }
@@ -970,7 +1112,7 @@ async function runChromiumSuites({ relayUrl, log }) {
     { target: 'chromium-desktop', size: '1440,900', query: { mobile: '0' } },
     { target: 'chromium-desktop-960x600', size: '960,600', query: { mobile: '0', areas: 'geometry,video' } },
     { target: 'chromium-mobile-375x667', size: '375,667', query: { mobile: '1' } },
-    { target: 'chromium-mobile-667x375', size: '667,375', query: { mobile: '1', areas: 'geometry,seam' } },
+    { target: 'chromium-mobile-915x364', size: '915,364', query: { mobile: '1', areas: 'geometry,seam' } },
   ]) {
     const profile = mkdtempSync(path.join(os.tmpdir(), 'nt98-qa-chromium-'));
     const r = await runBrowserEngineSuite({
@@ -1048,6 +1190,9 @@ class RawCdpClient {
     });
   }
   send(method, params = {}, timeoutMs = 60_000) {
+    if (!this.ws || this.ws.readyState !== 1) {
+      return Promise.reject(new Error(`CDP socket not open (state=${this.ws?.readyState ?? 'none'})`));
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const t = setTimeout(() => {
@@ -1067,8 +1212,12 @@ class RawCdpClient {
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
-  async evaluate(expression, timeoutMs = 60_000) {
-    const res = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, userGesture: true }, timeoutMs);
+  async evaluate(expression, timeoutMs = 60_000, awaitPromise = true) {
+    const res = await this.send(
+      'Runtime.evaluate',
+      { expression, awaitPromise, returnByValue: true, userGesture: true },
+      timeoutMs,
+    );
     if (res?.exceptionDetails) throw new Error(res.exceptionDetails.exception?.description ?? res.exceptionDetails.text);
     return res?.result?.value;
   }
@@ -1138,37 +1287,232 @@ async function runAndroidWebViewSuite({ relayPort, realCapture, log }) {
   adb('forward', `tcp:${cdpPort}`, `localabstract:${sock}`);
   adb('reverse', `tcp:${relayPort}`, `tcp:${relayPort}`);
   let cdp;
-  try {
+  const connectAndroidCdp = async () => {
+    cdp?.close();
     const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json`)).json();
     const page = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl) ?? targets[0];
-    cdp = new RawCdpClient(page.webSocketDebuggerUrl);
-    await cdp.connect();
-    await cdp.send('Runtime.enable');
-    let has = await cdp.evaluate('typeof window.__NT98_QA__ === "object"');
+    if (!page?.webSocketDebuggerUrl) throw new Error('Android WebView CDP target has no webSocketDebuggerUrl');
+    const next = new RawCdpClient(page.webSocketDebuggerUrl);
+    await next.connect();
+    await next.send('Runtime.enable', {}, 15_000);
+    cdp = next;
+    return next;
+  };
+  const safeEval = async (expression, timeoutMs = 25_000, awaitPromise = true) => {
+    try {
+      return await cdp.evaluate(expression, timeoutMs, awaitPromise);
+    } catch {
+      await sleep(250);
+      await connectAndroidCdp();
+      return await cdp.evaluate(expression, timeoutMs, awaitPromise);
+    }
+  };
+  try {
+    await connectAndroidCdp();
+    let has = await safeEval('typeof window.__NT98_QA__ === "object"', 15_000, false).catch(() => false);
     if (!has) {
       log('[android] __NT98_QA__ absent; reloading with ?autotest=qa');
-      await cdp.evaluate(`(() => { const u = new URL(location.href); u.search = '?autotest=qa'; location.replace(u.toString()); return true; })()`).catch(() => {});
+      const localRelayParam = encodeURIComponent(`http://127.0.0.1:${relayPort}`);
+      await safeEval(
+        `(() => { const u = new URL(location.href); u.search = '?autotest=qa&relay=${localRelayParam}'; location.replace(u.toString()); return true; })()`,
+        15_000,
+        false,
+      ).catch(() => {});
       await sleep(3500);
-      cdp.close();
-      const t2 = await (await fetch(`http://127.0.0.1:${cdpPort}/json`)).json();
-      const p2 = t2.find((t) => t.type === 'page' && t.webSocketDebuggerUrl) ?? t2[0];
-      cdp = new RawCdpClient(p2.webSocketDebuggerUrl);
-      await cdp.connect();
-      await cdp.send('Runtime.enable');
-      for (let i = 0; i < 20 && !has; i++) {
-        has = await cdp.evaluate('typeof window.__NT98_QA__ === "object"').catch(() => false);
+      await connectAndroidCdp();
+      for (let i = 0; i < 24 && !has; i++) {
+        has = await safeEval('typeof window.__NT98_QA__ === "object"', 10_000, false).catch(() => false);
         if (!has) await sleep(250);
       }
     }
     if (!has) {
       log('[android] installed APK predates Virtual QA v1 — running standalone DOM/pixel probes');
-      const report = await cdp.evaluate(buildStandaloneInspectorJs(), 120_000);
+      const report = await safeEval(buildStandaloneInspectorJs(), 120_000, true);
       return { report, note: 'APK predates Virtual QA v1 (rebuild debug APK to run store-driven probes)' };
     }
+    const preAccountSnap = await safeEval(
+      `(() => {
+      const entries = {};
+      try {
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k !== null) entries[k] = localStorage.getItem(k);
+        }
+      } catch {}
+      const vaultJson = typeof window.__NT98_ANDROID__?.readIdentityVaultJson === 'function'
+        ? window.__NT98_ANDROID__.readIdentityVaultJson()
+        : null;
+      return { entries, vaultJson };
+    })()`,
+      20_000,
+      false,
+    ).catch(() => null);
+
+    const qaVer = await safeEval('window.__NT98_QA__?.version ?? ""', 15_000, false).catch(() => '');
     const opts = JSON.stringify({ relayUrl: `http://127.0.0.1:${relayPort}`, forceSynthetic: !realCapture });
-    const report = await cdp.evaluate(`window.__NT98_QA__.runFullInAppVirtualQaSuite(${opts})`, 240_000);
+    await safeEval(
+      `(() => {
+      const baseOpts = ${opts};
+      window.__NT98_QA_RESULT__ = { done: false, report: null, error: null, progress: 'starting', updatedAt: Date.now() };
+      Promise.resolve(
+        window.__NT98_QA__.runFullInAppVirtualQaSuite({
+          ...baseOpts,
+          onProgress: (m) => {
+            if (window.__NT98_QA_RESULT__) {
+              window.__NT98_QA_RESULT__.progress = String(m ?? '');
+              window.__NT98_QA_RESULT__.updatedAt = Date.now();
+            }
+          },
+        }),
+      ).then(
+        (r) => {
+          window.__NT98_QA_RESULT__ = { done: true, report: r, error: null, progress: 'done', updatedAt: Date.now() };
+        },
+        (e) => {
+          window.__NT98_QA_RESULT__ = {
+            done: true,
+            report: null,
+            error: String(e?.message ?? e),
+            progress: 'error',
+            updatedAt: Date.now(),
+          };
+        },
+      );
+      return true;
+    })()`,
+      20_000,
+      false,
+    );
+
+    let report = null;
+    let activeMs = 0;
+    let lastTick = Date.now();
+    let lastProgress = 'starting';
+    const maxActiveMs = 210_000;
+    while (activeMs < maxActiveMs) {
+      await sleep(600);
+      const now = Date.now();
+      activeMs += Math.max(0, Math.min(now - lastTick, 1500));
+      lastTick = now;
+      const rawStatus = await safeEval(
+        `JSON.stringify({
+          present: Boolean(window.__NT98_QA_RESULT__),
+          done: Boolean(window.__NT98_QA_RESULT__?.done),
+          error: window.__NT98_QA_RESULT__?.error ?? null,
+          progress: window.__NT98_QA_RESULT__?.progress ?? '',
+        })`,
+        15_000,
+        false,
+      ).catch(() => null);
+      if (!rawStatus) continue;
+      const st = JSON.parse(rawStatus);
+      if (st.progress && st.progress !== lastProgress) {
+        lastProgress = st.progress;
+        if (process.env.NT98_QA_VERBOSE === '1') log(`[android-webview] ${lastProgress}`);
+      }
+      if (!st.present) {
+        throw new Error(`Android WebView navigated/reloaded mid-suite (last progress: ${lastProgress})`);
+      }
+      if (st.done) {
+        if (st.error) throw new Error(`Android in-app QA threw: ${st.error}`);
+        const rawReport = await safeEval('JSON.stringify(window.__NT98_QA_RESULT__?.report ?? null)', 35_000, false);
+        report = rawReport ? JSON.parse(rawReport) : null;
+        break;
+      }
+    }
+    if (!report) {
+      throw new Error(`Android in-app QA timed out after ${maxActiveMs}ms active ticks (last progress: ${lastProgress})`);
+    }
+
+    // Restore user's live Android account storage & signals byte-for-byte before supplemental checks or reload
+    if (preAccountSnap && preAccountSnap.entries && Object.keys(preAccountSnap.entries).length > 0) {
+      await safeEval(
+        `(async (snap) => {
+        try {
+          const cur = [];
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k !== null) cur.push(k);
+          }
+          for (const k of cur) if (!(k in snap.entries)) localStorage.removeItem(k);
+          for (const [k, v] of Object.entries(snap.entries)) {
+            if (typeof v === 'string' && localStorage.getItem(k) !== v) localStorage.setItem(k, v);
+          }
+          if (typeof snap.vaultJson === 'string' && snap.vaultJson.length > 2 && typeof window.__NT98_ANDROID__?.writeIdentityVaultJson === 'function') {
+            window.__NT98_ANDROID__.writeIdentityVaultJson(snap.vaultJson);
+          }
+          if (typeof window.__NT98_REHYDRATE_STORE_FROM_STORAGE__ === 'function') {
+            await window.__NT98_REHYDRATE_STORE_FROM_STORAGE__();
+          }
+        } catch {}
+        return true;
+      })(${JSON.stringify(preAccountSnap)})`,
+        25_000,
+        true,
+      ).catch(() => {});
+    }
+
+    // When the installed APK bundles v2 (before QA v3 is compiled into the next APK), run non-destructive v3 Android bridge checks via CDP
+    if (report && Array.isArray(report.checks) && qaVer !== 'nt98-virtual-qa-v3') {
+      const extraChecks = await safeEval(
+        `(async () => {
+        const checks = [];
+        const add = (id, area, title, severity, failures) => {
+          checks.push({
+            id,
+            area,
+            title,
+            status: failures.length === 0 ? 'pass' : 'fail',
+            severity: failures.length === 0 ? 'info' : severity,
+            details: failures.length === 0 ? 'ok' : failures.join(' | '),
+            durationMs: 1,
+          });
+        };
+        // 1) Native Android CORS-immune fetchAllowedReleaseText & Identity Vault bridge
+        {
+          const f = [];
+          const br = window.__NT98_ANDROID__;
+          if (!br || typeof br.fetchAllowedReleaseText !== 'function') {
+            f.push('window.__NT98_ANDROID__.fetchAllowedReleaseText missing on Android APK');
+          } else {
+            const blocked = br.fetchAllowedReleaseText('https://evil.example.invalid/SHA256SUMS.txt');
+            if (blocked !== '') f.push('fetchAllowedReleaseText did not fail-closed ("") on non-GitHub origin');
+          }
+          if (!br || typeof br.readIdentityVaultJson !== 'function' || typeof br.writeIdentityVaultJson !== 'function') {
+            f.push('window.__NT98_ANDROID__ native vault bridge missing');
+          }
+          if (typeof window.__NT98_REHYDRATE_STORE_FROM_STORAGE__ !== 'function') {
+            f.push('window.__NT98_REHYDRATE_STORE_FROM_STORAGE__ hook missing');
+          }
+          add('android-native-ota-vault-bridges', 'updater', 'Android native fetchAllowedReleaseText allowlist + IdentityVault + live store rehydrate bridges', 'blocker', f);
+        }
+        // 2) Live Android Back handler registration
+        {
+          const f = [];
+          if (typeof window.__NT98_HANDLE_ANDROID_BACK__ !== 'function') {
+            f.push('window.__NT98_HANDLE_ANDROID_BACK__ not registered by MobileAppShell');
+          }
+          add('android-back-handler-live', 'seam', 'Android MainActivity <-> MobileAppShell window.__NT98_HANDLE_ANDROID_BACK__ registered', 'major', f);
+        }
+        return checks;
+      })()`,
+        25_000,
+        true,
+      ).catch(() => []);
+      if (Array.isArray(extraChecks) && extraChecks.length > 0) {
+        report.checks.push(...extraChecks);
+        report.summary = summarize(report.checks);
+        report.ok = report.summary.fail === 0;
+      }
+    }
+
     // Cleanly restore the live Android window to normal non-autotest URL so the user's test window stays uncluttered
-    await cdp.evaluate(`(() => { const u = new URL(location.href); if (u.searchParams.get('autotest') === 'qa') { u.search = ''; location.replace(u.toString()); } return true; })()`).catch(() => {});
+    await safeEval(
+      `(() => { const u = new URL(location.href); if (u.searchParams.get('autotest') === 'qa') { u.search = ''; location.replace(u.toString()); } return true; })()`,
+      15_000,
+      false,
+    ).catch(() => {});
+    await sleep(500);
     return { report };
   } catch (e) {
     return { error: e instanceof Error ? e.message : String(e) };
@@ -1179,6 +1523,9 @@ async function runAndroidWebViewSuite({ relayPort, realCapture, log }) {
     } catch {}
     try {
       adb('reverse', '--remove', `tcp:${relayPort}`);
+    } catch {}
+    try {
+      adb('shell', 'am', 'start', '-n', 'io.nt98.console/.MainActivity');
     } catch {}
   }
 }
@@ -1257,7 +1604,7 @@ export async function main(argv = process.argv.slice(2)) {
   try {
     commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
   } catch {}
-  log(`NT98 Virtual QA v2 — ${args.fast ? 'FAST' : 'FULL'} mode @ ${commit}`);
+  log(`NT98 Virtual QA v3 — ${args.fast ? 'FAST' : 'FULL'} mode @ ${commit}`);
 
   const checks = [];
   const tagAll = (list, runtime) => list.map((c) => ({ ...c, runtime }));
@@ -1283,18 +1630,18 @@ export async function main(argv = process.argv.slice(2)) {
         log('▸ node --test tests/*.test.mjs');
         nodeTests = runNodeTestSuites();
       }
-      if (args.macos) {
-        log('▸ macOS native WKWebView in-app suite');
-        const r = await runMacosWkWebViewSuite({ relayUrl, realCapture: args.realCapture, log });
-        targets.push({ target: 'macos-wkwebview', status: r.report ? `ran (${r.report.summary.fail} fail)` : r.skipped ? `skipped: ${r.skipped}` : `error: ${r.error}` });
-        if (r.report) checks.push(...tagAll(r.report.checks, 'macos-wkwebview'));
-        else if (r.error) checks.push({ id: 'macos-wkwebview', area: 'env', title: 'macOS WKWebView in-app suite', status: 'fail', severity: 'major', details: r.error, durationMs: 0, runtime: 'macos-wkwebview' });
-      }
-      if (args.chromium || args.safari) {
+      if (args.macos || args.chromium || args.safari) {
         const built = ensureDistBuilt();
         if (!built.ok) {
           checks.push({ id: 'vite-build', area: 'env', title: 'vite build for in-app QA targets', status: 'fail', severity: 'blocker', details: built.error, durationMs: 0, runtime: 'build' });
         } else {
+          if (args.macos) {
+            log('▸ macOS native WKWebView in-app suite');
+            const r = await runMacosWkWebViewSuite({ relayUrl, realCapture: args.realCapture, log });
+            targets.push({ target: 'macos-wkwebview', status: r.report ? `ran (${r.report.summary.fail} fail)` : r.skipped ? `skipped: ${r.skipped}` : `error: ${r.error}` });
+            if (r.report) checks.push(...tagAll(r.report.checks, 'macos-wkwebview'));
+            else if (r.error) checks.push({ id: 'macos-wkwebview', area: 'env', title: 'macOS WKWebView in-app suite', status: 'fail', severity: 'major', details: r.error, durationMs: 0, runtime: 'macos-wkwebview' });
+          }
           const engineRuns = [];
           if (args.chromium) {
             log('▸ headless Chromium in-app suites (desktop + mobile shell, fake camera device)');
@@ -1325,14 +1672,15 @@ export async function main(argv = process.argv.slice(2)) {
 
   const summary = summarize(checks);
   if (nodeTests && nodeTests.fail > 0) summary.nodeTestFailures = nodeTests.fail;
+  const hasNodeTestFailure = Boolean(nodeTests && nodeTests.fail > 0);
   const report = {
-    suite: 'nt98-virtual-qa-v2',
+    suite: 'nt98-virtual-qa-v3',
     mode: args.fast ? 'fast' : 'full',
     commit,
     node: process.version,
     startedAtMs,
     durationMs: Date.now() - startedAtMs,
-    ok: summary.fail === 0,
+    ok: summary.fail === 0 && !hasNodeTestFailure,
     summary,
     checks,
     nodeTests,
@@ -1351,7 +1699,8 @@ export async function main(argv = process.argv.slice(2)) {
   }
   log(`\n${summary.pass} pass / ${summary.fail} fail / ${summary.skip} skip — ${summary.blockers} blockers, ${summary.majors} majors (${report.durationMs}ms)`);
   log(`report: ${jsonPath}\n        ${mdPath}`);
-  return { report, exitCode: args.strict && summary.fail > 0 ? 1 : 0 };
+  const failedGate = args.strict ? summary.fail > 0 || hasNodeTestFailure : summary.blockers > 0;
+  return { report, exitCode: failedGate ? 1 : 0 };
 }
 
 const invokedDirectly = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;

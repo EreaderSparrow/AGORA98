@@ -3,22 +3,28 @@
    --------------------------------------------------------------------------
    Eliminates all user account, cryptographic key, social graph, server, and
    chat-history loss vectors across Android and Desktop (Windows/macOS/Linux):
-   1. Captures all 15 persisted `nt98.*` localStorage key families (including
-      per-channel `nt98.enc_hist.v4:*` histories & `nt98.members.v5:*` rosters).
+   1. Captures all persisted `nt98.*` localStorage key families (including
+      per-channel `nt98.enc_hist.v4:*` histories & `nt98.members.v5:*` rosters)
+      plus monotonic `nt98.vault_saved_at_ms` watermark protecting against
+      Chromium's ~5s LevelDB disk flush lag across `SIGKILL` / `am force-stop`.
    2. Mirrors state atomically to native OS app storage:
       - Android: `window.__NT98_ANDROID__.writeIdentityVaultJson` (`filesDir/vault/`)
       - Desktop: Tauri IPC `write_native_identity_vault` (`app_data_dir/vault/`)
-   3. Self-heals WebView `localStorage` on startup whenever evicted/cleared.
+   3. Self-heals WebView `localStorage` on startup whenever evicted/cleared or
+      older than the fsynced native vault (`restoreFromNativeIfMissing` /
+      `selfHealIfNeeded`).
    4. Exports & imports password-encrypted `.nt98key` Recovery Kits using
       WebCrypto `PBKDF2-HMAC-SHA256` (310,000 iterations, 16-byte CSPRNG salt)
-      + `AES-256-GCM` (12-byte IV + authenticated header AAD), 24-word high-
-      entropy recovery codes, and backward-compatible legacy `.json` backups.
+      + `AES-256-GCM` (12-byte IV + authenticated header AAD), case/whitespace-
+      canonicalized 24-word recovery codes, clean old-key purge on restore, and
+      live store signal rehydration (`__NT98_REHYDRATE_STORE_FROM_STORAGE__`).
    ========================================================================== */
 
 import { APP_VERSION } from '../types/nt98';
 
 export const NATIVE_VAULT_FORMAT = 'agora98-native-vault-v1' as const;
 export const RECOVERY_KIT_FORMAT = 'agora98-recovery-kit-v1' as const;
+export const VAULT_SAVED_AT_STORAGE_KEY = 'nt98.vault_saved_at_ms' as const;
 export const DEFAULT_PBKDF2_ITERATIONS = 310_000;
 export const MIN_PBKDF2_ITERATIONS = 100_000;
 export const MAX_PBKDF2_ITERATIONS = 2_000_000;
@@ -103,7 +109,7 @@ interface TauriInternalsLike {
 }
 
 // 256 unambiguous 4–7 letter words (1 byte per word => 24 words = 192 bits CSPRNG entropy)
-const RECOVERY_WORDLIST_256: ReadonlyArray<string> = [
+export const RECOVERY_WORDLIST_256: ReadonlyArray<string> = [
   'able', 'acid', 'aged', 'also', 'amid', 'arch', 'army', 'atom',
   'aunt', 'auto', 'away', 'axis', 'baby', 'back', 'bail', 'bake',
   'ball', 'band', 'bank', 'barn', 'base', 'bath', 'beam', 'bean',
@@ -120,7 +126,7 @@ const RECOVERY_WORDLIST_256: ReadonlyArray<string> = [
   'deal', 'dean', 'dear', 'debt', 'deck', 'deep', 'deer', 'demo',
   'desk', 'dial', 'dice', 'diet', 'dime', 'dirt', 'disc', 'dish',
   'dock', 'dome', 'door', 'dose', 'down', 'draw', 'drop', 'drum',
-  'dual', 'duck', 'duel', 'duke', 'dull', 'dune', 'Dusk'.toLowerCase(), 'duty',
+  'dual', 'duck', 'duel', 'duke', 'dull', 'dune', 'dusk', 'duty',
   'each', 'earn', 'ease', 'east', 'echo', 'edge', 'edit', 'else',
   'emit', 'epic', 'even', 'ever', 'exam', 'exit', 'expo', 'face',
   'fact', 'fade', 'fair', 'fall', 'fame', 'farm', 'fast', 'fate',
@@ -137,6 +143,8 @@ const RECOVERY_WORDLIST_256: ReadonlyArray<string> = [
   'hold', 'hole', 'home', 'hood', 'hook', 'hope', 'horn', 'host',
   'hour', 'hull', 'hunt', 'icon', 'idea', 'idle', 'inch', 'info',
 ] as const;
+
+const RECOVERY_WORDSET_256: ReadonlySet<string> = new Set(RECOVERY_WORDLIST_256);
 
 const utf8Enc = new TextEncoder();
 const utf8Dec = new TextDecoder();
@@ -169,9 +177,12 @@ function base64ToBytes(b64: string): Uint8Array {
 }
 
 function getAndroidBridge(): Nt98AndroidVaultBridge | null {
-  if (typeof window === 'undefined') return null;
-  const w = window as unknown as { __NT98_ANDROID__?: Nt98AndroidVaultBridge };
-  return w.__NT98_ANDROID__ && typeof w.__NT98_ANDROID__ === 'object' ? w.__NT98_ANDROID__ : null;
+  if (typeof window !== 'undefined') {
+    const w = window as unknown as { __NT98_ANDROID__?: Nt98AndroidVaultBridge };
+    if (w.__NT98_ANDROID__ && typeof w.__NT98_ANDROID__ === 'object') return w.__NT98_ANDROID__;
+  }
+  const g = globalThis as unknown as { __NT98_ANDROID__?: Nt98AndroidVaultBridge };
+  return g.__NT98_ANDROID__ && typeof g.__NT98_ANDROID__ === 'object' ? g.__NT98_ANDROID__ : null;
 }
 
 function isTauriHost(): boolean {
@@ -193,6 +204,19 @@ async function invokeTauriVault<T>(cmd: string, args?: Record<string, unknown>):
     return await core.invoke<T>(cmd, args);
   } catch {
     return null;
+  }
+}
+
+function triggerStoreRehydrateHook(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    (
+      window as unknown as {
+        __NT98_REHYDRATE_STORE_FROM_STORAGE__?: () => void;
+      }
+    ).__NT98_REHYDRATE_STORE_FROM_STORAGE__?.();
+  } catch {
+    /* ignore hook errors */
   }
 }
 
@@ -266,6 +290,14 @@ function extractProfileMeta(entries: Record<string, string>): {
   return { handle: entries['nt98.lastHandle']?.trim() || null, userId: null };
 }
 
+let lastGeneratedSavedAtMs = 0;
+
+function nextMonotonicSavedAtMs(): number {
+  const now = Date.now();
+  lastGeneratedSavedAtMs = now > lastGeneratedSavedAtMs ? now : lastGeneratedSavedAtMs + 1;
+  return lastGeneratedSavedAtMs;
+}
+
 export function collectVaultSnapshot(explicitStorage?: Storage | null): Nt98IdentityVaultSnapshotV1 {
   const storage = getSafeLocalStorage(explicitStorage);
   const entries: Record<string, string> = {};
@@ -282,7 +314,6 @@ export function collectVaultSnapshot(explicitStorage?: Storage | null): Nt98Iden
         }
       }
     } catch {
-      // Fallback: probe exact keys if storage.key(i) is restricted
       for (const k of VAULT_EXACT_STORAGE_KEYS) {
         try {
           const val = storage.getItem(k);
@@ -294,12 +325,98 @@ export function collectVaultSnapshot(explicitStorage?: Storage | null): Nt98Iden
     }
   }
 
+  const savedAtMs = nextMonotonicSavedAtMs();
+  const hasRealContent = Object.keys(entries).some((k) => k !== VAULT_SAVED_AT_STORAGE_KEY);
+  if (hasRealContent) {
+    entries[VAULT_SAVED_AT_STORAGE_KEY] = String(savedAtMs);
+  }
+
   const meta = extractProfileMeta(entries);
   return {
     format: NATIVE_VAULT_FORMAT,
     version: 1,
     appVersion: APP_VERSION,
-    savedAtMs: Date.now(),
+    savedAtMs,
+    handle: meta.handle,
+    userId: meta.userId,
+    entries,
+  };
+}
+
+function synthesizeSnapshotFromLegacyBackup(
+  legacyObj: Record<string, unknown>,
+): Nt98IdentityVaultSnapshotV1 | null {
+  const entries: Record<string, string> = {};
+
+  const rawEntries = legacyObj.storageEntries ?? legacyObj.vaultEntries ?? legacyObj.entries;
+  if (rawEntries && typeof rawEntries === 'object' && !Array.isArray(rawEntries)) {
+    for (const [k, v] of Object.entries(rawEntries as Record<string, unknown>)) {
+      if (isVaultManagedStorageKey(k) && typeof v === 'string') {
+        entries[k] = v;
+      }
+    }
+  }
+
+  const prof = legacyObj.profile as Record<string, unknown> | undefined;
+  if (prof && typeof prof === 'object' && typeof prof.handle === 'string' && prof.handle.trim()) {
+    const friendSec =
+      typeof legacyObj.friendSecretB64Url === 'string' ? legacyObj.friendSecretB64Url : undefined;
+    entries['nt98.profile.v3'] = JSON.stringify({
+      ...prof,
+      ...(friendSec ? { friendSecretB64Url: friendSec } : {}),
+    });
+    entries['nt98.lastHandle'] = prof.handle.trim();
+  }
+
+  if (legacyObj.preferences && typeof legacyObj.preferences === 'object') {
+    entries['nt98.prefs.v3'] = JSON.stringify(legacyObj.preferences);
+  }
+  if (Array.isArray(legacyObj.servers)) {
+    entries['nt98.servers.v4'] = JSON.stringify(legacyObj.servers);
+  }
+  if (legacyObj.workspaces && typeof legacyObj.workspaces === 'object') {
+    const handle =
+      prof && typeof prof.handle === 'string' && prof.handle.trim()
+        ? prof.handle.trim()
+        : entries['nt98.lastHandle'] || 'operator';
+    const relayUrl = typeof legacyObj.relayUrl === 'string' ? legacyObj.relayUrl : '';
+    entries['nt98.network.v2'] = JSON.stringify({
+      handle,
+      relayUrl,
+      workspaces: legacyObj.workspaces,
+    });
+  }
+  if (legacyObj.dms && typeof legacyObj.dms === 'object') {
+    entries['nt98.dms.v4'] = JSON.stringify(legacyObj.dms);
+  }
+  if (Array.isArray(legacyObj.tombstones)) {
+    entries['nt98.chan_tombstones.v4'] = JSON.stringify(legacyObj.tombstones);
+  }
+  if (legacyObj.notifications && typeof legacyObj.notifications === 'object') {
+    entries['nt98.notifications.v1'] = JSON.stringify(legacyObj.notifications);
+  }
+  if (legacyObj.devices && typeof legacyObj.devices === 'object') {
+    entries['nt98.devices.v3'] = JSON.stringify(legacyObj.devices);
+  }
+  if (legacyObj.layout && typeof legacyObj.layout === 'object') {
+    entries['nt98.layout.v4'] = JSON.stringify(legacyObj.layout);
+  }
+
+  const hasRealContent = Object.keys(entries).some((k) => k !== VAULT_SAVED_AT_STORAGE_KEY);
+  if (!hasRealContent) return null;
+
+  const savedAtMs =
+    typeof legacyObj.exportedAtMs === 'number' && legacyObj.exportedAtMs > 0
+      ? legacyObj.exportedAtMs
+      : nextMonotonicSavedAtMs();
+  entries[VAULT_SAVED_AT_STORAGE_KEY] = String(savedAtMs);
+
+  const meta = extractProfileMeta(entries);
+  return {
+    format: NATIVE_VAULT_FORMAT,
+    version: 1,
+    appVersion: typeof legacyObj.appVersion === 'string' ? legacyObj.appVersion : APP_VERSION,
+    savedAtMs,
     handle: meta.handle,
     userId: meta.userId,
     entries,
@@ -307,9 +424,13 @@ export function collectVaultSnapshot(explicitStorage?: Storage | null): Nt98Iden
 }
 
 export function validateVaultSnapshot(candidate: unknown): Nt98IdentityVaultSnapshotV1 | null {
-  if (!candidate || typeof candidate !== 'object') return null;
-  const obj = candidate as Partial<Nt98IdentityVaultSnapshotV1>;
-  if (!obj.entries || typeof obj.entries !== 'object' || Array.isArray(obj.entries)) return null;
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return null;
+  const obj = candidate as Partial<Nt98IdentityVaultSnapshotV1> & Record<string, unknown>;
+
+  if (!obj.entries || typeof obj.entries !== 'object' || Array.isArray(obj.entries)) {
+    // Also accept `agora98-identity-backup-v4` payloads written by legacy callers
+    return synthesizeSnapshotFromLegacyBackup(obj);
+  }
 
   const cleanEntries: Record<string, string> = {};
   for (const [k, v] of Object.entries(obj.entries)) {
@@ -317,12 +438,19 @@ export function validateVaultSnapshot(candidate: unknown): Nt98IdentityVaultSnap
       cleanEntries[k] = v;
     }
   }
+  const savedAtMs =
+    typeof obj.savedAtMs === 'number' && obj.savedAtMs > 0
+      ? obj.savedAtMs
+      : Number(cleanEntries[VAULT_SAVED_AT_STORAGE_KEY] || '0') || Date.now();
+  if (Object.keys(cleanEntries).length > 0 && !cleanEntries[VAULT_SAVED_AT_STORAGE_KEY]) {
+    cleanEntries[VAULT_SAVED_AT_STORAGE_KEY] = String(savedAtMs);
+  }
   const meta = extractProfileMeta(cleanEntries);
   return {
     format: NATIVE_VAULT_FORMAT,
     version: 1,
     appVersion: typeof obj.appVersion === 'string' ? obj.appVersion : APP_VERSION,
-    savedAtMs: typeof obj.savedAtMs === 'number' ? obj.savedAtMs : Date.now(),
+    savedAtMs,
     handle: typeof obj.handle === 'string' && obj.handle ? obj.handle : meta.handle,
     userId: typeof obj.userId === 'string' && obj.userId ? obj.userId : meta.userId,
     entries: cleanEntries,
@@ -371,6 +499,14 @@ export function applyVaultSnapshotToStorage(
     }
   }
 
+  if (snapshot.savedAtMs > 0) {
+    try {
+      storage.setItem(VAULT_SAVED_AT_STORAGE_KEY, String(snapshot.savedAtMs));
+    } catch {
+      /* ignore */
+    }
+  }
+
   return {
     restoredKeys: restored.length,
     keys: restored,
@@ -379,12 +515,21 @@ export function applyVaultSnapshotToStorage(
 }
 
 /* --------------------------------------------------------------------------
-   Native Atomic Vault Mirroring & Boot Self-Heal
+   Native Atomic Vault Mirroring & Boot Self-Heal (with 5s LevelDB Lag Guard)
    -------------------------------------------------------------------------- */
 
 let syncTimer: ReturnType<typeof setTimeout> | null = null;
 let lastMirroredEntriesJson = '';
 let lastMirroredBridgeRef: unknown = null;
+
+function buildContentFingerprint(entries: Record<string, string>): string {
+  const keys = Object.keys(entries)
+    .filter((k) => k !== VAULT_SAVED_AT_STORAGE_KEY)
+    .sort();
+  const ordered: Record<string, string> = {};
+  for (const k of keys) ordered[k] = entries[k];
+  return JSON.stringify(ordered);
+}
 
 export async function syncToNativeVaultNow(opts?: {
   storage?: Storage | null;
@@ -395,7 +540,8 @@ export async function syncToNativeVaultNow(opts?: {
     return { ok: false, target: 'none', keyCount: 0 };
   }
 
-  const snap = collectVaultSnapshot(opts?.storage);
+  const storage = getSafeLocalStorage(opts?.storage);
+  const snap = collectVaultSnapshot(storage);
   const keyCount = Object.keys(snap.entries).length;
   // Never clobber a populated native vault with an empty uninitialized storage state.
   if (keyCount === 0 || !snap.entries['nt98.profile.v3']) {
@@ -415,7 +561,7 @@ export async function syncToNativeVaultNow(opts?: {
       ? (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
       : null;
 
-  const entriesJson = JSON.stringify(snap.entries);
+  const entriesJson = buildContentFingerprint(snap.entries);
   if (
     !opts?.force &&
     currentTarget !== 'none' &&
@@ -433,6 +579,11 @@ export async function syncToNativeVaultNow(opts?: {
       if (ok) {
         lastMirroredEntriesJson = entriesJson;
         lastMirroredBridgeRef = activeBridgeRef;
+        try {
+          storage?.setItem(VAULT_SAVED_AT_STORAGE_KEY, String(snap.savedAtMs));
+        } catch {
+          /* ignore */
+        }
       }
       return { ok, target: 'android', keyCount };
     } catch {
@@ -449,6 +600,11 @@ export async function syncToNativeVaultNow(opts?: {
     if (ok) {
       lastMirroredEntriesJson = entriesJson;
       lastMirroredBridgeRef = activeBridgeRef;
+      try {
+        storage?.setItem(VAULT_SAVED_AT_STORAGE_KEY, String(snap.savedAtMs));
+      } catch {
+        /* ignore */
+      }
     }
     return { ok, target: 'tauri', keyCount };
   }
@@ -474,6 +630,14 @@ export async function flushPendingVaultSync(): Promise<void> {
   await syncToNativeVaultNow();
 }
 
+function readLocalVaultSavedAtMs(storage: Storage): number {
+  try {
+    return Number(storage.getItem(VAULT_SAVED_AT_STORAGE_KEY) || '0') || 0;
+  } catch {
+    return 0;
+  }
+}
+
 export function restoreFromNativeVaultSync(opts?: {
   storage?: Storage | null;
   force?: boolean;
@@ -485,15 +649,6 @@ export function restoreFromNativeVaultSync(opts?: {
   const storage = getSafeLocalStorage(opts?.storage);
   if (!storage) {
     return { restored: false, restoredKeys: 0, handle: null };
-  }
-  if (!opts?.force) {
-    try {
-      if (storage.getItem('nt98.profile.v3')) {
-        return { restored: false, restoredKeys: 0, handle: null };
-      }
-    } catch {
-      return { restored: false, restoredKeys: 0, handle: null };
-    }
   }
 
   const androidBridge = getAndroidBridge();
@@ -508,9 +663,18 @@ export function restoreFromNativeVaultSync(opts?: {
     if (!snap || Object.keys(snap.entries).length === 0) {
       return { restored: false, restoredKeys: 0, handle: null };
     }
+
+    const existingProfile = storage.getItem('nt98.profile.v3');
+    const localSavedAt = readLocalVaultSavedAtMs(storage);
+    const vaultIsNewer = snap.savedAtMs > 0 && snap.savedAtMs > localSavedAt;
+
+    if (!opts?.force && existingProfile && !vaultIsNewer) {
+      return { restored: false, restoredKeys: 0, handle: null };
+    }
+
     const applied = applyVaultSnapshotToStorage(snap, {
       storage,
-      overwriteExisting: Boolean(opts?.force),
+      overwriteExisting: Boolean(opts?.force || !existingProfile || vaultIsNewer),
     });
     return {
       restored: applied.restoredKeys > 0,
@@ -540,15 +704,14 @@ export async function selfHealStorageFromNativeVault(opts?: {
   if (!storage) {
     return { restored: false, source: 'none', restoredKeys: 0, handle: null, snapshot: null };
   }
-  if (!opts?.force) {
-    try {
-      if (storage.getItem('nt98.profile.v3')) {
-        return { restored: false, source: 'none', restoredKeys: 0, handle: null, snapshot: null };
-      }
-    } catch {
-      return { restored: false, source: 'none', restoredKeys: 0, handle: null, snapshot: null };
-    }
+
+  let existingProfile: string | null = null;
+  try {
+    existingProfile = storage.getItem('nt98.profile.v3');
+  } catch {
+    return { restored: false, source: 'none', restoredKeys: 0, handle: null, snapshot: null };
   }
+  const localSavedAt = readLocalVaultSavedAtMs(storage);
 
   // 1. Synchronous Android filesDir/vault mirror
   const androidBridge = getAndroidBridge();
@@ -558,16 +721,23 @@ export async function selfHealStorageFromNativeVault(opts?: {
       if (raw && raw.length > 2) {
         const snap = validateVaultSnapshot(JSON.parse(raw));
         if (snap && Object.keys(snap.entries).length > 0) {
+          const vaultIsNewer = snap.savedAtMs > 0 && snap.savedAtMs > localSavedAt;
+          if (!opts?.force && existingProfile && !vaultIsNewer) {
+            return { restored: false, source: 'none', restoredKeys: 0, handle: null, snapshot: null };
+          }
           const applied = applyVaultSnapshotToStorage(snap, {
             storage,
-            overwriteExisting: Boolean(opts?.force),
+            overwriteExisting: Boolean(opts?.force || !existingProfile || vaultIsNewer),
           });
-          if (applied.restoredKeys > 0 && typeof window !== 'undefined') {
-            window.dispatchEvent(
-              new CustomEvent('nt98:identity-vault-restored', {
-                detail: { source: 'android', restoredKeys: applied.restoredKeys, handle: applied.handle },
-              }),
-            );
+          if (applied.restoredKeys > 0) {
+            triggerStoreRehydrateHook();
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('nt98:identity-vault-restored', {
+                  detail: { source: 'android', restoredKeys: applied.restoredKeys, handle: applied.handle },
+                }),
+              );
+            }
           }
           return {
             restored: applied.restoredKeys > 0,
@@ -598,16 +768,23 @@ export async function selfHealStorageFromNativeVault(opts?: {
       try {
         const snap = validateVaultSnapshot(JSON.parse(jsonStr));
         if (snap && Object.keys(snap.entries).length > 0) {
+          const vaultIsNewer = snap.savedAtMs > 0 && snap.savedAtMs > localSavedAt;
+          if (!opts?.force && existingProfile && !vaultIsNewer) {
+            return { restored: false, source: 'none', restoredKeys: 0, handle: null, snapshot: null };
+          }
           const applied = applyVaultSnapshotToStorage(snap, {
             storage,
-            overwriteExisting: Boolean(opts?.force),
+            overwriteExisting: Boolean(opts?.force || !existingProfile || vaultIsNewer),
           });
-          if (applied.restoredKeys > 0 && typeof window !== 'undefined') {
-            window.dispatchEvent(
-              new CustomEvent('nt98:identity-vault-restored', {
-                detail: { source: 'tauri', restoredKeys: applied.restoredKeys, handle: applied.handle },
-              }),
-            );
+          if (applied.restoredKeys > 0) {
+            triggerStoreRehydrateHook();
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('nt98:identity-vault-restored', {
+                  detail: { source: 'tauri', restoredKeys: applied.restoredKeys, handle: applied.handle },
+                }),
+              );
+            }
           }
           return {
             restored: applied.restoredKeys > 0,
@@ -625,6 +802,8 @@ export async function selfHealStorageFromNativeVault(opts?: {
 
   return { restored: false, source: 'none', restoredKeys: 0, handle: null, snapshot: null };
 }
+
+export const restoreFromNativeIfMissing = selfHealStorageFromNativeVault;
 
 /* --------------------------------------------------------------------------
    24-Word / Hex High-Entropy Recovery Key Generators & Encrypted .nt98key Kit
@@ -652,6 +831,23 @@ export function generateRecoveryHexKey(): string {
     groups.push(hex.slice(i, i + 8));
   }
   return groups.join('-');
+}
+
+/**
+ * Canonicalizes a 24-word recovery phrase (`split(/[\s-]+/)` -> lowercase hyphenated) when all 24
+ * tokens belong to `RECOVERY_WORDLIST_256`, while leaving custom user passphrases verbatim.
+ */
+export function canonicalizeRecoveryPassphrase(raw: string): string {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return '';
+  const tokens = trimmed.split(/[\s-]+/).filter((t) => t.length > 0);
+  if (tokens.length === 24) {
+    const lowered = tokens.map((t) => t.toLowerCase());
+    if (lowered.every((w) => RECOVERY_WORDSET_256.has(w))) {
+      return lowered.join('-');
+    }
+  }
+  return trimmed;
 }
 
 async function deriveAes256GcmKeyFromPassphrase(
@@ -700,7 +896,7 @@ export async function exportRecoveryKit(options: {
   iterations?: number;
   includeHandleHint?: boolean;
 }): Promise<string> {
-  const cleanPass = String(options?.passphrase ?? '').trim();
+  const cleanPass = canonicalizeRecoveryPassphrase(options?.passphrase ?? '');
   if (!cleanPass) {
     throw new Error('A passphrase or 24-word recovery key is required to encrypt a .nt98key Recovery Kit.');
   }
@@ -763,87 +959,13 @@ export async function exportEncrypted(
   return exportRecoveryKit({ passphrase, legacyBackupJson });
 }
 
-function synthesizeSnapshotFromLegacyBackup(
-  legacyObj: Record<string, unknown>,
-  existingStorage?: Storage | null,
-): Nt98IdentityVaultSnapshotV1 | null {
-  const entries: Record<string, string> = {};
-  const existing = collectVaultSnapshot(existingStorage);
-  Object.assign(entries, existing.entries);
-
-  const rawEntries = legacyObj.storageEntries ?? legacyObj.vaultEntries ?? legacyObj.entries;
-  if (rawEntries && typeof rawEntries === 'object' && !Array.isArray(rawEntries)) {
-    for (const [k, v] of Object.entries(rawEntries as Record<string, unknown>)) {
-      if (isVaultManagedStorageKey(k) && typeof v === 'string') {
-        entries[k] = v;
-      }
-    }
-  }
-
-  const prof = legacyObj.profile as Record<string, unknown> | undefined;
-  if (prof && typeof prof === 'object' && typeof prof.handle === 'string' && prof.handle.trim()) {
-    const friendSec =
-      typeof legacyObj.friendSecretB64Url === 'string' ? legacyObj.friendSecretB64Url : undefined;
-    entries['nt98.profile.v3'] = JSON.stringify({
-      ...prof,
-      ...(friendSec ? { friendSecretB64Url: friendSec } : {}),
-    });
-    entries['nt98.lastHandle'] = prof.handle.trim();
-  }
-
-  if (legacyObj.preferences && typeof legacyObj.preferences === 'object') {
-    entries['nt98.prefs.v3'] = JSON.stringify(legacyObj.preferences);
-  }
-  if (Array.isArray(legacyObj.servers)) {
-    entries['nt98.servers.v4'] = JSON.stringify(legacyObj.servers);
-  }
-  if (legacyObj.workspaces && typeof legacyObj.workspaces === 'object') {
-    const handle =
-      prof && typeof prof.handle === 'string' && prof.handle.trim()
-        ? prof.handle.trim()
-        : entries['nt98.lastHandle'] || 'operator';
-    const relayUrl = typeof legacyObj.relayUrl === 'string' ? legacyObj.relayUrl : '';
-    entries['nt98.network.v2'] = JSON.stringify({
-      handle,
-      relayUrl,
-      workspaces: legacyObj.workspaces,
-    });
-  }
-  if (legacyObj.dms && typeof legacyObj.dms === 'object') {
-    entries['nt98.dms.v4'] = JSON.stringify(legacyObj.dms);
-  }
-  if (Array.isArray(legacyObj.tombstones)) {
-    entries['nt98.chan_tombstones.v4'] = JSON.stringify(legacyObj.tombstones);
-  }
-  if (legacyObj.notifications && typeof legacyObj.notifications === 'object') {
-    entries['nt98.notifications.v1'] = JSON.stringify(legacyObj.notifications);
-  }
-  if (legacyObj.devices && typeof legacyObj.devices === 'object') {
-    entries['nt98.devices.v3'] = JSON.stringify(legacyObj.devices);
-  }
-  if (legacyObj.layout && typeof legacyObj.layout === 'object') {
-    entries['nt98.layout.v4'] = JSON.stringify(legacyObj.layout);
-  }
-
-  if (Object.keys(entries).length === 0) return null;
-  const meta = extractProfileMeta(entries);
-  return {
-    format: NATIVE_VAULT_FORMAT,
-    version: 1,
-    appVersion: typeof legacyObj.appVersion === 'string' ? legacyObj.appVersion : APP_VERSION,
-    savedAtMs: Date.now(),
-    handle: meta.handle,
-    userId: meta.userId,
-    entries,
-  };
-}
-
 export async function importRecoveryKit(
   rawInput: string,
   passphrase?: string,
   options?: {
     applyToStorage?: boolean;
     syncNativeVault?: boolean;
+    clearRemovedNt98Keys?: boolean;
     storage?: Storage | null;
   },
 ): Promise<RecoveryKitImportResult> {
@@ -887,7 +1009,6 @@ export async function importRecoveryKit(
     };
   }
 
-  // Case 1: Canonical `agora98-recovery-kit-v1` OR compact `{ v:1, kdf:'pbkdf2-sha256', iter, salt, iv, ct }`
   const isCanonicalEncrypted = parsed.format === RECOVERY_KIT_FORMAT;
   const isCompactEncrypted =
     !isCanonicalEncrypted &&
@@ -896,7 +1017,7 @@ export async function importRecoveryKit(
     typeof (parsed.ciphertextB64 ?? parsed.ct) === 'string';
 
   if (isCanonicalEncrypted || isCompactEncrypted) {
-    const cleanPass = String(passphrase ?? '').trim();
+    const cleanPass = canonicalizeRecoveryPassphrase(passphrase ?? '');
     if (!cleanPass) {
       return {
         ok: false,
@@ -983,11 +1104,9 @@ export async function importRecoveryKit(
         legacyBackupJson =
           typeof innerParsed.legacyBackupJson === 'string' ? innerParsed.legacyBackupJson : null;
       } else {
-        // Compact encrypted backup wrapping `agora98-identity-backup-v4` JSON directly
         legacyBackupJson = plainText;
         snapshot =
-          validateVaultSnapshot(innerParsed) ??
-          synthesizeSnapshotFromLegacyBackup(innerParsed, options?.storage);
+          validateVaultSnapshot(innerParsed) ?? synthesizeSnapshotFromLegacyBackup(innerParsed);
       }
 
       if (!snapshot) {
@@ -1002,16 +1121,28 @@ export async function importRecoveryKit(
         };
       }
 
+      // Stamp a fresh monotonic savedAtMs so the explicitly restored account supersedes any older disk watermark
+      const freshSavedAtMs = nextMonotonicSavedAtMs();
+      snapshot = {
+        ...snapshot,
+        savedAtMs: freshSavedAtMs,
+        entries: {
+          ...snapshot.entries,
+          [VAULT_SAVED_AT_STORAGE_KEY]: String(freshSavedAtMs),
+        },
+      };
+
       let restoredKeys = Object.keys(snapshot.entries).length;
       if (options?.applyToStorage !== false) {
         const applied = applyVaultSnapshotToStorage(snapshot, {
           storage: options?.storage,
           overwriteExisting: true,
-          clearRemovedNt98Keys: false,
+          clearRemovedNt98Keys: options?.clearRemovedNt98Keys ?? true,
         });
         restoredKeys = applied.restoredKeys;
+        triggerStoreRehydrateHook();
         if (options?.syncNativeVault !== false) {
-          await syncToNativeVaultNow({ storage: options?.storage });
+          await syncToNativeVaultNow({ storage: options?.storage, force: true });
         }
       }
 
@@ -1037,11 +1168,10 @@ export async function importRecoveryKit(
     }
   }
 
-  // Case 2: Native vault snapshot (`agora98-native-vault-v1`) or legacy plaintext backup (`agora98-identity-backup-v4`)
-  const directSnap =
+  let directSnap =
     parsed.format === NATIVE_VAULT_FORMAT
       ? validateVaultSnapshot(parsed)
-      : synthesizeSnapshotFromLegacyBackup(parsed, options?.storage);
+      : synthesizeSnapshotFromLegacyBackup(parsed);
 
   if (!directSnap) {
     return {
@@ -1055,15 +1185,27 @@ export async function importRecoveryKit(
     };
   }
 
+  const freshSavedAtMs = nextMonotonicSavedAtMs();
+  directSnap = {
+    ...directSnap,
+    savedAtMs: freshSavedAtMs,
+    entries: {
+      ...directSnap.entries,
+      [VAULT_SAVED_AT_STORAGE_KEY]: String(freshSavedAtMs),
+    },
+  };
+
   let restoredKeys = Object.keys(directSnap.entries).length;
   if (options?.applyToStorage !== false) {
     const applied = applyVaultSnapshotToStorage(directSnap, {
       storage: options?.storage,
       overwriteExisting: true,
+      clearRemovedNt98Keys: options?.clearRemovedNt98Keys ?? true,
     });
     restoredKeys = applied.restoredKeys;
+    triggerStoreRehydrateHook();
     if (options?.syncNativeVault !== false) {
-      await syncToNativeVaultNow({ storage: options?.storage });
+      await syncToNativeVaultNow({ storage: options?.storage, force: true });
     }
   }
 
@@ -1136,8 +1278,10 @@ export interface Nt98IdentityVaultGlobalApi {
   flushPendingSync: typeof flushPendingVaultSync;
   restoreFromNativeVaultSync: typeof restoreFromNativeVaultSync;
   selfHealIfNeeded: typeof selfHealStorageFromNativeVault;
+  restoreFromNativeIfMissing: typeof selfHealStorageFromNativeVault;
   generateRecoveryCode24Words: typeof generateRecoveryCode24Words;
   generateRecoveryHexKey: typeof generateRecoveryHexKey;
+  canonicalizeRecoveryPassphrase: typeof canonicalizeRecoveryPassphrase;
   exportRecoveryKit: typeof exportRecoveryKit;
   exportEncrypted: typeof exportEncrypted;
   importRecoveryKit: typeof importRecoveryKit;
@@ -1153,8 +1297,10 @@ export const identityVaultApi: Nt98IdentityVaultGlobalApi = {
   flushPendingSync: flushPendingVaultSync,
   restoreFromNativeVaultSync,
   selfHealIfNeeded: selfHealStorageFromNativeVault,
+  restoreFromNativeIfMissing: selfHealStorageFromNativeVault,
   generateRecoveryCode24Words,
   generateRecoveryHexKey,
+  canonicalizeRecoveryPassphrase,
   exportRecoveryKit,
   exportEncrypted,
   importRecoveryKit,
@@ -1172,7 +1318,7 @@ if (typeof window !== 'undefined') {
   (window as unknown as { __NT98_IDENTITY_VAULT__?: Nt98IdentityVaultGlobalApi }).__NT98_IDENTITY_VAULT__ =
     identityVaultApi;
 
-  // Synchronous t=0ms Android self-heal in case DOCUMENT_START script did not run
+  // Synchronous t=0ms Android self-heal (and stale-LevelDB SIGKILL recovery)
   restoreFromNativeVaultSync();
 
   const flushOnHide = () => {

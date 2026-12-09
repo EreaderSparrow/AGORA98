@@ -5,7 +5,9 @@
    - OS/arch installer detection (Windows x64, macOS M-Series ARM64 incl. frozen
      WKWebView "MacIntel" UA + WebGL probe, macOS Intel x64, Linux AppImage,
      Android Universal APK) + deterministic monotonic Android `versionCode`
-   - Fail-closed SHA256SUMS.txt parsing + WebCrypto SHA-256 integrity check
+   - Fail-closed SHA256SUMS.txt parsing + CORS-immune Android native checksum
+     fetcher (`__NT98_ANDROID__.fetchAllowedReleaseText`) + 0-CORS release body
+     checksum fallback + WebCrypto SHA-256 integrity check
    - Native Android in-app streaming OTA bridge (`__NT98_ANDROID__.downloadAndInstallApk`)
      with live `nt98:apk-update-progress` events & pre-update Identity Vault flush
    ========================================================================== */
@@ -38,6 +40,7 @@ export interface ApkUpdateProgressDetail {
   totalBytes?: number;
   percent?: number;
   verifiedSha256?: boolean;
+  certMigrationHold?: boolean;
   sha256Actual?: string;
   message?: string;
   error?: string | null;
@@ -56,6 +59,7 @@ interface GitHubReleaseResponse {
 }
 
 interface Nt98AndroidOtaBridge {
+  fetchAllowedReleaseText?: (url: string) => string;
   downloadAndInstallApk?: (
     assetUrl: string,
     assetName: string,
@@ -71,9 +75,12 @@ interface TauriInternalsLike {
 }
 
 function getAndroidOtaBridge(): Nt98AndroidOtaBridge | null {
-  if (typeof window === 'undefined') return null;
-  const w = window as unknown as { __NT98_ANDROID__?: Nt98AndroidOtaBridge };
-  return w.__NT98_ANDROID__ && typeof w.__NT98_ANDROID__ === 'object' ? w.__NT98_ANDROID__ : null;
+  if (typeof window !== 'undefined') {
+    const w = window as unknown as { __NT98_ANDROID__?: Nt98AndroidOtaBridge };
+    if (w.__NT98_ANDROID__ && typeof w.__NT98_ANDROID__ === 'object') return w.__NT98_ANDROID__;
+  }
+  const g = globalThis as unknown as { __NT98_ANDROID__?: Nt98AndroidOtaBridge };
+  return g.__NT98_ANDROID__ && typeof g.__NT98_ANDROID__ === 'object' ? g.__NT98_ANDROID__ : null;
 }
 
 function isTauriHost(): boolean {
@@ -132,10 +139,6 @@ function extractPrereleaseIdentifiers(v: string): string[] {
 
 /**
  * Full SemVer 2.0.0 comparison (`major.minor.patch` + prerelease precedence, ignoring `+build`).
- * Examples:
- *  - `compareSemver('0.6.0-beta.1', '0.6.0') === -1`
- *  - `compareSemver('0.6.0', '0.6.0-rc.2') === 1`
- *  - `compareSemver('V1.2.3+build.7', '1.2.3') === 0`
  */
 export function compareSemver(a: string, b: string): number {
   const va = normalizeSemver(a);
@@ -148,7 +151,6 @@ export function compareSemver(a: string, b: string): number {
   const preA = extractPrereleaseIdentifiers(a);
   const preB = extractPrereleaseIdentifiers(b);
   if (preA.length === 0 && preB.length === 0) return 0;
-  // Normal release has higher precedence than a prerelease (SemVer 2.0.0 §11.3)
   if (preA.length === 0) return 1;
   if (preB.length === 0) return -1;
 
@@ -247,7 +249,8 @@ export function detectRecommendedInstaller(
   }
 
   if (combined.includes('mac') || combined.includes('darwin')) {
-    const hasExplicitArm = /\b(arm64|aarch64|apple\s*m[1-9]|m[1-9])\b/i.test(combined) || /arm/i.test(plat);
+    const hasExplicitArm =
+      /\b(arm64|aarch64|apple\s*m[1-9]|m[1-9])\b/i.test(combined) || /arm/i.test(plat);
     const hasExplicitX64 = /\b(x86_64|x64|amd64)\b/i.test(combined);
 
     if (hasExplicitArm) {
@@ -265,10 +268,6 @@ export function detectRecommendedInstaller(
       };
     }
 
-    // Apple Silicon WKWebView freezes navigator.userAgent as "Macintosh; Intel Mac OS X 10_15_7"
-    // + "AppleWebKit/605.1.15 (KHTML, like Gecko)" (WITHOUT "Safari/" or "Chrome/") and
-    // navigator.platform as "MacIntel". Probe WebGL renderer when live, and treat embedded
-    // WKWebView UAs as Apple Silicon ARM64 unless WebGL explicitly reveals an Intel/AMD GPU.
     const gpuArch = !explicitOverride ? detectLiveMacGpuArch() : 'unknown';
     if (gpuArch === 'arm64') {
       return {
@@ -329,7 +328,7 @@ export function parseSha256Sums(text: string): Record<string, string> {
     const match = line.match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
     if (!match) continue;
     const digest = match[1].toLowerCase();
-    const rawName = match[2].trim().replace(/^\.\//, '');
+    const rawName = match[2].trim().replace(/^\.\//, '').replace(/`+$/g, '');
     if (!rawName) continue;
     result[rawName] = digest;
     const baseName = rawName.split(/[/\\]/).pop();
@@ -344,6 +343,7 @@ export async function checkAppUpdate(
   currentVersion: string = APP_VERSION,
   fetchImpl?: typeof fetch,
 ): Promise<AppUpdateCheckResult> {
+  ensureApkInstallRequestListenerWired();
   const checkedAtMs = Date.now();
   const detected = detectRecommendedInstaller();
   const fetchFn = fetchImpl ?? (typeof fetch !== 'undefined' ? fetch : undefined);
@@ -409,17 +409,44 @@ export async function checkAppUpdate(
         /^sha256sums(\.txt)?$/i.test(a.name) &&
         typeof a.browser_download_url === 'string',
     );
+
+    // 1. Prefer Android native allowlisted HttpURLConnection fetcher when available
+    //    (bypasses GitHub 302 -> objects.githubusercontent.com WebView CORS block!)
     if (sumsAsset?.browser_download_url && recommendedAssetName) {
-      try {
-        const sumsRes = await fetchFn(sumsAsset.browser_download_url);
-        if (sumsRes.ok) {
-          const sumsText = await sumsRes.text();
-          const parsed = parseSha256Sums(sumsText);
-          sha256Expected = parsed[recommendedAssetName] ?? null;
+      const androidBridge = getAndroidOtaBridge();
+      if (typeof androidBridge?.fetchAllowedReleaseText === 'function') {
+        try {
+          const nativeSumsText = androidBridge.fetchAllowedReleaseText(
+            sumsAsset.browser_download_url,
+          );
+          if (nativeSumsText && nativeSumsText.trim().length > 0) {
+            const parsedNative = parseSha256Sums(nativeSumsText);
+            sha256Expected = parsedNative[recommendedAssetName] ?? null;
+          }
+        } catch {
+          /* fall through to fetchFn / releaseNotes fallback */
         }
-      } catch {
-        // Checksum file fetch failed; sha256Expected remains null (enforced fail-closed at install time)
       }
+
+      // 2. Standard fetch (works in Node, desktop, or mocked unit tests)
+      if (!sha256Expected) {
+        try {
+          const sumsRes = await fetchFn(sumsAsset.browser_download_url);
+          if (sumsRes.ok) {
+            const sumsText = await sumsRes.text();
+            const parsed = parseSha256Sums(sumsText);
+            sha256Expected = parsed[recommendedAssetName] ?? null;
+          }
+        } catch {
+          // Browser CORS block on GitHub Releases 302 redirect; fall back to release body below
+        }
+      }
+    }
+
+    // 3. Zero-CORS fallback: extract SHA-256 digest embedded in GitHub Release body notes
+    if (!sha256Expected && recommendedAssetName && releaseNotes) {
+      const parsedFromNotes = parseSha256Sums(releaseNotes);
+      sha256Expected = parsedFromNotes[recommendedAssetName] ?? null;
     }
 
     return {
@@ -489,6 +516,7 @@ function triggerBrowserUrlOpen(url: string, downloadFilename?: string): void {
 export function onApkUpdateProgress(
   listener: (detail: ApkUpdateProgressDetail) => void,
 ): () => void {
+  ensureApkInstallRequestListenerWired();
   if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
     return () => {};
   }
@@ -542,7 +570,11 @@ async function runAndroidNativeOtaInstall(
           verifiedSha256: false,
           actionTaken: detail.error || detail.message || `APK update failed for ${assetName}`,
         });
-      } else if (detail.phase === 'done' || detail.phase === 'permission_required') {
+      } else if (
+        detail.phase === 'done' ||
+        detail.phase === 'permission_required' ||
+        (detail.phase === 'ready' && detail.certMigrationHold === true)
+      ) {
         finish({
           ok: true,
           verifiedSha256: Boolean(detail.verifiedSha256 ?? true),
@@ -582,7 +614,6 @@ async function runAndroidNativeOtaInstall(
             });
             return;
           }
-          // Support synchronous mock bridges in unit tests that return `{ ok: true, completed: true }`
           if (parsed.completed === true || (parsed.ok === true && parsed.started === false)) {
             finish({
               ok: true,
@@ -616,6 +647,7 @@ export async function installOrDownloadUpdate(
   checkResult: AppUpdateCheckResult,
   options?: { allowUnverified?: boolean; otaTimeoutMs?: number },
 ): Promise<{ ok: boolean; verifiedSha256: boolean; actionTaken: string }> {
+  ensureApkInstallRequestListenerWired();
   const assetUrl = checkResult.recommendedAssetUrl;
   const assetName = checkResult.recommendedAssetName;
   const allowUnverified = Boolean(options?.allowUnverified);
@@ -652,7 +684,6 @@ export async function installOrDownloadUpdate(
     : '';
 
   // 1. Native Android In-App Streaming OTA + SHA-256 Verifier + FileProvider PackageInstaller
-  //    (NEVER redirects externally to GitHub web pages and NEVER calls Rust `curl` on Android!)
   const androidBridge = getAndroidOtaBridge();
   if (typeof androidBridge?.downloadAndInstallApk === 'function') {
     return runAndroidNativeOtaInstall(
@@ -686,7 +717,6 @@ export async function installOrDownloadUpdate(
           actionTaken: nativeRes.pathOrAction,
         };
       }
-      // Fail closed immediately on any SHA-256 mismatch or untrusted URL rejection!
       if (isSecurityRejectionMessage(nativeRes.pathOrAction)) {
         return {
           ok: false,
@@ -694,8 +724,6 @@ export async function installOrDownloadUpdate(
           actionTaken: nativeRes.pathOrAction,
         };
       }
-      // Otherwise (e.g. `Unable to invoke download tool` when `curl` is absent), fall through
-      // to WebCrypto SHA-256 verified fetch below.
     }
   }
 
@@ -745,7 +773,6 @@ export async function installOrDownloadUpdate(
         actionTaken: `Verified SHA-256 and downloaded ${assetName}`,
       };
     } catch (err) {
-      // Fail closed when SHA-256 verification fetch fails (never silently launch unverified binary!)
       return {
         ok: false,
         verifiedSha256: false,
@@ -754,7 +781,6 @@ export async function installOrDownloadUpdate(
     }
   }
 
-  // Reachable ONLY when `options.allowUnverified === true` was explicitly passed
   triggerBrowserUrlOpen(assetUrl);
   return {
     ok: true,
@@ -773,7 +799,6 @@ export async function setupLocalPrivateRelay(): Promise<LocalRelaySetupStatus> {
     if (nativeStatus) return nativeStatus;
   }
 
-  // In browser/standalone mode, check if a local relay is already running on :8798 or :4198
   if (typeof fetch !== 'undefined') {
     for (const candidateEndpoint of ['http://127.0.0.1:4198', defaultEndpoint]) {
       try {
@@ -809,3 +834,22 @@ export async function setupLocalPrivateRelay(): Promise<LocalRelaySetupStatus> {
       'Run `npm run relay` locally or use the AGORA98 Desktop app for 1-click local relay startup.',
   };
 }
+
+// Wire manual UI `'nt98:apk-install-request'` button events to `__NT98_ANDROID__.installPendingApk()`
+export function ensureApkInstallRequestListenerWired(): void {
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    const winFlags = window as unknown as { __NT98_APK_INSTALL_LISTENER_WIRED__?: boolean };
+    if (!winFlags.__NT98_APK_INSTALL_LISTENER_WIRED__) {
+      winFlags.__NT98_APK_INSTALL_LISTENER_WIRED__ = true;
+      window.addEventListener('nt98:apk-install-request', () => {
+        try {
+          getAndroidOtaBridge()?.installPendingApk?.();
+        } catch {
+          /* ignore */
+        }
+      });
+    }
+  }
+}
+
+ensureApkInstallRequestListenerWired();

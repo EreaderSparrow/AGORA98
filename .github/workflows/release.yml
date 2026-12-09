@@ -389,7 +389,13 @@ jobs:
           )
           cat checksum-stage/SHA256SUMS.txt
           gh release upload "${RELEASE_TAG}" checksum-stage/SHA256SUMS.txt --repo "${GITHUB_REPOSITORY}" --clobber
+          {
+            cat RELEASE_NOTES.md
+            printf '\n\n---\n\n### SHA-256 Release Checksums (`SHA256SUMS.txt`)\n\n```text\n'
+            cat checksum-stage/SHA256SUMS.txt
+            printf '```\n'
+          } > checksum-stage/COMBINED_RELEASE_NOTES.md
           gh release edit "${RELEASE_TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
             --title "AGORA98 (NT98) ${RELEASE_TAG} — Full-Stack Unification, 3-Tab Mobile Shell, Pairwise E2EE & AudioWorklet WebRTC" \
-            --notes-file RELEASE_NOTES.md
+            --notes-file checksum-stage/COMBINED_RELEASE_NOTES.md

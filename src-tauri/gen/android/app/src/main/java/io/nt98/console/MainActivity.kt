@@ -44,6 +44,7 @@ import androidx.webkit.WebViewFeature
 import dev.nt98.console.Nt98VoiceForegroundService
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -140,7 +141,8 @@ class MainActivity : TauriActivity() {
     webView.addJavascriptInterface(Nt98AndroidBridge(this), "__NT98_ANDROID__")
 
     // Pre-hydrate localStorage synchronously at DOCUMENT_START (t = 0ms, before ES modules run)
-    // whenever WebView localStorage was evicted/cleared while native filesDir/vault holds user keys.
+    // whenever WebView localStorage was evicted/cleared OR lags behind native filesDir/vault
+    // due to Chromium's ~5s LevelDB flush window prior to SIGKILL / force-stop.
     if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
       runCatching {
         WebViewCompat.addDocumentStartJavaScript(webView, DOCUMENT_START_VAULT_BOOTSTRAP_JS, setOf("*"))
@@ -429,18 +431,21 @@ class MainActivity : TauriActivity() {
   }
 
   internal fun applyAudioRouteInternal(requestedRoute: String): String {
-    val target = when (requestedRoute.trim().lowercase(Locale.ROOT)) {
+    val requested = when (requestedRoute.trim().lowercase(Locale.ROOT)) {
       ROUTE_EARPIECE -> ROUTE_EARPIECE
       ROUTE_BLUETOOTH -> ROUTE_BLUETOOTH
       else -> ROUTE_SPEAKER
     }
-    if (target == ROUTE_BLUETOOTH) {
+    if (requested == ROUTE_BLUETOOTH) {
       ensureBluetoothConnectPermissionIfNeeded()
     }
+    val availableRoutes = queryAvailableAudioRoutes()
+    val target = if (availableRoutes.contains(requested)) requested else ROUTE_SPEAKER
+
     val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     if (audioManager == null) {
       preferredAudioRoute = target
-      return preferredAudioRoute
+      return queryCurrentAudioRoute()
     }
 
     runCatching {
@@ -469,7 +474,7 @@ class MainActivity : TauriActivity() {
         val applied = chosen?.let { audioManager.setCommunicationDevice(it) } ?: false
         if (applied) {
           preferredAudioRoute = target
-          return preferredAudioRoute
+          return queryCurrentAudioRoute()
         }
       }
 
@@ -503,7 +508,7 @@ class MainActivity : TauriActivity() {
       preferredAudioRoute = target
     }
 
-    return preferredAudioRoute
+    return queryCurrentAudioRoute()
   }
 
   /* ========================================================================
@@ -525,7 +530,7 @@ class MainActivity : TauriActivity() {
         if (!text.startsWith("{") || !text.endsWith("}")) continue
         val validJson = runCatching {
           val obj = JSONObject(text)
-          obj.optJSONObject("entries") != null
+          obj.optJSONObject("entries") != null || obj.optJSONObject("profile") != null
         }.getOrDefault(false)
         if (validJson) return text
       }
@@ -668,7 +673,10 @@ class MainActivity : TauriActivity() {
     val safeName = sanitizeExportFilename(fileName, "agora98-recovery.nt98key")
     val payloadBytes = decodeRecoveryPayloadBytes(rawContent)
     return runCatching {
-      val exportFile = File(vaultDir(), safeName)
+      // Write transient share file into cacheDir/updates (`nt98_cache_updates` FileProvider root)
+      // so `filesDir/vault/` remains dedicated exclusively to atomic vault state.
+      val shareDir = File(cacheDir, "updates").apply { mkdirs() }
+      val exportFile = File(shareDir, safeName)
       FileOutputStream(exportFile).use { fos ->
         fos.write(payloadBytes)
         fos.flush()
@@ -692,7 +700,7 @@ class MainActivity : TauriActivity() {
   }
 
   /* ========================================================================
-     Native Streaming HTTPS OTA APK Downloader, SHA-256 Verifier & Installer
+     Native Allowlisted Release Checksum Fetcher & Streaming OTA APK Installer
      ======================================================================== */
 
   private fun isAllowedReleaseUrl(url: String): Boolean {
@@ -703,6 +711,84 @@ class MainActivity : TauriActivity() {
       clean.startsWith("https://codeload.github.com/EreaderSparrow/AGORA98/")
   }
 
+  /**
+   * Native CORS-immune fetcher for `SHA256SUMS.txt` on official AGORA98 GitHub Releases.
+   * Enforces `isAllowedReleaseUrl(currentUrl)` on EVERY redirect hop and caps body size at 256 KiB.
+   */
+  internal fun fetchAllowedReleaseTextInternal(url: String?): String {
+    val initialUrl = url?.trim().orEmpty()
+    if (!isAllowedReleaseUrl(initialUrl)) return ""
+
+    return runCatching {
+      var currentUrl = initialUrl
+      var redirects = 0
+      var conn: HttpURLConnection? = null
+
+      while (redirects <= MAX_OTA_REDIRECTS) {
+        if (!isAllowedReleaseUrl(currentUrl)) {
+          throw SecurityException("Rejected untrusted redirect URL while fetching release checksums")
+        }
+        val parsedUrl = URL(currentUrl)
+        if (!parsedUrl.protocol.equals("https", ignoreCase = true)) {
+          throw SecurityException("Refused non-HTTPS URL while fetching release checksums")
+        }
+        val c = (parsedUrl.openConnection() as HttpURLConnection).apply {
+          instanceFollowRedirects = false
+          connectTimeout = 10_000
+          readTimeout = 15_000
+          requestMethod = "GET"
+          setRequestProperty("Accept", "text/plain, */*")
+          setRequestProperty("User-Agent", "AGORA98-Android-OTA/${BuildConfig.VERSION_NAME}")
+        }
+        val status = c.responseCode
+        if (status in listOf(301, 302, 303, 307, 308)) {
+          val location = c.getHeaderField("Location")?.trim().orEmpty()
+          c.disconnect()
+          if (location.isEmpty()) return ""
+          currentUrl = URL(parsedUrl, location).toString()
+          if (!isAllowedReleaseUrl(currentUrl)) {
+            throw SecurityException("Rejected untrusted redirect target while fetching release checksums")
+          }
+          redirects += 1
+          continue
+        }
+        if (status != HttpURLConnection.HTTP_OK) {
+          c.disconnect()
+          return ""
+        }
+        conn = c
+        break
+      }
+
+      val activeConn = conn ?: return ""
+      try {
+        val contentLen = activeConn.contentLengthLong
+        if (contentLen > MAX_RELEASE_TEXT_BYTES.toLong()) {
+          return ""
+        }
+        activeConn.inputStream.use { input ->
+          val out = ByteArrayOutputStream()
+          val buf = ByteArray(8 * 1024)
+          var total = 0
+          while (true) {
+            val read = input.read(buf)
+            if (read <= 0) break
+            total += read
+            if (total > MAX_RELEASE_TEXT_BYTES) {
+              return ""
+            }
+            out.write(buf, 0, read)
+          }
+          out.toByteArray().toString(StandardCharsets.UTF_8)
+        }
+      } finally {
+        activeConn.disconnect()
+      }
+    }.onFailure { err ->
+      Log.w(TAG, "fetchAllowedReleaseText failed: $err")
+    }.getOrDefault("")
+  }
+
   private fun emitOtaProgress(
     phase: String,
     assetName: String,
@@ -711,11 +797,12 @@ class MainActivity : TauriActivity() {
     verifiedSha256: Boolean,
     message: String,
     error: String? = null,
-    sha256Actual: String? = null
+    sha256Actual: String? = null,
+    certMigrationHold: Boolean = false
   ) {
     val percent = if (totalBytes > 0L) {
       ((receivedBytes * 100L) / totalBytes).coerceIn(0L, 100L).toInt()
-    } else if (phase == "ready" || phase == "installing" || phase == "done") {
+    } else if (phase == "ready" || phase == "permission_required" || phase == "installing" || phase == "done") {
       100
     } else {
       0
@@ -728,6 +815,7 @@ class MainActivity : TauriActivity() {
       put("totalBytes", totalBytes)
       put("percent", percent)
       put("verifiedSha256", verifiedSha256)
+      put("certMigrationHold", certMigrationHold)
       put("message", message)
       if (!sha256Actual.isNullOrEmpty()) put("sha256Actual", sha256Actual)
       if (!error.isNullOrEmpty()) put("error", error) else put("error", JSONObject.NULL)
@@ -781,7 +869,14 @@ class MainActivity : TauriActivity() {
     return out
   }
 
-  private fun checkApkSigningCompatibilityWarning(apkFile: File): String? {
+  private data class ApkSigningInspection(
+    val validSignedArchive: Boolean,
+    val signatureMatchesInstalled: Boolean,
+    val archiveCertDigests: Set<String>,
+    val installedCertDigests: Set<String>
+  )
+
+  private fun inspectApkSigningCertificates(apkFile: File): ApkSigningInspection {
     return runCatching {
       val flags = PackageManager.GET_SIGNING_CERTIFICATES
       val installedInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -798,12 +893,29 @@ class MainActivity : TauriActivity() {
       }
       val installedCerts = extractSigningCertDigests(installedInfo)
       val archiveCerts = extractSigningCertDigests(archiveInfo)
-      if (installedCerts.isNotEmpty() && archiveCerts.isNotEmpty() && installedCerts.intersect(archiveCerts).isEmpty()) {
-        "Note: Installed build uses a different signing key (e.g. local debug build). Export an Encrypted .nt98key Recovery Kit in Settings -> Profile before switching tracks."
-      } else {
-        null
+      if (archiveInfo == null || archiveCerts.isEmpty()) {
+        return ApkSigningInspection(
+          validSignedArchive = false,
+          signatureMatchesInstalled = false,
+          archiveCertDigests = emptySet(),
+          installedCertDigests = installedCerts
+        )
       }
-    }.getOrNull()
+      val matches = installedCerts.isEmpty() || installedCerts.intersect(archiveCerts).isNotEmpty()
+      ApkSigningInspection(
+        validSignedArchive = true,
+        signatureMatchesInstalled = matches,
+        archiveCertDigests = archiveCerts,
+        installedCertDigests = installedCerts
+      )
+    }.getOrElse {
+      ApkSigningInspection(
+        validSignedArchive = false,
+        signatureMatchesInstalled = false,
+        archiveCertDigests = emptySet(),
+        installedCertDigests = emptySet()
+      )
+    }
   }
 
   internal fun downloadAndInstallApkInternal(
@@ -858,6 +970,9 @@ class MainActivity : TauriActivity() {
         var conn: HttpURLConnection? = null
 
         while (redirects <= MAX_OTA_REDIRECTS) {
+          if (!isAllowedReleaseUrl(currentUrl)) {
+            throw SecurityException("Rejected untrusted redirect URL during OTA APK download")
+          }
           val parsedUrl = URL(currentUrl)
           if (!parsedUrl.protocol.equals("https", ignoreCase = true)) {
             throw SecurityException("Refused non-HTTPS redirect during OTA download")
@@ -876,6 +991,9 @@ class MainActivity : TauriActivity() {
             c.disconnect()
             if (location.isEmpty()) throw IllegalStateException("Empty redirect Location from GitHub Releases")
             currentUrl = URL(parsedUrl, location).toString()
+            if (!isAllowedReleaseUrl(currentUrl)) {
+              throw SecurityException("Rejected untrusted redirect target during OTA APK download")
+            }
             redirects += 1
             continue
           }
@@ -955,27 +1073,52 @@ class MainActivity : TauriActivity() {
           partFile.delete()
         }
 
-        val certWarning = checkApkSigningCompatibilityWarning(finalFile)
+        // Fail closed if downloaded APK has no valid signing certificate (`archiveCerts.isEmpty()`)
+        val certInspection = inspectApkSigningCertificates(finalFile)
+        if (!certInspection.validSignedArchive || certInspection.archiveCertDigests.isEmpty()) {
+          runCatching { finalFile.delete() }
+          val errMsg = "Rejected APK update $safeName: package has no valid Android v2/v3 signing certificate; deleted"
+          emitOtaProgress("error", safeName, downloadedBytes, totalBytes, false, errMsg, error = errMsg)
+          return@execute
+        }
+
         pendingInstallApkFile = finalFile
         pendingInstallVerifiedSha = true
 
-        val readyMsg = if (certWarning != null) {
-          "Verified SHA-256 for $safeName. $certWarning"
-        } else {
-          "Verified SHA-256 for $safeName — launching Android Package Installer..."
+        // When installed build uses a different signing certificate (e.g., local debug build or pre-Fix#1
+        // ephemeral CI key), hold cleanly at `phase = "ready"` advising a 1-tap `.nt98key` Recovery Kit
+        // export before launching one-time certificate migration instead of auto-firing into an
+        // unexplained OS INSTALL_FAILED_UPDATE_INCOMPATIBLE dialog!
+        if (!certInspection.signatureMatchesInstalled) {
+          val isOfficialReleaseCert = certInspection.archiveCertDigests.contains(EXPECTED_RELEASE_CERT_SHA256)
+          val certLabel = if (isOfficialReleaseCert) "official AGORA98 release key" else "different signing certificate"
+          val holdMsg =
+            "Verified SHA-256 for $safeName ($certLabel). Because your installed build uses an older/debug signing key, export a 1-tap Encrypted .nt98key Recovery Kit in Settings -> Profile first, then tap Install Verified Update for one-time certificate migration."
+          emitOtaProgress(
+            phase = "ready",
+            assetName = safeName,
+            receivedBytes = downloadedBytes,
+            totalBytes = maxOf(totalBytes, downloadedBytes),
+            verifiedSha256 = true,
+            message = holdMsg,
+            sha256Actual = actualHex,
+            certMigrationHold = true
+          )
+          return@execute
         }
+
         emitOtaProgress(
           phase = "ready",
           assetName = safeName,
           receivedBytes = downloadedBytes,
           totalBytes = maxOf(totalBytes, downloadedBytes),
           verifiedSha256 = true,
-          message = readyMsg,
+          message = "Verified SHA-256 for $safeName — launching Android Package Installer...",
           sha256Actual = actualHex
         )
 
         runOnUiThread {
-          launchOrRequestApkInstall(finalFile, verifiedSha256 = true, extraNote = certWarning)
+          launchOrRequestApkInstall(finalFile, verifiedSha256 = true, extraNote = null)
         }
       } catch (err: Throwable) {
         runCatching { partFile.delete() }
@@ -1170,6 +1313,11 @@ class MainActivity : TauriActivity() {
 
     @Keep
     @JavascriptInterface
+    fun fetchAllowedReleaseText(url: String?): String =
+      activity.fetchAllowedReleaseTextInternal(url)
+
+    @Keep
+    @JavascriptInterface
     fun downloadAndInstallApk(
       assetUrl: String?,
       assetName: String?,
@@ -1302,7 +1450,10 @@ class MainActivity : TauriActivity() {
     private const val REQ_BLUETOOTH_CONNECT = 9811
     private const val VAULT_FILE_NAME = "nt98-identity-vault.v1.json"
     private const val MAX_VAULT_BYTES = 16 * 1024 * 1024
+    private const val MAX_RELEASE_TEXT_BYTES = 256 * 1024
     private const val MAX_OTA_REDIRECTS = 6
+    private const val EXPECTED_RELEASE_CERT_SHA256 =
+      "b4c9a60d2e0d2942ffe513bb152b7e9ab76d59eb000cffedf929fbcb12f12d3e"
     private val HEX_CHARS = charArrayOf(
       '0', '1', '2', '3', '4', '5', '6', '7',
       '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
@@ -1312,31 +1463,43 @@ class MainActivity : TauriActivity() {
       (function() {
         try {
           if (typeof window === 'undefined' || !window.__NT98_ANDROID__) return;
-          window.addEventListener('nt98:apk-install-request', function() {
-            try { window.__NT98_ANDROID__.installPendingApk(); } catch (_) {}
-          });
+          if (!window.__NT98_APK_INSTALL_LISTENER_WIRED__) {
+            window.__NT98_APK_INSTALL_LISTENER_WIRED__ = true;
+            window.addEventListener('nt98:apk-install-request', function() {
+              try { window.__NT98_ANDROID__.installPendingApk(); } catch (_) {}
+            });
+          }
           if (typeof localStorage === 'undefined') return;
           var search = window.location && window.location.search ? window.location.search : '';
           if (search.indexOf('handle=') !== -1 || search.indexOf('secret=') !== -1) return;
-          var existingProfile = null;
-          try { existingProfile = localStorage.getItem('nt98.profile.v3'); } catch (_) {}
-          if (existingProfile) return;
           var rawVault = window.__NT98_ANDROID__.readIdentityVaultJson();
           if (!rawVault || rawVault.length < 2) return;
           var parsed = JSON.parse(rawVault);
           var entries = parsed && typeof parsed.entries === 'object' ? parsed.entries : null;
           if (!entries) return;
+          var existingProfile = null;
+          var localSavedAt = 0;
+          try {
+            existingProfile = localStorage.getItem('nt98.profile.v3');
+            localSavedAt = Number(localStorage.getItem('nt98.vault_saved_at_ms') || '0') || 0;
+          } catch (_) {}
+          var vaultSavedAt = Number(parsed.savedAtMs || entries['nt98.vault_saved_at_ms'] || '0') || 0;
+          var vaultIsNewer = vaultSavedAt > 0 && vaultSavedAt > localSavedAt;
+          if (existingProfile && !vaultIsNewer) return;
           var restored = 0;
           for (var key in entries) {
             if (Object.prototype.hasOwnProperty.call(entries, key) &&
                 key.indexOf('nt98.') === 0 &&
                 key !== 'nt98.friend_secret.v5' &&
                 typeof entries[key] === 'string') {
-              if (localStorage.getItem(key) === null) {
+              if (!existingProfile || vaultIsNewer || localStorage.getItem(key) === null) {
                 localStorage.setItem(key, entries[key]);
                 restored++;
               }
             }
+          }
+          if (vaultSavedAt > 0) {
+            localStorage.setItem('nt98.vault_saved_at_ms', String(vaultSavedAt));
           }
           if (restored > 0) {
             window.__NT98_VAULT_RESTORED_AT_BOOT__ = restored;

@@ -92,7 +92,6 @@ import {
   ipcSetTraySuspensionMode,
   ipcStartEphemeralP2pOffer,
   ipcStopUncappedScreenshare,
-  ipcWriteNativeIdentityVault,
   isMobilePlatform,
   isTauriRuntime,
   protocolSim,
@@ -367,9 +366,8 @@ function loadInitialProfileState(fallbackHandle: string): {
 }
 
 let currentFriendSecretB64Url = '';
-let vaultSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
-function dispatchSoundCue(cue: 'join' | 'leave' | 'mute' | 'unmute' | 'deafen'): void {
+function dispatchSoundCue(cue: 'join' | 'leave' | 'mute' | 'unmute' | 'deafen' | 'undeafen'): void {
   if (typeof window === 'undefined') return;
   try {
     if (!notificationPrefs().voiceJoinLeaveCuesEnabled) return;
@@ -393,17 +391,6 @@ function scheduleIdentityVaultSync(): void {
   } catch {
     /* ignore */
   }
-  if (!isTauriRuntime()) return;
-  if (vaultSyncTimer !== null) clearTimeout(vaultSyncTimer);
-  vaultSyncTimer = setTimeout(() => {
-    vaultSyncTimer = null;
-    try {
-      const json = exportIdentityBackupJson();
-      void ipcWriteNativeIdentityVault(json);
-    } catch {
-      /* ignore */
-    }
-  }, 450);
 }
 
 function persistUserProfile(profile: UserProfile, friendSecretB64Url?: string): void {
@@ -638,7 +625,7 @@ function buildLabServer(): Nt98Server {
   };
 }
 
-function loadPersistedServers(): Nt98Server[] {
+function loadPersistedServers(fallbackMemberHandle = INITIAL_HANDLE): Nt98Server[] {
   if (typeof localStorage === 'undefined' || !PERSIST_ENABLED) return [];
   try {
     const raw = localStorage.getItem(SERVERS_STORAGE_KEY);
@@ -675,7 +662,9 @@ function loadPersistedServers(): Nt98Server[] {
               ? c.cipherSuiteLabel
               : 'MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519 (0x0003)',
           rolePolicy: typeof c.rolePolicy === 'string' ? c.rolePolicy : '256-Bit Workspace Key',
-          memberHandles: Array.isArray(c.memberHandles) ? c.memberHandles.map(String) : [INITIAL_HANDLE],
+          memberHandles: Array.isArray(c.memberHandles)
+            ? c.memberHandles.map(String)
+            : [fallbackMemberHandle],
         })),
         voiceRooms: Array.isArray(srv.voiceRooms)
           ? srv.voiceRooms.map((v) => ({
@@ -709,11 +698,14 @@ function persistServersNow(list: Nt98Server[]): void {
   }
 }
 
-function buildInitialServers(): Nt98Server[] {
-  const persisted = loadPersistedServers();
+function buildInitialServers(
+  netCfg = INITIAL_NETWORK_CFG,
+  fallbackMemberHandle = INITIAL_HANDLE,
+): Nt98Server[] {
+  const persisted = loadPersistedServers(fallbackMemberHandle);
   const byId = new Map<string, Nt98Server>(persisted.map((s) => [s.id, s]));
   const list: Nt98Server[] = [];
-  for (const ws of Object.values(INITIAL_NETWORK_CFG.workspaces)) {
+  for (const ws of Object.values(netCfg.workspaces)) {
     if (!ws || !ws.id || isInternalNonServerWorkspaceId(ws.id)) continue;
     const saved = byId.get(ws.id);
     if (!saved && FAKE_DEFAULT_WORKSPACE_IDS.has(ws.id)) continue;
@@ -4211,13 +4203,15 @@ async function loadChannelHistory(serverId: string, channelId: string): Promise<
   }
 }
 
-function loadAllPersistedHistories(): void {
+function loadAllPersistedHistories(): Promise<void> {
+  const tasks: Promise<void>[] = [];
   for (const srv of servers()) {
-    for (const ch of srv.textChannels) void loadChannelHistory(srv.id, ch.id);
+    for (const ch of srv.textChannels) tasks.push(loadChannelHistory(srv.id, ch.id));
   }
   for (const t of dmThreadsAll()) {
-    void loadChannelHistory(t.id, t.id);
+    tasks.push(loadChannelHistory(t.id, t.id));
   }
+  return Promise.all(tasks).then(() => undefined);
 }
 
 const lastHistoryRequestAt = new Map<string, number>();
@@ -4700,7 +4694,7 @@ function loadPersistedDms(): void {
       originServerHint?: Record<string, string>;
       epochs?: Record<string, number>;
     };
-    const me = INITIAL_HANDLE;
+    const me = sanitizeHandle(userProfile().handle) || INITIAL_HANDLE;
     const nextServerOf: Record<string, string> = {};
     const nextHint: Record<string, string> = { ...(parsed.originServerHint ?? {}) };
     const threads = (parsed.threads ?? []).filter((t) => {
@@ -5274,9 +5268,138 @@ export function exportIdentityBackupJson(): string {
   );
 }
 
+const VAULT_EXCLUDED_IMPORT_KEYS = new Set(['nt98.friend_secret.v5', 'nt98.handle']);
+
+export async function rehydrateStoreFromStorage(): Promise<boolean> {
+  if (typeof localStorage === 'undefined') return false;
+  const rawProfile = localStorage.getItem(PROFILE_STORAGE_KEY);
+  if (!rawProfile) return false;
+
+  const prevHandle = sanitizeHandle(userProfile().handle);
+  const recovered = loadInitialProfileState(resolveLocalHandle());
+  if (!recovered.profile.handle) return false;
+
+  const netCfg = loadPersistedNetworkConfig();
+  for (const [wsId, ws] of Object.entries(netCfg.workspaces)) {
+    if (ws && typeof ws.secretB64Url === 'string' && ws.secretB64Url.length >= 22) {
+      ensureRelayWorkspaceSecret(wsId, ws.secretB64Url, {
+        name: ws.name,
+        relayUrl: ws.relayUrl,
+      });
+    }
+  }
+
+  currentFriendSecretB64Url = recovered.friendSecretB64Url;
+  const nextPrefs = loadInitialPreferences();
+  applyPreferencesToDocument(nextPrefs);
+  const nextLayoutBundle = loadStoredLayoutBundle();
+  customLayoutSaved = nextLayoutBundle.custom ? normalizeLayout(nextLayoutBundle.custom) : null;
+  const nextLayout = normalizeLayout(nextLayoutBundle.current);
+  const nextNotif = loadPersistedNotificationsState();
+  const nextServers = buildInitialServers(netCfg, recovered.profile.handle);
+
+  channelTombstones.clear();
+  for (const t of loadTombstones()) channelTombstones.add(t);
+
+  batch(() => {
+    setUserProfile(recovered.profile);
+    setHasCompletedProfileSetup(recovered.completed);
+    if (recovered.completed) {
+      setProfileSetupModalOpen(false);
+    }
+    setUserPrefs(nextPrefs);
+    setLayoutConfigSignal(nextLayout);
+    setNotificationPrefs(nextNotif.prefs);
+    setNotificationMutes(nextNotif.mutes);
+    if (localStorage.getItem(DEVICE_STORAGE_KEY)) {
+      setDeviceState({ ...loadDeviceSelection(), cameraActive: false });
+    }
+    if (prevHandle !== recovered.profile.handle) {
+      setMessagesByChannel(createSeededMessages());
+    }
+    setServersRaw(nextServers);
+  });
+
+  scheduleNextMutePrune(nextNotif.mutes);
+  if (!nextNotif.prefs.enabled || !nextNotif.prefs.callRingtoneEnabled) {
+    stopIncomingCallRingtoneLoop();
+  }
+
+  applyLocalHandle(recovered.profile.handle);
+  syncDeterministicIdentityFromSeed(recovered.profile.secretSeedHex);
+
+  for (const srv of nextServers) {
+    relayClient.registerGroup(ctrlGroupOf(srv.id), 1, srv.id);
+    for (const ch of srv.textChannels) {
+      relayClient.registerGroup(ch.id, ch.mlsEpoch, srv.id);
+    }
+  }
+  if (nextServers.length > 0 && !nextServers.some((s) => s.id === activeServerId())) {
+    selectServer(nextServers[0].id);
+  } else if (nextServers.length === 0) {
+    batch(() => {
+      setActiveServerId(EMPTY_SERVER.id);
+      setActiveChannelId(EMPTY_CHANNEL.id);
+    });
+  }
+
+  if (localStorage.getItem(DMS_STORAGE_KEY)) {
+    loadPersistedDms();
+  } else {
+    dmServerOf = {};
+    dmOriginServerHint = {};
+    setDmEpochs({});
+    setDmThreadsAll([]);
+  }
+
+  if (typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(new CustomEvent('nt98:peer-audio-update'));
+      window.dispatchEvent(new CustomEvent('nt98:voice-ux-update'));
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (localStorage.getItem(FRIENDS_STORAGE_KEY)) {
+    await loadPersistedFriends();
+  } else {
+    setFriendsRaw([]);
+    friendInboxSecretsByHandle.clear();
+  }
+
+  if (localStorage.getItem(DMS_STORAGE_KEY)) {
+    loadPersistedDms();
+  }
+  await Promise.all([loadAllPersistedHistories(), loadPersistedMemberDirectories()]);
+  return true;
+}
+
+function registerStoreRehydrateGlobal(): void {
+  const fn = () => rehydrateStoreFromStorage();
+  if (typeof globalThis !== 'undefined') {
+    (
+      globalThis as unknown as {
+        __NT98_REHYDRATE_STORE_FROM_STORAGE__?: () => Promise<boolean>;
+      }
+    ).__NT98_REHYDRATE_STORE_FROM_STORAGE__ = fn;
+  }
+  if (typeof window !== 'undefined') {
+    (
+      window as unknown as {
+        __NT98_REHYDRATE_STORE_FROM_STORAGE__?: () => Promise<boolean>;
+      }
+    ).__NT98_REHYDRATE_STORE_FROM_STORAGE__ = fn;
+  }
+}
+
+registerStoreRehydrateGlobal();
+
 export function importIdentityBackupJson(rawJson: string): { ok: boolean; error?: string } {
   try {
-    const parsed = JSON.parse(rawJson) as {
+    let parsed = JSON.parse(rawJson) as {
+      format?: string;
+      entries?: Record<string, string>;
       lastHandle?: string;
       profile?: Partial<UserProfile>;
       friendSecretB64Url?: string;
@@ -5301,6 +5424,84 @@ export function importIdentityBackupJson(rawJson: string): { ok: boolean; error?
       encryptedHistories?: Record<string, string>;
       storageSnapshot?: Record<string, string>;
     };
+
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      (parsed.format === 'agora98-native-vault-v1' ||
+        (parsed.entries &&
+          typeof parsed.entries === 'object' &&
+          !Array.isArray(parsed.entries) &&
+          !parsed.profile))
+    ) {
+      const rawEntries = parsed.entries;
+      if (!rawEntries || typeof rawEntries !== 'object' || Array.isArray(rawEntries)) {
+        return { ok: false, error: 'Native vault snapshot is missing entries.' };
+      }
+      const rawProfJson = rawEntries[PROFILE_STORAGE_KEY];
+      if (typeof rawProfJson !== 'string' || !rawProfJson.trim()) {
+        return { ok: false, error: 'Native vault snapshot is missing a profile entry.' };
+      }
+      let vaultProf: (Partial<UserProfile> & { friendSecretB64Url?: string }) | null = null;
+      try {
+        vaultProf = JSON.parse(rawProfJson) as Partial<UserProfile> & {
+          friendSecretB64Url?: string;
+        };
+      } catch {
+        return { ok: false, error: 'Native vault profile entry contains malformed JSON.' };
+      }
+      if (!vaultProf || typeof vaultProf.handle !== 'string' || !sanitizeHandle(vaultProf.handle)) {
+        return { ok: false, error: 'Native vault profile entry is missing a valid handle.' };
+      }
+      if (typeof localStorage !== 'undefined') {
+        for (const [k, v] of Object.entries(rawEntries)) {
+          if (k.startsWith('nt98.') && !VAULT_EXCLUDED_IMPORT_KEYS.has(k) && typeof v === 'string') {
+            try {
+              localStorage.setItem(k, v);
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+        void rehydrateStoreFromStorage();
+        scheduleIdentityVaultSync();
+        return { ok: true };
+      }
+
+      const tryJson = <T,>(k: string): T | undefined => {
+        const s = rawEntries[k];
+        if (typeof s !== 'string') return undefined;
+        try {
+          return JSON.parse(s) as T;
+        } catch {
+          return undefined;
+        }
+      };
+      const netCfg = tryJson<{ workspaces?: Record<string, StoredWorkspaceConfig> }>('nt98.network.v2');
+      const layoutBundle = tryJson<{ current?: Partial<WorkspaceLayoutConfig> }>(LAYOUT_STORAGE_KEY);
+      const notifObj = tryJson<{ prefs?: Partial<NotificationPreferences>; mutes?: Record<string, number> }>(
+        'nt98.notifications.v1',
+      );
+      const dmsObj = tryJson<{
+        threads?: DirectMessageThread[];
+        serverOf?: Record<string, string>;
+        originServerHint?: Record<string, string>;
+        epochs?: Record<string, number>;
+      }>(DMS_STORAGE_KEY);
+      parsed = {
+        profile: vaultProf,
+        friendSecretB64Url: vaultProf.friendSecretB64Url,
+        preferences: tryJson<Partial<UserPreferences>>(PREFS_STORAGE_KEY),
+        layout: layoutBundle?.current,
+        notifications: notifObj,
+        chanTombstones: tryJson<string[]>(TOMBSTONES_STORAGE_KEY),
+        servers: tryJson<Nt98Server[]>(SERVERS_STORAGE_KEY),
+        workspaces: netCfg?.workspaces,
+        dms: dmsObj,
+        storageSnapshot: rawEntries,
+      };
+    }
+
     const p = parsed?.profile;
     if (!p || typeof p.handle !== 'string' || !p.handle.trim()) {
       return { ok: false, error: 'Backup file is missing a valid profile handle.' };
@@ -5638,7 +5839,7 @@ export function updateDeviceState(patch: Partial<DeviceSelectionState>): void {
     remoteVoicePlayer?.setMuted(patch.speakerDeafened);
     setLiveVoiceStats((prev) => ({ ...prev, deafened: patch.speakerDeafened! }));
     if (patch.speakerDeafened !== prev.speakerDeafened && connectedVoiceRoomId() !== null) {
-      dispatchSoundCue(patch.speakerDeafened ? 'deafen' : 'unmute');
+      dispatchSoundCue(patch.speakerDeafened ? 'deafen' : 'undeafen');
     }
   }
   if (
@@ -6457,7 +6658,7 @@ export async function toggleVoiceRoom(roomId: string): Promise<void> {
       }));
     },
     onFrame: (body) => {
-      if (deviceState().micMuted) return;
+      if (deviceState().micMuted || voiceEngine?.isPttTransmitting?.() === false) return;
       const epoch = mediaGroup().epoch;
       const pkt = buildMediaPacket(MEDIA_TYPE.VOICE, localHandle(), body);
       const ctr = ++sframeCounter;
@@ -8347,28 +8548,36 @@ export function initConsoleRuntime(): () => void {
   });
   loadAllPersistedHistories();
 
+  registerStoreRehydrateGlobal();
   if (typeof localStorage !== 'undefined' && !localStorage.getItem(PROFILE_STORAGE_KEY)) {
     const extVault =
       typeof window !== 'undefined'
         ? (
             window as unknown as {
               __NT98_IDENTITY_VAULT__?: {
+                selfHealIfNeeded?: () =>
+                  | Promise<{ restored?: boolean } | boolean>
+                  | { restored?: boolean }
+                  | boolean;
                 restoreFromNativeIfMissing?: () => Promise<boolean> | boolean;
               };
             }
           ).__NT98_IDENTITY_VAULT__
         : undefined;
-    if (extVault && typeof extVault.restoreFromNativeIfMissing === 'function') {
+    if (extVault && typeof extVault.selfHealIfNeeded === 'function') {
+      void Promise.resolve(extVault.selfHealIfNeeded())
+        .then((res) => {
+          const restored = typeof res === 'boolean' ? res : Boolean(res && res.restored);
+          if (restored && localStorage.getItem(PROFILE_STORAGE_KEY)) {
+            void rehydrateStoreFromStorage();
+          }
+        })
+        .catch(() => undefined);
+    } else if (extVault && typeof extVault.restoreFromNativeIfMissing === 'function') {
       void Promise.resolve(extVault.restoreFromNativeIfMissing())
         .then((restored) => {
-          if (restored) {
-            const raw = localStorage.getItem(PROFILE_STORAGE_KEY);
-            if (raw) {
-              const recovered = loadInitialProfileState(INITIAL_HANDLE);
-              setUserProfile(recovered.profile);
-              setHasCompletedProfileSetup(recovered.completed);
-              setProfileSetupModalOpen(false);
-            }
+          if (restored && localStorage.getItem(PROFILE_STORAGE_KEY)) {
+            void rehydrateStoreFromStorage();
           }
         })
         .catch(() => undefined);
@@ -9058,15 +9267,18 @@ export function initConsoleRuntime(): () => void {
       const srvId = serverIdOfChannel(chId);
       if (srvId) void persistChannelHistory(srvId, chId);
     }
-    if (vaultSyncTimer !== null) {
-      clearTimeout(vaultSyncTimer);
-      vaultSyncTimer = null;
-      if (isTauriRuntime()) {
-        try {
-          void ipcWriteNativeIdentityVault(exportIdentityBackupJson());
-        } catch {
-          /* ignore */
+    if (typeof window !== 'undefined') {
+      try {
+        const extVault = (
+          window as unknown as {
+            __NT98_IDENTITY_VAULT__?: { flushPendingSync?: () => Promise<void> | void };
+          }
+        ).__NT98_IDENTITY_VAULT__;
+        if (extVault && typeof extVault.flushPendingSync === 'function') {
+          void extVault.flushPendingSync();
         }
+      } catch {
+        /* ignore */
       }
     }
   };

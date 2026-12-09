@@ -202,7 +202,7 @@ async function withMockedEd25519Unsupported(fn) {
   }
 }
 
-describe('Fix #2 — Android <-> Desktop Ed25519 RFC 8032 Receipt Interop & Relay Backoff', () => {
+describe('Fix #2 — Android <-> Desktop Ed25519 RFC 8032 Receipt Interop & Relay Backoff', { concurrency: 1 }, () => {
   const serversToStop = [];
   const clientsToStop = [];
 
@@ -307,6 +307,10 @@ describe('Fix #2 — Android <-> Desktop Ed25519 RFC 8032 Receipt Interop & Rela
         c.start();
         await c.setRelayUrl(relayUrl);
         await c.flushSubscription();
+      }
+      const liveDeadline = Date.now() + 2500;
+      while (Date.now() < liveDeadline && (!androidClient.isLive() || !desktopClient.isLive())) {
+        await sleep(15);
       }
 
       const ok1 = await androidClient.sendReceipt(roomId, 'msg-from-desktop', Date.now());
@@ -432,7 +436,7 @@ describe('Fix #2 — Android <-> Desktop Ed25519 RFC 8032 Receipt Interop & Rela
   });
 });
 
-describe('Fix #2 — Desktop Vault Split-Brain, Live Rehydrate, Voice Cues & Tauri Click-Through', () => {
+describe('Fix #2 — Desktop Vault Split-Brain, Live Rehydrate, Voice Cues & Tauri Click-Through', { concurrency: 1 }, () => {
   test('importIdentityBackupJson accepts agora98-native-vault-v1 & __NT98_REHYDRATE_STORE_FROM_STORAGE__ reloads all SolidJS signals', async () => {
     assert.equal(
       typeof globalThis.window.__NT98_REHYDRATE_STORE_FROM_STORAGE__,

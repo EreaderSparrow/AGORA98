@@ -502,7 +502,8 @@ describe('Fix #1 — Blind Relay Replay, Friend Gate, DM Calls, Notifications, H
     assert.match(storeSrc, /switchCameraFacingMode\([\s\S]*?\{\s*currentStream:\s*prevStream\s*\}/);
     assert.match(storeSrc, /let cameraToggleInFlight = false/);
     assert.match(storeSrc, /ipcReadNativeIdentityVault/);
-    assert.match(storeSrc, /ipcWriteNativeIdentityVault/);
+    assert.match(storeSrc, /__NT98_IDENTITY_VAULT__[\s\S]*?scheduleSync/);
+    assert.match(storeSrc, /selfHealIfNeeded/);
 
     // Friend gate functional verification
     const peerReq = '@mallory_spoof';

@@ -47,16 +47,9 @@ const STRICT = process.env.NT98_QA_STRICT === '1';
 
 /**
  * QA #2 defects empirically caught on merged Fix #1 (`8fd15e8`).
- * Remove each ID once its Fix #2 patch lands so it becomes an active hard gate.
+ * All fixed in Fix #2 — promoted to active hard gates (`0 todo`).
  */
-const KNOWN_QA2_DEFECTS = new Set([
-  'receipt-ed25519-fallback-interop',
-  'peer-audio-gain',
-  'voice-ux-ptt-cues',
-  'seam-popout-click-through-recovery',
-  'seam-settings-recovery-kit-vault',
-  'seam-statusbar-update-feedback',
-]);
+const KNOWN_QA2_DEFECTS = new Set([]);
 const gate = (id) => (!STRICT && KNOWN_QA2_DEFECTS.has(id) ? { todo: `known QA #2 defect: ${id}` } : {});
 
 installNodeTsRuntime();

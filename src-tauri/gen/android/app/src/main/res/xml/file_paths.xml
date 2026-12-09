@@ -2,4 +2,8 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
   <external-path name="my_images" path="." />
   <cache-path name="my_cache_images" path="." />
+  <files-path name="nt98_updates" path="updates/" />
+  <cache-path name="nt98_cache_updates" path="updates/" />
+  <files-path name="nt98_vault" path="vault/" />
+  <external-files-path name="nt98_exports" path="." />
 </paths>

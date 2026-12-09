@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  AGORA98 / NT98 Zero-Trust Data Extraction Rules (Android 12+ / API 31+):
+  - Never upload raw Ed25519/X25519 private seeds, workspace secrets, or WebView
+    LevelDB stores to unencrypted OS cloud backup servers.
+  - Device-local data retention across in-place OTA APK updates (and optional
+    uninstall retention via android:hasFragileUserData="true") stays preserved
+    on the user's device, while encrypted .nt98key Recovery Kits provide explicit
+    end-to-end encrypted cross-device portability.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="vault/" />
+        <exclude domain="file" path="updates/" />
+        <exclude domain="root" path="app_webview/" />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="database" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="updates/" />
+        <exclude domain="file" path="vault/" />
+        <exclude domain="root" path="app_webview/" />
+    </device-transfer>
+</data-extraction-rules>

@@ -42,6 +42,16 @@ class Nt98VoiceForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_USER_DISCONNECT) {
+            Log.i(TAG, "User tapped Disconnect in voice notification shade; notifying MainActivity & WebView")
+            runCatching { onUserDisconnectRequested?.invoke() }
+            runCatching {
+                sendBroadcast(Intent(ACTION_USER_DISCONNECT).setPackage(packageName))
+            }
+            stopSelfCleanly()
+            return START_NOT_STICKY
+        }
+
         if (intent?.action == ACTION_STOP) {
             stopSelfCleanly()
             return START_NOT_STICKY
@@ -98,6 +108,16 @@ class Nt98VoiceForegroundService : Service() {
             Log.w(TAG, "PSS $pssMb MB exceeds $PSS_BUDGET_MB MB budget")
         }
         return START_STICKY
+    }
+
+    override fun onTimeout(startId: Int) {
+        Log.w(TAG, "Foreground service timeout (API 34) on startId=$startId; stopping cleanly")
+        stopSelfCleanly()
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Foreground service timeout (API 35) on startId=$startId fgsType=$fgsType; stopping cleanly")
+        stopSelfCleanly()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -172,7 +192,10 @@ class Nt98VoiceForegroundService : Service() {
     }
 
     private fun buildNotification(title: String): Notification {
-        val open = packageManager.getLaunchIntentForPackage(packageName)
+        val open = (packageManager.getLaunchIntentForPackage(packageName)
+            ?: Intent().setClassName(this, "io.nt98.console.MainActivity")).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
         val pi = PendingIntent.getActivity(
             this,
             0,
@@ -182,8 +205,8 @@ class Nt98VoiceForegroundService : Service() {
         val stop = PendingIntent.getService(
             this,
             1,
-            Intent(this, Nt98VoiceForegroundService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_IMMUTABLE
+            Intent(this, Nt98VoiceForegroundService::class.java).setAction(ACTION_USER_DISCONNECT),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
@@ -199,11 +222,15 @@ class Nt98VoiceForegroundService : Service() {
     companion object {
         private const val TAG = "Nt98VoiceFgs"
         const val ACTION_STOP = "dev.nt98.console.action.STOP_VOICE"
+        const val ACTION_USER_DISCONNECT = "dev.nt98.console.action.USER_DISCONNECT_VOICE"
         const val EXTRA_SCREEN_SHARE = "screen_share"
         const val EXTRA_CALL_TITLE = "call_title"
         private const val CHANNEL_ID = "nt98_voice"
         private const val NOTIFICATION_ID = 9801
         private const val PSS_BUDGET_MB = 28f
+
+        @Volatile
+        var onUserDisconnectRequested: (() -> Unit)? = null
 
         init {
             runCatching { System.loadLibrary("nt98_console_lib") }

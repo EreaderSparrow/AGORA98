@@ -1,21 +1,26 @@
 /* ==========================================================================
-   NT98 — Real WebAudio 48 kHz Voice DSP + Real getDisplayMedia Screen Share
-          + RFC 9605-style SFrame E2EE (WebCrypto AES-128-GCM, [E, E-1, E-2] ring)
+   NT98 — Real WebAudio 48 kHz AudioWorklet Voice DSP + Real getDisplayMedia
+          Screen Share + RFC 9605-style SFrame E2EE (WebCrypto AES-128-GCM)
    --------------------------------------------------------------------------
-   Voice  : AudioContext({ sampleRate: 48000 }) <- getUserMedia({audio}) OR a clean
-            48 kHz studio synth test voice (A-minor chord) when the mic is denied.
-            DSP: RNNoise-class noise gate (hysteresis + hold) -> soft-knee AGC ->
-            soft-knee limiter -> stereo RMS/peak VU. Each 20 ms frame (960 samples)
-            is decimated to 16 kHz mono G.711 µ-law (320 B), SFrame-encrypted and
-            relayed (blind relay sees ciphertext only); receivers decrypt + play it.
-            Honest scope: the native Rust path ships 510 kbps fullband stereo Opus
-            via the blind SFU; this browser lane is a narrowband intercom proof.
-   Screen : navigator.mediaDevices.getDisplayMedia with the chosen resolution +
-            30/60/120/144/240 FPS constraints; automatic razor-sharp animated
-            canvas hardware-telemetry stream (<= 240 fps) if the OS picker is
-            cancelled/unsupported. Every presented frame is SFrame-encrypted
-            (frame descriptor) and a 256x144 JPEG thumbnail is SFrame-encrypted
-            and relayed twice per second for the remote live preview.
+   Voice  : AudioContext({ sampleRate: 48000 }) <- getUserMedia({
+              channelCount: 1,
+              echoCancellation: aecEnabled,
+              noiseSuppression: rnnoiseEnabled,
+              autoGainControl: agcEnabled,
+              sampleRate: 48000,
+            }).
+            Runs off-main-thread on an inline Blob `AudioWorkletNode` (128-sample
+            quantum = 2.67 ms @ 48 kHz, with automatic `ScriptProcessorNode`
+            fallback if AudioWorklet is unavailable).
+            DSP: RNNoise-class noise gate (hysteresis + 80 ms hold) -> per-sample
+            exponential AGC (+12 dB max boost, frozen below 2 * openThr so
+            background noise never pumps) -> soft-knee tanh limiter -> RMS/peak VU.
+            Synthetic oscillator (`SYNTH`) is strictly gated behind explicit
+            `allowSyntheticFallback: true`.
+   Screen : navigator.mediaDevices.getDisplayMedia with optional system audio
+            (`shareSystemAudio`) and zero MediaRecorder double-encode overhead.
+            Synthetic `CANVAS-FALLBACK` is strictly gated behind explicit
+            `allowSyntheticFallback: true`.
    SFrame wire (byte-exact with server/nt98-wire-ref.mjs `SframeEpochRing`):
      header(20B) = be64(epoch) || be32(sender_leaf) || be64(ctr)  (also the AAD)
      key(16B)||salt(12B) = HKDF(sframe_base, "", "nt98-sframe-leaf" || be32(leaf), 28)
@@ -206,7 +211,7 @@ export function byteToLevel(b: number): number {
 }
 
 /* --------------------------------------------------------------------------
-   Voice engine (48 kHz AudioContext + RNNoise-class gate + AGC + limiter + VU)
+   Voice engine (48 kHz AudioWorklet + RNNoise-class gate + per-sample AGC + VU)
    -------------------------------------------------------------------------- */
 
 export interface VoiceMeter {
@@ -224,9 +229,6 @@ export interface VoiceEngineEvents {
    * HTTP/DataChannel SFrame FALLBACK lane only (WebRTC P2P voice uses `getProcessedAudioStream()`).
    * Batched body every 120 ms (~8/sec, never 50/sec):
    *   [seq u32][rmsL u8][rmsR u8][peak u8][flags u8][6 x 320 B = 1920 B µ-law @16 kHz]
-   * (receivers play `body.subarray(8)` of any length, so v0.3 20 ms peers stay compatible).
-   * Return the send Promise to let the engine enforce `inFlight <= 1`: while it is pending,
-   * new batches are DROPPED (never queued). Never called while `setSuppressRelayFallback(true)`.
    */
   onFrame: (body: Uint8Array) => void | Promise<unknown>;
 }
@@ -239,11 +241,13 @@ export interface VoiceStartOptions {
   aecEnabled?: boolean;
   agcEnabled?: boolean;
   muted?: boolean;
+  allowSyntheticFallback?: boolean;
 }
 
 export interface RemoteVoicePlayerOptions {
   outputVolumePct?: number;
   speakerDeviceId?: string;
+  onPeerLevel?: (handle: string, rms: number, peak: number) => void;
 }
 
 type AudioContextWithSinkId = AudioContext & {
@@ -254,6 +258,10 @@ type MediaElementWithSinkId = HTMLMediaElement & {
   setSinkId?: (sinkId: string) => Promise<void>;
 };
 
+type PumpedMediaStream = MediaStream & {
+  __nt98WebAudioPumped?: boolean;
+};
+
 function clampPct(val: number): number {
   if (!Number.isFinite(val)) return 100;
   return Math.max(0, Math.min(200, val));
@@ -261,6 +269,8 @@ function clampPct(val: number): number {
 
 const FRAME_SAMPLES = 960; // 20 ms @ 48 kHz
 const MULAW_FRAME_BYTES = 320; // 20 ms @ 16 kHz
+const MAX_AGC_LINEAR_GAIN = 3.9810717; // +12.0 dB max boost (never over-amplifies room floor)
+const MIN_AGC_LINEAR_GAIN = 0.5; // -6.0 dB ceiling attenuation
 
 /** Relay-fallback voice batching: 6 x 20 ms = 120 ms per publish (~8/sec max). */
 export const VOICE_FALLBACK_BATCH_MS = 120;
@@ -269,6 +279,217 @@ export const VOICE_FALLBACK_BATCH_FRAMES = VOICE_FALLBACK_BATCH_MS / 20;
 export const REMOTE_VOICE_MAX_LEAD_S = 0.22;
 export const REMOTE_VOICE_RESYNC_LEAD_S = 0.04;
 export const REMOTE_VOICE_PRIME_LEAD_S = 0.08;
+
+const WORKLET_PROCESSOR_NAME = 'nt98-voice-dsp-worklet';
+const registeredWorkletContexts = new WeakSet<AudioContext>();
+
+const VOICE_WORKLET_SOURCE = `
+class Nt98VoiceDspWorklet extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    const opts = (options && options.processorOptions) || {};
+    this.rnnoiseEnabled = opts.rnnoiseEnabled !== false;
+    this.agcEnabled = opts.agcEnabled !== false;
+    this.suppressFallback = Boolean(opts.suppressFallback);
+    this.sr = typeof sampleRate === 'number' && sampleRate > 0 ? sampleRate : 48000;
+    this.atk = 1 - Math.exp(-1 / (this.sr * 0.003));
+    this.rel = 1 - Math.exp(-1 / (this.sr * 0.05));
+    this.agcDown = 1 - Math.exp(-1 / (this.sr * 0.015));
+    this.agcUp = 1 - Math.exp(-1 / (this.sr * 0.18));
+    this.env = 0;
+    this.holdLeft = 0;
+    this.gateOpen = false;
+    this.gateGain = 0;
+    this.agcGain = 1;
+    this.accL = new Float32Array(960);
+    this.accR = new Float32Array(960);
+    this.accFill = 0;
+
+    this.port.onmessage = (ev) => {
+      const msg = ev && ev.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'opts') {
+        if (typeof msg.rnnoiseEnabled === 'boolean') this.rnnoiseEnabled = msg.rnnoiseEnabled;
+        if (typeof msg.agcEnabled === 'boolean') {
+          this.agcEnabled = msg.agcEnabled;
+          if (!this.agcEnabled) this.agcGain = 1;
+        }
+      } else if (msg.type === 'suppressFallback') {
+        this.suppressFallback = Boolean(msg.value);
+      }
+    };
+  }
+
+  static softLimit(x) {
+    const a = Math.abs(x);
+    if (a <= 0.7) return x;
+    const y = 0.7 + 0.3 * Math.tanh((a - 0.7) / 0.3);
+    return x < 0 ? -y : y;
+  }
+
+  static linearToMuLaw(sample) {
+    let s = Math.max(-32768, Math.min(32767, Math.round(sample)));
+    const sign = s < 0 ? 0x80 : 0;
+    if (sign) s = -s;
+    if (s > 32635) s = 32635;
+    s += 0x84;
+    let exp = 7;
+    for (let mask = 0x4000; (s & mask) === 0 && exp > 0; exp--, mask >>= 1) {}
+    const mant = (s >> (exp + 3)) & 0x0f;
+    return ~(sign | (exp << 4) | mant) & 0xff;
+  }
+
+  emit20msFrame() {
+    let sqL = 0;
+    let sqR = 0;
+    let pkL = 0;
+    let pkR = 0;
+    for (let i = 0; i < 960; i++) {
+      const l = this.accL[i];
+      const r = this.accR[i];
+      sqL += l * l;
+      sqR += r * r;
+      const al = Math.abs(l);
+      const ar = Math.abs(r);
+      if (al > pkL) pkL = al;
+      if (ar > pkR) pkR = ar;
+    }
+    const rmsL = Math.sqrt(sqL / 960);
+    const rmsR = Math.sqrt(sqR / 960);
+    const gainDb = 20 * Math.log10(Math.max(this.agcEnabled ? this.agcGain : 1, 1e-4));
+
+    if (this.suppressFallback) {
+      this.port.postMessage({
+        type: 'frame',
+        rmsL,
+        rmsR,
+        peakL: pkL,
+        peakR: pkR,
+        gateOpen: this.gateOpen,
+        gainDb,
+        sqL,
+        sqR,
+        mulaw: null,
+      });
+      return;
+    }
+
+    const mulaw = new Uint8Array(320);
+    for (let i = 0; i < 320; i++) {
+      const j = i * 3;
+      const m =
+        (this.accL[j] + this.accR[j] + this.accL[j + 1] + this.accR[j + 1] + this.accL[j + 2] + this.accR[j + 2]) / 6;
+      mulaw[i] = Nt98VoiceDspWorklet.linearToMuLaw(m * 32767);
+    }
+    this.port.postMessage(
+      {
+        type: 'frame',
+        rmsL,
+        rmsR,
+        peakL: pkL,
+        peakR: pkR,
+        gateOpen: this.gateOpen,
+        gainDb,
+        sqL,
+        sqR,
+        mulaw,
+      },
+      [mulaw.buffer],
+    );
+  }
+
+  process(inputs, outputs) {
+    const inp = inputs[0];
+    const out = outputs[0];
+    if (!out || out.length === 0) return true;
+    const outL = out[0];
+    const outR = out.length > 1 ? out[1] : out[0];
+    const n = outL.length;
+    const inL = inp && inp.length > 0 && inp[0] ? inp[0] : null;
+    const inR = inp && inp.length > 1 && inp[1] ? inp[1] : inL;
+
+    const openThr = 0.0032; // ~ -50 dBFS
+    const closeThr = 0.0016; // ~ -56 dBFS
+    const agcFreezeThr = openThr * 2; // freeze AGC below 2 * openThr so noise floor never pumps
+    const targetEnv = 0.12;
+    const maxGain = ${MAX_AGC_LINEAR_GAIN};
+    const minGain = ${MIN_AGC_LINEAR_GAIN};
+
+    for (let i = 0; i < n; i++) {
+      const sl = inL ? inL[i] : 0;
+      const sr = inR ? inR[i] : sl;
+      const m = 0.5 * (Math.abs(sl) + Math.abs(sr));
+      this.env += (m > this.env ? this.atk : this.rel) * (m - this.env);
+
+      if (!this.rnnoiseEnabled) {
+        this.gateOpen = m > closeThr || this.env > closeThr;
+        this.gateGain = 1;
+      } else {
+        if (this.env > openThr) {
+          this.gateOpen = true;
+          this.holdLeft = Math.round(0.08 * this.sr);
+        } else if (this.env < closeThr) {
+          if (this.holdLeft > 0) this.holdLeft--;
+          else this.gateOpen = false;
+        }
+        const target = this.gateOpen ? 1 : 0;
+        this.gateGain += (target > this.gateGain ? 0.025 : 0.0008) * (target - this.gateGain);
+      }
+
+      if (this.agcEnabled && this.gateOpen && this.env >= agcFreezeThr) {
+        const desired = Math.max(minGain, Math.min(maxGain, targetEnv / Math.max(this.env, 1e-4)));
+        const coeff = desired < this.agcGain ? this.agcDown : this.agcUp;
+        this.agcGain += coeff * (desired - this.agcGain);
+      }
+
+      const gain = this.agcEnabled ? this.agcGain : 1;
+      const yl = Nt98VoiceDspWorklet.softLimit(sl * this.gateGain * gain);
+      const yr = Nt98VoiceDspWorklet.softLimit(sr * this.gateGain * gain);
+      outL[i] = yl;
+      if (outR !== outL) outR[i] = yr;
+
+      this.accL[this.accFill] = yl;
+      this.accR[this.accFill] = yr;
+      this.accFill++;
+      if (this.accFill === 960) {
+        this.emit20msFrame();
+        this.accFill = 0;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('${WORKLET_PROCESSOR_NAME}', Nt98VoiceDspWorklet);
+`;
+
+async function ensureVoiceWorkletModule(ctx: AudioContext): Promise<boolean> {
+  if (registeredWorkletContexts.has(ctx)) return true;
+  if (
+    typeof AudioWorkletNode === 'undefined' ||
+    !ctx.audioWorklet ||
+    typeof ctx.audioWorklet.addModule !== 'function' ||
+    typeof Blob === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return false;
+  }
+  const blob = new Blob([VOICE_WORKLET_SOURCE], { type: 'application/javascript' });
+  const blobUrl = URL.createObjectURL(blob);
+  try {
+    await ctx.audioWorklet.addModule(blobUrl);
+    registeredWorkletContexts.add(ctx);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try {
+      URL.revokeObjectURL(blobUrl);
+    } catch {
+      /* ignore */
+    }
+  }
+}
 
 class VoiceDsp {
   private env = 0;
@@ -281,11 +502,15 @@ class VoiceDsp {
   private readonly sr: number;
   private readonly atk: number;
   private readonly rel: number;
+  private readonly agcDown: number;
+  private readonly agcUp: number;
 
   constructor(sampleRate: number) {
     this.sr = sampleRate;
     this.atk = 1 - Math.exp(-1 / (sampleRate * 0.003));
     this.rel = 1 - Math.exp(-1 / (sampleRate * 0.05));
+    this.agcDown = 1 - Math.exp(-1 / (sampleRate * 0.015));
+    this.agcUp = 1 - Math.exp(-1 / (sampleRate * 0.18));
   }
 
   setOptions(opts: { rnnoiseEnabled?: boolean; agcEnabled?: boolean }): void {
@@ -301,7 +526,7 @@ class VoiceDsp {
   }
 
   get gainDb(): number {
-    return 20 * Math.log10(Math.max(this.agcGain, 1e-4));
+    return 20 * Math.log10(Math.max(this.agcEnabled ? this.agcGain : 1, 1e-4));
   }
 
   private static softLimit(x: number): number {
@@ -315,7 +540,9 @@ class VoiceDsp {
     const n = inL.length;
     const openThr = 0.0032; // ≈ -50 dBFS
     const closeThr = 0.0016; // ≈ -56 dBFS
-    let preSq = 0;
+    const agcFreezeThr = openThr * 2; // freeze AGC below 2 * openThr so background noise never pumps
+    const targetEnv = 0.12;
+
     for (let i = 0; i < n; i++) {
       const m = 0.5 * (Math.abs(inL[i]) + Math.abs(inR[i]));
       this.env += (m > this.env ? this.atk : this.rel) * (m - this.env);
@@ -331,20 +558,18 @@ class VoiceDsp {
           else this.gateOpen = false;
         }
         const target = this.gateOpen ? 1 : 0;
-        this.gateGain += (target > this.gateGain ? 0.02 : 0.0007) * (target - this.gateGain);
+        this.gateGain += (target > this.gateGain ? 0.025 : 0.0008) * (target - this.gateGain);
       }
-      const gl = inL[i] * this.gateGain;
-      const gr = inR[i] * this.gateGain;
-      preSq += 0.5 * (gl * gl + gr * gr);
+
+      if (this.agcEnabled && this.gateOpen && this.env >= agcFreezeThr) {
+        const desired = Math.max(MIN_AGC_LINEAR_GAIN, Math.min(MAX_AGC_LINEAR_GAIN, targetEnv / Math.max(this.env, 1e-4)));
+        const coeff = desired < this.agcGain ? this.agcDown : this.agcUp;
+        this.agcGain += coeff * (desired - this.agcGain);
+      }
+
       const gain = this.agcEnabled ? this.agcGain : 1;
-      outL[i] = VoiceDsp.softLimit(gl * gain);
-      outR[i] = VoiceDsp.softLimit(gr * gain);
-    }
-    const lvl = Math.sqrt(preSq / n);
-    if (this.agcEnabled && this.gateGain > 0.5 && lvl > 1e-4) {
-      const targetRms = 0.1; // ≈ -20 dBFS
-      const desired = Math.max(0.5, Math.min(16, targetRms / lvl));
-      this.agcGain += (desired < this.agcGain ? 0.25 : 0.04) * (desired - this.agcGain);
+      outL[i] = VoiceDsp.softLimit(inL[i] * this.gateGain * gain);
+      outR[i] = VoiceDsp.softLimit(inR[i] * this.gateGain * gain);
     }
   }
 }
@@ -358,6 +583,7 @@ export class VoiceEngine {
   private inputGainNode: GainNode | null = null;
   private nodes: AudioNode[] = [];
   private oscs: OscillatorNode[] = [];
+  private workletNode: AudioWorkletNode | null = null;
   private proc: ScriptProcessorNode | null = null;
   private sidetoneEnabled = false;
   private sidetoneGain: GainNode | null = null;
@@ -377,6 +603,7 @@ export class VoiceEngine {
   private rnnoiseEnabled = true;
   private aecEnabled = true;
   private agcEnabled = true;
+  private allowSyntheticFallback = false;
   private dsp: VoiceDsp | null = null;
   private accL = new Float32Array(FRAME_SAMPLES);
   private accR = new Float32Array(FRAME_SAMPLES);
@@ -386,6 +613,10 @@ export class VoiceEngine {
 
   constructor(ev: VoiceEngineEvents) {
     this.ev = ev;
+  }
+
+  get usingWorklet(): boolean {
+    return this.workletNode !== null;
   }
 
   /** Legacy alias of `setSidetone` (v0.3 "monitor" toggle). */
@@ -415,6 +646,11 @@ export class VoiceEngine {
   setSuppressRelayFallback(suppress: boolean): void {
     this.suppressRelayFallback = !!suppress;
     if (this.suppressRelayFallback) this.resetFallbackBatch();
+    try {
+      this.workletNode?.port.postMessage({ type: 'suppressFallback', value: this.suppressRelayFallback });
+    } catch {
+      /* ignore */
+    }
   }
 
   get relayFallbackSuppressed(): boolean {
@@ -427,8 +663,8 @@ export class VoiceEngine {
   }
 
   /**
-   * Clean, noise-gated 48 kHz processed mic (RNNoise-class gate -> soft-knee AGC -> limiter ->
-   * MediaStreamAudioDestinationNode) for `WebRtcPeerMesh.setLocalMediaStream('voice', ...)`.
+   * Clean, noise-gated 48 kHz processed mic (AudioWorklet 128-sample gate -> +12 dB smooth AGC ->
+   * limiter -> MediaStreamAudioDestinationNode) for `WebRtcPeerMesh.setLocalMediaStream('voice', ...)`.
    */
   getProcessedAudioStream(): MediaStream | null {
     return this.processedDest?.stream ?? null;
@@ -449,12 +685,45 @@ export class VoiceEngine {
     if (typeof opts.aecEnabled === 'boolean') this.aecEnabled = opts.aecEnabled;
     if (typeof opts.agcEnabled === 'boolean') this.agcEnabled = opts.agcEnabled;
     this.dsp?.setOptions({ rnnoiseEnabled: this.rnnoiseEnabled, agcEnabled: this.agcEnabled });
+    try {
+      this.workletNode?.port.postMessage({
+        type: 'opts',
+        rnnoiseEnabled: this.rnnoiseEnabled,
+        agcEnabled: this.agcEnabled,
+      });
+    } catch {
+      /* ignore */
+    }
+    if (this.stream) {
+      for (const track of this.stream.getAudioTracks()) {
+        if (typeof track.applyConstraints === 'function') {
+          void track
+            .applyConstraints({
+              echoCancellation: this.aecEnabled,
+              noiseSuppression: this.rnnoiseEnabled,
+              autoGainControl: this.agcEnabled,
+            })
+            .catch(() => undefined);
+        }
+      }
+    }
   }
 
   private syncInputGain(): void {
     if (this.inputGainNode) {
       this.inputGainNode.gain.value = this.micMuted ? 0 : this.inputGainPct / 100;
     }
+  }
+
+  private buildMicAudioConstraints(exactDeviceId: boolean): MediaTrackConstraints {
+    return {
+      deviceId: exactDeviceId && this.deviceId && this.deviceId !== 'default' ? { exact: this.deviceId } : undefined,
+      channelCount: 1,
+      echoCancellation: this.aecEnabled,
+      noiseSuppression: this.rnnoiseEnabled,
+      autoGainControl: this.agcEnabled,
+      sampleRate: 48000,
+    };
   }
 
   async setSpeakerDevice(speakerDeviceId: string): Promise<boolean> {
@@ -477,17 +746,17 @@ export class VoiceEngine {
     if (!this.ctx || !this.inputGainNode) return true;
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) return false;
 
-    const constraints: MediaTrackConstraints = {
-      deviceId: this.deviceId !== 'default' ? { exact: this.deviceId } : undefined,
-      channelCount: 2,
-      echoCancellation: this.aecEnabled,
-      noiseSuppression: false,
-      autoGainControl: false,
-      sampleRate: 48000,
-    };
-
     try {
-      const nextStream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
+      let nextStream: MediaStream;
+      try {
+        nextStream = await navigator.mediaDevices.getUserMedia({ audio: this.buildMicAudioConstraints(true) });
+      } catch (exactErr) {
+        if (this.deviceId !== 'default') {
+          nextStream = await navigator.mediaDevices.getUserMedia({ audio: this.buildMicAudioConstraints(false) });
+        } else {
+          throw exactErr;
+        }
+      }
       const prevStream = this.stream;
       const prevSource = this.sourceNode;
       for (const o of this.oscs) {
@@ -513,7 +782,7 @@ export class VoiceEngine {
       this.sourceNode = nextSource;
       this.nodes = [nextSource, this.inputGainNode];
       this.source = 'MIC';
-      this.note = `Mic live @ ${this.ctx.sampleRate} Hz — RNNoise-class gate + AGC`;
+      this.note = `Mic live @ ${this.ctx.sampleRate} Hz — ${this.workletNode ? 'AudioWorklet 2.67ms' : 'DSP'} gate + AGC`;
       return true;
     } catch {
       return false;
@@ -538,10 +807,17 @@ export class VoiceEngine {
       if (typeof opts.aecEnabled === 'boolean') this.aecEnabled = opts.aecEnabled;
       if (typeof opts.agcEnabled === 'boolean') this.agcEnabled = opts.agcEnabled;
       if (typeof opts.muted === 'boolean') this.micMuted = opts.muted;
+      if (typeof opts.allowSyntheticFallback === 'boolean') {
+        this.allowSyntheticFallback = opts.allowSyntheticFallback;
+      }
     }
     if (this.ctx) {
       this.syncInputGain();
-      this.dsp?.setOptions({ rnnoiseEnabled: this.rnnoiseEnabled, agcEnabled: this.agcEnabled });
+      this.setDspOptions({
+        rnnoiseEnabled: this.rnnoiseEnabled,
+        aecEnabled: this.aecEnabled,
+        agcEnabled: this.agcEnabled,
+      });
       if (opts?.deviceId) await this.setInputDevice(opts.deviceId);
       if (opts?.speakerDeviceId) await this.setSpeakerDevice(opts.speakerDeviceId);
       return;
@@ -556,38 +832,18 @@ export class VoiceEngine {
     if (this.speakerDeviceId && this.speakerDeviceId !== 'default') {
       await this.setSpeakerDevice(this.speakerDeviceId);
     }
-    this.dsp = new VoiceDsp(ctx.sampleRate);
-    this.dsp.setOptions({ rnnoiseEnabled: this.rnnoiseEnabled, agcEnabled: this.agcEnabled });
-
-    const inputGain = ctx.createGain();
-    inputGain.gain.value = this.micMuted ? 0 : this.inputGainPct / 100;
-    this.inputGainNode = inputGain;
 
     let src: AudioNode | null = null;
     try {
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
         throw new Error('getUserMedia unavailable');
       }
-      const primaryAudio: MediaTrackConstraints = {
-        deviceId: this.deviceId && this.deviceId !== 'default' ? { exact: this.deviceId } : undefined,
-        channelCount: 2,
-        echoCancellation: this.aecEnabled,
-        noiseSuppression: false,
-        autoGainControl: false,
-        sampleRate: 48000,
-      };
       try {
-        this.stream = await navigator.mediaDevices.getUserMedia({ audio: primaryAudio });
+        this.stream = await navigator.mediaDevices.getUserMedia({ audio: this.buildMicAudioConstraints(true) });
       } catch (exactErr) {
         if (this.deviceId && this.deviceId !== 'default') {
           this.stream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              channelCount: 2,
-              echoCancellation: this.aecEnabled,
-              noiseSuppression: false,
-              autoGainControl: false,
-              sampleRate: 48000,
-            },
+            audio: this.buildMicAudioConstraints(false),
           });
         } else {
           throw exactErr;
@@ -595,48 +851,140 @@ export class VoiceEngine {
       }
       src = ctx.createMediaStreamSource(this.stream);
       this.source = 'MIC';
-      this.note = `Mic live @ ${ctx.sampleRate} Hz — RNNoise-class gate + AGC`;
     } catch (e) {
+      if (!this.allowSyntheticFallback) {
+        this.ctx = null;
+        this.source = 'IDLE';
+        await ctx.close().catch(() => undefined);
+        throw e;
+      }
       src = this.buildSynthVoice(ctx);
       this.source = 'SYNTH';
-      this.note = `Mic unavailable (${(e as Error)?.name ?? 'denied'}) — 48 kHz studio synth test voice`;
+      this.note = `Lab synth fallback (${(e as Error)?.name ?? 'no-mic'}) — 48 kHz test voice`;
     }
+
+    const inputGain = ctx.createGain();
+    inputGain.gain.value = this.micMuted ? 0 : this.inputGainPct / 100;
+    this.inputGainNode = inputGain;
     this.sourceNode = src;
     this.nodes.push(src, inputGain);
-
-    const proc = ctx.createScriptProcessor(1024, 2, 2);
-    this.proc = proc;
-    const tmpL = new Float32Array(1024);
-    const tmpR = new Float32Array(1024);
-    proc.onaudioprocess = (e) => {
-      const inp = e.inputBuffer;
-      const l = inp.getChannelData(0);
-      const r = inp.numberOfChannels > 1 ? inp.getChannelData(1) : l;
-      const outL = e.outputBuffer.getChannelData(0);
-      const outR = e.outputBuffer.getChannelData(1);
-      const n = l.length;
-      const dl = n === tmpL.length ? tmpL : new Float32Array(n);
-      const dr = n === tmpR.length ? tmpR : new Float32Array(n);
-      this.dsp?.process(l, r, dl, dr);
-      // Processed audio always feeds the WebRTC destination; the local speaker only hears
-      // it through the sidetone gain (0 by default => zero self-echo).
-      outL.set(dl);
-      outR.set(dr);
-      this.accumulate(dl, dr);
-    };
     src.connect(inputGain);
-    inputGain.connect(proc);
 
     const sidetone = ctx.createGain();
     sidetone.gain.value = this.sidetoneEnabled ? 1 : 0;
     this.sidetoneGain = sidetone;
-    proc.connect(sidetone);
-    sidetone.connect(ctx.destination); // also keeps the ScriptProcessor clocked
+
+    const workletReady = await ensureVoiceWorkletModule(ctx);
+    let dspOutputNode: AudioNode | null = null;
+
+    if (workletReady) {
+      try {
+        const worklet = new AudioWorkletNode(ctx, WORKLET_PROCESSOR_NAME, {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+          processorOptions: {
+            rnnoiseEnabled: this.rnnoiseEnabled,
+            agcEnabled: this.agcEnabled,
+            suppressFallback: this.suppressRelayFallback,
+          },
+        });
+        worklet.port.onmessage = (ev: MessageEvent<unknown>) => {
+          const msg = ev.data as {
+            type?: string;
+            rmsL?: number;
+            rmsR?: number;
+            peakL?: number;
+            peakR?: number;
+            gateOpen?: boolean;
+            gainDb?: number;
+            sqL?: number;
+            sqR?: number;
+            mulaw?: Uint8Array | null;
+          } | null;
+          if (!msg || msg.type !== 'frame') return;
+          const rmsL = Number(msg.rmsL ?? 0);
+          const rmsR = Number(msg.rmsR ?? 0);
+          const peakL = Number(msg.peakL ?? 0);
+          const peakR = Number(msg.peakR ?? 0);
+          const gateOpen = Boolean(msg.gateOpen);
+          const gainDb = Number(msg.gainDb ?? 0);
+          this.ev.onMeter({ rmsL, rmsR, peakL, peakR, gateOpen, gainDb });
+          if (this.suppressRelayFallback || !msg.mulaw) return;
+          this.ingestFallbackMuLawSlice(
+            msg.mulaw,
+            Number(msg.sqL ?? rmsL * rmsL * FRAME_SAMPLES),
+            Number(msg.sqR ?? rmsR * rmsR * FRAME_SAMPLES),
+            Math.max(peakL, peakR),
+            gateOpen,
+          );
+        };
+        inputGain.connect(worklet);
+        this.workletNode = worklet;
+        dspOutputNode = worklet;
+        if (this.source === 'MIC') {
+          this.note = `Mic live @ ${ctx.sampleRate} Hz — AudioWorklet (2.67 ms) gate + AGC`;
+        }
+      } catch {
+        this.workletNode = null;
+      }
+    }
+
+    if (!dspOutputNode) {
+      this.dsp = new VoiceDsp(ctx.sampleRate);
+      this.dsp.setOptions({ rnnoiseEnabled: this.rnnoiseEnabled, agcEnabled: this.agcEnabled });
+      const proc = ctx.createScriptProcessor(512, 2, 2);
+      this.proc = proc;
+      const tmpL = new Float32Array(512);
+      const tmpR = new Float32Array(512);
+      proc.onaudioprocess = (e) => {
+        const inp = e.inputBuffer;
+        const l = inp.getChannelData(0);
+        const r = inp.numberOfChannels > 1 ? inp.getChannelData(1) : l;
+        const outL = e.outputBuffer.getChannelData(0);
+        const outR = e.outputBuffer.getChannelData(1);
+        const n = l.length;
+        const dl = n === tmpL.length ? tmpL : new Float32Array(n);
+        const dr = n === tmpR.length ? tmpR : new Float32Array(n);
+        this.dsp?.process(l, r, dl, dr);
+        outL.set(dl);
+        outR.set(dr);
+        this.accumulate(dl, dr);
+      };
+      inputGain.connect(proc);
+      dspOutputNode = proc;
+      if (this.source === 'MIC') {
+        this.note = `Mic live @ ${ctx.sampleRate} Hz — RNNoise-class gate + AGC`;
+      }
+    }
+
+    dspOutputNode.connect(sidetone);
+    sidetone.connect(ctx.destination);
     if (typeof ctx.createMediaStreamDestination === 'function') {
       const dest = ctx.createMediaStreamDestination();
       dest.channelCount = 2;
-      proc.connect(dest);
+      dspOutputNode.connect(dest);
       this.processedDest = dest;
+    }
+  }
+
+  private ingestFallbackMuLawSlice(
+    mulaw: Uint8Array,
+    sqL: number,
+    sqR: number,
+    peak: number,
+    gateOpen: boolean,
+  ): void {
+    if (this.suppressRelayFallback || mulaw.length !== MULAW_FRAME_BYTES) return;
+    const off = this.fallbackFrames * MULAW_FRAME_BYTES;
+    this.fallbackBatch.set(mulaw, off);
+    this.fallbackSq[0] += sqL;
+    this.fallbackSq[1] += sqR;
+    this.fallbackPeak = Math.max(this.fallbackPeak, peak);
+    this.fallbackGate = this.fallbackGate || gateOpen;
+    this.fallbackFrames++;
+    if (this.fallbackFrames >= VOICE_FALLBACK_BATCH_FRAMES) {
+      this.flushFallbackBatch();
     }
   }
 
@@ -691,7 +1039,6 @@ export class VoiceEngine {
     pan.pan.value = 0;
     const env = ctx.createGain();
     env.gain.value = 0.0;
-    // Syllable-like amplitude gate (2.3 Hz) so the noise gate/AGC visibly act
     const lfo = ctx.createOscillator();
     lfo.frequency.value = 2.3;
     const lfoDepth = ctx.createGain();
@@ -707,7 +1054,7 @@ export class VoiceEngine {
     const vib = ctx.createOscillator();
     vib.frequency.value = 5.2;
     const vibDepth = ctx.createGain();
-    vibDepth.gain.value = 7; // cents
+    vibDepth.gain.value = 7;
     vib.connect(vibDepth);
     vib.start();
     this.oscs.push(vib);
@@ -767,27 +1114,24 @@ export class VoiceEngine {
     const gateOpen = this.dsp?.isGateOpen ?? false;
     this.ev.onMeter({ rmsL, rmsR, peakL: pkL, peakR: pkR, gateOpen, gainDb: this.dsp?.gainDb ?? 0 });
 
-    // WebRTC P2P voice connected: zero relay-fallback frames.
     if (this.suppressRelayFallback) return;
 
-    // 48 kHz stereo -> 16 kHz mono (3:1 box filter) -> G.711 µ-law, 320 B / 20 ms, batched x6
-    const off = this.fallbackFrames * MULAW_FRAME_BYTES;
+    const mulaw = new Uint8Array(MULAW_FRAME_BYTES);
     for (let i = 0; i < MULAW_FRAME_BYTES; i++) {
       const j = i * 3;
       const m =
         (this.accL[j] + this.accR[j] + this.accL[j + 1] + this.accR[j + 1] + this.accL[j + 2] + this.accR[j + 2]) / 6;
-      this.fallbackBatch[off + i] = linearToMuLaw(m * 32767);
+      mulaw[i] = linearToMuLaw(m * 32767);
     }
-    this.fallbackSq[0] += sqL;
-    this.fallbackSq[1] += sqR;
-    this.fallbackPeak = Math.max(this.fallbackPeak, pkL, pkR);
-    this.fallbackGate = this.fallbackGate || gateOpen;
-    this.fallbackFrames++;
-    if (this.fallbackFrames >= VOICE_FALLBACK_BATCH_FRAMES) this.flushFallbackBatch();
+    this.ingestFallbackMuLawSlice(mulaw, sqL, sqR, Math.max(pkL, pkR), gateOpen);
   }
 
   async stop(): Promise<void> {
     try {
+      if (this.workletNode) {
+        this.workletNode.port.onmessage = null;
+        this.workletNode.disconnect();
+      }
       if (this.proc) {
         this.proc.onaudioprocess = null;
         this.proc.disconnect();
@@ -809,7 +1153,9 @@ export class VoiceEngine {
       /* ignore teardown races */
     }
     this.ctx = null;
+    this.workletNode = null;
     this.proc = null;
+    this.dsp = null;
     this.stream = null;
     this.sourceNode = null;
     this.inputGainNode = null;
@@ -825,16 +1171,29 @@ export class VoiceEngine {
 }
 
 /* --------------------------------------------------------------------------
-   Remote voice jitter-buffered playback (µ-law 16 kHz -> AudioBuffer)
+   Remote voice playback (0..200% WebAudio GainNode boost + 20 Hz VU Analyser)
    -------------------------------------------------------------------------- */
+
+interface AttachedRemoteVoiceEntry {
+  stream: MediaStream;
+  node: MediaStreamAudioSourceNode;
+  analyser: AnalyserNode | null;
+  timeBuf: Float32Array<ArrayBuffer> | null;
+  el: HTMLAudioElement | null;
+  onLevel?: (rms: number, peak: number) => void;
+  rms: number;
+  peak: number;
+}
 
 export class RemoteVoicePlayer {
   private nextAt = new Map<string, number>();
   private scheduled = new Map<string, Set<AudioBufferSourceNode>>();
-  private remoteStreams = new Map<string, { node: MediaStreamAudioSourceNode; el: HTMLAudioElement | null }>();
+  private remoteStreams = new Map<string, AttachedRemoteVoiceEntry>();
+  private meterTimer: ReturnType<typeof setInterval> | null = null;
   private resyncs = 0;
   private readonly out: GainNode;
   private readonly ctx: AudioContext;
+  private readonly onPeerLevel?: (handle: string, rms: number, peak: number) => void;
   private muted = false;
   private outputVolumePct = 100;
   private speakerDeviceId = 'default';
@@ -844,6 +1203,7 @@ export class RemoteVoicePlayer {
 
   constructor(ctx: AudioContext, opts?: RemoteVoicePlayerOptions) {
     this.ctx = ctx;
+    this.onPeerLevel = opts?.onPeerLevel;
     this.out = ctx.createGain();
     if (typeof opts?.outputVolumePct === 'number') {
       this.outputVolumePct = clampPct(opts.outputVolumePct);
@@ -863,6 +1223,12 @@ export class RemoteVoicePlayer {
   setMuted(muted: boolean): void {
     this.muted = muted;
     this.out.gain.value = this.muted ? 0 : this.outputVolumePct / 100;
+  }
+
+  getPeerLevel(handle: string): { rms: number; peak: number } {
+    const entry = this.remoteStreams.get(handle);
+    if (!entry || this.muted) return { rms: 0, peak: 0 };
+    return { rms: entry.rms, peak: entry.peak };
   }
 
   async setSpeakerDevice(speakerDeviceId: string): Promise<boolean> {
@@ -942,9 +1308,8 @@ export class RemoteVoicePlayer {
     src.connect(this.out);
     const now = this.ctx.currentTime;
     let nextPlayTime = this.nextAt.get(handle) ?? 0;
-    if (nextPlayTime < now + 0.02) nextPlayTime = now + REMOTE_VOICE_PRIME_LEAD_S; // jitter buffer (re)prime
+    if (nextPlayTime < now + 0.02) nextPlayTime = now + REMOTE_VOICE_PRIME_LEAD_S;
     if (nextPlayTime - now > REMOTE_VOICE_MAX_LEAD_S) {
-      // Backlog would exceed 220 ms: flush what is queued and resync close to "now".
       this.stopScheduled(handle);
       nextPlayTime = now + REMOTE_VOICE_RESYNC_LEAD_S;
       this.resyncs++;
@@ -983,14 +1348,65 @@ export class RemoteVoicePlayer {
     set.clear();
   }
 
+  private ensureMeterLoop(): void {
+    if (this.meterTimer !== null || this.remoteStreams.size === 0) return;
+    this.meterTimer = globalThis.setInterval(() => {
+      if (this.ctx.state === 'closed' || this.remoteStreams.size === 0) {
+        this.stopMeterLoop();
+        return;
+      }
+      for (const [handle, entry] of this.remoteStreams.entries()) {
+        if (!entry.analyser || !entry.timeBuf) continue;
+        entry.analyser.getFloatTimeDomainData(entry.timeBuf);
+        let sumSq = 0;
+        let peak = 0;
+        for (let i = 0; i < entry.timeBuf.length; i++) {
+          const s = entry.timeBuf[i];
+          sumSq += s * s;
+          const a = Math.abs(s);
+          if (a > peak) peak = a;
+        }
+        const rms = this.muted ? 0 : Math.sqrt(sumSq / entry.timeBuf.length);
+        const reportedPeak = this.muted ? 0 : peak;
+        entry.rms = rms;
+        entry.peak = reportedPeak;
+        try {
+          entry.onLevel?.(rms, reportedPeak);
+          this.onPeerLevel?.(handle, rms, reportedPeak);
+        } catch {
+          /* listener errors must not break meter loop */
+        }
+      }
+    }, 50); // 20 Hz VU meter sampling
+    (this.meterTimer as unknown as { unref?: () => void })?.unref?.();
+  }
+
+  private stopMeterLoop(): void {
+    if (this.meterTimer !== null) {
+      globalThis.clearInterval(this.meterTimer);
+      this.meterTimer = null;
+    }
+  }
+
   /**
-   * Route a remote WebRTC voice `MediaStream` through the same output gain / speaker sink as
-   * the fallback lane (volume, deafen and speaker selection apply uniformly).
+   * Route a remote WebRTC voice `MediaStream` through the same 0..200% `GainNode` / speaker sink
+   * as the fallback lane, tagging `stream.__nt98WebAudioPumped = true` so UI `<audio>` elements
+   * stay muted as pure stream pumps while sampling 20 Hz RMS/peak speaking levels via `AnalyserNode`.
    */
-  attachRemoteStream(handle: string, stream: MediaStream): void {
+  attachRemoteStream(
+    handle: string,
+    stream: MediaStream,
+    onLevel?: (rms: number, peak: number) => void,
+  ): void {
     this.detachRemoteStream(handle);
     if (this.ctx.state === 'closed' || typeof this.ctx.createMediaStreamSource !== 'function') return;
     if (stream.getAudioTracks().length === 0) return;
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => undefined);
+    }
+
+    (stream as PumpedMediaStream).__nt98WebAudioPumped = true;
+
     let el: HTMLAudioElement | null = null;
     if (typeof Audio !== 'undefined') {
       // Chromium only pulls remote WebRTC audio into WebAudio while a media element consumes it.
@@ -999,16 +1415,44 @@ export class RemoteVoicePlayer {
       el.srcObject = stream;
       void el.play().catch(() => undefined);
     }
+
     const node = this.ctx.createMediaStreamSource(stream);
     node.connect(this.out);
-    this.remoteStreams.set(handle, { node, el });
+
+    let analyser: AnalyserNode | null = null;
+    let timeBuf: Float32Array<ArrayBuffer> | null = null;
+    if (typeof this.ctx.createAnalyser === 'function') {
+      analyser = this.ctx.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.35;
+      timeBuf = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+      node.connect(analyser);
+    }
+
+    this.remoteStreams.set(handle, {
+      stream,
+      node,
+      analyser,
+      timeBuf,
+      el,
+      onLevel,
+      rms: 0,
+      peak: 0,
+    });
+    this.ensureMeterLoop();
   }
 
   detachRemoteStream(handle: string): void {
     const cur = this.remoteStreams.get(handle);
     if (!cur) return;
+    (cur.stream as PumpedMediaStream).__nt98WebAudioPumped = false;
     try {
       cur.node.disconnect();
+    } catch {
+      /* ignore */
+    }
+    try {
+      cur.analyser?.disconnect();
     } catch {
       /* ignore */
     }
@@ -1017,9 +1461,13 @@ export class RemoteVoicePlayer {
       cur.el.srcObject = null;
     }
     this.remoteStreams.delete(handle);
+    if (this.remoteStreams.size === 0) {
+      this.stopMeterLoop();
+    }
   }
 
   dispose(): void {
+    this.stopMeterLoop();
     for (const h of [...this.scheduled.keys()]) this.stopScheduled(h);
     this.scheduled.clear();
     for (const h of [...this.remoteStreams.keys()]) this.detachRemoteStream(h);
@@ -1030,7 +1478,7 @@ export class RemoteVoicePlayer {
 }
 
 /* --------------------------------------------------------------------------
-   Screen share engine (real getDisplayMedia + canvas fallback + telemetry)
+   Screen share engine (real getDisplayMedia + zero double-encode + telemetry)
    -------------------------------------------------------------------------- */
 
 export interface ScreenStartConfig {
@@ -1038,12 +1486,14 @@ export interface ScreenStartConfig {
   height: number;
   fps: number;
   targetBitrateKbps: number;
+  shareSystemAudio?: boolean;
+  allowSyntheticFallback?: boolean;
   relayBaseUrl?: string | null;
   webrtcMesh?: WebRtcRelayMeshHandle | null;
 }
 
 export interface ScreenEngineEvents {
-  /** One call per presented/rendered frame (store SFrame-encrypts a frame descriptor). */
+  /** One call per presented/rendered frame. */
   onFrame: (info: { index: number; width: number; height: number; tsMs: number }) => void;
   onStats: (s: { measuredFps: number; bitrateKbps: number; width: number; height: number }) => void;
   onThumb: (jpeg: Uint8Array) => void;
@@ -1059,13 +1509,28 @@ export interface ScreenStartResult {
   codecLabel: string;
 }
 
+function detectPreferredWebRtcVideoCodecLabel(): string {
+  if (typeof RTCRtpSender !== 'undefined' && typeof RTCRtpSender.getCapabilities === 'function') {
+    try {
+      const caps = RTCRtpSender.getCapabilities('video');
+      const mimes = (caps?.codecs ?? []).map((c) => String(c.mimeType ?? '').toUpperCase());
+      if (mimes.some((m) => m.includes('AV1'))) return 'AV1';
+      if (mimes.some((m) => m.includes('VP9'))) return 'VP9';
+      if (mimes.some((m) => m.includes('H264'))) return 'H264';
+      if (mimes.some((m) => m.includes('VP8'))) return 'VP8';
+    } catch {
+      /* ignore */
+    }
+  }
+  return 'WEBRTC-HW';
+}
+
 export class ScreenShareEngine {
   stream: MediaStream | null = null;
   source: 'DISPLAY' | 'CANVAS-FALLBACK' | 'IDLE' = 'IDLE';
   private ev: ScreenEngineEvents;
   private video: HTMLVideoElement | null = null;
   private canvas: HTMLCanvasElement | null = null;
-  private recorder: MediaRecorder | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private thumbTimer: ReturnType<typeof setInterval> | null = null;
   private loopTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1073,9 +1538,6 @@ export class ScreenShareEngine {
   private frameIndex = 0;
   private framesAtLastStat = 0;
   private lastStatAt = 0;
-  private recBytes = 0;
-  private recAt = 0;
-  private lastKbps = 0;
   private cfg: ScreenStartConfig | null = null;
   private frameTimes: number[] = [];
   private thumbCanvas: HTMLCanvasElement | null = null;
@@ -1158,7 +1620,7 @@ export class ScreenShareEngine {
       typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getDisplayMedia === 'function';
     try {
       if (!hasNativeDisplayMedia) {
-        throw new Error('getDisplayMedia unavailable');
+        throw new Error('getDisplayMedia unavailable on this platform');
       }
       stream = await navigator.mediaDevices.getDisplayMedia({
         video: {
@@ -1166,7 +1628,13 @@ export class ScreenShareEngine {
           height: { ideal: cfg.height },
           frameRate: { ideal: cfg.fps, max: cfg.fps },
         },
-        audio: false,
+        audio: cfg.shareSystemAudio
+          ? {
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+            }
+          : false,
       } as MediaStreamConstraints);
       this.source = 'DISPLAY';
       const t = stream.getVideoTracks()[0];
@@ -1174,17 +1642,19 @@ export class ScreenShareEngine {
         if (!this.stopped) this.ev.onEnded();
       });
       const s = t.getSettings();
-      note = `OS capture ${s.width ?? '?'}x${s.height ?? '?'} @ ${Math.round(s.frameRate ?? 0)} fps (requested ${cfg.width}x${cfg.height} @ ${cfg.fps})`;
+      const hasAudioTrack = stream.getAudioTracks().length > 0;
+      note = `OS capture ${s.width ?? '?'}x${s.height ?? '?'} @ ${Math.round(s.frameRate ?? 0)} fps${hasAudioTrack ? ' + System Audio' : ''} (requested ${cfg.width}x${cfg.height} @ ${cfg.fps})`;
       this.stream = stream;
       this.attachVideoCounter(stream);
     } catch (e) {
       const name = (e as Error)?.name ?? 'Error';
-      if (hasNativeDisplayMedia && (name === 'NotAllowedError' || name === 'AbortError')) {
+      if (!cfg.allowSyntheticFallback || (hasNativeDisplayMedia && (name === 'NotAllowedError' || name === 'AbortError'))) {
         this.stopped = true;
+        this.source = 'IDLE';
         throw e;
       }
       this.source = 'CANVAS-FALLBACK';
-      note = `OS screen picker unavailable (${name}) — animated ${cfg.fps} fps canvas telemetry stream`;
+      note = `Lab screen fallback (${name}) — animated ${cfg.fps} fps canvas telemetry stream`;
       stream = this.startCanvasStream(cfg);
       this.stream = stream;
     }
@@ -1193,7 +1663,8 @@ export class ScreenShareEngine {
     const st = vt.getSettings();
     const width = this.canvas?.width ?? st.width ?? cfg.width;
     const height = this.canvas?.height ?? st.height ?? cfg.height;
-    const codecLabel = this.startRecorder(stream, cfg);
+    // Zero MediaRecorder double-encode: WebRTC PeerMesh hardware RTP encoder owns the single encode pass!
+    const codecLabel = detectPreferredWebRtcVideoCodecLabel();
     this.lastStatAt = performance.now();
     this.statsTimer = globalThis.setInterval(() => {
       this.syncThumbLoopState();
@@ -1257,7 +1728,7 @@ export class ScreenShareEngine {
     this.ev.onFrame({ index: this.frameIndex, width, height, tsMs });
   }
 
-  /* ----- canvas fallback: razor-sharp animated hardware-telemetry stream ----- */
+  /* ----- explicit lab canvas fallback: razor-sharp animated hardware-telemetry stream ----- */
 
   private startCanvasStream(cfg: ScreenStartConfig): MediaStream {
     const aspect = cfg.width / Math.max(1, cfg.height);
@@ -1292,7 +1763,6 @@ export class ScreenShareEngine {
       const t = (now - t0) / 1000;
       g.fillStyle = '#000';
       g.fillRect(0, 0, w, h);
-      // phosphor grid
       g.strokeStyle = '#06260f';
       g.lineWidth = 1;
       g.beginPath();
@@ -1305,13 +1775,11 @@ export class ScreenShareEngine {
         g.lineTo(w, y + 0.5);
       }
       g.stroke();
-      // sweep bar
       const sx = Math.floor(((t * 0.45) % 1) * w);
       g.fillStyle = 'rgba(0,255,102,0.18)';
       g.fillRect(sx - 36, 0, 36, h);
       g.fillStyle = '#00ff66';
       g.fillRect(sx, 0, 2, h);
-      // oscilloscope
       g.strokeStyle = '#00ff66';
       g.beginPath();
       for (let x = 0; x < w; x += 4) {
@@ -1320,7 +1788,6 @@ export class ScreenShareEngine {
         else g.lineTo(x, y);
       }
       g.stroke();
-      // frametime graph (real)
       g.strokeStyle = '#ffb000';
       g.beginPath();
       for (let i = 0; i < hist.length; i++) {
@@ -1353,47 +1820,17 @@ export class ScreenShareEngine {
     return stream;
   }
 
-  /* ----- recorder (real bitrate measurement only; chunks are discarded: 0 B stored) ----- */
-
-  private startRecorder(stream: MediaStream, cfg: ScreenStartConfig): string {
-    if (typeof MediaRecorder === 'undefined') return 'n/a (MediaRecorder unavailable)';
-    const mimes = ['video/webm;codecs=av1', 'video/webm;codecs=vp9', 'video/webm;codecs=h264', 'video/webm;codecs=vp8'];
-    for (const mime of mimes) {
-      if (!MediaRecorder.isTypeSupported(mime)) continue;
-      try {
-        const rec = new MediaRecorder(stream, {
-          mimeType: mime,
-          videoBitsPerSecond: Math.min(60_000_000, Math.max(1_000_000, cfg.targetBitrateKbps * 1000)),
-        });
-        this.recAt = performance.now();
-        this.recBytes = 0;
-        rec.ondataavailable = (e) => {
-          this.recBytes += e.data.size; // size only — the chunk is dropped immediately
-        };
-        rec.start(500);
-        this.recorder = rec;
-        return mime.replace('video/webm;codecs=', '').toUpperCase();
-      } catch {
-        /* try next codec */
-      }
-    }
-    return 'n/a';
-  }
-
-  private tickStats(width: number, height: number): void {
+  private tickStats(fallbackWidth: number, fallbackHeight: number): void {
     const now = performance.now();
     const dt = (now - this.lastStatAt) / 1000;
     if (dt <= 0) return;
     const frames = this.frameIndex - this.framesAtLastStat;
     this.framesAtLastStat = this.frameIndex;
     this.lastStatAt = now;
-    const rdt = (now - this.recAt) / 1000;
-    if (this.recorder && rdt > 0) {
-      this.lastKbps = Math.round((this.recBytes * 8) / 1000 / rdt);
-      this.recBytes = 0;
-      this.recAt = now;
-    }
-    this.ev.onStats({ measuredFps: frames / dt, bitrateKbps: this.lastKbps, width, height });
+    const width = (this.video && this.video.videoWidth > 0 ? this.video.videoWidth : this.canvas?.width) ?? fallbackWidth;
+    const height =
+      (this.video && this.video.videoHeight > 0 ? this.video.videoHeight : this.canvas?.height) ?? fallbackHeight;
+    this.ev.onStats({ measuredFps: frames / dt, bitrateKbps: 0, width, height });
   }
 
   private captureThumb(): void {
@@ -1434,12 +1871,6 @@ export class ScreenShareEngine {
     if (this.thumbTimer !== null) globalThis.clearInterval(this.thumbTimer);
     if (this.loopTimer !== null) globalThis.clearTimeout(this.loopTimer);
     this.statsTimer = this.thumbTimer = this.loopTimer = null;
-    try {
-      if (this.recorder && this.recorder.state !== 'inactive') this.recorder.stop();
-    } catch {
-      /* ignore */
-    }
-    this.recorder = null;
     this.stream?.getTracks().forEach((t) => t.stop());
     if (this.video) {
       this.video.srcObject = null;

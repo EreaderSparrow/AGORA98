@@ -1,18 +1,24 @@
 /* ==========================================================================
-   AGORA98 (NT98 v0.4.0) — Hardware Media Device Manager
+   AGORA98 (NT98 v0.5.1) — Hardware Media Device Manager & Android Route Bridge
    - Enumerates Microphones, Speakers/Headphones, and Cameras with friendly
      fallback labels prior to permission grant and clean headless defaults.
+   - Serializes all `getUserMedia` calls through an async mutex + monotonic
+     request ID so rapid toggles / mobile front-rear camera flips never race.
    - Real 48 kHz WebAudio Mic Test (GainNode + AnalyserNode @ 20 Hz, optional
      loopback to destination ONLY when loopback === true).
    - Crisp Win98 two-tone stereo speaker test chime (523.25 Hz -> 659.25 Hz)
      with AudioContext.setSinkId / HTMLAudioElement.setSinkId output routing.
-   - Real getUserMedia camera preview (720p/1080p/1440p @ 30/60 FPS) with
-     graceful animated <canvas>.captureStream(fps) fallback when no webcam
-     hardware is present.
-   - localStorage (`nt98.devices.v3`) persistence + Node 25 strip-only safe.
+   - Real getUserMedia camera preview (720p/1080p/1440p @ 30/60 FPS) + mobile
+     `switchCameraFacingMode('user' | 'environment', res, fps)`; animated
+     <canvas>.captureStream(fps) fallback is strictly gated behind
+     `opts?.allowFallback === true`.
+   - Android native AudioManager communication routing (`listAndroidAudioRoutes`,
+     `getAndroidAudioRoute`, `setAndroidAudioRoute`) bridging `window.__NT98_ANDROID__`.
+   - localStorage (`nt98.devices.v3`) persistence (preserving `sidetoneEnabled`
+     and forcing `cameraActive: false` on cold load) + Node 25 strip-only safe.
    ========================================================================== */
 
-import type { DeviceSelectionState, MediaDeviceOption } from '../types/nt98';
+import type { AudioOutputRouteId, DeviceSelectionState, MediaDeviceOption } from '../types/nt98';
 
 export const DEVICE_STORAGE_KEY = 'nt98.devices.v3';
 
@@ -31,14 +37,148 @@ export const DEFAULT_DEVICE_STATE: DeviceSelectionState = {
   micMuted: false,
   speakerDeafened: false,
   cameraActive: false,
+  sidetoneEnabled: false,
 };
+
+export interface CameraCaptureOptions {
+  allowFallback?: boolean;
+  currentStream?: MediaStream | null;
+}
+
+export interface MicTestOptions {
+  allowFallback?: boolean;
+}
+
+interface Nt98AndroidNativeBridge {
+  setCallActive?: (active: boolean, title: string) => void;
+  listAudioRoutes?: () => string;
+  getAudioRoute?: () => string;
+  setAudioRoute?: (route: string) => string;
+}
+
+const VALID_AUDIO_ROUTES: ReadonlyArray<AudioOutputRouteId> = ['speaker', 'earpiece', 'bluetooth'] as const;
+let currentAndroidAudioRoute: AudioOutputRouteId = 'speaker';
+
+function isValidAudioOutputRoute(val: unknown): val is AudioOutputRouteId {
+  return val === 'speaker' || val === 'earpiece' || val === 'bluetooth';
+}
+
+function getAndroidBridge(): Nt98AndroidNativeBridge | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as { __NT98_ANDROID__?: Nt98AndroidNativeBridge };
+  return w.__NT98_ANDROID__ && typeof w.__NT98_ANDROID__ === 'object' ? w.__NT98_ANDROID__ : null;
+}
+
+function parseAndroidRouteString(raw: unknown): AudioOutputRouteId | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (isValidAudioOutputRoute(trimmed)) return trimmed;
+  try {
+    const parsed = JSON.parse(raw) as { route?: unknown; active?: unknown } | string | null;
+    if (typeof parsed === 'string' && isValidAudioOutputRoute(parsed.toLowerCase())) {
+      return parsed.toLowerCase() as AudioOutputRouteId;
+    }
+    if (parsed && typeof parsed === 'object') {
+      const candidate = String(parsed.route ?? parsed.active ?? '').trim().toLowerCase();
+      if (isValidAudioOutputRoute(candidate)) return candidate;
+    }
+  } catch {
+    /* non-JSON route return value */
+  }
+  return null;
+}
+
+export function listAndroidAudioRoutes(): AudioOutputRouteId[] {
+  const bridge = getAndroidBridge();
+  if (!bridge || typeof bridge.listAudioRoutes !== 'function') {
+    return ['speaker'];
+  }
+  try {
+    const raw = bridge.listAudioRoutes();
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      const valid: AudioOutputRouteId[] = [];
+      for (const item of parsed) {
+        const clean = typeof item === 'string' ? item.trim().toLowerCase() : '';
+        if (isValidAudioOutputRoute(clean) && !valid.includes(clean)) {
+          valid.push(clean);
+        }
+      }
+      if (valid.length > 0) {
+        if (!valid.includes(currentAndroidAudioRoute)) {
+          currentAndroidAudioRoute = valid[0];
+        }
+        return valid;
+      }
+    }
+  } catch {
+    /* fallback to default speaker route */
+  }
+  return ['speaker'];
+}
+
+export function getAndroidAudioRoute(): AudioOutputRouteId {
+  const bridge = getAndroidBridge();
+  if (bridge && typeof bridge.getAudioRoute === 'function') {
+    try {
+      const resolved = parseAndroidRouteString(bridge.getAudioRoute());
+      if (resolved) {
+        currentAndroidAudioRoute = resolved;
+        return resolved;
+      }
+    } catch {
+      /* fallback to tracked state */
+    }
+  }
+  const available = listAndroidAudioRoutes();
+  if (!available.includes(currentAndroidAudioRoute)) {
+    currentAndroidAudioRoute = available[0] ?? 'speaker';
+  }
+  return currentAndroidAudioRoute;
+}
+
+export function setAndroidAudioRoute(route: AudioOutputRouteId): AudioOutputRouteId {
+  const requested: AudioOutputRouteId = VALID_AUDIO_ROUTES.includes(route) ? route : 'speaker';
+  const bridge = getAndroidBridge();
+  if (!bridge || typeof bridge.setAudioRoute !== 'function') {
+    currentAndroidAudioRoute = 'speaker';
+    return currentAndroidAudioRoute;
+  }
+  try {
+    const rawResult = bridge.setAudioRoute(requested);
+    const parsed = parseAndroidRouteString(rawResult);
+    if (parsed) {
+      currentAndroidAudioRoute = parsed;
+      return parsed;
+    }
+    const available = listAndroidAudioRoutes();
+    if (available.includes(requested)) {
+      currentAndroidAudioRoute = requested;
+    } else if (available.length > 0) {
+      currentAndroidAudioRoute = available[0];
+    }
+  } catch {
+    /* keep current route if Android AudioManager call failed */
+  }
+  return currentAndroidAudioRoute;
+}
+
+export function setAndroidCallKeepalive(active: boolean, title = 'AGORA98 Encrypted Call'): void {
+  const bridge = getAndroidBridge();
+  if (!bridge || typeof bridge.setCallActive !== 'function') return;
+  try {
+    bridge.setCallActive(Boolean(active), String(title || 'AGORA98 Encrypted Call'));
+  } catch {
+    /* ignore native bridge errors */
+  }
+}
 
 function clampNumber(val: unknown, min: number, max: number, fallback: number): number {
   if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
   return Math.max(min, Math.min(max, val));
 }
 
-function normalizeDeviceState(raw: Partial<DeviceSelectionState> | null | undefined): DeviceSelectionState {
+export function normalizeDeviceState(raw: Partial<DeviceSelectionState> | null | undefined): DeviceSelectionState {
   const src = raw ?? {};
   const resolution =
     src.cameraResolution === '720p' || src.cameraResolution === '1080p' || src.cameraResolution === '1440p'
@@ -63,6 +203,10 @@ function normalizeDeviceState(raw: Partial<DeviceSelectionState> | null | undefi
     speakerDeafened:
       typeof src.speakerDeafened === 'boolean' ? src.speakerDeafened : DEFAULT_DEVICE_STATE.speakerDeafened,
     cameraActive: typeof src.cameraActive === 'boolean' ? src.cameraActive : DEFAULT_DEVICE_STATE.cameraActive,
+    sidetoneEnabled:
+      typeof src.sidetoneEnabled === 'boolean'
+        ? src.sidetoneEnabled
+        : (DEFAULT_DEVICE_STATE.sidetoneEnabled ?? false),
   };
 }
 
@@ -91,7 +235,11 @@ export function loadDeviceSelection(): DeviceSelectionState {
     const raw = localStorage.getItem(DEVICE_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_DEVICE_STATE };
     const parsed = JSON.parse(raw) as Partial<DeviceSelectionState>;
-    return normalizeDeviceState(parsed);
+    const normalized = normalizeDeviceState(parsed);
+    return {
+      ...normalized,
+      cameraActive: false,
+    };
   } catch {
     return { ...DEFAULT_DEVICE_STATE };
   }
@@ -104,7 +252,7 @@ export function saveDeviceSelection(next: Partial<DeviceSelectionState>): Device
   });
   if (typeof localStorage !== 'undefined') {
     try {
-      localStorage.setItem(DEVICE_STORAGE_KEY, JSON.stringify(merged));
+      localStorage.setItem(DEVICE_STORAGE_KEY, JSON.stringify({ ...merged, cameraActive: false }));
     } catch {
       // Ignore private-mode or quota storage errors
     }
@@ -136,6 +284,49 @@ function resolutionDimensions(resolution: '720p' | '1080p' | '1440p'): { width: 
 }
 
 export class HardwareDeviceManager {
+  private gumMutex: Promise<unknown> = Promise.resolve();
+  private gumRequestSeq = 0;
+
+  /** Latest monotonic `getUserMedia` request ID issued through this device manager. */
+  get latestRequestId(): number {
+    return this.gumRequestSeq;
+  }
+
+  /** Serializes all `getUserMedia` calls through a strict FIFO async mutex with monotonic request IDs. */
+  private runSerializedUserMedia<T>(task: (requestId: number) => Promise<T>): Promise<T> {
+    const requestId = ++this.gumRequestSeq;
+    const run = this.gumMutex.then(
+      () => task(requestId),
+      () => task(requestId),
+    );
+    this.gumMutex = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async callGetUserMedia(constraints: MediaStreamConstraints): Promise<MediaStream> {
+    return this.runSerializedUserMedia(async () => {
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+        throw new Error('getUserMedia unavailable in this runtime');
+      }
+      return navigator.mediaDevices.getUserMedia(constraints);
+    });
+  }
+
+  listAndroidAudioRoutes(): AudioOutputRouteId[] {
+    return listAndroidAudioRoutes();
+  }
+
+  getAndroidAudioRoute(): AudioOutputRouteId {
+    return getAndroidAudioRoute();
+  }
+
+  setAndroidAudioRoute(route: AudioOutputRouteId): AudioOutputRouteId {
+    return setAndroidAudioRoute(route);
+  }
+
   async listDevices(): Promise<{
     mics: MediaDeviceOption[];
     speakers: MediaDeviceOption[];
@@ -232,7 +423,7 @@ export class HardwareDeviceManager {
 
     const tryAcquire = async (constraints: MediaStreamConstraints): Promise<boolean> => {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        const stream = await this.callGetUserMedia(constraints);
         for (const track of stream.getTracks()) {
           track.stop();
         }
@@ -258,6 +449,7 @@ export class HardwareDeviceManager {
     gainPct: number,
     loopback: boolean,
     onLevel: (rmsPct: number, peakPct: number) => void,
+    opts?: MicTestOptions,
   ): Promise<() => void> {
     const Ctor = resolveAudioContextCtor();
     if (!Ctor) {
@@ -265,14 +457,10 @@ export class HardwareDeviceManager {
       return () => undefined;
     }
 
-    const ctx = new Ctor({ sampleRate: 48000, latencyHint: 'interactive' });
-    await ctx.resume().catch(() => undefined);
-
     let stream: MediaStream | null = null;
-    let sourceNode: AudioNode | null = null;
-    const synthNodes: AudioScheduledSourceNode[] = [];
+    let lastErr: unknown = null;
 
-    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
+    if (typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getUserMedia === 'function') {
       const exactConstraint: MediaTrackConstraints =
         deviceId && deviceId !== 'default'
           ? {
@@ -287,22 +475,35 @@ export class HardwareDeviceManager {
               autoGainControl: false,
             };
       try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: exactConstraint, video: false });
-      } catch {
+        stream = await this.callGetUserMedia({ audio: exactConstraint, video: false });
+      } catch (err) {
+        lastErr = err;
         if (deviceId && deviceId !== 'default') {
           try {
-            stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-          } catch {
+            stream = await this.callGetUserMedia({ audio: true, video: false });
+          } catch (fallbackErr) {
+            lastErr = fallbackErr;
             stream = null;
           }
         }
       }
     }
 
+    if (!stream && opts?.allowFallback !== true) {
+      onLevel(0, 0);
+      throw (lastErr instanceof Error ? lastErr : new Error('Microphone permission denied or no microphone detected'));
+    }
+
+    const ctx = new Ctor({ sampleRate: 48000, latencyHint: 'interactive' });
+    await ctx.resume().catch(() => undefined);
+
+    let sourceNode: AudioNode | null = null;
+    const synthNodes: AudioScheduledSourceNode[] = [];
+
     if (stream) {
       sourceNode = ctx.createMediaStreamSource(stream);
     } else {
-      // Headless/no-mic graceful fallback: gentle gated test oscillator so VU bar responds
+      // Explicit lab/autotest synthetic oscillator fallback (`allowFallback === true`)
       const osc = ctx.createOscillator();
       osc.type = 'sine';
       osc.frequency.value = 261.63;
@@ -503,33 +704,116 @@ export class HardwareDeviceManager {
     cameraDeviceId: string,
     resolution: '720p' | '1080p' | '1440p',
     fps: 30 | 60,
+    opts?: CameraCaptureOptions,
   ): Promise<MediaStream> {
     const { width, height } = resolutionDimensions(resolution);
+    const reqIdAtQueue = this.gumRequestSeq + 1;
 
-    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
-      const videoConstraint: MediaTrackConstraints = {
-        deviceId: cameraDeviceId && cameraDeviceId !== 'default' ? { exact: cameraDeviceId } : undefined,
-        width: { ideal: width },
-        height: { ideal: height },
-        frameRate: { ideal: fps },
-      };
-      try {
-        return await navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio: false });
-      } catch {
-        if (cameraDeviceId && cameraDeviceId !== 'default') {
+    return this.runSerializedUserMedia(async (requestId) => {
+      void reqIdAtQueue;
+      void requestId;
+      if (opts?.currentStream) {
+        for (const tr of opts.currentStream.getTracks()) {
           try {
-            return await navigator.mediaDevices.getUserMedia({
-              video: { width: { ideal: width }, height: { ideal: height }, frameRate: { ideal: fps } },
-              audio: false,
-            });
+            tr.stop();
           } catch {
-            // Fall through to animated canvas fallback
+            /* ignore */
           }
         }
       }
-    }
 
-    return this.createFallbackCameraStream(width, height, fps);
+      let lastErr: unknown = null;
+      if (typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getUserMedia === 'function') {
+        const videoConstraint: MediaTrackConstraints = {
+          deviceId: cameraDeviceId && cameraDeviceId !== 'default' ? { exact: cameraDeviceId } : undefined,
+          width: { ideal: width },
+          height: { ideal: height },
+          frameRate: { ideal: fps },
+        };
+        try {
+          return await navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio: false });
+        } catch (err) {
+          lastErr = err;
+          if (cameraDeviceId && cameraDeviceId !== 'default') {
+            try {
+              return await navigator.mediaDevices.getUserMedia({
+                video: { width: { ideal: width }, height: { ideal: height }, frameRate: { ideal: fps } },
+                audio: false,
+              });
+            } catch (fallbackErr) {
+              lastErr = fallbackErr;
+            }
+          }
+        }
+      } else {
+        lastErr = new Error('Camera capture unavailable in this runtime');
+      }
+
+      if (opts?.allowFallback === true) {
+        return this.createFallbackCameraStream(width, height, fps);
+      }
+      throw (lastErr instanceof Error ? lastErr : new Error('Camera permission denied or no camera detected'));
+    });
+  }
+
+  async switchCameraFacingMode(
+    facing: 'user' | 'environment',
+    resolution: '720p' | '1080p' | '1440p' = '1080p',
+    fps: 30 | 60 = 30,
+    opts?: CameraCaptureOptions,
+  ): Promise<MediaStream> {
+    const { width, height } = resolutionDimensions(resolution);
+    const targetFacing: 'user' | 'environment' = facing === 'environment' ? 'environment' : 'user';
+
+    return this.runSerializedUserMedia(async () => {
+      // Android Camera2 HAL often requires closing the active lens before opening the opposite lens.
+      if (opts?.currentStream) {
+        for (const tr of opts.currentStream.getTracks()) {
+          try {
+            tr.stop();
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+
+      let lastErr: unknown = null;
+      if (typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getUserMedia === 'function') {
+        try {
+          return await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { exact: targetFacing },
+              width: { ideal: width },
+              height: { ideal: height },
+              frameRate: { ideal: fps },
+            },
+            audio: false,
+          });
+        } catch (exactErr) {
+          lastErr = exactErr;
+          try {
+            return await navigator.mediaDevices.getUserMedia({
+              video: {
+                facingMode: { ideal: targetFacing },
+                width: { ideal: width },
+                height: { ideal: height },
+                frameRate: { ideal: fps },
+              },
+              audio: false,
+            });
+          } catch (idealErr) {
+            lastErr = idealErr;
+          }
+        }
+      } else {
+        lastErr = new Error('Camera capture unavailable in this runtime');
+      }
+
+      if (opts?.allowFallback === true) {
+        return this.createFallbackCameraStream(width, height, fps);
+      }
+      throw (lastErr instanceof Error ? lastErr : new Error(`Unable to switch camera facingMode to ${targetFacing}`));
+    });
   }
 
   private createFallbackCameraStream(width: number, height: number, fps: 30 | 60): MediaStream {
@@ -596,12 +880,12 @@ export class HardwareDeviceManager {
       ctx.fillStyle = '#8a8a8a';
       ctx.font = '600 14px "JetBrains Mono", Consolas, monospace';
       ctx.fillText(
-        `NO PHYSICAL WEBCAM DETECTED  |  ${width}x${height} @ ${fps} FPS  |  FRAME #${frame}`,
+        `VIRTUAL LAB STREAM  |  ${width}x${height} @ ${fps} FPS  |  FRAME #${frame}`,
         24,
         68,
       );
       ctx.fillStyle = '#2bd968';
-      ctx.fillText(`● SFRAME E2EE READY  |  ${new Date().toTimeString().slice(0, 8)}`, 24, ch - 24);
+      ctx.fillText(`SFRAME E2EE READY  |  ${new Date().toTimeString().slice(0, 8)}`, 24, ch - 24);
     };
 
     const intervalMs = Math.max(16, Math.round(1000 / Math.max(1, fps)));
@@ -654,3 +938,12 @@ export class HardwareDeviceManager {
 }
 
 export const deviceManager = new HardwareDeviceManager();
+
+export async function switchCameraFacingMode(
+  facing: 'user' | 'environment',
+  resolution: '720p' | '1080p' | '1440p' = '1080p',
+  fps: 30 | 60 = 30,
+  opts?: CameraCaptureOptions,
+): Promise<MediaStream> {
+  return deviceManager.switchCameraFacingMode(facing, resolution, fps, opts);
+}

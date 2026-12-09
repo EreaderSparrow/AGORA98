@@ -15,13 +15,11 @@ import {
   closeToTrayEnabled,
   dmThreads,
   homeSubView,
-  openGettingStartedModal,
   openSettingsModal,
   toggleTraySuspension,
   traySuspended,
   updateCheckState,
 } from '../state/consoleStore';
-import { APP_VERSION } from '../types/nt98';
 
 export const TitleBar: Component = () => {
   const isMac = isMacOsPlatform();
@@ -35,10 +33,11 @@ export const TitleBar: Component = () => {
   };
 
   const homeLabel = () => {
-    const sub = homeSubView();
-    if (sub === 'friends') return 'Home / Friends';
-    if (sub === 'dms') return 'Home / Direct Messages';
-    return 'Home / Profile';
+    const peer = dmPeer();
+    if (homeSubView() === 'dms' && peer) {
+      return `Home / @${peer.peerHandle}`;
+    }
+    return 'Home / Friends';
   };
 
   const handleMinimize = () => {
@@ -80,7 +79,7 @@ export const TitleBar: Component = () => {
       }}
     >
       <div class="nt98-titlebar-left" data-tauri-drag-region>
-        {/* macOS Browser: crisp inline SVG traffic lights (zero CSS border-radius!) */}
+        {/* macOS Browser: crisp inline SVG traffic lights (zero rounded CSS corners!) */}
         <Show when={isMacBrowser}>
           <div class="nt98-macos-lights" role="group" aria-label="Window Controls">
             <button
@@ -136,17 +135,10 @@ export const TitleBar: Component = () => {
           <Show
             when={activeNavMode() === 'home'}
             fallback={
-              <Show
-                when={dmPeer()}
-                fallback={
-                  <>
-                    — {activeServer().name || 'No server'}
-                    {activeChannel()?.name ? ` / #${activeChannel().name}` : ''}
-                  </>
-                }
-              >
-                {(t) => <>— Direct Message @{t().peerHandle}</>}
-              </Show>
+              <>
+                — {activeServer().name || 'No server'}
+                {activeChannel()?.name ? ` / #${activeChannel().name}` : ''}
+              </>
             }
           >
             <>— {homeLabel()}</>
@@ -166,26 +158,6 @@ export const TitleBar: Component = () => {
             Update Available: v{updateCheckState()?.latestVersion}
           </button>
         </Show>
-
-        <button
-          type="button"
-          class="nt98-version-pill"
-          onClick={() => openSettingsModal('updates')}
-          data-tip-title={`AGORA98 v${APP_VERSION}`}
-          data-tip="View app version, check for updates on GitHub Releases, or read what is new."
-        >
-          v{APP_VERSION}
-        </button>
-
-        <button
-          type="button"
-          class="win98-btn"
-          onClick={() => openGettingStartedModal('create')}
-          data-tip-title="Quick Start Guide"
-          data-tip="Create a server, join a friend with an invite code, or run 1-click setup & downloads."
-        >
-          ? Quick Guide
-        </button>
 
         {/* Windows / Linux: classic right-side Win98 _ □ × buttons (hidden on macOS) */}
         <Show when={!isMac}>

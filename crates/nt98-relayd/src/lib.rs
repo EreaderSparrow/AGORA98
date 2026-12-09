@@ -181,6 +181,15 @@ pub struct BlindEnvelope {
     /// Optional anti-DoS capability MAC (hex, 16 bytes). Required once a tag registered a capability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_mac_hex: Option<String>,
+    /// Optional top-level P2P transfer metadata for full wire parity with `LiveRelayClient`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_index: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_chunks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bao_hash_hex: Option<String>,
 }
 
 /// Recursively searches a JSON document for a forbidden cleartext key.
@@ -1013,8 +1022,18 @@ impl Relay {
         if env.sender_nonce.is_empty() || env.sender_nonce.len() > 128 {
             return Err(RelayError::BadRequest("BAD_SENDER_NONCE"));
         }
+        if let Some(tid) = &env.transfer_id {
+            if !P2pStore::valid_transfer_id(tid) {
+                return Err(RelayError::BadRequest("BAD_TRANSFER_ID"));
+            }
+        }
+        if let Some(bao) = &env.bao_hash_hex {
+            if bao.len() != 64 || from_hex(bao).is_none() {
+                return Err(RelayError::BadRequest("BAD_BAO_HASH"));
+            }
+        }
         let payload = b64::decode(&env.payload_b64).ok_or(RelayError::BadRequest("BAD_PAYLOAD_B64"))?;
-        if payload.is_empty() {
+        if payload.is_empty() && env.kind != "p2p_vanish" {
             return Err(RelayError::BadRequest("EMPTY_PAYLOAD"));
         }
         if payload.len() > MAX_PAYLOAD_BYTES {
@@ -1033,6 +1052,11 @@ impl Relay {
         if env.kind == "mls_commit" {
             if let CasResult::Conflict { current_epoch } = self.sequencer.try_commit(&tag, env.epoch) {
                 return Err(RelayError::CasEpochConflict { current_epoch });
+            }
+        }
+        if env.kind == "p2p_vanish" {
+            if let Some(tid) = &env.transfer_id {
+                self.p2p.purge(tid);
             }
         }
 
@@ -1072,6 +1096,10 @@ impl Relay {
             epoch: env.epoch,
             payload_b64: b64::encode(bytes),
             capability_mac_hex: None,
+            transfer_id: None,
+            chunk_index: None,
+            total_chunks: None,
+            bao_hash_hex: None,
         };
         let outcome = self.router.route(&env.routing_tag, "", sse_frame(&wire));
         self.count_route("sealed_welcome", &outcome);
@@ -1106,11 +1134,27 @@ impl Relay {
             epoch: 0,
             payload_b64: b64::encode(&meta_bytes),
             capability_mac_hex: None,
+            transfer_id: Some(req.transfer_id),
+            chunk_index: Some(req.chunk_index),
+            total_chunks: Some(req.total_chunks),
+            bao_hash_hex: Some(req.bao_hash_hex),
         };
         let outcome = self.router.route(&tag, &req.sender_nonce, sse_frame(&wire));
         self.count_route("p2p_chunk_ready", &outcome);
         let delivered_to = if let RouteOutcome::Delivered(n) = outcome { n } else { 0 };
         Ok((stored, PublishAck { seq, delivered_to, outcome }))
+    }
+
+    pub fn ice_servers_json() -> serde_json::Value {
+        serde_json::json!({
+            "ok": true,
+            "turn_enabled": false,
+            "ttl": 30,
+            "iceServers": [
+                { "urls": "stun:stun.cloudflare.com:3478" },
+                { "urls": "stun:stun.l.google.com:19302" }
+            ]
+        })
     }
 
     pub fn inspect_json(&self) -> serde_json::Value {
@@ -1345,15 +1389,33 @@ fn allow_origin_header(origin: Option<&str>) -> &'static str {
     }
 }
 
+fn hex_byte_pair(pair: &[u8]) -> Option<u8> {
+    if pair.len() != 2 {
+        return None;
+    }
+    let nib = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    };
+    Some((nib(pair[0])? << 4) | nib(pair[1])?)
+}
+
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         match b[i] {
-            b'%' if i + 2 < b.len() && from_hex(&s[i + 1..i + 3]).is_some() => {
-                out.push(from_hex(&s[i + 1..i + 3]).unwrap()[0]);
-                i += 3;
+            b'%' if i + 2 < b.len() => {
+                if let Some(decoded) = hex_byte_pair(&b[i + 1..i + 3]) {
+                    out.push(decoded);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
             }
             b'+' => {
                 out.push(b' ');
@@ -1520,7 +1582,8 @@ fn ack_json(a: &PublishAck) -> serde_json::Value {
 fn is_rate_limited_route(method: &str, path: &str) -> bool {
     matches!(
         (method, path),
-        ("POST", "/v1/blind/publish" | "/v1/blind/sealed" | "/v1/blind/capability" | "/v1/blind/p2p-chunk")
+        ("GET" | "POST", "/v1/blind/ice-servers")
+            | ("POST", "/v1/blind/publish" | "/v1/blind/sealed" | "/v1/blind/capability" | "/v1/blind/p2p-chunk")
     ) || (method == "GET" && path.starts_with("/v1/blind/p2p-chunk/"))
         || (method == "DELETE" && path.starts_with("/v1/blind/p2p-transfer/"))
 }
@@ -1575,6 +1638,7 @@ async fn handle_conn(relay: Arc<Relay>, mut stream: TcpStream, peer_ip: std::net
 
     let result: Result<(u16, serde_json::Value), RelayError> = match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => Ok((200, relay.health_json())),
+        ("GET" | "POST", "/v1/blind/ice-servers") => Ok((200, Relay::ice_servers_json())),
         ("GET", "/v1/blind/inspect") => Ok((200, relay.inspect_json())),
         ("GET", "/v1/blind/stream") => {
             serve_sse(relay, stream, &req.query, origin, &mut shutdown).await;
@@ -1612,7 +1676,7 @@ async fn handle_conn(relay: Arc<Relay>, mut stream: TcpStream, peer_ip: std::net
                 (Some(tid), Some(idx), None) => match relay.p2p.get(tid, idx) {
                     Some((total, hash, bytes)) => Ok((
                         200,
-                        serde_json::json!({"ok": true, "chunk_index": idx, "total_chunks": total, "bao_hash_hex": hash, "ciphertext_b64": b64::encode(&bytes)}),
+                        serde_json::json!({"ok": true, "transfer_id": tid, "chunk_index": idx, "total_chunks": total, "bao_hash_hex": hash, "ciphertext_b64": b64::encode(&bytes)}),
                     )),
                     None => Err(RelayError::NotFound),
                 },
@@ -1636,6 +1700,10 @@ async fn handle_conn(relay: Arc<Relay>, mut stream: TcpStream, peer_ip: std::net
                         epoch: 0,
                         payload_b64: b64::encode(&meta),
                         capability_mac_hex: None,
+                        transfer_id: Some(tid.to_string()),
+                        chunk_index: None,
+                        total_chunks: None,
+                        bao_hash_hex: None,
                     };
                     relay.record_recent(&tag, "p2p_vanish", 0, &meta);
                     let outcome = relay.router.route(&tag, &client, sse_frame(&wire));
@@ -1644,9 +1712,17 @@ async fn handle_conn(relay: Arc<Relay>, mut stream: TcpStream, peer_ip: std::net
                 Ok((200, serde_json::json!({"ok": true, "purged_bytes": freed})))
             }
         }
-        (_, "/health" | "/v1/blind/inspect" | "/v1/blind/stream" | "/v1/blind/publish" | "/v1/blind/sealed" | "/v1/blind/capability" | "/v1/blind/p2p-chunk") => {
-            Err(RelayError::BadRequest("METHOD_NOT_ALLOWED"))
-        }
+        (
+            _,
+            "/health"
+            | "/v1/blind/ice-servers"
+            | "/v1/blind/inspect"
+            | "/v1/blind/stream"
+            | "/v1/blind/publish"
+            | "/v1/blind/sealed"
+            | "/v1/blind/capability"
+            | "/v1/blind/p2p-chunk",
+        ) => Err(RelayError::BadRequest("METHOD_NOT_ALLOWED")),
         _ => Err(RelayError::NotFound),
     };
 
@@ -2174,6 +2250,10 @@ mod tests {
             epoch,
             payload_b64: b64::encode(payload),
             capability_mac_hex: None,
+            transfer_id: None,
+            chunk_index: None,
+            total_chunks: None,
+            bao_hash_hex: None,
         }
     }
 
@@ -2525,6 +2605,88 @@ mod tests {
         let ka = sse_read_until(&mut s, ": keepalive\n\n").await.unwrap();
         assert!(ka.contains(": keepalive\n\n"));
         drop(s);
+        h.shutdown().await;
+    }
+
+    #[test]
+    fn percent_decode_multibyte_utf8_never_panics() {
+        assert_eq!(percent_decode("%éa"), "%éa");
+        assert_eq!(percent_decode("%aé"), "%aé");
+        assert_eq!(percent_decode("%%é"), "%%é");
+        assert_eq!(percent_decode("%é"), "%é");
+        assert_eq!(percent_decode("%"), "%");
+        assert_eq!(percent_decode("%20+%2f%2F"), "  //");
+        assert_eq!(query_param("tags=%éa&client=%aé", "tags").as_deref(), Some("%éa"));
+        assert_eq!(query_param("tags=%éa&client=%aé", "client").as_deref(), Some("%aé"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ice_servers_and_p2p_envelope_top_level_parity() {
+        let h = spawn_server(ServerConfig {
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            udp_bind: None,
+            ..ServerConfig::default()
+        })
+        .await
+        .unwrap();
+        let a = h.http_addr;
+
+        // 1. GET /v1/blind/ice-servers returns STUN defaults with turn_enabled: false, ttl: 30
+        let (st, ice_body) = http_request(a, "GET", "/v1/blind/ice-servers", b"").await.unwrap();
+        assert_eq!(st, 200);
+        let ice: serde_json::Value = serde_json::from_slice(&ice_body).unwrap();
+        assert_eq!(ice["ok"], true);
+        assert_eq!(ice["turn_enabled"], false);
+        assert_eq!(ice["ttl"], 30);
+        let servers = ice["iceServers"].as_array().unwrap();
+        assert!(servers.len() >= 2);
+        assert!(servers.iter().any(|s| s["urls"] == "stun:stun.cloudflare.com:3478"));
+
+        // 2. p2p_chunk_ready SSE frame carries top-level transfer_id & chunk_index
+        let th = to_hex(&tag(0x64));
+        let mut rx = sse_connect(a, &th, "rx-peer").await.unwrap();
+        let bao_hex = to_hex(&[0xABu8; 32]);
+        let chunk_req = serde_json::to_vec(&serde_json::json!({
+            "routing_tag_hex": th,
+            "sender_nonce": "tx-peer",
+            "transfer_id": "xfer-parity-1",
+            "chunk_index": 3,
+            "total_chunks": 8,
+            "bao_hash_hex": bao_hex,
+            "ciphertext_b64": b64::encode(b"encrypted-chunk-3"),
+        }))
+        .unwrap();
+        let (cst, _) = http_request(a, "POST", "/v1/blind/p2p-chunk", &chunk_req).await.unwrap();
+        assert_eq!(cst, 200);
+        let sse_text = sse_read_until(&mut rx, "p2p_chunk_ready").await.unwrap();
+        let data_line = sse_text
+            .lines()
+            .find(|l| l.starts_with("data: ") && l.contains("p2p_chunk_ready"))
+            .unwrap();
+        let wire_json: serde_json::Value = serde_json::from_str(&data_line[6..]).unwrap();
+        assert_eq!(wire_json["transfer_id"], "xfer-parity-1");
+        assert_eq!(wire_json["chunk_index"], 3);
+        assert_eq!(wire_json["total_chunks"], 8);
+        assert_eq!(wire_json["bao_hash_hex"], bao_hex);
+
+        // 3. BlindEnvelope accepts optional top-level transfer_id / chunk_index / total_chunks / bao_hash_hex
+        let vanish_req = serde_json::to_vec(&serde_json::json!({
+            "routing_tag_hex": th,
+            "sender_nonce": "tx-peer",
+            "kind": "p2p_vanish",
+            "epoch": 1,
+            "payload_b64": b64::encode(b"sealed-vanish"),
+            "transfer_id": "xfer-parity-1",
+            "chunk_index": 0,
+            "total_chunks": 8,
+            "bao_hash_hex": bao_hex,
+        }))
+        .unwrap();
+        let (vst, _) = http_request(a, "POST", "/v1/blind/publish", &vanish_req).await.unwrap();
+        assert_eq!(vst, 200);
+        assert_eq!(h.relay.p2p.bytes_used(), 0, "p2p_vanish with transfer_id purges in-RAM chunks");
+
+        drop(rx);
         h.shutdown().await;
     }
 }

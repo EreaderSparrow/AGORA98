@@ -121,10 +121,15 @@ export type PopoutActionType =
   | 'dock-back'
   | 'send-msg'
   | 'send-keystroke'
+  | 'send-file'
   | 'toggle-mic'
   | 'toggle-deafen'
   | 'toggle-cam'
+  | 'toggle-screen'
   | 'hang-up'
+  | 'ack-viewport-receipt'
+  | 'accept-transfer'
+  | 'abort-transfer'
   | 'request-sync';
 
 export interface PopoutActionPayload {
@@ -687,6 +692,16 @@ export class PopoutWindowManager {
     return () => {
       this.actionHandlers.delete(handler);
     };
+  }
+
+  onAction(
+    handler: (action: {
+      type: PopoutActionType;
+      windowLabel: string;
+      payload?: unknown;
+    }) => void,
+  ): () => void {
+    return this.onPopoutAction(handler);
   }
 
   connectAsPopoutChild(

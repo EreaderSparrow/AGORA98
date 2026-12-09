@@ -28,6 +28,8 @@ export const ENVELOPE_KINDS = Object.freeze([
   'p2p_offer', 'p2p_vanish', 'rbac_proposal', 'webrtc_signal', 'p2p_chunk_ready', 'sealed_welcome',
 ]);
 export const MAX_P2P_WINDOW = 32;
+export const MAX_SSE_TAGS = 64;
+export const TURN_CREDENTIALS_CACHE_TTL_MS = 5 * 60 * 1000;
 export const MAX_HTTP_BODY_BYTES = 131_072; // 128 KiB raw JSON cap (allows 64 KiB Base64 P2P chunks ~88 KiB)
 export const MAX_PAYLOAD_BYTES = 65_536; // 64 KiB decoded publish payload_b64 cap
 export const DEFAULT_RATE_BURST = 300;
@@ -111,9 +113,10 @@ export function createBlindRelayServer(opts = {}) {
   function bucketIdFor(req) {
     const sockIp = (req.socket?.remoteAddress ?? 'unknown').replace(/^::ffff:/, '');
     const isLoopback = sockIp === '127.0.0.1' || sockIp === '::1' || sockIp === 'unknown';
+    const trustCf = opts.trustCfHeaders === true || process.env.NT98_TRUST_CF_HEADERS === '1';
     let rawKey = sockIp;
     if (isLoopback) {
-      const cf = req.headers['cf-connecting-ip'];
+      const cf = trustCf ? req.headers['cf-connecting-ip'] : undefined;
       const xff = req.headers['x-forwarded-for'];
       const xri = req.headers['x-real-ip'];
       const forwarded = typeof cf === 'string' && cf.trim() ? cf.trim()
@@ -121,6 +124,11 @@ export function createBlindRelayServer(opts = {}) {
         : typeof xri === 'string' && xri.trim() ? xri.trim()
         : '';
       if (forwarded) rawKey = forwarded.replace(/^::ffff:/, '');
+    } else if (trustCf) {
+      const cf = req.headers['cf-connecting-ip'];
+      if (typeof cf === 'string' && cf.trim()) {
+        rawKey = cf.trim().replace(/^::ffff:/, '');
+      }
     }
     return createHash('sha256').update(bootSalt).update(rawKey).digest('hex');
   }
@@ -282,7 +290,7 @@ export function createBlindRelayServer(opts = {}) {
   function handleStream(req, res, url) {
     const tagsParam = url.searchParams.get('tags') ?? '';
     const tags = tagsParam.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
-    if (!tags.length || tags.length > 16 || !tags.every((t) => TAG_RE.test(t))) return bad(req, res, 400, 'INVALID_TAGS');
+    if (!tags.length || tags.length > MAX_SSE_TAGS || !tags.every((t) => TAG_RE.test(t))) return bad(req, res, 400, 'INVALID_TAGS');
     const client = (url.searchParams.get('client') ?? '').slice(0, 128);
     req.socket.setNoDelay(true); req.socket.setTimeout(0);
     res.writeHead(200, securityHeaders(req, { 'content-type': 'text/event-stream', connection: 'keep-alive', 'x-accel-buffering': 'no' }));
@@ -330,13 +338,42 @@ export function createBlindRelayServer(opts = {}) {
     };
   }
 
+  let turnIceCache = null;
+
   async function handleIceServers(req, res) {
     const defaultStun = DEFAULT_ICE_STUN_SERVERS.map((s) => ({ ...s }));
-    const tokenId = String(opts.cfTurnTokenId ?? process.env.CF_TURN_TOKEN_ID ?? process.env.CF_TURN_KEY_ID ?? '').trim();
-    const apiToken = String(opts.cfTurnApiToken ?? process.env.CF_TURN_API_TOKEN ?? '').trim();
+    const tokenId = String(
+      opts.cfTurnTokenId ??
+      process.env.CLOUDFLARE_TURN_TOKEN_ID ??
+      process.env.CF_TURN_TOKEN_ID ??
+      process.env.CLOUDFLARE_TURN_KEY_ID ??
+      process.env.CF_TURN_KEY_ID ??
+      '',
+    ).trim();
+    const apiToken = String(
+      opts.cfTurnApiToken ??
+      process.env.CLOUDFLARE_TURN_API_TOKEN ??
+      process.env.CF_TURN_API_TOKEN ??
+      '',
+    ).trim();
     const fetchFn = opts.fetchImpl ?? globalThis.fetch;
     if (!tokenId || !apiToken || typeof fetchFn !== 'function') {
-      return json(req, res, 200, { ok: true, turn_enabled: false, ttl: 86400, iceServers: defaultStun });
+      return json(req, res, 200, { ok: true, turn_enabled: false, ttl: 30, iceServers: defaultStun });
+    }
+    const cacheKey = createHash('sha256').update(bootSalt).update(`${tokenId}\0${apiToken}`).digest('hex');
+    const now = Date.now();
+    if (
+      turnIceCache &&
+      turnIceCache.cacheKey === cacheKey &&
+      turnIceCache.fetchRef === fetchFn &&
+      turnIceCache.expiresAt > now
+    ) {
+      return json(req, res, 200, {
+        ok: true,
+        turn_enabled: true,
+        ttl: 86400,
+        iceServers: turnIceCache.iceServers.map((s) => ({ ...s })),
+      });
     }
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 4000);
@@ -352,19 +389,29 @@ export function createBlindRelayServer(opts = {}) {
         },
       );
       if (!resp.ok) {
-        return json(req, res, 200, { ok: true, turn_enabled: false, ttl: 86400, iceServers: defaultStun });
+        return json(req, res, 200, { ok: true, turn_enabled: false, ttl: 30, iceServers: defaultStun });
       }
       const data = await resp.json();
       const cfIce = data?.iceServers;
       const list = Array.isArray(cfIce) ? cfIce : cfIce ? [cfIce] : [];
+      if (list.length === 0) {
+        return json(req, res, 200, { ok: true, turn_enabled: false, ttl: 30, iceServers: defaultStun });
+      }
+      const combined = [...defaultStun, ...list];
+      turnIceCache = {
+        cacheKey,
+        fetchRef: fetchFn,
+        expiresAt: now + TURN_CREDENTIALS_CACHE_TTL_MS,
+        iceServers: combined,
+      };
       return json(req, res, 200, {
         ok: true,
-        turn_enabled: list.length > 0,
+        turn_enabled: true,
         ttl: 86400,
-        iceServers: list.length > 0 ? [...defaultStun, ...list] : defaultStun,
+        iceServers: combined,
       });
     } catch {
-      return json(req, res, 200, { ok: true, turn_enabled: false, ttl: 86400, iceServers: defaultStun });
+      return json(req, res, 200, { ok: true, turn_enabled: false, ttl: 30, iceServers: defaultStun });
     } finally {
       clearTimeout(timer);
     }

@@ -18,6 +18,7 @@ import {
   setProfileSetupModalOpen,
   userProfile,
 } from '../state/consoleStore';
+import { NT98_AVATAR_SWATCHES } from './Nt98Icons';
 
 const FOCUSABLE_SELECTOR =
   'input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
@@ -27,15 +28,6 @@ function isTopmostDialog(el: HTMLElement | undefined): boolean {
   const dialogs = document.querySelectorAll('.nt98-modal-window');
   return dialogs.length === 0 || dialogs[dialogs.length - 1] === el;
 }
-
-const PROFILE_COLOR_SWATCHES = [
-  { hex: '#2bd968', name: 'Soft Phosphor Green' },
-  { hex: '#58d1eb', name: 'Retro Terminal Cyan' },
-  { hex: '#e6b450', name: 'Warm CRT Amber' },
-  { hex: '#dedede', name: 'Classic Win98 Silver' },
-  { hex: '#c792ea', name: 'Arcade Violet' },
-  { hex: '#ff7a7a', name: 'Warm Coral Red' },
-] as const;
 
 function sanitizeHandleInput(raw: string): string {
   return raw
@@ -64,7 +56,7 @@ export const ProfileSetupModal: Component = () => {
   const [handleInput, setHandleInput] = createSignal<string>('');
   const [handleManuallyEdited, setHandleManuallyEdited] = createSignal<boolean>(false);
   const [statusText, setStatusText] = createSignal<string>('Ready to squad up');
-  const [avatarColor, setAvatarColor] = createSignal<string>(PROFILE_COLOR_SWATCHES[0].hex);
+  const [avatarColor, setAvatarColor] = createSignal<string>(NT98_AVATAR_SWATCHES[0].hex);
   const [formError, setFormError] = createSignal<string | null>(null);
 
   const [restoreOpen, setRestoreOpen] = createSignal<boolean>(false);
@@ -87,7 +79,7 @@ export const ProfileSetupModal: Component = () => {
     setHandleInput(completed ? current.handle : '');
     setHandleManuallyEdited(completed);
     setStatusText(current.statusText || 'Ready to squad up');
-    setAvatarColor(current.avatarColor || PROFILE_COLOR_SWATCHES[0].hex);
+    setAvatarColor(current.avatarColor || NT98_AVATAR_SWATCHES[0].hex);
     setFormError(null);
     setRestoreStatus(null);
     setRestoreOpen(false);
@@ -235,7 +227,7 @@ export const ProfileSetupModal: Component = () => {
     setHandleInput(restored.handle);
     setHandleManuallyEdited(true);
     setStatusText(restored.statusText || 'Ready to squad up');
-    setAvatarColor(restored.avatarColor || PROFILE_COLOR_SWATCHES[0].hex);
+    setAvatarColor(restored.avatarColor || NT98_AVATAR_SWATCHES[0].hex);
     setRestoreStatus({
       kind: 'ok',
       text: `Identity restored for ${restored.displayName} (@${restored.handle}). Review below or click Save Profile.`,
@@ -566,13 +558,13 @@ export const ProfileSetupModal: Component = () => {
                       isMobileViewport()
                         ? {
                             display: 'grid',
-                            'grid-template-columns': 'repeat(3, minmax(0, 1fr))',
+                            'grid-template-columns': 'repeat(2, minmax(0, 1fr))',
                             gap: '6px',
                           }
                         : { display: 'flex', gap: '6px', 'flex-wrap': 'wrap' }
                     }
                   >
-                    <For each={PROFILE_COLOR_SWATCHES}>
+                    <For each={NT98_AVATAR_SWATCHES}>
                       {(swatch) => {
                         const selected = () =>
                           avatarColor().toLowerCase() === swatch.hex.toLowerCase();
@@ -580,6 +572,7 @@ export const ProfileSetupModal: Component = () => {
                           <button
                             type="button"
                             class={`win98-btn ${selected() ? 'is-active' : ''}`}
+                            aria-pressed={selected()}
                             style={{
                               padding: isMobileViewport() ? '8px 6px' : '0.32rem 0.55rem',
                               'min-height': isMobileViewport() ? '44px' : undefined,
@@ -603,7 +596,7 @@ export const ProfileSetupModal: Component = () => {
                                 'flex-shrink': '0',
                               }}
                             />
-                            <span>{swatch.name.split(' ').slice(-1)[0]}</span>
+                            <span>{swatch.name}</span>
                           </button>
                         );
                       }}

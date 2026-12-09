@@ -1,4 +1,4 @@
-//! Canonical 15 IPC command handlers (`src-tauri/src/ipc/commands.rs`).
+//! Canonical Tauri v2 IPC command handlers (`src-tauri/src/ipc/commands.rs`).
 //!
 //! Aligned 1-to-1 with `INTERFACE_CONTRACTS.md` Section 6, `PHASE_8_CONTRACTS.md`,
 //! and `src/bridge/tauriIpc.ts`.
@@ -8,6 +8,9 @@
 //! - `feature = "tauri-shell"`: `#[tauri::command]` adapters with `State<'_, Nt98AppState>`
 //!   using the exact same names the frontend invokes.
 //! - Without the feature, `direct::*` is re-exported at this level.
+
+#[cfg(target_os = "ios")]
+compile_error!("NT98 explicitly excludes iOS/iPadOS targets to preserve lean binaries, direct OS hardware encoders, and unrestricted P2P/UDP networking.");
 
 /// Result of checking GitHub Releases for a newer AGORA98 (`NT98`) release.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -44,19 +47,54 @@ pub struct LocalRelaySetupStatus {
     pub detail: String,
 }
 
+/// Descriptor returned when opening a direct-to-Downloads positional P2P file target.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct P2pDownloadTargetDto {
+    pub transfer_id: String,
+    pub file_name: String,
+    pub dest_path: String,
+    pub total_bytes: u64,
+}
+
+/// Progress snapshot returned after writing a decrypted P2P chunk at an explicit byte offset.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct P2pDownloadChunkResultDto {
+    pub transfer_id: String,
+    pub dest_path: String,
+    pub written_bytes: u64,
+    pub offset: u64,
+    pub chunk_bytes: usize,
+}
+
+/// Final completion or abort summary returned by `p2p_finish_download`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct P2pDownloadFinishDto {
+    pub transfer_id: String,
+    pub dest_path: String,
+    pub total_written_bytes: u64,
+    pub aborted: bool,
+}
+
 pub mod direct {
     use std::collections::HashMap;
+    use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
-    use std::path::{Path, PathBuf};
+    use std::path::{Component, Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use sha2::{Digest, Sha256};
     use zeroize::Zeroize;
 
-    use super::{AppUpdateCheckResult, LocalRelaySetupStatus, UpdateInstallResult};
+    use super::{
+        AppUpdateCheckResult, LocalRelaySetupStatus, P2pDownloadChunkResultDto,
+        P2pDownloadFinishDto, P2pDownloadTargetDto, UpdateInstallResult,
+    };
     use crate::crypto::mls_engine::{MIN_VIEWPORT_INTERSECTION_BP, ViewportRenderReceipt};
-    use crate::error::Nt98Result;
+    use crate::error::{Nt98Error, Nt98Result};
     use crate::media::uncapped_pipeline::{
         MediaTelemetrySnapshot, PlatformMediaCapabilities, UncappedMediaEngine,
         UncappedScreenShareConfig,
@@ -65,7 +103,7 @@ pub mod direct {
     use crate::net::keystroke_datagram::KeystrokeTransportStats;
     use crate::state::{CommittedMessageDto, Nt98AppState, RuntimeTelemetryDto};
 
-    pub const APP_VERSION: &str = "0.5.0";
+    pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
     pub const GITHUB_LATEST_RELEASE_URL: &str =
         "https://github.com/EreaderSparrow/AGORA98/releases/latest";
     pub const GITHUB_RELEASES_API_URL: &str =
@@ -171,10 +209,118 @@ pub mod direct {
 
     fn sanitize_asset_filename(asset_name: &str) -> Option<String> {
         let base = Path::new(asset_name.trim()).file_name()?.to_str()?.trim();
-        if base.is_empty() || base == "." || base == ".." || base.contains('/') || base.contains('\\') {
+        if base.is_empty() || base == "." || base == ".." || base.contains('/') || base.contains('\\') || base.contains('\0') {
             return None;
         }
         Some(base.to_string())
+    }
+
+    fn sanitize_download_filename(file_name: &str) -> String {
+        let cleaned: String = file_name
+            .trim()
+            .chars()
+            .map(|c| {
+                if matches!(c, '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let trimmed = cleaned.trim().trim_matches('.');
+        if trimmed.is_empty() {
+            "agora98-transfer.bin".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn default_agora98_downloads_dir() -> PathBuf {
+        if let Some(override_dir) = std::env::var_os("AGORA98_DOWNLOAD_DIR") {
+            let p = PathBuf::from(override_dir);
+            if !p.as_os_str().is_empty() {
+                return p;
+            }
+        }
+        if let Some(xdg) = std::env::var_os("XDG_DOWNLOAD_DIR") {
+            let p = PathBuf::from(xdg);
+            if !p.as_os_str().is_empty() {
+                return p.join("AGORA98");
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(profile) = std::env::var_os("USERPROFILE") {
+                let p = PathBuf::from(profile);
+                if !p.as_os_str().is_empty() {
+                    return p.join("Downloads").join("AGORA98");
+                }
+            }
+        }
+        #[cfg(target_os = "android")]
+        {
+            let shared_dl = PathBuf::from("/storage/emulated/0/Download/AGORA98");
+            if std::fs::create_dir_all(&shared_dl).is_ok() {
+                return shared_dl;
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let p = PathBuf::from(home);
+            if !p.as_os_str().is_empty() {
+                return p.join("Downloads").join("AGORA98");
+            }
+        }
+        std::env::temp_dir().join("AGORA98-Downloads")
+    }
+
+    fn resolve_download_dest_path(safe_name: &str, explicit_dest: Option<&str>) -> Nt98Result<PathBuf> {
+        if let Some(raw) = explicit_dest.map(str::trim).filter(|s| !s.is_empty()) {
+            let candidate = PathBuf::from(raw);
+            if candidate
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(Nt98Error::P2pTransfer(
+                    "Rejected download path containing parent traversal ('..')".to_string(),
+                ));
+            }
+            if candidate.is_dir() {
+                return Ok(candidate.join(safe_name));
+            }
+            return Ok(candidate);
+        }
+        Ok(default_agora98_downloads_dir().join(safe_name))
+    }
+
+    pub(crate) fn decode_base64_flexible(input: &str) -> Nt98Result<Vec<u8>> {
+        let mut out = Vec::with_capacity((input.len() * 3) / 4);
+        let mut buf: u32 = 0;
+        let mut bits: u8 = 0;
+
+        for b in input.bytes() {
+            if b.is_ascii_whitespace() || b == b'=' {
+                continue;
+            }
+            let val: u32 = match b {
+                b'A'..=b'Z' => (b - b'A') as u32,
+                b'a'..=b'z' => (b - b'a' + 26) as u32,
+                b'0'..=b'9' => (b - b'0' + 52) as u32,
+                b'+' | b'-' => 62,
+                b'/' | b'_' => 63,
+                _ => {
+                    return Err(Nt98Error::P2pTransfer(format!(
+                        "Invalid base64 byte 0x{b:02x} in P2P chunk"
+                    )));
+                }
+            };
+            buf = (buf << 6) | val;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((buf >> bits) & 0xff) as u8);
+            }
+        }
+        Ok(out)
     }
 
     fn bytes_to_hex_lower(bytes: &[u8]) -> String {
@@ -186,9 +332,37 @@ pub mod direct {
         out
     }
 
-    fn is_local_relay_listening() -> bool {
+    fn is_local_relay_healthy() -> bool {
         let addr: SocketAddr = "127.0.0.1:8798".parse().expect("valid loopback addr");
-        TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+            return false;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+        if stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:8798\r\nConnection: close\r\n\r\n")
+            .is_err()
+        {
+            return false;
+        }
+        let mut resp = [0u8; 512];
+        match stream.read(&mut resp) {
+            Ok(n) if n > 0 => {
+                let text = String::from_utf8_lossy(&resp[..n]);
+                text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200")
+            }
+            _ => false,
+        }
+    }
+
+    fn resolve_node_binary() -> PathBuf {
+        for candidate in ["/opt/homebrew/bin/node", "/usr/local/bin/node"] {
+            let p = Path::new(candidate);
+            if p.is_file() {
+                return p.to_path_buf();
+            }
+        }
+        PathBuf::from("node")
     }
 
     fn locate_relay_script() -> Option<PathBuf> {
@@ -201,7 +375,7 @@ pub mod direct {
         }
         if let Ok(exe) = std::env::current_exe() {
             let mut cur = exe.parent();
-            for _ in 0..5 {
+            for _ in 0..6 {
                 if let Some(dir) = cur {
                     candidates.push(dir.join("server/nt98-blind-relay.mjs"));
                     cur = dir.parent();
@@ -211,8 +385,8 @@ pub mod direct {
         candidates.into_iter().find(|p| p.is_file())
     }
 
-    /// 1. Returns live memory (`<45 MB` target), background CPU (`<0.5%` target),
-    /// minimized GPU (`0.0%`), MLS group count, and SFrame key-ring epochs.
+    /// 1. Returns live OS process RSS memory, CPU usage, minimized GPU (`0.0%`),
+    /// MLS group count, and SFrame key-ring epochs.
     pub fn get_runtime_telemetry(state: &Nt98AppState) -> Nt98Result<RuntimeTelemetryDto> {
         Ok(state.runtime_telemetry())
     }
@@ -444,7 +618,7 @@ pub mod direct {
                 "-H",
                 "Accept: application/vnd.github+json",
                 "-H",
-                "User-Agent: AGORA98/0.5.0",
+                concat!("User-Agent: AGORA98/", env!("CARGO_PKG_VERSION")),
                 GITHUB_RELEASES_API_URL,
             ])
             .output();
@@ -685,8 +859,10 @@ pub mod direct {
 
     /// 15. Detects or launches the local zero-trust blind relay on `http://127.0.0.1:8798`
     /// in a single click so users can self-host an instant private LAN/local server.
-    pub fn one_click_setup_local_relay() -> Nt98Result<LocalRelaySetupStatus> {
-        if is_local_relay_listening() {
+    /// Stores any spawned child daemon handle in [`Nt98AppState`] for clean shutdown on `RunEvent::Exit`.
+    pub fn one_click_setup_local_relay(state: &Nt98AppState) -> Nt98Result<LocalRelaySetupStatus> {
+        if is_local_relay_healthy() {
+            state.set_blind_relay_connected(true);
             return Ok(LocalRelaySetupStatus {
                 supported_in_tauri: true,
                 running: true,
@@ -716,8 +892,18 @@ pub mod direct {
             });
         };
 
-        let spawn_res = Command::new("node")
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        let augmented_path = if existing_path.is_empty() {
+            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_string()
+        } else {
+            format!("/opt/homebrew/bin:/usr/local/bin:{existing_path}")
+        };
+
+        let spawn_res = Command::new(resolve_node_binary())
             .arg(&script_path)
+            .env("PATH", augmented_path)
+            .env("NT98_HOST", "127.0.0.1")
+            .env("NT98_PORT", "8798")
             .env("HOST", "127.0.0.1")
             .env("PORT", "8798")
             .stdin(Stdio::null())
@@ -726,9 +912,11 @@ pub mod direct {
             .spawn();
 
         match spawn_res {
-            Ok(_child) => {
-                for _ in 0..10 {
-                    if is_local_relay_listening() {
+            Ok(child) => {
+                state.store_local_relay_child(child);
+                for _ in 0..25 {
+                    if is_local_relay_healthy() {
+                        state.set_blind_relay_connected(true);
                         return Ok(LocalRelaySetupStatus {
                             supported_in_tauri: true,
                             running: true,
@@ -743,7 +931,7 @@ pub mod direct {
                     supported_in_tauri: true,
                     running: false,
                     local_endpoint: LOCAL_RELAY_ENDPOINT.to_string(),
-                    detail: "Launched local relay process, waiting for http://127.0.0.1:8798 to accept connections."
+                    detail: "Launched local relay process, waiting for http://127.0.0.1:8798/health to respond."
                         .to_string(),
                 })
             }
@@ -771,8 +959,88 @@ pub mod direct {
     }
 
     /// 18. Cleanly requests application shutdown (pure-Rust counterpart; `tauri_adapters::quit_application`
-    /// calls `app_handle.exit(0)`).
+    /// terminates any local relay child and calls `app_handle.exit(0)`).
     pub fn quit_application() {}
+
+    /// 19. Synchronizes live blind relay connection status (`LIVE` vs offline/degraded) into Rust state.
+    pub fn set_relay_connection_state(
+        state: &Nt98AppState,
+        connected: bool,
+    ) -> Nt98Result<RuntimeTelemetryDto> {
+        state.set_blind_relay_connected(connected);
+        Ok(state.runtime_telemetry())
+    }
+
+    /// 20. Opens a direct positional download file target in the user's Downloads (`AGORA98`) folder
+    /// (or an explicit path) so decrypted P2P chunks stream straight to disk with `0 MB` WebView Blob memory.
+    pub fn p2p_open_download_target(
+        state: &Nt98AppState,
+        transfer_id: String,
+        file_name: String,
+        total_bytes: Option<u64>,
+        dest_path: Option<String>,
+    ) -> Nt98Result<P2pDownloadTargetDto> {
+        let safe_name = sanitize_download_filename(&file_name);
+        let resolved_path = resolve_download_dest_path(&safe_name, dest_path.as_deref())?;
+        let total = total_bytes.unwrap_or(0);
+        state.open_p2p_download_target(&transfer_id, &safe_name, resolved_path.clone(), total)?;
+        Ok(P2pDownloadTargetDto {
+            transfer_id,
+            file_name: safe_name,
+            dest_path: resolved_path.display().to_string(),
+            total_bytes: total,
+        })
+    }
+
+    /// 21. Writes a verified decrypted P2P chunk directly at `SeekFrom::Start(offset)` into the open
+    /// native download file target. Accepts either `chunk_b64` (compact over Tauri IPC) or `chunk_bytes`.
+    pub fn p2p_write_download_chunk(
+        state: &Nt98AppState,
+        transfer_id: String,
+        offset: u64,
+        chunk_b64: Option<String>,
+        chunk_bytes: Option<Vec<u8>>,
+    ) -> Nt98Result<P2pDownloadChunkResultDto> {
+        let decoded: Vec<u8> = if let Some(b64) = chunk_b64.as_deref() {
+            decode_base64_flexible(b64)?
+        } else if let Some(raw) = chunk_bytes {
+            raw
+        } else {
+            return Err(Nt98Error::P2pTransfer(
+                "p2p_write_download_chunk requires chunk_b64 or chunk_bytes".to_string(),
+            ));
+        };
+
+        let chunk_len = decoded.len();
+        let (dest_path, written_bytes) =
+            state.write_p2p_download_chunk(&transfer_id, offset, &decoded)?;
+
+        Ok(P2pDownloadChunkResultDto {
+            transfer_id,
+            dest_path,
+            written_bytes,
+            offset,
+            chunk_bytes: chunk_len,
+        })
+    }
+
+    /// 22. Flushes, syncs, and closes an active positional P2P download target (or unlinks partial
+    /// bytes when `abort == Some(true)`).
+    pub fn p2p_finish_download(
+        state: &Nt98AppState,
+        transfer_id: String,
+        abort: Option<bool>,
+    ) -> Nt98Result<P2pDownloadFinishDto> {
+        let is_abort = abort.unwrap_or(false);
+        let (dest_path, total_written_bytes) =
+            state.finish_p2p_download_target(&transfer_id, is_abort)?;
+        Ok(P2pDownloadFinishDto {
+            transfer_id,
+            dest_path,
+            total_written_bytes,
+            aborted: is_abort,
+        })
+    }
 }
 
 #[cfg(not(feature = "tauri-shell"))]
@@ -782,7 +1050,10 @@ pub use direct::*;
 pub mod tauri_adapters {
     use tauri::{AppHandle, Emitter, State};
 
-    use super::{direct, AppUpdateCheckResult, LocalRelaySetupStatus, UpdateInstallResult};
+    use super::{
+        direct, AppUpdateCheckResult, LocalRelaySetupStatus, P2pDownloadChunkResultDto,
+        P2pDownloadFinishDto, P2pDownloadTargetDto, UpdateInstallResult,
+    };
     use crate::crypto::mls_engine::ViewportRenderReceipt;
     use crate::error::Nt98Result;
     use crate::media::uncapped_pipeline::{
@@ -905,8 +1176,10 @@ pub mod tauri_adapters {
     }
 
     #[tauri::command]
-    pub fn one_click_setup_local_relay() -> Nt98Result<LocalRelaySetupStatus> {
-        direct::one_click_setup_local_relay()
+    pub fn one_click_setup_local_relay(
+        state: State<'_, Nt98AppState>,
+    ) -> Nt98Result<LocalRelaySetupStatus> {
+        direct::one_click_setup_local_relay(&state)
     }
 
     #[tauri::command]
@@ -920,9 +1193,49 @@ pub mod tauri_adapters {
     }
 
     #[tauri::command]
-    pub fn quit_application(app_handle: AppHandle) {
+    pub fn quit_application(state: State<'_, Nt98AppState>, app_handle: AppHandle) {
         direct::quit_application();
+        state.terminate_local_relay_child();
         app_handle.exit(0);
+    }
+
+    #[tauri::command]
+    pub fn set_relay_connection_state(
+        state: State<'_, Nt98AppState>,
+        connected: bool,
+    ) -> Nt98Result<RuntimeTelemetryDto> {
+        direct::set_relay_connection_state(&state, connected)
+    }
+
+    #[tauri::command]
+    pub fn p2p_open_download_target(
+        state: State<'_, Nt98AppState>,
+        transfer_id: String,
+        file_name: String,
+        total_bytes: Option<u64>,
+        dest_path: Option<String>,
+    ) -> Nt98Result<P2pDownloadTargetDto> {
+        direct::p2p_open_download_target(&state, transfer_id, file_name, total_bytes, dest_path)
+    }
+
+    #[tauri::command]
+    pub fn p2p_write_download_chunk(
+        state: State<'_, Nt98AppState>,
+        transfer_id: String,
+        offset: u64,
+        chunk_b64: Option<String>,
+        chunk_bytes: Option<Vec<u8>>,
+    ) -> Nt98Result<P2pDownloadChunkResultDto> {
+        direct::p2p_write_download_chunk(&state, transfer_id, offset, chunk_b64, chunk_bytes)
+    }
+
+    #[tauri::command]
+    pub fn p2p_finish_download(
+        state: State<'_, Nt98AppState>,
+        transfer_id: String,
+        abort: Option<bool>,
+    ) -> Nt98Result<P2pDownloadFinishDto> {
+        direct::p2p_finish_download(&state, transfer_id, abort)
     }
 }
 
@@ -935,13 +1248,23 @@ mod tests {
     use crate::state::Nt98AppState;
 
     #[test]
-    fn telemetry_and_tray_suspension() {
+    fn app_version_matches_cargo_pkg_version() {
+        assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn telemetry_tray_suspension_and_relay_state() {
         let st = Nt98AppState::new().unwrap();
         assert!(!get_runtime_telemetry(&st).unwrap().tray_suspended);
         let t = set_tray_suspension_mode(&st, true).unwrap();
         assert!(t.tray_suspended);
         assert_eq!(t.webview_mb, 0.0);
         assert!(!set_tray_suspension_mode(&st, false).unwrap().tray_suspended);
+
+        let connected = set_relay_connection_state(&st, true).unwrap();
+        assert!(connected.blind_relay_connected);
+        let disconnected = set_relay_connection_state(&st, false).unwrap();
+        assert!(!disconnected.blind_relay_connected);
     }
 
     #[test]
@@ -964,11 +1287,71 @@ mod tests {
     }
 
     #[test]
-    fn p2p_list_and_abort() {
+    fn p2p_list_abort_and_positional_download_target() {
         let st = Nt98AppState::new().unwrap();
         assert!(list_ephemeral_transfers(&st, "general-console".into()).unwrap().is_empty());
         let _ = abort_ephemeral_p2p_transfer(&st, "nonexistent".into());
         let _ = start_ephemeral_p2p_offer(&st, "general-console".into(), "/nonexistent/nt98".into());
+
+        // Test zero-Blob direct positional P2P download commands with out-of-order byte offsets.
+        let tmp_dir = std::env::temp_dir().join(format!("nt98-p2p-dl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let explicit_file = tmp_dir.join("out_of_order_capture.bin");
+        let target = p2p_open_download_target(
+            &st,
+            "xfer-pos-1".into(),
+            "../evil/out_of_order_capture.bin".into(),
+            Some(10),
+            Some(explicit_file.display().to_string()),
+        )
+        .unwrap();
+        assert_eq!(target.total_bytes, 10);
+
+        // Write second slice ("WORLD" at offset 5) via base64 BEFORE first slice ("HELLO" at offset 0).
+        let w2 = p2p_write_download_chunk(
+            &st,
+            "xfer-pos-1".into(),
+            5,
+            Some("V09STEQ=".into()), // "WORLD"
+            None,
+        )
+        .unwrap();
+        assert_eq!(w2.written_bytes, 5);
+        assert_eq!(w2.chunk_bytes, 5);
+
+        let w1 = p2p_write_download_chunk(
+            &st,
+            "xfer-pos-1".into(),
+            0,
+            None,
+            Some(b"HELLO".to_vec()),
+        )
+        .unwrap();
+        assert_eq!(w1.written_bytes, 10);
+
+        let done = p2p_finish_download(&st, "xfer-pos-1".into(), Some(false)).unwrap();
+        assert!(!done.aborted);
+        assert_eq!(done.total_written_bytes, 10);
+        assert_eq!(std::fs::read(&explicit_file).unwrap(), b"HELLOWORLD");
+
+        // Verify abort unlinks partial file cleanly.
+        let aborted_file = tmp_dir.join("partial_abort.bin");
+        p2p_open_download_target(
+            &st,
+            "xfer-abort-2".into(),
+            "partial_abort.bin".into(),
+            Some(64),
+            Some(aborted_file.display().to_string()),
+        )
+        .unwrap();
+        assert!(aborted_file.exists());
+        let ab = p2p_finish_download(&st, "xfer-abort-2".into(), Some(true)).unwrap();
+        assert!(ab.aborted);
+        assert!(!aborted_file.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
@@ -1022,8 +1405,9 @@ mod tests {
 
     #[test]
     fn local_relay_setup_dto_and_guard() {
+        let st = Nt98AppState::new().unwrap();
         std::env::set_var("AGORA98_NO_SPAWN_RELAY", "1");
-        let status = one_click_setup_local_relay().unwrap();
+        let status = one_click_setup_local_relay(&st).unwrap();
         std::env::remove_var("AGORA98_NO_SPAWN_RELAY");
 
         assert!(status.supported_in_tauri);

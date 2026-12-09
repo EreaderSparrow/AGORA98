@@ -1,11 +1,13 @@
 /* ==========================================================================
-   AGORA98 / NT98 v0.5.0 — Bulletproof MediaStream <video> + remote <audio> sinks
+   AGORA98 / NT98 v0.5.1 — Bulletproof MediaStream <video> + remote <audio> sinks
    - `MediaStreamVideo`: reactive srcObject binding that ALWAYS renders on macOS
      WKWebView, Windows WebView2, Linux WebKitGTK, and Android WebView.
-   - Defaults to `fit = 'contain'` on pitch-black `#000000` so 16:9 / 4:3 /
-     ultrawide camera and screen streams NEVER get clipped vertically.
-   - `RemoteVoiceAudioSinks`: hidden managed <audio autoplay playsinline> elements
-     for incoming WebRTC `'voice'` RemoteMediaTrackEntry streams.
+   - Remote video tiles with 0 audio tracks start `muted={true}` synchronously
+     for instant zero-delay first-frame playback across all WebViews.
+   - `RemoteVoiceAudioSinks`: keeps `<audio>` muted as the Chromium/WebKit stream
+     pump whenever WebAudio (`RemoteVoicePlayer` or local `0..200%` `GainNode`)
+     is pumping the remote voice stream so audio is never played twice, with
+     `keydown` + `pointerdown` autoplay-unlock retry.
    ========================================================================== */
 
 import {
@@ -29,11 +31,37 @@ export interface MediaStreamVideoProps {
   onIntrinsicSize?: (width: number, height: number) => void;
 }
 
+type AudioCtxCtor = typeof AudioContext;
+
+function resolveAudioCtxCtor(): AudioCtxCtor | null {
+  if (typeof globalThis === 'undefined') return null;
+  const g = globalThis as unknown as {
+    AudioContext?: AudioCtxCtor;
+    webkitAudioContext?: AudioCtxCtor;
+  };
+  return g.AudioContext ?? g.webkitAudioContext ?? null;
+}
+
+function isExternallyWebAudioPumped(stream: MediaStream | null | undefined): boolean {
+  if (!stream) return false;
+  const tagged = stream as unknown as {
+    __nt98WebAudioPumped?: boolean;
+    __nt98WebAudioAttached?: boolean;
+  };
+  return Boolean(tagged.__nt98WebAudioPumped || tagged.__nt98WebAudioAttached);
+}
+
 export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
   let videoEl: HTMLVideoElement | undefined;
   const [autoplayForcedMute, setAutoplayForcedMute] = createSignal(false);
+  const [audioTrackCount, setAudioTrackCount] = createSignal(0);
 
-  const effectiveMuted = () => (props.muted ?? true) || Boolean(deviceState().speakerDeafened);
+  // Remote video tiles that have 0 audio tracks stay muted={true} for instant first-frame playback
+  const effectiveMuted = () =>
+    (props.muted ?? true) ||
+    audioTrackCount() === 0 ||
+    Boolean(deviceState().speakerDeafened);
+
   const effectiveVolume = () =>
     Math.max(0, Math.min(1, (deviceState().outputVolumePct ?? 100) / 100));
 
@@ -64,6 +92,7 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
   // Reactive srcObject binding (re-runs whenever the stream accessor changes)
   createEffect(() => {
     const next = props.stream ?? null;
+    setAudioTrackCount(next?.getAudioTracks?.().length ?? 0);
     const el = videoEl;
     if (!el) return;
     if (el.srcObject !== next) {
@@ -75,16 +104,21 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
     el.playsInline = true;
     if (next) {
       tryPlay();
-      // Late-arriving tracks (WebRTC renegotiation) must restart playback
-      const onTrack = () => {
+      // Late-arriving tracks (WebRTC renegotiation) update audioTrackCount & restart playback
+      const onTrackChange = () => {
+        setAudioTrackCount(next.getAudioTracks?.().length ?? 0);
         if (videoEl && !effectiveMuted()) {
           setAutoplayForcedMute(false);
           videoEl.muted = false;
         }
         tryPlay();
       };
-      next.addEventListener?.('addtrack', onTrack);
-      onCleanup(() => next.removeEventListener?.('addtrack', onTrack));
+      next.addEventListener?.('addtrack', onTrackChange);
+      next.addEventListener?.('removetrack', onTrackChange);
+      onCleanup(() => {
+        next.removeEventListener?.('addtrack', onTrackChange);
+        next.removeEventListener?.('removetrack', onTrackChange);
+      });
     }
   });
 
@@ -152,9 +186,11 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
     const onVideoResize = () => reportIntrinsicSize();
     videoEl?.addEventListener('resize', onVideoResize);
     document.addEventListener('pointerdown', onGesture, { once: true });
+    document.addEventListener('keydown', onGesture, { once: true });
     onCleanup(() => {
       videoEl?.removeEventListener('resize', onVideoResize);
       document.removeEventListener('pointerdown', onGesture);
+      document.removeEventListener('keydown', onGesture);
       if (videoEl) videoEl.srcObject = null;
     });
   });
@@ -186,35 +222,156 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
 
 /* --------------------------------------------------------------------------
    Remote WebRTC voice sinks (hidden, managed)
+   - When `RemoteVoicePlayer` WebAudio gain graph (or local 0..200% WebAudio
+     GainNode) is pumping the remote voice stream, keeps the `<audio>` element
+     `muted={true}` as the Chromium/WebKit RTP stream consumer pump so voice
+     is NEVER played twice while enabling full `0..200%` WebAudio boost!
    -------------------------------------------------------------------------- */
 
 const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
   let audioEl: HTMLAudioElement | undefined;
+  let localAudioCtx: AudioContext | null = null;
+  let localGainNode: GainNode | null = null;
+  let localSourceNode: MediaStreamAudioSourceNode | null = null;
+  const [webAudioActive, setWebAudioActive] = createSignal(false);
+  const [needsGestureUnlock, setNeedsGestureUnlock] = createSignal(false);
 
   const entry = createMemo(() =>
     remoteMediaStreams().find((e) => e.tileId === props.tileId && e.kind === 'voice'),
   );
 
+  const teardownLocalWebAudio = () => {
+    try {
+      localSourceNode?.disconnect();
+    } catch {
+      /* ignore */
+    }
+    try {
+      localGainNode?.disconnect();
+    } catch {
+      /* ignore */
+    }
+    localSourceNode = null;
+    localGainNode = null;
+    if (localAudioCtx && localAudioCtx.state !== 'closed') {
+      void localAudioCtx.close().catch(() => undefined);
+    }
+    localAudioCtx = null;
+    setWebAudioActive(false);
+  };
+
+  const syncGainAndMute = () => {
+    const st = entry()?.stream ?? null;
+    const dev = deviceState();
+    const deafened = Boolean(dev.speakerDeafened);
+    const linearGain = deafened ? 0 : Math.max(0, Math.min(2, (dev.outputVolumePct ?? 100) / 100));
+
+    if (localGainNode && localAudioCtx) {
+      localGainNode.gain.value = linearGain;
+      if (localAudioCtx.state !== 'running') {
+        setWebAudioActive(false);
+      } else {
+        setWebAudioActive(true);
+      }
+    }
+
+    const el = audioEl;
+    if (!el) return;
+    const pumpedByWebAudio = isExternallyWebAudioPumped(st) || webAudioActive();
+    // Keep <audio> muted whenever WebAudio is pumping the stream so audio isn't played twice!
+    el.muted = deafened || pumpedByWebAudio;
+    el.volume = Math.max(0, Math.min(1, linearGain));
+  };
+
+  const ensureWebAudioBoostGraph = (st: MediaStream | null) => {
+    teardownLocalWebAudio();
+    if (!st || (st.getAudioTracks?.().length ?? 0) === 0) return;
+    if (isExternallyWebAudioPumped(st)) {
+      setWebAudioActive(true);
+      return;
+    }
+    const Ctor = resolveAudioCtxCtor();
+    if (!Ctor) return;
+    try {
+      const ctx = new Ctor();
+      if (typeof ctx.createMediaStreamSource !== 'function') {
+        void ctx.close().catch(() => undefined);
+        return;
+      }
+      const src = ctx.createMediaStreamSource(st);
+      const gain = ctx.createGain();
+      const dev = deviceState();
+      gain.gain.value = dev.speakerDeafened
+        ? 0
+        : Math.max(0, Math.min(2, (dev.outputVolumePct ?? 100) / 100));
+      src.connect(gain);
+      gain.connect(ctx.destination);
+      localAudioCtx = ctx;
+      localSourceNode = src;
+      localGainNode = gain;
+
+      const sinkId = dev.speakerDeviceId;
+      const ctxWithSink = ctx as unknown as { setSinkId?: (id: string) => Promise<void> };
+      if (sinkId && sinkId !== 'default' && typeof ctxWithSink.setSinkId === 'function') {
+        void ctxWithSink.setSinkId(sinkId).catch(() => undefined);
+      }
+
+      if (ctx.state === 'running') {
+        setWebAudioActive(true);
+      } else {
+        void ctx
+          .resume()
+          .then(() => {
+            if (localAudioCtx === ctx && ctx.state === 'running') {
+              setWebAudioActive(true);
+              syncGainAndMute();
+            }
+          })
+          .catch(() => {
+            setNeedsGestureUnlock(true);
+          });
+      }
+    } catch {
+      teardownLocalWebAudio();
+    }
+  };
+
   const tryPlay = () => {
     const el = audioEl;
     if (!el || !el.srcObject) return;
-    void el.play().catch(() => undefined);
+    if (localAudioCtx && localAudioCtx.state === 'suspended') {
+      void localAudioCtx
+        .resume()
+        .then(() => {
+          if (localAudioCtx?.state === 'running') {
+            setWebAudioActive(true);
+            syncGainAndMute();
+          }
+        })
+        .catch(() => setNeedsGestureUnlock(true));
+    }
+    syncGainAndMute();
+    void el.play().catch(() => {
+      setNeedsGestureUnlock(true);
+    });
   };
 
   createEffect(() => {
     const st = entry()?.stream ?? null;
     const el = audioEl;
     if (!el) return;
-    if (el.srcObject !== st) el.srcObject = st;
+    if (el.srcObject !== st) {
+      el.srcObject = st;
+      ensureWebAudioBoostGraph(st);
+    }
     if (st) tryPlay();
   });
 
   createEffect(() => {
-    const el = audioEl;
-    if (!el) return;
-    const dev = deviceState();
-    el.volume = Math.max(0, Math.min(1, (dev.outputVolumePct ?? 100) / 100));
-    el.muted = Boolean(dev.speakerDeafened);
+    void deviceState().outputVolumePct;
+    void deviceState().speakerDeafened;
+    void webAudioActive();
+    syncGainAndMute();
   });
 
   createEffect(() => {
@@ -222,14 +379,37 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
     const sink = deviceState().speakerDeviceId;
     if (!el) return;
     void deviceManager.applyOutputSink(el, sink).catch(() => false);
+    const ctxWithSink = localAudioCtx as unknown as { setSinkId?: (id: string) => Promise<void> } | null;
+    if (ctxWithSink && typeof ctxWithSink.setSinkId === 'function') {
+      void ctxWithSink.setSinkId(sink === 'default' ? '' : sink).catch(() => undefined);
+    }
+  });
+
+  // Reactive pointerdown + keydown autoplay-unlock retry whenever gesture unlock is needed
+  createEffect(() => {
+    if (!needsGestureUnlock()) return;
+    if (typeof window === 'undefined') return;
+    const retryUnlock = () => {
+      setNeedsGestureUnlock(false);
+      tryPlay();
+    };
+    window.addEventListener('pointerdown', retryUnlock, { once: true });
+    window.addEventListener('keydown', retryUnlock, { once: true });
+    onCleanup(() => {
+      window.removeEventListener('pointerdown', retryUnlock);
+      window.removeEventListener('keydown', retryUnlock);
+    });
   });
 
   onMount(() => {
     audioEl?.setAttribute('playsinline', '');
     const onGesture = () => tryPlay();
     document.addEventListener('pointerdown', onGesture, { once: true });
+    document.addEventListener('keydown', onGesture, { once: true });
     onCleanup(() => {
       document.removeEventListener('pointerdown', onGesture);
+      document.removeEventListener('keydown', onGesture);
+      teardownLocalWebAudio();
       if (audioEl) audioEl.srcObject = null;
     });
   });
@@ -239,6 +419,7 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
       ref={audioEl}
       class="nt98-remote-audio-sink"
       autoplay
+      muted={Boolean(deviceState().speakerDeafened) || webAudioActive()}
       data-tile-id={props.tileId}
       aria-hidden="true"
       onLoadedMetadata={tryPlay}

@@ -4,12 +4,13 @@ import {
   acceptIncomingP2pTransfer,
   activeChannel,
   activeDmId,
-  dmThreads,
+  dmThreadsAll,
   ephemeralTransfers,
   isMobileViewport,
   seedRealLocalFile,
 } from '../state/consoleStore';
 import type { EphemeralTransferDescriptor } from '../types/nt98';
+import { Nt98Icon } from './Nt98Icons';
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
@@ -34,7 +35,7 @@ function phaseLabel(t: EphemeralTransferDescriptor): string {
 }
 
 /**
- * Dedicated `📁 P2P File Share` panel — available in every Server channel AND every private DM.
+ * Dedicated P2P File Share panel — available in every Server channel AND every private DM.
  * Files stream directly peer-to-peer (zero cloud storage) and vanish at 100%: this panel
  * intentionally keeps ZERO file history once a transfer finishes.
  */
@@ -45,7 +46,7 @@ export const P2pFileHubPanel: Component<{ compact?: boolean }> = (props) => {
   const targetLabel = () => {
     const dm = activeDmId();
     if (dm) {
-      const th = dmThreads().find((t) => t.id === dm);
+      const th = dmThreadsAll().find((t) => t.id === dm);
       return `Private DM with @${th?.peerHandle ?? 'peer'}`;
     }
     return `#${activeChannel().name}`;
@@ -82,7 +83,9 @@ export const P2pFileHubPanel: Component<{ compact?: boolean }> = (props) => {
             </span>
           }
         >
-          <strong>📁 P2P File Share</strong>
+          <strong>
+            <Nt98Icon name="folder" /> P2P File Share
+          </strong>
           <span class="nt98-filehub-target" title={targetLabel()}>
             → {targetLabel()}
           </span>

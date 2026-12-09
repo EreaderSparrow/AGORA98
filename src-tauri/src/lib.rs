@@ -19,23 +19,25 @@ pub mod net;
 pub mod state;
 
 #[cfg(feature = "tauri-shell")]
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
 #[cfg(feature = "tauri-shell")]
 use crate::ipc::commands::tauri_adapters::{
     abort_ephemeral_p2p_transfer, acknowledge_viewport_render, check_app_update,
     commit_encrypted_message, configure_uncapped_screenshare, download_and_install_update,
     get_close_to_tray_enabled, get_platform_media_capabilities, get_runtime_telemetry,
-    list_ephemeral_transfers, one_click_setup_local_relay, quit_application,
+    list_ephemeral_transfers, one_click_setup_local_relay, p2p_finish_download,
+    p2p_open_download_target, p2p_write_download_chunk, quit_application,
     rotate_channel_mls_epoch, send_keystroke_datagram, set_close_to_tray_enabled,
-    set_tray_suspension_mode, start_ephemeral_p2p_offer, stop_uncapped_screenshare,
+    set_relay_connection_state, set_tray_suspension_mode, start_ephemeral_p2p_offer,
+    stop_uncapped_screenshare,
 };
 #[cfg(feature = "tauri-shell")]
 use crate::state::Nt98AppState;
 
-/// Configures the desktop Gaming System Tray (`windows`, `macos`, `linux`) so closing or
-/// minimizing the console window suspends/hides the WebView (`0.0%` GPU, `~18.4 MB` core RSS)
-/// while keeping active E2EE voice and datagram transports uninterrupted.
+/// Configures the desktop Gaming System Tray (`windows`, `macos`, `linux`) on the single
+/// `"nt98-gaming-tray"` icon declared in `tauri.conf.json` so closing or minimizing the console
+/// window suspends/hides the WebView (`0.0%` GPU) while keeping active E2EE transports alive.
 #[cfg(all(feature = "tauri-shell", not(target_os = "android")))]
 fn setup_desktop_gaming_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     use tauri::menu::{Menu, MenuItem};
@@ -65,55 +67,78 @@ fn setup_desktop_gaming_tray(app: &tauri::App) -> Result<(), Box<dyn std::error:
 
     let menu = Menu::with_items(app, &[&restore_item, &suspend_item, &quit_item])?;
 
-    let _tray = TrayIconBuilder::with_id("nt98-gaming-tray-handler")
-        .menu(&menu)
-        .tooltip("NT98 Console — Zero-Trust E2EE (Gaming Low-Power Ready)")
-        .on_menu_event(|app_handle, event| match event.id().as_ref() {
-            "restore_console" => {
-                if let Some(state) = app_handle.try_state::<Nt98AppState>() {
-                    state.set_tray_suspended(false);
-                }
-                if let Some(window) = app_handle.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
-                }
-                let _ = app_handle.emit("nt98://tray-suspension-changed", false);
+    let handle_menu_event = |app_handle: &tauri::AppHandle, event: tauri::menu::MenuEvent| match event.id().as_ref() {
+        "restore_console" => {
+            if let Some(state) = app_handle.try_state::<Nt98AppState>() {
+                state.set_tray_suspended(false);
             }
-            "suspend_gaming" => {
-                if let Some(state) = app_handle.try_state::<Nt98AppState>() {
-                    state.set_tray_suspended(true);
-                }
-                if let Some(window) = app_handle.get_webview_window("main") {
-                    let _ = window.hide();
-                }
-                let _ = app_handle.emit("nt98://tray-suspension-changed", true);
+            if let Some(window) = app_handle.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
             }
-            "quit_nt98" => {
-                app_handle.exit(0);
+            let _ = app_handle.emit("nt98://tray-suspension-changed", false);
+        }
+        "suspend_gaming" => {
+            if let Some(state) = app_handle.try_state::<Nt98AppState>() {
+                state.set_tray_suspended(true);
             }
-            _ => {}
-        })
-        .on_tray_icon_event(|tray_icon, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                let app_handle = tray_icon.app_handle();
-                if let Some(state) = app_handle.try_state::<Nt98AppState>() {
-                    state.set_tray_suspended(false);
-                }
-                if let Some(window) = app_handle.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
-                }
-                let _ = app_handle.emit("nt98://tray-suspension-changed", false);
+            if let Some(window) = app_handle.get_webview_window("main") {
+                let _ = window.hide();
             }
-        })
-        .build(app)?;
+            let _ = app_handle.emit("nt98://tray-suspension-changed", true);
+        }
+        "quit_nt98" => {
+            if let Some(state) = app_handle.try_state::<Nt98AppState>() {
+                state.terminate_local_relay_child();
+            }
+            app_handle.exit(0);
+        }
+        _ => {}
+    };
+
+    let handle_tray_click = |tray_icon: &tauri::tray::TrayIcon, event: TrayIconEvent| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = event
+        {
+            let app_handle = tray_icon.app_handle();
+            if let Some(state) = app_handle.try_state::<Nt98AppState>() {
+                state.set_tray_suspended(false);
+            }
+            if let Some(window) = app_handle.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+            let _ = app_handle.emit("nt98://tray-suspension-changed", false);
+        }
+    };
+
+    // Attach directly to the `nt98-gaming-tray` icon created by `tauri.conf.json` so we never
+    // spawn a duplicate iconless tray entry in the macOS menu bar / Windows notification area.
+    if let Some(existing_tray) = app.tray_by_id("nt98-gaming-tray") {
+        existing_tray.set_menu(Some(menu))?;
+        let _ = existing_tray.set_show_menu_on_left_click(false);
+        let _ = existing_tray.set_tooltip(Some(
+            "NT98 Console — Zero-Trust E2EE (Gaming Low-Power Ready)",
+        ));
+        existing_tray.on_menu_event(handle_menu_event);
+        existing_tray.on_tray_icon_event(handle_tray_click);
+    } else {
+        let mut builder = TrayIconBuilder::with_id("nt98-gaming-tray")
+            .menu(&menu)
+            .show_menu_on_left_click(false)
+            .tooltip("NT98 Console — Zero-Trust E2EE (Gaming Low-Power Ready)")
+            .on_menu_event(handle_menu_event)
+            .on_tray_icon_event(handle_tray_click);
+        if let Some(icon) = app.default_window_icon().cloned() {
+            builder = builder.icon(icon);
+        }
+        let _tray = builder.build(app)?;
+    }
 
     Ok(())
 }
@@ -124,7 +149,7 @@ fn setup_desktop_gaming_tray(app: &tauri::App) -> Result<(), Box<dyn std::error:
 pub fn run() {
     let app_state = Nt98AppState::new().expect("Failed to initialize NT98 zero-trust core state");
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(app_state)
         .setup(|app| {
             #[cfg(not(target_os = "android"))]
@@ -206,9 +231,21 @@ pub fn run() {
             set_close_to_tray_enabled,
             get_close_to_tray_enabled,
             quit_application,
+            set_relay_connection_state,
+            p2p_open_download_target,
+            p2p_write_download_chunk,
+            p2p_finish_download,
         ])
-        .run(tauri::generate_context!())
-        .expect("Fatal error while running NT98 Tauri v2 application");
+        .build(tauri::generate_context!())
+        .expect("Fatal error while building NT98 Tauri v2 application");
+
+    app.run(|app_handle, event| {
+        if matches!(event, RunEvent::Exit) {
+            if let Some(state) = app_handle.try_state::<Nt98AppState>() {
+                state.terminate_local_relay_child();
+            }
+        }
+    });
 }
 
 /// Android JNI bridge for `dev.nt98.console.Nt98VoiceForegroundService`

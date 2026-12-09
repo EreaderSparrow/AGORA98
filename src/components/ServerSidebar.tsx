@@ -9,7 +9,6 @@ import {
 } from 'solid-js';
 import {
   activeChannel,
-  activeDmId,
   activeServer,
   connectedVoiceRoomId,
   createTextChannel,
@@ -18,19 +17,25 @@ import {
   deleteTextChannel,
   deleteVoiceRoom,
   deviceState,
+  dockBackOsWindow,
+  hangUpCall,
   hasAnyServer,
+  isPanelPoppedOut,
   liveVoiceStats,
   localHandle,
   onlineServerMembers,
+  poppedOutWindows,
   relayStatus,
   remoteVoicePeers,
   selectChannel,
+  setHoverStatusHint,
   setRelayModalOpen,
   toggleVoiceRoom,
   updateLayoutConfig,
   userProfile,
   voiceRoomOccupants,
 } from '../state/consoleStore';
+import { Nt98Icon } from './Nt98Icons';
 import { UserProfileHardwareDock } from './UserProfileHardwareDock';
 
 export const ServerSidebar: Component = () => {
@@ -59,6 +64,17 @@ export const ServerSidebar: Component = () => {
     setNameDraft('');
     setTopicDraft('');
     setCreateKind((cur) => (cur === kind ? null : kind));
+  };
+
+  const focusConnectedStage = (roomName: string) => {
+    if (isPanelPoppedOut('stage', 'main')) {
+      const w = poppedOutWindows().find((win) => win.kind === 'stage');
+      if (w) void dockBackOsWindow(w.windowLabel);
+    }
+    const stageEl =
+      typeof document !== 'undefined' ? document.querySelector<HTMLElement>('.nt98-stage') : null;
+    stageEl?.scrollIntoView?.({ block: 'nearest' });
+    setHoverStatusHint(`Connected to ${roomName} — Media Stage focused.`);
   };
 
   onMount(() => {
@@ -279,7 +295,7 @@ export const ServerSidebar: Component = () => {
                   <button
                     type="button"
                     class={`nt98-channel-item ${
-                      !activeDmId() && activeChannel().id === ch.id ? 'is-selected' : ''
+                      activeChannel().id === ch.id ? 'is-selected' : ''
                     }`}
                     onClick={() => selectChannel(ch.id)}
                     data-tip-title={`#${ch.name}`}
@@ -321,10 +337,12 @@ export const ServerSidebar: Component = () => {
             </For>
           </div>
 
-          {/* 🔊 VOICE ROOMS */}
+          {/* VOICE ROOMS */}
           <div class="nt98-tree-section">
             <div class="nt98-tree-header">
-              <span>🔊 VOICE ROOMS</span>
+              <span>
+                <Nt98Icon name="speaker" /> VOICE ROOMS
+              </span>
               <span class="nt98-chan-header-tools">
                 <span>{activeServer().voiceRooms.length}</span>
                 <button
@@ -390,15 +408,23 @@ export const ServerSidebar: Component = () => {
                         class={`nt98-channel-item nt98-voice-item ${
                           isConnected() ? 'is-connected' : ''
                         }`}
-                        onClick={() => void toggleVoiceRoom(room.id)}
+                        onClick={() => {
+                          if (isConnected()) {
+                            focusConnectedStage(room.name);
+                          } else {
+                            void toggleVoiceRoom(room.id);
+                          }
+                        }}
                         data-tip-title={room.name}
                         data-tip={
                           isConnected()
-                            ? 'Click to disconnect from this encrypted voice room.'
+                            ? 'Connected — click to focus the Media Stage (use Disconnect to leave).'
                             : 'Click to join encrypted 48 kHz voice chat in this room.'
                         }
                       >
-                        <span class="nt98-ellipsis">🔊 {room.name}</span>
+                        <span class="nt98-ellipsis">
+                          <Nt98Icon name="speaker" /> {room.name}
+                        </span>
                         <span
                           style={{
                             'font-size': '0.66rem',
@@ -415,7 +441,29 @@ export const ServerSidebar: Component = () => {
                               : 'Join'}
                         </span>
                       </button>
-                      <Show when={idx() > 0}>
+
+                      <Show when={isConnected()}>
+                        <button
+                          type="button"
+                          class="win98-btn win98-btn-danger"
+                          style={{
+                            '--nt98-btn-py': '0px',
+                            '--nt98-btn-px': '5px',
+                            'font-size': '0.62rem',
+                            'margin-bottom': '2px',
+                            'flex-shrink': 0,
+                          }}
+                          onClick={() => hangUpCall()}
+                          aria-label={`Disconnect from ${room.name}`}
+                          data-tip-title={`Disconnect from ${room.name}`}
+                          data-tip="Leave this encrypted voice room."
+                        >
+                          <Nt98Icon name="phone-off" />{' '}
+                          <span class="nt98-btn-label-full">Disconnect</span>
+                        </button>
+                      </Show>
+
+                      <Show when={idx() > 0 && !isConnected()}>
                         <Show
                           when={confirmDeleteId() === room.id}
                           fallback={
@@ -473,8 +521,14 @@ export const ServerSidebar: Component = () => {
                                       : speaking()
                                         ? 'Speaking'
                                         : 'Ready'}
-                                  {m.cameraOn ? ' 📹' : ''}
-                                  {m.screenOn ? ' 🖥' : ''}
+                                  <Show when={m.cameraOn}>
+                                    {' '}
+                                    <Nt98Icon name="video" label="Camera on" />
+                                  </Show>
+                                  <Show when={m.screenOn}>
+                                    {' '}
+                                    <Nt98Icon name="monitor" label="Sharing screen" />
+                                  </Show>
                                 </span>
                               </div>
                             );
@@ -487,28 +541,6 @@ export const ServerSidebar: Component = () => {
               }}
             </For>
           </div>
-        </div>
-      </Show>
-
-      <Show when={!hasAnyServer()}>
-        <div class="nt98-chan-header-tools" style={{ 'justify-content': 'space-between' }}>
-          <div class="nt98-sidebar-section-label">Channels</div>
-          <button
-            type="button"
-            class="win98-btn nt98-chan-add-btn"
-            onClick={() => updateLayoutConfig({ leftSidebarCollapsed: true })}
-            data-tip-title="Collapse Sidebar"
-            data-tip="Hide this sidebar."
-          >
-            «
-          </button>
-        </div>
-        <div class="nt98-tree-box win98-inset nt98-sidebar-empty">
-          <strong>No servers yet</strong>
-          <span>
-            Click the <strong>+</strong> button on the far-left rail to create your own private
-            encrypted server or join a friend&apos;s with an invite link.
-          </span>
         </div>
       </Show>
 

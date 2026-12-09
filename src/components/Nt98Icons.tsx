@@ -1,0 +1,224 @@
+/* ==========================================================================
+   NT98 / AGORA98 — Crisp Win98 Monochrome Vector Icons & Shared UI Constants
+   - Replaces OS-dependent color emojis with theme-aware currentColor SVGs
+   - Obeys 0px corner geometry & ui-ux-pro-max icon-context-accessibility:
+     * Decorative beside text (default): aria-hidden="true" focusable="false"
+     * Standalone meaningful (when `label` provided): role="img" aria-label={label}
+   ========================================================================== */
+
+import { type Component, type JSX, Match, Switch } from 'solid-js';
+
+export type Nt98IconName =
+  | 'users'
+  | 'user'
+  | 'user-plus'
+  | 'chat'
+  | 'server'
+  | 'monitor'
+  | 'monitor-live'
+  | 'phone'
+  | 'phone-off'
+  | 'video'
+  | 'video-off'
+  | 'mic'
+  | 'mic-off'
+  | 'speaker'
+  | 'speaker-off'
+  | 'folder'
+  | 'paperclip'
+  | 'settings'
+  | 'lock'
+  | 'link'
+  | 'flip'
+  | 'popout'
+  | 'pin'
+  | 'ghost';
+
+export interface Nt98IconProps {
+  name: Nt98IconName;
+  size?: number | string;
+  /** Provide ONLY when the icon stands alone without visible text or button aria-label */
+  label?: string;
+  class?: string;
+  style?: JSX.CSSProperties;
+}
+
+export const NT98_AVATAR_SWATCHES: ReadonlyArray<{
+  readonly hex: string;
+  readonly name: string;
+}> = [
+  { hex: '#2bd968', name: 'Phosphor Green' },
+  { hex: '#58d1eb', name: 'Terminal Cyan' },
+  { hex: '#e6b450', name: 'CRT Amber' },
+  { hex: '#dedede', name: 'Win98 Silver' },
+  { hex: '#c792ea', name: 'Arcade Violet' },
+  { hex: '#ff7a7a', name: 'Coral Red' },
+  { hex: '#38c6d9', name: 'Slate Teal' },
+  { hex: '#8c7ae6', name: 'Indigo' },
+] as const;
+
+export const NT98_SCREEN_RES_PRESETS: ReadonlyArray<{
+  readonly label: string;
+  readonly sub: string;
+  readonly w: number;
+  readonly h: number;
+}> = [
+  { label: '1080p FHD', sub: '1920×1080', w: 1920, h: 1080 },
+  { label: '1440p QHD', sub: '2560×1440', w: 2560, h: 1440 },
+  { label: 'UWQHD 21:9', sub: '3440×1440', w: 3440, h: 1440 },
+  { label: '4K UHD', sub: '3840×2160', w: 3840, h: 2160 },
+  { label: '5K2K Ultrawide', sub: '5120×2160', w: 5120, h: 2160 },
+] as const;
+
+export const Nt98Icon: Component<Nt98IconProps> = (props) => {
+  const sz = () => props.size ?? '1em';
+
+  return (
+    <svg
+      width={sz()}
+      height={sz()}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="square"
+      stroke-linejoin="miter"
+      class={props.class ? `nt98-svg-icon ${props.class}` : 'nt98-svg-icon'}
+      role={props.label ? 'img' : undefined}
+      aria-label={props.label}
+      aria-hidden={props.label ? undefined : 'true'}
+      style={{
+        display: 'inline-block',
+        'vertical-align': '-0.16em',
+        'flex-shrink': '0',
+        ...props.style,
+      }}
+    >
+      <Switch>
+        <Match when={props.name === 'users'}>
+          <rect x="2.5" y="3" width="4.5" height="4.5" />
+          <path d="M1.5 13.5v-2.2h6.5v2.2" />
+          <rect x="9.5" y="3.8" width="3.8" height="3.8" />
+          <path d="M9.5 13.5v-1.8h5v1.8" />
+        </Match>
+
+        <Match when={props.name === 'user'}>
+          <rect x="5.25" y="2.5" width="5.5" height="5.5" />
+          <path d="M3 13.5v-2.5h10v2.5" />
+        </Match>
+
+        <Match when={props.name === 'user-plus'}>
+          <rect x="3.5" y="2.5" width="5" height="5" />
+          <path d="M1.5 13.5v-2.5h9v2.5" />
+          <path d="M13 5.5v4M11 7.5h4" />
+        </Match>
+
+        <Match when={props.name === 'chat'}>
+          <path d="M2 3h12v8H6l-3 2.5V11H2V3z" />
+          <path d="M5 6.2h6M5 8.5h4" />
+        </Match>
+
+        <Match when={props.name === 'server'}>
+          <rect x="2" y="2.5" width="12" height="4.5" />
+          <rect x="2" y="9" width="12" height="4.5" />
+          <rect x="4" y="4.2" width="1.2" height="1.2" fill="currentColor" stroke="none" />
+          <rect x="4" y="10.7" width="1.2" height="1.2" fill="currentColor" stroke="none" />
+          <path d="M7.5 4.8h4.5M7.5 11.2h4.5" />
+        </Match>
+
+        <Match when={props.name === 'monitor'}>
+          <rect x="1.8" y="2.5" width="12.4" height="8.5" />
+          <path d="M5.5 13.5h5M8 11v2.5" />
+        </Match>
+
+        <Match when={props.name === 'monitor-live'}>
+          <rect x="1.8" y="2.5" width="12.4" height="8.5" />
+          <rect x="6.2" y="5" width="3.6" height="3.6" fill="currentColor" stroke="none" />
+          <path d="M5.5 13.5h5M8 11v2.5" />
+        </Match>
+
+        <Match when={props.name === 'phone'}>
+          <path d="M3 2.5h3l1.2 3-1.8 1.4c.9 1.6 2.1 2.8 3.7 3.7l1.4-1.8 3 1.2v3H11C6.2 13 3 9.8 3 5V2.5z" />
+        </Match>
+
+        <Match when={props.name === 'phone-off'}>
+          <path d="M2 8.5c2.2-2.2 9.8-2.2 12 0v2.8h-3l-1-2H6l-1 2H2V8.5z" />
+          <path d="M3 3l10 10" />
+        </Match>
+
+        <Match when={props.name === 'video'}>
+          <rect x="1.8" y="4" width="8.7" height="8" />
+          <path d="M10.5 6.5l3.7-2v7l-3.7-2v-3z" />
+        </Match>
+
+        <Match when={props.name === 'video-off'}>
+          <rect x="1.8" y="4" width="8.7" height="8" />
+          <path d="M10.5 6.5l3.7-2v7l-3.7-2v-3z" />
+          <path d="M2 2l12 12" />
+        </Match>
+
+        <Match when={props.name === 'mic'}>
+          <rect x="6" y="2" width="4" height="6.8" />
+          <path d="M3.8 7.5v1.3h8.4V7.5M8 8.8v4.7M5.5 13.5h5" />
+        </Match>
+
+        <Match when={props.name === 'mic-off'}>
+          <rect x="6" y="2" width="4" height="6.8" />
+          <path d="M3.8 7.5v1.3h8.4V7.5M8 8.8v4.7M5.5 13.5h5" />
+          <path d="M2.5 2.5l11 11" />
+        </Match>
+
+        <Match when={props.name === 'speaker'}>
+          <path d="M2.5 6h2.8L9 3v10L5.3 10H2.5V6z" />
+          <path d="M11.5 5.5v5M13.5 4v8" />
+        </Match>
+
+        <Match when={props.name === 'speaker-off'}>
+          <path d="M2.5 6h2.8L9 3v10L5.3 10H2.5V6z" />
+          <path d="M11 6l3 4M14 6l-3 4" />
+        </Match>
+
+        <Match when={props.name === 'folder'}>
+          <path d="M2 3.5h4.2l1.3 1.5H14v8H2V3.5z" />
+        </Match>
+
+        <Match when={props.name === 'paperclip'}>
+          <path d="M10.5 4.5v6.5H5.5V3h6.5v9.5H4V5" />
+        </Match>
+
+        <Match when={props.name === 'settings'}>
+          <rect x="6" y="6" width="4" height="4" />
+          <path d="M8 1.8v2.2M8 12v2.2M1.8 8H4M12 8h2.2M3.6 3.6l1.6 1.6M10.8 10.8l1.6 1.6M12.4 3.6l-1.6 1.6M5.2 10.8l-1.6 1.6" />
+        </Match>
+
+        <Match when={props.name === 'lock'}>
+          <rect x="3.2" y="7" width="9.6" height="6.5" />
+          <path d="M5.2 7V4.2h5.6V7" />
+          <rect x="7.3" y="9.5" width="1.4" height="2" fill="currentColor" stroke="none" />
+        </Match>
+
+        <Match when={props.name === 'link'}>
+          <path d="M6.5 9.5l3-3M5.8 11.8H3.2V6.8h3M10.2 4.2h2.6v5h-3" />
+        </Match>
+
+        <Match when={props.name === 'flip'}>
+          <path d="M3 5.5h9.5l-2-2M13 10.5H3.5l2 2" />
+        </Match>
+
+        <Match when={props.name === 'popout'}>
+          <path d="M6.5 3H3v10h10V9.5M9.5 3H13v3.5M13 3L7.5 8.5" />
+        </Match>
+
+        <Match when={props.name === 'pin'}>
+          <path d="M5 2.5h6v3l1.5 2v1H3.5v-1L5 5.5v-3zM8 8.5v5" />
+        </Match>
+
+        <Match when={props.name === 'ghost'}>
+          <path d="M3.5 13.5V3.5h9v10l-2.2-1.6L8 13.5l-2.3-1.6-2.2 1.6z" />
+          <rect x="5.5" y="6" width="1.4" height="1.4" fill="currentColor" stroke="none" />
+          <rect x="9.1" y="6" width="1.4" height="1.4" fill="currentColor" stroke="none" />
+        </Match>
+      </Switch>
+    </svg>
+  );
+};

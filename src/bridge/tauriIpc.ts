@@ -143,6 +143,7 @@ class BrowserProtocolSimulator {
   public traySuspended = false;
   public closeToTrayEnabled = false;
   public alwaysOnTop = false;
+  public blindRelayConnected = true;
   public localMonotonicSeq = 0;
   public channelEpochs = new Map<string, number>([
     ['general-console', 14],
@@ -168,6 +169,11 @@ class BrowserProtocolSimulator {
 
   public activeTransfers = new Map<string, EphemeralTransferDescriptor>();
 
+  public activeDownloads = new Map<
+    string,
+    { fileName: string; destPath: string; totalBytes: number; writtenBytes: number }
+  >();
+
   public mediaTelemetry: MediaTelemetrySnapshot = {
     active_stream: false,
     encoder_backend: 'Idle (Zero-Copy GPU Standby)',
@@ -182,25 +188,8 @@ class BrowserProtocolSimulator {
   };
 
   constructor() {
-    // Seed an active 114.8 GB zero-cache iroh-blobs transfer in #general-console
-    const initialBytes = Math.round(114.8 * 1024 * 1024 * 1024);
-    const initialDone = Math.round(initialBytes * 0.46);
-    const seedTransfer: EphemeralTransferDescriptor = {
-      transfer_id: 'iroh-bao-98f4a21c',
-      channel_id: 'general-console',
-      file_name: 'capture_4k240_av1_lossless_raw.mkv',
-      total_bytes: initialBytes,
-      chunk_size_bytes: 1048576,
-      blake3_bao_root_hex: pseudoHashHex('capture_4k240_av1_lossless_raw.mkv:14', 32),
-      mls_epoch: 14,
-      active_peers: 4,
-      transferred_bytes: initialDone,
-      throughput_mbps: 1840.5,
-      direct_os_path: '/Users/operator/Captures/capture_4k240_av1_lossless_raw.mkv',
-      zero_app_cache: true,
-      phase: 'ActiveSwarm',
-    };
-    this.activeTransfers.set(seedTransfer.transfer_id, seedTransfer);
+    // Clean startup: zero fake pre-seeded transfers. Simulator transfers are only
+    // created when `ipcStartEphemeralP2pOffer` is explicitly invoked.
   }
 
   public getEpoch(channelId: string): number {
@@ -794,7 +783,7 @@ function buildSimTelemetry(): RuntimeTelemetryDto {
     tray_suspended: suspended,
     active_mls_groups: 7,
     sframe_key_ring_epochs: [epoch, Math.max(1, epoch - 1), Math.max(1, epoch - 2)],
-    blind_relay_connected: true,
+    blind_relay_connected: protocolSim.blindRelayConnected,
     zero_app_cache_bytes: 0,
   };
 }
@@ -837,7 +826,9 @@ function normalizeTelemetry(
       ? (raw.sframe_key_ring_epochs as number[])
       : fallback.sframe_key_ring_epochs,
     blind_relay_connected:
-      typeof raw.blind_relay_connected === 'boolean' ? raw.blind_relay_connected : true,
+      typeof raw.blind_relay_connected === 'boolean'
+        ? raw.blind_relay_connected
+        : fallback.blind_relay_connected,
     zero_app_cache_bytes: 0,
   };
 }
@@ -1058,4 +1049,182 @@ export async function ipcEnforceDesktopMinWindowSize(
   } catch {
     // Rust setup hook already enforces LogicalSize min bounds on main window
   }
+}
+
+/* ==========================================================================
+   Relay State Sync & Zero-Blob Native Positional P2P Download IPC Wrappers
+   ========================================================================== */
+
+export interface P2pDownloadTargetDto {
+  transferId: string;
+  fileName: string;
+  destPath: string;
+  totalBytes: number;
+}
+
+export interface P2pDownloadChunkResultDto {
+  transferId: string;
+  destPath: string;
+  writtenBytes: number;
+  offset: number;
+  chunkBytes: number;
+}
+
+export interface P2pDownloadFinishDto {
+  transferId: string;
+  destPath: string;
+  totalWrittenBytes: number;
+  aborted: boolean;
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    const slice = bytes.subarray(i, Math.min(i + step, bytes.length));
+    for (let j = 0; j < slice.length; j++) {
+      binary += String.fromCharCode(slice[j]);
+    }
+  }
+  return btoa(binary);
+}
+
+function estimateBase64DecodedLength(b64: string): number {
+  const clean = b64.trim();
+  if (!clean) return 0;
+  const pad = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - pad);
+}
+
+export async function ipcSetRelayConnectionState(connected: boolean): Promise<RuntimeTelemetryDto> {
+  const flag = Boolean(connected);
+  protocolSim.blindRelayConnected = flag;
+  if (isTauriRuntime()) {
+    try {
+      const raw = await invoke<Partial<RuntimeTelemetryDto> & Record<string, unknown>>(
+        'set_relay_connection_state',
+        { connected: flag },
+      );
+      return normalizeTelemetry(raw);
+    } catch {
+      // Fallback to local simulator state
+    }
+  }
+  return buildSimTelemetry();
+}
+
+export async function ipcP2pOpenDownloadTarget(
+  transferId: string,
+  fileName: string,
+  totalBytes: number = 0,
+  destPath?: string,
+): Promise<P2pDownloadTargetDto> {
+  const safeBytes = Math.max(0, Math.floor(totalBytes || 0));
+  if (isTauriRuntime()) {
+    try {
+      const res = await invoke<P2pDownloadTargetDto>('p2p_open_download_target', {
+        transferId,
+        transfer_id: transferId,
+        fileName,
+        file_name: fileName,
+        totalBytes: safeBytes,
+        total_bytes: safeBytes,
+        destPath: destPath ?? null,
+        dest_path: destPath ?? null,
+      });
+      protocolSim.activeDownloads.set(transferId, {
+        fileName: res.fileName,
+        destPath: res.destPath,
+        totalBytes: res.totalBytes,
+        writtenBytes: 0,
+      });
+      return res;
+    } catch (err) {
+      throw err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
+  const safeName =
+    fileName
+      .trim()
+      .replace(/[/\\:*?"<>|\x00-\x1f]/g, '_')
+      .replace(/^\.+|\.+$/g, '') || 'agora98-transfer.bin';
+  const simDest = destPath?.trim() || `Downloads/AGORA98/${safeName}`;
+  protocolSim.activeDownloads.set(transferId, {
+    fileName: safeName,
+    destPath: simDest,
+    totalBytes: safeBytes,
+    writtenBytes: 0,
+  });
+  return {
+    transferId,
+    fileName: safeName,
+    destPath: simDest,
+    totalBytes: safeBytes,
+  };
+}
+
+export async function ipcP2pWriteDownloadChunk(
+  transferId: string,
+  offset: number,
+  chunk: Uint8Array | string,
+): Promise<P2pDownloadChunkResultDto> {
+  const safeOffset = Math.max(0, Math.floor(offset || 0));
+  const chunkB64 = typeof chunk === 'string' ? chunk : uint8ToBase64(chunk);
+  const byteLen = typeof chunk === 'string' ? estimateBase64DecodedLength(chunk) : chunk.byteLength;
+
+  if (isTauriRuntime()) {
+    const res = await invoke<P2pDownloadChunkResultDto>('p2p_write_download_chunk', {
+      transferId,
+      transfer_id: transferId,
+      offset: safeOffset,
+      chunkB64,
+      chunk_b64: chunkB64,
+    });
+    const entry = protocolSim.activeDownloads.get(transferId);
+    if (entry) {
+      entry.writtenBytes = res.writtenBytes;
+    }
+    return res;
+  }
+
+  const entry = protocolSim.activeDownloads.get(transferId);
+  if (!entry) {
+    throw new Error(`No open P2P download target for transferId '${transferId}'`);
+  }
+  entry.writtenBytes += byteLen;
+  return {
+    transferId,
+    destPath: entry.destPath,
+    writtenBytes: entry.writtenBytes,
+    offset: safeOffset,
+    chunkBytes: byteLen,
+  };
+}
+
+export async function ipcP2pFinishDownload(
+  transferId: string,
+  abort: boolean = false,
+): Promise<P2pDownloadFinishDto> {
+  const isAbort = Boolean(abort);
+  if (isTauriRuntime()) {
+    try {
+      return await invoke<P2pDownloadFinishDto>('p2p_finish_download', {
+        transferId,
+        transfer_id: transferId,
+        abort: isAbort,
+      });
+    } finally {
+      protocolSim.activeDownloads.delete(transferId);
+    }
+  }
+
+  const entry = protocolSim.activeDownloads.get(transferId);
+  protocolSim.activeDownloads.delete(transferId);
+  return {
+    transferId,
+    destPath: entry?.destPath ?? '',
+    totalWrittenBytes: entry?.writtenBytes ?? 0,
+    aborted: isAbort,
+  };
 }

@@ -12,9 +12,9 @@ cd "${ROOT_DIR}"
 DRY_RUN=false
 VISIBILITY="public"
 REPO=""
-TAG="v0.5.1"
+TAG="v0.5.2"
 SKIP_WAIT=false
-RELEASE_TITLE="AGORA98 (NT98) v0.5.1 — Cross-Platform UI Overhaul, Unified Dock & Android Mobile Polish"
+RELEASE_TITLE="AGORA98 (NT98) v0.5.2 — Full-Stack Unification, 3-Tab Mobile Shell, Pairwise E2EE & AudioWorklet WebRTC"
 
 usage() {
   cat <<'EOF'

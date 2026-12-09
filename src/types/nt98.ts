@@ -354,6 +354,19 @@ export interface AgoraInviteParsed {
   workspaceName: string;
   secretB64Url: string;
   secretBytes: Uint8Array;
+  ownerHandle?: string;
+  ownerPublicKeyHex?: string;
+}
+
+export interface FriendInviteParsed {
+  relayUrl: string;
+  handle: string;
+  displayName: string;
+  secretB64Url: string;
+  secretBytes: Uint8Array;
+  publicKeyHex?: string;
+  dhPublicKeyHex?: string;
+  inboxTag?: string;
 }
 
 export interface RelayProbeResult {
@@ -481,7 +494,7 @@ export interface MlsExporterPreviewSet {
 }
 
 /* 8. Phase 8–10 (v0.5.0) — Profile, Preferences, Hardware Devices, Auto-Updater & Local Relay */
-export const APP_VERSION = '0.5.1';
+export const APP_VERSION = '0.5.2';
 export const GITHUB_REPO_SLUG = 'EreaderSparrow/AGORA98';
 export const GITHUB_LATEST_RELEASE_URL = 'https://github.com/EreaderSparrow/AGORA98/releases/latest';
 
@@ -499,10 +512,64 @@ export type SettingsTabId =
 export type ActiveNavMode = 'home' | 'server';
 export type HomeSubView = 'friends' | 'dms' | 'profile';
 export type UserPresenceStatus = 'online' | 'idle' | 'dnd' | 'invisible';
-export type MobileTabId = 'friends' | 'dms' | 'servers' | 'call' | 'profile';
+export type MobileTabId = 'messages' | 'servers' | 'you';
+export type AudioOutputRouteId = 'speaker' | 'earpiece' | 'bluetooth';
+export type CallPhase = 'idle' | 'outgoing_ringing' | 'incoming_ringing' | 'active';
 export type MagneticSnapZone = 'left' | 'right' | 'top' | 'bottom' | 'center' | 'popout';
 export type DesktopTileId = 'nav' | 'stage' | 'chat' | 'members' | 'files';
 export type PopoutPanelKind = 'stage' | 'tile' | 'chat' | 'files';
+
+export interface CallSessionState {
+  callId: string | null;
+  phase: CallPhase;
+  scope: 'server-room' | 'dm-call' | null;
+  roomId: string | null;
+  peerHandle: string | null;
+  peerDisplayName: string | null;
+  withVideo: boolean;
+  startedAtMs: number | null;
+}
+
+export interface WebRtcPeerMediaMetrics {
+  peerHandle: string;
+  rttMs: number;
+  usingTurnRelay: boolean;
+  localCandidateType: string;
+  remoteCandidateType: string;
+  transportProtocol: string;
+  txAudioBitrateKbps: number;
+  rxAudioBitrateKbps: number;
+  audioCodec: string;
+  rxAudioJitterMs: number;
+  rxAudioJitterBufferDelayMs: number;
+  rxAudioPacketLossPct: number;
+  concealedSamplesPct: number;
+  rxAudioLevel: number;
+  txVideoBitrateKbps: number;
+  rxVideoBitrateKbps: number;
+  videoCodec: string;
+  txWidth: number;
+  txHeight: number;
+  txFps: number;
+  rxWidth: number;
+  rxHeight: number;
+  rxFps: number;
+  framesDropped: number;
+  avgEncodeMs: number;
+  qualityLimitationReason: string;
+  sframeMediaEncrypted: boolean;
+}
+
+export interface WebRtcCallTelemetrySnapshot {
+  updatedAtMs: number;
+  activePeers: number;
+  usingTurnRelay: boolean;
+  avgRttMs: number;
+  totalTxKbps: number;
+  totalRxKbps: number;
+  sframeMediaEncrypted: boolean;
+  peers: Record<string, WebRtcPeerMediaMetrics>;
+}
 
 export interface UserProfile {
   displayName: string;
@@ -511,6 +578,7 @@ export interface UserProfile {
   avatarColor: string;
   userId: string;
   publicKeyHex: string;
+  dhPublicKeyHex?: string;
   secretSeedHex: string;
   createdAtMs: number;
   bio?: string;
@@ -623,6 +691,11 @@ export interface PresenceMemberState {
   screenOn: boolean;
   speaking: boolean;
   lastSeenMs: number;
+  publicKeyHex?: string;
+  dhPublicKeyHex?: string;
+  bio?: string;
+  presenceStatus?: UserPresenceStatus;
+  statusText?: string;
 }
 
 export interface DirectMessageThread {
@@ -651,6 +724,9 @@ export interface ServerMemberRecord {
   online: boolean;
   presenceStatus?: UserPresenceStatus;
   statusText?: string;
+  bio?: string;
+  publicKeyHex?: string;
+  dhPublicKeyHex?: string;
   voiceRoomId: string | null;
   micMuted: boolean;
   speakerDeafened: boolean;
@@ -666,6 +742,10 @@ export interface FriendRecord {
   displayName: string;
   avatarColor: string;
   statusText: string;
+  bio?: string;
+  publicKeyHex?: string;
+  dhPublicKeyHex?: string;
+  inboxTag?: string;
   online: boolean;
   presenceStatus: UserPresenceStatus;
   dmChannelId: string;

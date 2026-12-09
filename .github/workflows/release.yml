@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.5.1)'
+        description: 'Release tag (e.g. v0.5.2)'
         required: false
-        default: 'v0.5.1'
+        default: 'v0.5.2'
 
 permissions:
   contents: write
@@ -375,5 +375,5 @@ jobs:
           gh release upload "${RELEASE_TAG}" checksum-stage/SHA256SUMS.txt --repo "${GITHUB_REPOSITORY}" --clobber
           gh release edit "${RELEASE_TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "AGORA98 (NT98) ${RELEASE_TAG} — Cross-Platform UI Overhaul, Unified Dock & Android Mobile Polish" \
+            --title "AGORA98 (NT98) ${RELEASE_TAG} — Full-Stack Unification, 3-Tab Mobile Shell, Pairwise E2EE & AudioWorklet WebRTC" \
             --notes-file RELEASE_NOTES.md

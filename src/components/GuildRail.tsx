@@ -6,7 +6,6 @@ import {
   dmThreadsAll,
   friendsList,
   openGettingStartedModal,
-  openSettingsModal,
   selectServer,
   servers,
   setActiveNavMode,
@@ -32,9 +31,6 @@ export const GuildRail: Component = () => {
   );
   const onlineFriendsCount = createMemo(
     () => friendsList().filter((f) => f.online).length,
-  );
-  const homeBadgeCount = createMemo(() =>
-    totalUnreadDms() > 0 ? totalUnreadDms() : onlineFriendsCount(),
   );
 
   const serverHasVoice = (srv: Nt98Server): boolean => {
@@ -91,9 +87,9 @@ export const GuildRail: Component = () => {
             activeNavMode() === 'home' ? 'win98-btn-primary is-active' : ''
           }`}
           onClick={() => setActiveNavMode('home')}
-          title="Home — Friends, Direct Messages & Profile"
+          title="Home — Friends & Direct Messages"
           data-tip-title="Home Hub (Friends & DMs)"
-          data-tip="Switch to Home for your Friends List, private Direct Messages, and Profile Card."
+          data-tip={`Switch to Home for your Friends List (${onlineFriendsCount()} online) and private Direct Messages.`}
           style={{
             position: 'relative',
             width: 'calc(38px * var(--nt98-ui-scale, 1))',
@@ -105,13 +101,9 @@ export const GuildRail: Component = () => {
           }}
         >
           <span>98</span>
-          <Show when={homeBadgeCount() > 0}>
+          <Show when={totalUnreadDms() > 0}>
             <span
-              aria-label={
-                totalUnreadDms() > 0
-                  ? `${totalUnreadDms()} unread direct messages`
-                  : `${onlineFriendsCount()} friends online`
-              }
+              aria-label={`${totalUnreadDms()} unread direct messages`}
               style={{
                 position: 'absolute',
                 right: '-3px',
@@ -125,16 +117,12 @@ export const GuildRail: Component = () => {
                 'font-size': '9px',
                 'font-weight': '800',
                 'line-height': '1',
-                'background-color':
-                  totalUnreadDms() > 0
-                    ? 'var(--nt98-status-danger)'
-                    : 'var(--nt98-status-accent-bg)',
-                color:
-                  totalUnreadDms() > 0 ? '#ffffff' : 'var(--nt98-status-accent)',
+                'background-color': 'var(--nt98-status-danger)',
+                color: '#ffffff',
                 border: '1px solid #050505',
               }}
             >
-              {homeBadgeCount() > 99 ? '99+' : homeBadgeCount()}
+              {totalUnreadDms() > 99 ? '99+' : totalUnreadDms()}
             </span>
           </Show>
         </button>
@@ -266,7 +254,7 @@ export const GuildRail: Component = () => {
         }}
       />
 
-      {/* Bottom [+] Create / Join Server & [⚙] Settings */}
+      {/* Bottom [+] Create / Join Server */}
       <button
         type="button"
         class="win98-btn nt98-guild-add-btn"
@@ -285,24 +273,6 @@ export const GuildRail: Component = () => {
         }}
       >
         +
-      </button>
-
-      <button
-        type="button"
-        class="win98-btn nt98-guild-settings-btn"
-        onClick={() => openSettingsModal('profile')}
-        title="Settings"
-        aria-label="Open Settings"
-        data-tip-title="Settings"
-        data-tip="Open User Profile, Audio/Video Devices, Appearance Scale, Network and Gaming settings."
-        style={{
-          width: 'calc(38px * var(--nt98-ui-scale, 1))',
-          height: 'calc(32px * var(--nt98-ui-scale, 1))',
-          padding: '0',
-          'font-size': 'calc(14px * var(--nt98-ui-scale, 1))',
-        }}
-      >
-        ⚙
       </button>
     </nav>
   );

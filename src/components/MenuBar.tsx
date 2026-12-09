@@ -3,6 +3,7 @@ import {
   For,
   type JSX,
   Show,
+  createEffect,
   createSignal,
   onCleanup,
   onMount,
@@ -20,7 +21,6 @@ import {
   deleteOrLeaveServer,
   deviceState,
   exportIdentityBackupJson,
-  getActiveWorkspaceInviteUri,
   gettingStartedModalOpen,
   hangUpCall,
   hasAnyServer,
@@ -39,7 +39,6 @@ import {
   saveCustomLayoutPreset,
   screenShareModalOpen,
   seedRealLocalFile,
-  selectHomeDms,
   setCryptoModalOpen,
   setHoverStatusHint,
   setProfileSetupModalOpen,
@@ -59,6 +58,7 @@ import {
   userProfile,
 } from '../state/consoleStore';
 import { APP_VERSION, type MediaStageDockMode, type WorkspaceLayoutPresetId } from '../types/nt98';
+import { Nt98Icon } from './Nt98Icons';
 
 type MenuKey = 'file' | 'view' | 'servers' | 'media' | 'tools' | 'help' | null;
 
@@ -146,8 +146,14 @@ const UI_SCALE_PRESETS: Array<{ value: number; label: string }> = [
 
 export const MenuBar: Component = () => {
   const [openMenu, setOpenMenu] = createSignal<MenuKey>(null);
+  const [confirmLeaveMenu, setConfirmLeaveMenu] = createSignal(false);
   let menubarRef: HTMLElement | undefined;
   let menuFileInputRef: HTMLInputElement | undefined;
+
+  createEffect(() => {
+    openMenu();
+    setConfirmLeaveMenu(false);
+  });
 
   const toggleMenu = (key: Exclude<MenuKey, null>) => {
     setOpenMenu((prev) => (prev === key ? null : key));
@@ -183,22 +189,6 @@ export const MenuBar: Component = () => {
       setHoverStatusHint('Identity & server backup exported as JSON.');
     } catch {
       openSettingsModal('profile');
-    }
-  };
-
-  const copyCurrentServerInvite = () => {
-    const uri = getActiveWorkspaceInviteUri();
-    if (!uri) {
-      setRelayModalOpen(true);
-      return;
-    }
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      void navigator.clipboard
-        .writeText(uri)
-        .then(() => setHoverStatusHint(`Copied invite link for ${activeServer().name} to clipboard.`))
-        .catch(() => setRelayModalOpen(true));
-    } else {
-      setRelayModalOpen(true);
     }
   };
 
@@ -327,7 +317,7 @@ export const MenuBar: Component = () => {
           e.preventDefault();
           setOpenMenu(null);
           closeAllModals();
-          setRelayModalOpen(true);
+          openSettingsModal('network');
           return;
         }
         if (e.key === 'F9') {
@@ -558,6 +548,15 @@ export const MenuBar: Component = () => {
                 </For>
                 <div class="nt98-menu-sep" />
                 <MenuItem
+                  title="Themes, Fonts & Appearance..."
+                  sub="Color themes, accent intensity, font size & UI scale"
+                  hint="Theme"
+                  tipTitle="Appearance & Accessibility"
+                  tip="Switch between Balanced, Monochrome, Amber, or Cyan themes and adjust chat/preview font sizes."
+                  onSelect={() => closeAndRun(() => openSettingsModal('appearance'))}
+                />
+                <div class="nt98-menu-sep" />
+                <MenuItem
                   title="Left Sidebar (Channels & Rooms)"
                   hint={layoutConfig().leftSidebarCollapsed ? 'Collapsed' : 'Shown'}
                   checked={!layoutConfig().leftSidebarCollapsed}
@@ -582,7 +581,6 @@ export const MenuBar: Component = () => {
                     closeAndRun(() =>
                       updateLayoutConfig({
                         rightPanelOpen: !layoutConfig().rightPanelOpen,
-                        rightPanelTab: 'split',
                         preset: 'custom',
                       }),
                     )
@@ -634,7 +632,11 @@ export const MenuBar: Component = () => {
                 ))}
                 <div class="nt98-menu-sep" />
                 <MenuItem
-                  title="⧉ Pop Out Active Chat Window"
+                  title={
+                    <>
+                      <Nt98Icon name="popout" /> Pop Out Active Chat Window
+                    </>
+                  }
                   sub="Separate always-on-top OS window with Ghost Bar"
                   hint="Pop Out"
                   tipTitle="Pop Out Chat"
@@ -648,7 +650,11 @@ export const MenuBar: Component = () => {
                   }
                 />
                 <MenuItem
-                  title="⧉ Pop Out P2P File Share Window"
+                  title={
+                    <>
+                      <Nt98Icon name="popout" /> Pop Out P2P File Share Window
+                    </>
+                  }
                   sub="Separate zero-cache transfer monitor"
                   hint="Pop Out"
                   tipTitle="Pop Out File Share"
@@ -665,7 +671,11 @@ export const MenuBar: Component = () => {
                 />
                 <Show when={callActive()}>
                   <MenuItem
-                    title="⧉ Pop Out Active Call Stage"
+                    title={
+                      <>
+                        <Nt98Icon name="popout" /> Pop Out Active Call Stage
+                      </>
+                    }
                     sub="Pin active call video over games"
                     hint="Pop Out"
                     tipTitle="Pop Out Media Stage"
@@ -691,20 +701,10 @@ export const MenuBar: Component = () => {
                 </>
               }
               tipTitle="Servers Menu"
-              tip="Switch to Home & Direct Messages, create a new server, join an invite link, copy your server invite, or manage relay settings."
+              tip="Create a new server, join an invite link, or leave the current server."
             />
             <Show when={openMenu() === 'servers'}>
               <div class="nt98-menu-dropdown" role="menu">
-                <MenuItem
-                  title="Home & Direct Messages"
-                  sub="Friends list, private 1-on-1 DMs & profile"
-                  hint={activeNavMode() === 'home' ? 'Active' : 'Home'}
-                  checked={activeNavMode() === 'home'}
-                  tipTitle="Home & Direct Messages"
-                  tip="Switch to AGORA98 Home for your Friends list and private Direct Messages."
-                  onSelect={() => closeAndRun(() => selectHomeDms())}
-                />
-                <div class="nt98-menu-sep" />
                 <MenuItem
                   title="Create New Server..."
                   sub="1-click private server + encrypted invite link"
@@ -721,38 +721,37 @@ export const MenuBar: Component = () => {
                   tip="Paste an agora98:// invite link from a friend to join their encrypted server."
                   onSelect={() => closeAndRun(() => openGettingStartedModal('join'))}
                 />
-                <Show when={hasAnyServer()}>
-                  <MenuItem
-                    title="Copy Current Server Invite Link"
-                    sub={`Copy agora98:// link for ${activeServer().name}`}
-                    hint="Copy"
-                    tipTitle="Copy Server Invite"
-                    tip="Copy the active server's encrypted invite link directly to your clipboard."
-                    onSelect={() => closeAndRun(copyCurrentServerInvite)}
-                  />
-                </Show>
-                <MenuItem
-                  title="Server Invite & Relay Configuration..."
-                  sub="Inspect invite link or switch Cloud / Self-Hosted relay"
-                  hint="F8"
-                  tipTitle="Server Invite & Relay Settings"
-                  tip="View the full invite QR/link or configure the relay endpoint for your servers."
-                  onSelect={() => closeAndRun(() => setRelayModalOpen(true))}
-                />
                 <Show when={hasAnyServer() && activeNavMode() === 'server'}>
                   <div class="nt98-menu-sep" />
                   <MenuItem
-                    title={`Leave "${activeServer().name}"`}
-                    sub="Remove this server from your local sidebar"
-                    hint="Leave"
-                    tipTitle="Leave Current Server"
-                    tip="Leave the currently selected server on this device."
-                    onSelect={() =>
-                      closeAndRun(() => {
-                        const srv = activeServer();
-                        if (srv.id) deleteOrLeaveServer(srv.id);
-                      })
+                    title={
+                      confirmLeaveMenu()
+                        ? `Confirm Leave "${activeServer().name}"?`
+                        : `Leave "${activeServer().name}"`
                     }
+                    sub={
+                      confirmLeaveMenu()
+                        ? 'Click again to erase local server keys & history'
+                        : 'Remove this server from your local sidebar'
+                    }
+                    hint={confirmLeaveMenu() ? 'Confirm' : 'Leave'}
+                    tipTitle={confirmLeaveMenu() ? 'Confirm Leave Server' : 'Leave Current Server'}
+                    tip={
+                      confirmLeaveMenu()
+                        ? 'Click again to permanently remove this server from this device.'
+                        : 'Leave the currently selected server on this device.'
+                    }
+                    onSelect={() => {
+                      if (!confirmLeaveMenu()) {
+                        setConfirmLeaveMenu(true);
+                        return;
+                      }
+                      const srv = activeServer();
+                      closeAndRun(() => {
+                        setConfirmLeaveMenu(false);
+                        if (srv.id) deleteOrLeaveServer(srv.id);
+                      });
+                    }}
                   />
                 </Show>
               </div>
@@ -776,7 +775,7 @@ export const MenuBar: Component = () => {
                 <MenuItem
                   title="Audio & Video Hardware Settings..."
                   sub="Select microphone, speakers, camera & run tests"
-                  hint={`${modPrefix},`}
+                  hint="Devices"
                   tipTitle="Audio & Video Settings"
                   tip="Choose your input/output devices, adjust mic & speaker gain, and test your hardware."
                   onSelect={() => closeAndRun(() => openSettingsModal('audio-video'))}
@@ -864,7 +863,11 @@ export const MenuBar: Component = () => {
                 <Show when={callActive()}>
                   <div class="nt98-menu-sep" />
                   <MenuItem
-                    title="☎ Disconnect Active Call"
+                    title={
+                      <>
+                        <Nt98Icon name="phone-off" /> Disconnect Active Call
+                      </>
+                    }
                     sub="Leave current voice room or private call"
                     hint="End"
                     tipTitle="Disconnect Active Call"
@@ -951,7 +954,7 @@ export const MenuBar: Component = () => {
                 </>
               }
               tipTitle="Help Menu"
-              tip="Open the Quick Start Guide, appearance & accessibility settings, or check for AGORA98 updates."
+              tip="Open the Quick Start Guide or check for AGORA98 updates and version info."
             />
             <Show when={openMenu() === 'help'}>
               <div class="nt98-menu-dropdown" role="menu">
@@ -963,35 +966,19 @@ export const MenuBar: Component = () => {
                   tip="Read the plain-English overview, verify your setup, or grab desktop & Android installers."
                   onSelect={() => closeAndRun(() => openGettingStartedModal('setup'))}
                 />
+                <div class="nt98-menu-sep" />
                 <MenuItem
-                  title="Themes, Fonts & Appearance..."
-                  sub="Color themes, accent intensity, font size & UI scale"
-                  hint="Theme"
-                  tipTitle="Appearance & Accessibility"
-                  tip="Switch between Balanced, Monochrome, Amber, or Cyan themes and adjust chat/preview font sizes."
-                  onSelect={() => closeAndRun(() => openSettingsModal('appearance'))}
-                />
-                <MenuItem
-                  title="Check for Updates..."
-                  sub="Verify latest signed release on GitHub"
+                  title="Check for Updates & About..."
+                  sub="Verify latest signed release & app details"
                   hint={`v${APP_VERSION}`}
-                  tipTitle="Check for Updates"
-                  tip="Check GitHub Releases for a newer version of AGORA98 with SHA-256 verification."
+                  tipTitle={`Check for Updates & About AGORA98 v${APP_VERSION}`}
+                  tip="Check GitHub Releases for a newer signed version of AGORA98 and view app details."
                   onSelect={() =>
                     closeAndRun(() => {
                       openSettingsModal('updates');
                       void runAppUpdateCheck();
                     })
                   }
-                />
-                <div class="nt98-menu-sep" />
-                <MenuItem
-                  title={`About AGORA98 v${APP_VERSION}`}
-                  sub="Zero-storage E2EE desktop & Android app"
-                  hint="Info"
-                  tipTitle={`About AGORA98 v${APP_VERSION}`}
-                  tip="End-to-end encrypted chat, voice, screen sharing, and P2P files for Windows, macOS, Linux, and Android."
-                  onSelect={() => closeAndRun(() => openSettingsModal('updates'))}
                 />
               </div>
             </Show>

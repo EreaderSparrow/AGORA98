@@ -1,10 +1,13 @@
 /* ==========================================================================
-   AGORA98 / NT98 v0.5.0 — Native OS Pop-Out Window Shell
+   AGORA98 / NT98 v0.5.1 — Native OS Pop-Out Window Shell
    - Renders popped-out `stage`, `tile`, `chat`, or `files` in its own OS window
-   - Connects to main window via `popoutManager.connectAsPopoutChild(...)` for
-     live state snapshots + 60fps local loopback WebRTC `MediaStream`s
-   - Custom top bar with [📌 Pin On Top], [👻 Ghost Bar] (fades to opacity 0.04
-     when mouse leaves, restores on hover), [_] Minimize, and [↙ Dock Back]/[×]
+   - Custom top bar with [Pin On Top] (independent of Ghost Bar!), [Ghost Bar]
+     (fades to opacity 0.04 when mouse leaves, restores on hover), [_], and [↙ Dock Back]/[×]
+   - Chat popout: 0.85 IntersectionObserver emitting 'ack-viewport-receipt' for single-`✓`
+     read receipts, [Paperclip] file attach, and live BACKSPACE badge
+   - Files popout: interactive Accept & Save, Cancel, and file drop/pick controls
+   - Stage popout: voice participant cards + speaking indicators during voice-only calls
+     and Screen Share toggle ('toggle-screen')
    ========================================================================== */
 
 import {
@@ -32,8 +35,13 @@ import {
   isMacOsPlatform,
   isTauriRuntime,
 } from '../bridge/tauriIpc';
-import type { PopoutPanelKind } from '../types/nt98';
+import type {
+  EphemeralTransferDescriptor,
+  PopoutPanelKind,
+  PresenceMemberState,
+} from '../types/nt98';
 import { MediaStreamVideo } from './MediaStreamVideo';
+import { Nt98Icon } from './Nt98Icons';
 import { Win98Tooltip } from './Win98Tooltip';
 
 export interface PopoutShellProps {
@@ -57,10 +65,28 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
-function asciiBar(ratio: number, slots = 24): string {
-  const clamped = Math.max(0, Math.min(1, ratio));
-  const filled = Math.round(clamped * slots);
-  return `[${'█'.repeat(filled)}${'░'.repeat(Math.max(0, slots - filled))}] ${(clamped * 100).toFixed(1)}%`;
+function phaseLabel(t: EphemeralTransferDescriptor): string {
+  switch (t.origin) {
+    case 'live-offer':
+      return 'Incoming file offer';
+    case 'live-sender':
+      return 'Sending directly to peer';
+    case 'live-receiver':
+      return 'Receiving directly from peer';
+    case 'local-loopback':
+      return 'Verifying encrypted chunks locally';
+    default:
+      return 'Direct encrypted transfer';
+  }
+}
+
+function monogramOf(displayName: string, handle: string): string {
+  const src = (displayName || handle || 'A9').trim();
+  const parts = src.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0] ?? ''}${parts[1][0] ?? ''}`.toUpperCase();
+  }
+  return (src.slice(0, 2) || 'A9').toUpperCase();
 }
 
 const DEFAULT_SNAPSHOT: PopoutSyncSnapshot = {
@@ -94,12 +120,24 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
   const [streams, setStreams] = createSignal<Record<string, MediaStream>>({});
   const [pinned, setPinned] = createSignal(false);
   const [ghostBar, setGhostBar] = createSignal(false);
-  const [ghostTouched, setGhostTouched] = createSignal(false);
   const [fitMode, setFitMode] = createSignal<'contain' | 'cover'>('contain');
   const [draft, setDraft] = createSignal('');
+  const [fileDropHover, setFileDropHover] = createSignal(false);
+
   let logScrollRef: HTMLDivElement | undefined;
   let liveStreamsScrollRef: HTMLDivElement | undefined;
+  let chatFileInputRef: HTMLInputElement | undefined;
+  let filesPickerRef: HTMLInputElement | undefined;
+  let intersectionObserver: IntersectionObserver | null = null;
+  const ackedReceiptIds = new Set<string>();
   let sendChildAction: ((type: string, payload?: unknown) => void) | null = null;
+
+  const observePopoutMessageRow = (el: HTMLDivElement, channelId: string, messageId: string) => {
+    if (!intersectionObserver) return;
+    el.dataset.channelId = channelId;
+    el.dataset.messageId = messageId;
+    intersectionObserver.observe(el);
+  };
 
   const closeSelfWindow = () => {
     void ipcCloseCurrentWindow().then((closed) => {
@@ -151,10 +189,43 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
         closeSelfWindow();
       },
     });
-    sendChildAction = conn.sendAction;
-    conn.sendAction('request-sync', { kind: props.kind, targetId: props.targetId });
+    sendChildAction = (type: string, payload?: unknown) => {
+      conn.sendAction(type as never, payload);
+    };
+    sendChildAction('request-sync', { kind: props.kind, targetId: props.targetId });
+
+    // 0.85-threshold IntersectionObserver in detached Chat window for single-✓ read receipts
+    if (props.kind === 'chat' && typeof IntersectionObserver !== 'undefined' && logScrollRef) {
+      intersectionObserver = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (entry.isIntersecting && entry.intersectionRatio >= 0.85) {
+              const target = entry.target as HTMLElement;
+              const chId = target.dataset.channelId || props.targetId;
+              const msgId = target.dataset.messageId;
+              if (chId && msgId) {
+                const key = `${chId}::${msgId}`;
+                if (!ackedReceiptIds.has(key)) {
+                  ackedReceiptIds.add(key);
+                  sendChildAction?.('ack-viewport-receipt', {
+                    channelId: chId,
+                    messageId: msgId,
+                  });
+                }
+              }
+            }
+          }
+        },
+        {
+          root: logScrollRef,
+          threshold: [0.85],
+        },
+      );
+    }
 
     onCleanup(() => {
+      intersectionObserver?.disconnect();
+      intersectionObserver = null;
       sendChildAction = null;
       conn.dispose();
     });
@@ -168,6 +239,36 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
   const chatLiveTypers = createMemo(() => targetFeed()?.liveTypers ?? snapshot().liveTypers);
   const activeTransfers = createMemo(() => targetFeed()?.transfers ?? snapshot().transfers);
 
+  // Synthesize or read voice participants for voice-only Stage popout
+  const stageVoiceParticipants = createMemo<PresenceMemberState[]>(() => {
+    const ext = snapshot() as PopoutSyncSnapshot & {
+      voiceOccupants?: PresenceMemberState[];
+      localDisplayName?: string;
+      localHandle?: string;
+    };
+    if (Array.isArray(ext.voiceOccupants) && ext.voiceOccupants.length > 0) {
+      return ext.voiceOccupants;
+    }
+    if (!snapshot().callActive) return [];
+    const selfHandle = ext.localHandle || 'you';
+    const selfName = ext.localDisplayName || 'You (Connected)';
+    return [
+      {
+        handle: selfHandle,
+        displayName: selfName,
+        avatarColor: '#2bd968',
+        online: true,
+        voiceRoomId: 'active',
+        micMuted: snapshot().micMuted,
+        speakerDeafened: snapshot().speakerDeafened,
+        cameraOn: snapshot().cameraActive,
+        screenOn: snapshot().screenActive,
+        speaking: !snapshot().micMuted,
+        lastSeenMs: Date.now(),
+      },
+    ];
+  });
+
   createEffect(() => {
     const msgCount = chatMessages().length;
     if (props.kind === 'chat' && msgCount >= 0 && logScrollRef) {
@@ -179,7 +280,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
 
   createEffect(() => {
     const streamSig = chatLiveTypers()
-      .map((s) => `${s.senderHandle}:${s.liveText.length}:${s.cursorPos}`)
+      .map((s) => `${s.senderHandle}:${s.liveText.length}:${s.cursorPos}:${s.isBackspace ? 1 : 0}`)
       .join('|');
     if (props.kind === 'chat' && streamSig.length >= 0 && liveStreamsScrollRef) {
       liveStreamsScrollRef.scrollTop = liveStreamsScrollRef.scrollHeight;
@@ -194,26 +295,31 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
   const togglePin = () => {
     const next = !pinned();
     setPinned(next);
-    // Auto-enable Ghost Bar when pinning on top so the titlebar stays unobtrusive over games
-    if (next && !ghostTouched()) {
-      setGhostBar(true);
-    }
+    // Keep Ghost Bar strictly user-controlled (never auto-force ghostBar when pinning!)
     void ipcSetAlwaysOnTop(next);
   };
 
   const toggleGhost = () => {
-    setGhostTouched(true);
     setGhostBar((g) => !g);
   };
 
   const visibleVideoStreams = createMemo(() => {
-    const entries = Object.entries(streams());
+    const entries = Object.entries(streams()).filter(([tileId]) => !tileId.endsWith(':voice'));
     if (props.kind === 'tile') {
       const exact = entries.filter(([id]) => id === props.targetId);
       return exact.length > 0 ? exact : entries.slice(0, 1);
     }
     return entries;
   });
+
+  const forwardFileToMain = (file: File | undefined | null) => {
+    if (!file) return;
+    sendChildAction?.('send-file', {
+      file,
+      fileName: file.name,
+      channelId: props.targetId,
+    });
+  };
 
   const submitChat = (e: Event) => {
     e.preventDefault();
@@ -222,6 +328,9 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     sendChildAction?.('send-msg', { text, channelId: props.targetId });
     setDraft('');
   };
+
+  const ratioPct = (t: EphemeralTransferDescriptor) =>
+    t.total_bytes > 0 ? Math.max(0, Math.min(100, (t.transferred_bytes / t.total_bytes) * 100)) : 0;
 
   const isMac = isMacOsPlatform();
   const isTauri = isTauriRuntime();
@@ -311,23 +420,33 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
           <button
             type="button"
             class={`win98-btn nt98-popout-btn ${pinned() ? 'win98-btn-primary is-active' : ''}`}
+            aria-pressed={pinned()}
             onClick={togglePin}
             data-tip-title="Pin Always On Top"
             data-tip="Keep this popped-out window above games and all other desktop windows."
           >
-            <span class="nt98-btn-label-full">📌 {pinned() ? 'Pinned' : 'Pin On Top'}</span>
-            <span class="nt98-btn-label-short">📌</span>
+            <span class="nt98-btn-label-full">
+              <Nt98Icon name="pin" /> {pinned() ? 'Pinned' : 'Pin On Top'}
+            </span>
+            <span class="nt98-btn-label-short">
+              <Nt98Icon name="pin" />
+            </span>
           </button>
 
           <button
             type="button"
             class={`win98-btn nt98-popout-btn ${ghostBar() ? 'win98-btn-amber is-active' : ''}`}
+            aria-pressed={ghostBar()}
             onClick={toggleGhost}
             data-tip-title="Ghost Bar Mode"
             data-tip="When enabled, this top bar fades to near-invisible (4% opacity) until you hover the window."
           >
-            <span class="nt98-btn-label-full">👻 Ghost Bar</span>
-            <span class="nt98-btn-label-short">👻</span>
+            <span class="nt98-btn-label-full">
+              <Nt98Icon name="ghost" /> Ghost Bar
+            </span>
+            <span class="nt98-btn-label-short">
+              <Nt98Icon name="ghost" />
+            </span>
           </button>
 
           <button
@@ -386,14 +505,102 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
             <Show
               when={visibleVideoStreams().length > 0}
               fallback={
-                <div class="nt98-popout-waiting">
-                  <strong>{props.title}</strong>
-                  <span>
-                    {snapshot().callActive
-                      ? 'Waiting for 60fps local loopback video stream from main window...'
-                      : 'Voice / Video stage active — start Camera or Screen Share in AGORA98 to stream here.'}
-                  </span>
-                </div>
+                <Show
+                  when={props.kind === 'stage' && snapshot().callActive}
+                  fallback={
+                    <div class="nt98-popout-waiting">
+                      <strong>{props.title}</strong>
+                      <span>
+                        Voice &amp; Video Stage ready — join a voice room or turn on Camera or
+                        Screen Share to stream here.
+                      </span>
+                    </div>
+                  }
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      'flex-direction': 'column',
+                      'justify-content': 'center',
+                      gap: '10px',
+                      flex: '1 1 0',
+                      padding: '16px',
+                      'max-width': '620px',
+                      width: '100%',
+                      margin: '0 auto',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        'align-items': 'center',
+                        'justify-content': 'space-between',
+                        gap: '8px',
+                        'flex-wrap': 'wrap',
+                      }}
+                    >
+                      <strong style={{ color: 'var(--nt98-ui-text-bright)', 'font-size': '0.85rem' }}>
+                        <Nt98Icon name="speaker" /> Encrypted Voice Call Active
+                      </strong>
+                      <span class="nt98-badge nt98-badge-green">
+                        <Nt98Icon name="lock" /> 48 kHz Opus · E2EE
+                      </span>
+                    </div>
+
+                    <div class="nt98-stage-voice-cards">
+                      <For each={stageVoiceParticipants()}>
+                        {(m) => (
+                          <div class={`nt98-stage-voice-card ${m.speaking ? 'is-speaking' : ''}`}>
+                            <span
+                              class="nt98-stage-voice-card-avatar"
+                              style={{ 'background-color': m.avatarColor || '#2bd968' }}
+                            >
+                              {monogramOf(m.displayName, m.handle)}
+                            </span>
+                            <div class="nt98-stage-voice-card-meta">
+                              <span
+                                class="nt98-ellipsis"
+                                style={{
+                                  'font-size': '0.78rem',
+                                  'font-weight': '700',
+                                  color: 'var(--nt98-ui-text-bright)',
+                                }}
+                              >
+                                {m.displayName}
+                              </span>
+                              <span
+                                class="nt98-ellipsis"
+                                style={{
+                                  'font-size': '0.68rem',
+                                  color: m.micMuted
+                                    ? 'var(--nt98-status-danger)'
+                                    : m.speaking
+                                      ? 'var(--nt98-status-accent)'
+                                      : 'var(--nt98-ui-muted)',
+                                }}
+                              >
+                                {m.micMuted
+                                  ? 'Mic Muted'
+                                  : m.speakerDeafened
+                                    ? 'Audio Deafened'
+                                    : m.speaking
+                                      ? 'Live Audio Active'
+                                      : 'Connected'}
+                              </span>
+                            </div>
+                            <Nt98Icon name={m.micMuted ? 'mic-off' : 'mic'} />
+                          </div>
+                        )}
+                      </For>
+                    </div>
+
+                    <Show when={snapshot().cameraActive || snapshot().screenActive}>
+                      <div style={{ 'font-size': '0.72rem', color: 'var(--nt98-ui-muted)' }}>
+                        Connecting local video stream...
+                      </div>
+                    </Show>
+                  </div>
+                </Show>
               }
             >
               <div
@@ -426,6 +633,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
               <button
                 type="button"
                 class={`win98-btn ${fitMode() === 'cover' ? 'is-active' : ''}`}
+                aria-pressed={fitMode() === 'cover'}
                 onClick={() => setFitMode((m) => (m === 'contain' ? 'cover' : 'contain'))}
               >
                 {fitMode() === 'contain' ? 'Fit' : 'Fill'}
@@ -433,23 +641,37 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
               <button
                 type="button"
                 class={`win98-btn ${snapshot().micMuted ? 'win98-btn-danger is-active' : ''}`}
+                aria-pressed={snapshot().micMuted}
                 onClick={() => sendChildAction?.('toggle-mic')}
               >
-                {snapshot().micMuted ? '🎤 Unmute' : '🎤 Mute'}
+                <Nt98Icon name={snapshot().micMuted ? 'mic-off' : 'mic'} />{' '}
+                {snapshot().micMuted ? 'Unmute' : 'Mute'}
               </button>
               <button
                 type="button"
                 class={`win98-btn ${snapshot().speakerDeafened ? 'win98-btn-danger is-active' : ''}`}
+                aria-pressed={snapshot().speakerDeafened}
                 onClick={() => sendChildAction?.('toggle-deafen')}
               >
-                {snapshot().speakerDeafened ? '🔇 Undeafen' : '🔊 Deafen'}
+                <Nt98Icon name={snapshot().speakerDeafened ? 'speaker-off' : 'speaker'} />{' '}
+                {snapshot().speakerDeafened ? 'Undeafen' : 'Deafen'}
               </button>
               <button
                 type="button"
                 class={`win98-btn ${snapshot().cameraActive ? 'win98-btn-primary is-active' : ''}`}
+                aria-pressed={snapshot().cameraActive}
                 onClick={() => sendChildAction?.('toggle-cam')}
               >
-                {snapshot().cameraActive ? '📹 Cam On' : '📹 Camera'}
+                <Nt98Icon name="video" /> {snapshot().cameraActive ? 'Cam On' : 'Camera'}
+              </button>
+              <button
+                type="button"
+                class={`win98-btn ${snapshot().screenActive ? 'win98-btn-amber is-active' : ''}`}
+                aria-pressed={snapshot().screenActive}
+                onClick={() => sendChildAction?.('toggle-screen')}
+              >
+                <Nt98Icon name={snapshot().screenActive ? 'monitor-live' : 'monitor'} />{' '}
+                {snapshot().screenActive ? 'Stop Share' : 'Screen Share'}
               </button>
               <Show when={snapshot().callActive}>
                 <button
@@ -457,7 +679,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
                   class="win98-btn win98-btn-danger"
                   onClick={() => sendChildAction?.('hang-up')}
                 >
-                  ☎ Hang Up
+                  <Nt98Icon name="phone-off" /> Hang Up
                 </button>
               </Show>
             </div>
@@ -466,11 +688,45 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
 
         {/* CHAT POP-OUT */}
         <Show when={props.kind === 'chat'}>
-          <div class="nt98-popout-chat-wrap">
+          <div
+            class="nt98-popout-chat-wrap"
+            onDragOver={(e) => {
+              if (e.dataTransfer?.types.includes('Files')) {
+                e.preventDefault();
+                setFileDropHover(true);
+              }
+            }}
+            onDragLeave={(e) => {
+              const next = e.relatedTarget as Node | null;
+              if (!next || !e.currentTarget.contains(next)) {
+                setFileDropHover(false);
+              }
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              setFileDropHover(false);
+              forwardFileToMain(e.dataTransfer?.files?.[0]);
+            }}
+          >
+            <input
+              ref={chatFileInputRef}
+              type="file"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                forwardFileToMain(e.currentTarget.files?.[0]);
+                e.currentTarget.value = '';
+              }}
+            />
+
             <div ref={logScrollRef} class="nt98-historic-log win98-inset">
               <For each={chatMessages()}>
                 {(msg, idx) => (
-                  <div class="nt98-msg-row">
+                  <div
+                    ref={(el) =>
+                      observePopoutMessageRow(el, msg.channelId || props.targetId, msg.id)
+                    }
+                    class="nt98-msg-row"
+                  >
                     <div class="nt98-msg-main">
                       <span class="nt98-msg-ts">[{msg.timestampHms}]</span>
                       <span class={`nt98-msg-handle ${msg.isSelf ? 'is-self' : ''}`}>
@@ -552,6 +808,9 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
                             <span class="nt98-retro-dot">.</span>
                             <span class="nt98-retro-dot">.</span>
                           </span>
+                          <Show when={stream.isBackspace}>
+                            <span class="nt98-live-backspace-tag">BACKSPACE</span>
+                          </Show>
                         </div>
                       )}
                     </For>
@@ -581,6 +840,18 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
                   spellcheck={false}
                 />
               </div>
+
+              <button
+                type="button"
+                class="win98-btn"
+                onClick={() => chatFileInputRef?.click()}
+                aria-label="Send Encrypted File"
+                data-tip-title="Send Encrypted File (Direct P2P)"
+                data-tip="Pick any file to stream directly peer-to-peer with zero cloud storage."
+              >
+                <Nt98Icon name="paperclip" />
+              </button>
+
               <button type="submit" class="win98-btn win98-btn-primary">
                 Send ↵
               </button>
@@ -591,47 +862,144 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
         {/* FILES POP-OUT */}
         <Show when={props.kind === 'files'}>
           <div class="nt98-popout-files-wrap win98-inset">
-            <div class="nt98-sidebar-section-label">
-              Zero-Cache P2P BLAKE3 Bao Transfers ({activeTransfers().length} active)
+            <input
+              ref={filesPickerRef}
+              type="file"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                forwardFileToMain(e.currentTarget.files?.[0]);
+                e.currentTarget.value = '';
+              }}
+            />
+
+            <div class="nt98-filehub-head">
+              <strong>
+                <Nt98Icon name="folder" /> P2P File Share ({activeTransfers().length} active)
+              </strong>
+              <span class="nt98-filehub-target">→ {chatChannelName()}</span>
             </div>
+
+            <div
+              class={`nt98-filehub-drop win98-inset ${fileDropHover() ? 'is-hover' : ''}`}
+              onDragOver={(e) => {
+                if (e.dataTransfer?.types.includes('Files')) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setFileDropHover(true);
+                }
+              }}
+              onDragLeave={(e) => {
+                const next = e.relatedTarget as Node | null;
+                if (!next || !e.currentTarget.contains(next)) {
+                  setFileDropHover(false);
+                }
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setFileDropHover(false);
+                forwardFileToMain(e.dataTransfer?.files?.[0]);
+              }}
+            >
+              <div class="nt98-filehub-drop-title">Drag &amp; drop a file here</div>
+              <div class="nt98-filehub-drop-sub">
+                Direct peer-to-peer · end-to-end encrypted · zero cloud storage
+              </div>
+              <button
+                type="button"
+                class="win98-btn win98-btn-primary"
+                onClick={() => filesPickerRef?.click()}
+              >
+                Select File to Send (Direct P2P)
+              </button>
+            </div>
+
             <Show
               when={activeTransfers().length > 0}
               fallback={
-                <div class="nt98-popout-waiting">
-                  <strong>No active P2P transfers</strong>
-                  <span>
-                    Drop a file in the main AGORA98 window to monitor real-time zero-cache P2P
-                    progress here. Completed transfers vanish automatically.
-                  </span>
+                <div class="nt98-filehub-empty">
+                  No active P2P transfers. Completed transfers vanish automatically with zero file
+                  history left behind.
                 </div>
               }
             >
-              <For each={activeTransfers()}>
-                {(t) => {
-                  const ratio = () => (t.total_bytes > 0 ? t.transferred_bytes / t.total_bytes : 0);
-                  return (
-                    <div class="nt98-p2p-widget">
-                      <div class="nt98-p2p-top">
-                        <strong>{t.file_name}</strong>
-                        <span style={{ color: 'var(--nt98-status-accent)' }}>
+              <div class="nt98-filehub-list" role="list" aria-label="Active file transfers">
+                <For each={activeTransfers()}>
+                  {(t) => (
+                    <div class="nt98-filehub-card win98-outset-thin" role="listitem">
+                      <div class="nt98-filehub-card-top">
+                        <strong
+                          class="nt98-filehub-file"
+                          title={t.file_name}
+                          style={{
+                            'min-width': '0',
+                            'overflow-wrap': 'anywhere',
+                            'word-break': 'break-word',
+                          }}
+                        >
+                          {t.file_name}
+                        </strong>
+                        <span class="nt98-filehub-size">
                           {formatBytes(t.transferred_bytes)} / {formatBytes(t.total_bytes)}
                         </span>
                       </div>
-                      <div class="nt98-p2p-ascii-bar">{asciiBar(ratio())}</div>
-                      <div class="nt98-p2p-meta-grid">
-                        <span>Rate: {t.throughput_mbps.toFixed(1)} MB/s</span>
-                        <span>Peers: {t.active_peers}</span>
-                        <span>Cache: 0 B</span>
-                        <span>Bao: {t.blake3_bao_root_hex.slice(0, 16)}…</span>
+                      <div class="nt98-filehub-phase">
+                        {phaseLabel(t)}
+                        <Show when={t.sender_handle}> · @{t.sender_handle}</Show>
+                      </div>
+                      <div class="nt98-filehub-bar" aria-label="Transfer progress">
+                        <div
+                          class="nt98-filehub-bar-fill"
+                          style={{ width: `${ratioPct(t).toFixed(1)}%` }}
+                        />
+                        <span class="nt98-filehub-bar-text">{ratioPct(t).toFixed(1)}%</span>
+                      </div>
+                      <div class="nt98-filehub-meta">
+                        <span>{t.throughput_mbps.toFixed(1)} MB/s</span>
+                        <span>
+                          {t.chunks_done ?? 0}/{t.total_chunks ?? '?'} chunks · Cache: 0 B
+                        </span>
+                      </div>
+                      <Show when={t.status_note}>
+                        <div class="nt98-filehub-note">{t.status_note}</div>
+                      </Show>
+                      <div class="nt98-filehub-actions">
+                        <Show when={t.can_accept}>
+                          <button
+                            type="button"
+                            class="win98-btn win98-btn-green"
+                            onClick={() =>
+                              sendChildAction?.('accept-transfer', {
+                                transferId: t.transfer_id,
+                                channelId: props.targetId,
+                              })
+                            }
+                          >
+                            Accept &amp; Save
+                          </button>
+                        </Show>
+                        <button
+                          type="button"
+                          class="win98-btn win98-btn-danger"
+                          onClick={() =>
+                            sendChildAction?.('abort-transfer', {
+                              transferId: t.transfer_id,
+                              channelId: props.targetId,
+                            })
+                          }
+                        >
+                          Cancel
+                        </button>
                       </div>
                     </div>
-                  );
-                }}
-              </For>
+                  )}
+                </For>
+              </div>
             </Show>
           </div>
         </Show>
       </div>
+
       <Show when={isTauri}>
         <div
           class="nt98-popout-resize-grip"

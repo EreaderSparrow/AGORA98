@@ -18,6 +18,7 @@ import {
   runtimeTelemetry,
   setCryptoModalOpen,
   testUnauthorizedKick,
+  userPrefs,
 } from '../state/consoleStore';
 import { EXCLUDED_PLATFORMS, MLS_EXPORTER_LABELS, SUPPORTED_PLATFORMS } from '../types/nt98';
 
@@ -32,6 +33,16 @@ function isTopmostDialog(el: HTMLElement | undefined): boolean {
 
 export const CryptoInspectorModal: Component = () => {
   let dialogRef: HTMLDivElement | undefined;
+
+  const showLabMutationControls = () => {
+    if (Boolean(userPrefs().demoBotEnabled)) return true;
+    if (typeof window === 'undefined') return false;
+    try {
+      return new URLSearchParams(window.location.search).get('lab') === '1';
+    } catch {
+      return false;
+    }
+  };
 
   createEffect(() => {
     if (!cryptoModalOpen()) return;
@@ -218,14 +229,16 @@ export const CryptoInspectorModal: Component = () => {
                   1. Canonical MLS Exporter Secrets (WebCrypto HKDF-SHA256 — #{activeChannel().name}{' '}
                   E#{activeChannel().mlsEpoch})
                 </span>
-                <button
-                  type="button"
-                  class="win98-btn win98-btn-green"
-                  style={mobileActionBtnStyle()}
-                  onClick={() => void rotateCurrentChannelEpoch(true)}
-                >
-                  Commit Mod Epoch Ratchet → E#{activeChannel().mlsEpoch + 1}
-                </button>
+                <Show when={showLabMutationControls()}>
+                  <button
+                    type="button"
+                    class="win98-btn win98-btn-green"
+                    style={mobileActionBtnStyle()}
+                    onClick={() => void rotateCurrentChannelEpoch(true)}
+                  >
+                    Commit Mod Epoch Ratchet → E#{activeChannel().mlsEpoch + 1}
+                  </button>
+                </Show>
               </div>
 
               <div
@@ -292,32 +305,34 @@ export const CryptoInspectorModal: Component = () => {
                 <span class="nt98-fieldset-title" style={{ margin: 0 }}>
                   2. Phase 1 Cryptographic RBAC Enforcement (nt98_acl_tree Extension 0xF998)
                 </span>
-                <div
-                  style={{
-                    display: 'flex',
-                    'flex-direction': isMobileViewport() ? 'column' : 'row',
-                    gap: '6px',
-                    'flex-wrap': 'wrap',
-                    width: isMobileViewport() ? '100%' : undefined,
-                  }}
-                >
-                  <button
-                    type="button"
-                    class="win98-btn win98-btn-danger"
-                    style={mobileActionBtnStyle()}
-                    onClick={testUnauthorizedKick}
+                <Show when={showLabMutationControls()}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      'flex-direction': isMobileViewport() ? 'column' : 'row',
+                      gap: '6px',
+                      'flex-wrap': 'wrap',
+                      width: isMobileViewport() ? '100%' : undefined,
+                    }}
                   >
-                    Test Unauthorized Kick
-                  </button>
-                  <button
-                    type="button"
-                    class="win98-btn win98-btn-green"
-                    style={mobileActionBtnStyle()}
-                    onClick={() => void rotateCurrentChannelEpoch(true)}
-                  >
-                    Authorized Mod Epoch Commit
-                  </button>
-                </div>
+                    <button
+                      type="button"
+                      class="win98-btn win98-btn-danger"
+                      style={mobileActionBtnStyle()}
+                      onClick={testUnauthorizedKick}
+                    >
+                      Test Unauthorized Kick
+                    </button>
+                    <button
+                      type="button"
+                      class="win98-btn win98-btn-green"
+                      style={mobileActionBtnStyle()}
+                      onClick={() => void rotateCurrentChannelEpoch(true)}
+                    >
+                      Authorized Mod Epoch Commit
+                    </button>
+                  </div>
+                </Show>
               </div>
 
               <div
@@ -499,14 +514,16 @@ export const CryptoInspectorModal: Component = () => {
                 <span class="nt98-fieldset-title" style={{ margin: 0 }}>
                   4. KeystrokeDatagramV1 Live Packet Dissector (26B AAD + Stateless Nonce)
                 </span>
-                <button
-                  type="button"
-                  class="win98-btn"
-                  style={mobileActionBtnStyle()}
-                  onClick={injectStaleOutOfOrderBurst}
-                >
-                  Test O(1) Stale Seq Drop
-                </button>
+                <Show when={showLabMutationControls()}>
+                  <button
+                    type="button"
+                    class="win98-btn"
+                    style={mobileActionBtnStyle()}
+                    onClick={injectStaleOutOfOrderBurst}
+                  >
+                    Test O(1) Stale Seq Drop
+                  </button>
+                </Show>
               </div>
 
               <Show

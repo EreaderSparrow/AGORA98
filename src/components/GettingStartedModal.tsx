@@ -9,10 +9,8 @@ import {
   createSignal,
   onCleanup,
 } from 'solid-js';
-import { setupLocalPrivateRelay } from '../bridge/autoUpdater';
 import {
   closeGettingStartedModal,
-  connectToRelayEndpoint,
   createServerOneClick,
   gettingStartedModalOpen,
   gettingStartedTab,
@@ -30,7 +28,6 @@ import {
 import {
   APP_VERSION,
   GITHUB_LATEST_RELEASE_URL,
-  type LocalRelaySetupStatus,
 } from '../types/nt98';
 
 const FOCUSABLE_SELECTOR =
@@ -119,6 +116,7 @@ export const GettingStartedModal: Component = () => {
   } | null>(null);
   const [createError, setCreateError] = createSignal<string | null>(null);
   const [inviteCopied, setInviteCopied] = createSignal<boolean>(false);
+  const [revealInviteKey, setRevealInviteKey] = createSignal<boolean>(false);
 
   // Tab 2: Join a Friend's Server
   const [joinInviteInput, setJoinInviteInput] = createSignal<string>('');
@@ -133,12 +131,10 @@ export const GettingStartedModal: Component = () => {
   } | null>(null);
   const [downloadLinkCopied, setDownloadLinkCopied] = createSignal<boolean>(false);
   const [desktopDownloadsOpen, setDesktopDownloadsOpen] = createSignal<boolean>(false);
-  const [selfHostOpen, setSelfHostOpen] = createSignal<boolean>(false);
-  const [localRelayBusy, setLocalRelayBusy] = createSignal<boolean>(false);
-  const [localRelayStatus, setLocalRelayStatus] = createSignal<LocalRelaySetupStatus | null>(null);
 
   createEffect(() => {
     if (!gettingStartedModalOpen()) return;
+    setRevealInviteKey(false);
     const prevFocus =
       typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
     if (prevFocus && (!dialogRef || !dialogRef.contains(prevFocus))) {
@@ -224,6 +220,7 @@ export const GettingStartedModal: Component = () => {
     setCreateError(null);
     setCreatingServer(true);
     setInviteCopied(false);
+    setRevealInviteKey(false);
     try {
       const res = await createServerOneClick(trimmed);
       setCreatedResult({
@@ -318,19 +315,6 @@ export const GettingStartedModal: Component = () => {
     if (ok) {
       setDownloadLinkCopied(true);
       window.setTimeout(() => setDownloadLinkCopied(false), 2600);
-    }
-  };
-
-  const handleSetupLocalRelay = async () => {
-    setLocalRelayBusy(true);
-    try {
-      const st = await setupLocalPrivateRelay();
-      setLocalRelayStatus(st);
-      if (st.running && st.localEndpoint) {
-        await connectToRelayEndpoint(st.localEndpoint);
-      }
-    } finally {
-      setLocalRelayBusy(false);
     }
   };
 
@@ -731,7 +715,16 @@ export const GettingStartedModal: Component = () => {
                             class="nt98-invite-uri-code"
                             style={{ color: 'var(--nt98-ui-text)' }}
                           >
-                            {created().inviteUri}
+                            {(() => {
+                              const uri = created().inviteUri;
+                              if (revealInviteKey()) return uri;
+                              const idx = uri.indexOf('#k=');
+                              if (idx === -1) return uri;
+                              const prefix = uri.slice(0, idx + 3);
+                              const keyPart = uri.slice(idx + 3);
+                              if (keyPart.length <= 10) return `${prefix}••••••••`;
+                              return `${prefix}${keyPart.slice(0, 6)}•••••••••••••••••••••••••••••••${keyPart.slice(-4)}`;
+                            })()}
                           </code>
                         </div>
 
@@ -768,6 +761,27 @@ export const GettingStartedModal: Component = () => {
                             {inviteCopied()
                               ? '✓ Invite Code Copied!'
                               : 'Copy Invite Code for Friends'}
+                          </button>
+
+                          <button
+                            type="button"
+                            class="win98-btn"
+                            aria-pressed={revealInviteKey()}
+                            style={
+                              isMobileViewport()
+                                ? {
+                                    padding: '10px 12px',
+                                    'min-height': '44px',
+                                    width: '100%',
+                                    'font-size': '13px',
+                                  }
+                                : { padding: '0.4rem 0.75rem', 'font-size': '0.78rem' }
+                            }
+                            onClick={() => setRevealInviteKey((v) => !v)}
+                            data-tip-title="Show or Mask Secret Key"
+                            data-tip="Reveal or mask the 256-bit #k= encryption key on screen (Copy Invite Code always copies the full link)."
+                          >
+                            {revealInviteKey() ? 'Hide Key' : 'Show Key'}
                           </button>
 
                           <button
@@ -1341,121 +1355,55 @@ export const GettingStartedModal: Component = () => {
                     </button>
                   </div>
 
-                  {/* Collapsible Advanced: Self-Host Private Relay */}
+                  {/* Custom / Local LAN Relay Redirect to Settings -> Network */}
                   <div
-                    class="nt98-fieldset"
                     style={{
+                      display: 'flex',
+                      'flex-direction': isMobileViewport() ? 'column' : 'row',
+                      'justify-content': 'space-between',
+                      'align-items': isMobileViewport() ? 'stretch' : 'center',
+                      gap: '8px',
+                      'flex-wrap': 'wrap',
+                      padding: '8px 10px',
                       'background-color': 'var(--nt98-ui-panel)',
-                      'border-color': 'var(--nt98-ui-bevel-hi)',
-                      padding: '6px 10px',
+                      border: '1px solid var(--nt98-ui-bevel-hi)',
                     }}
                   >
+                    <div
+                      style={{
+                        'font-size': isMobileViewport() ? '11px' : '0.74rem',
+                        color: 'var(--nt98-ui-muted)',
+                      }}
+                    >
+                      <strong style={{ color: 'var(--nt98-ui-text)' }}>
+                        Want a custom or offline LAN relay?
+                      </strong>{' '}
+                      Manage relay endpoints and 1-click local LAN hosting in Network Settings.
+                    </div>
                     <button
                       type="button"
                       class="win98-btn"
-                      style={{
-                        width: '100%',
-                        'justify-content': 'space-between',
-                        padding: isMobileViewport() ? '8px 10px' : '0.35rem 0.55rem',
-                        'min-height': isMobileViewport() ? '44px' : undefined,
-                        'font-size': isMobileViewport() ? '12px' : '0.76rem',
-                        'white-space': 'normal',
-                        'text-align': 'left',
-                      }}
-                      onClick={() => setSelfHostOpen((v) => !v)}
-                      data-tip-title="Advanced: Self-Host a Private Relay"
-                      data-tip="Optional for power users or LAN parties who want to run their own local blind relay instead of the free Cloud Relay."
-                    >
-                      <span>
-                        {isMobileViewport()
-                          ? 'Advanced: Custom or LAN Relay Options'
-                          : 'Advanced: Self-Host a Private Relay in 1 Click'}
-                      </span>
-                      <span>{selfHostOpen() ? '▲ Hide' : '▼ Expand'}</span>
-                    </button>
-
-                    <Show when={selfHostOpen()}>
-                      <div
-                        style={{
-                          'margin-top': '8px',
-                          display: 'flex',
-                          'flex-direction': 'column',
-                          gap: '8px',
-                        }}
-                      >
-                        <div
-                          style={{
-                            'font-size': isMobileViewport() ? '11px' : '0.74rem',
-                            color: 'var(--nt98-ui-muted)',
-                          }}
-                        >
-                          {isMobileViewport()
-                            ? 'Most users should stay on the built-in 24/7 Cloud Relay. To connect this Android device to a LAN or self-hosted relay, open Network Settings below:'
-                            : 'Most users should stay on the built-in 24/7 Cloud Relay. If you want an offline LAN-only relay on this machine (127.0.0.1:4198), click below:'}
-                        </div>
-
-                        <div
-                          style={{
-                            display: 'flex',
-                            'flex-direction': isMobileViewport() ? 'column' : 'row',
-                            gap: '8px',
-                            'flex-wrap': 'wrap',
-                          }}
-                        >
-                          <Show when={!isMobileViewport()}>
-                            <button
-                              type="button"
-                              class="win98-btn"
-                              style={{ 'font-size': '0.76rem' }}
-                              disabled={localRelayBusy()}
-                              onClick={() => void handleSetupLocalRelay()}
-                              data-tip-title="1-Click Setup Private Local Relay"
-                              data-tip="Launch or probe a local blind relay on http://127.0.0.1:4198 and connect to it."
-                            >
-                              {localRelayBusy()
-                                ? 'Starting Local Relay...'
-                                : '1-Click Setup Private Local Relay'}
-                            </button>
-                          </Show>
-
-                          <button
-                            type="button"
-                            class="win98-btn"
-                            style={
-                              isMobileViewport()
-                                ? { 'min-height': '44px', width: '100%', 'font-size': '13px' }
-                                : { 'font-size': '0.76rem' }
+                      style={
+                        isMobileViewport()
+                          ? {
+                              'min-height': '44px',
+                              width: '100%',
+                              'font-size': '13px',
+                              'white-space': 'normal',
                             }
-                            onClick={() => {
-                              batch(() => {
-                                closeGettingStartedModal();
-                                openSettingsModal('network');
-                              });
-                            }}
-                            data-tip-title="Open Network Settings"
-                            data-tip="Configure custom relay URLs and WebRTC peer settings in Settings → Servers & Network."
-                          >
-                            Open Servers &amp; Network Settings
-                          </button>
-                        </div>
-
-                        <Show when={localRelayStatus()}>
-                          {(st) => (
-                            <div
-                              class={`nt98-rbac-verdict ${st().running ? 'is-ok' : ''}`}
-                              style={{ 'font-size': isMobileViewport() ? '11px' : '0.74rem' }}
-                            >
-                              <strong>
-                                {st().running
-                                  ? `✓ LOCAL RELAY RUNNING (${st().localEndpoint})`
-                                  : `LOCAL RELAY (${st().localEndpoint})`}
-                              </strong>{' '}
-                              — {st().detail}
-                            </div>
-                          )}
-                        </Show>
-                      </div>
-                    </Show>
+                          : { 'font-size': '0.76rem' }
+                      }
+                      onClick={() => {
+                        batch(() => {
+                          closeGettingStartedModal();
+                          openSettingsModal('network');
+                        });
+                      }}
+                      data-tip-title="Open Network Settings"
+                      data-tip="Close this guide and open Settings → Servers & Network to configure a custom or local LAN relay."
+                    >
+                      Configure Custom or Local LAN Relay in Network Settings →
+                    </button>
                   </div>
                 </div>
               </Match>
@@ -1485,7 +1433,7 @@ export const GettingStartedModal: Component = () => {
             >
               {isMobileViewport()
                 ? 'Reopen anytime from Servers or Profile settings.'
-                : 'You can reopen this guide anytime from ? Quick Guide in the title bar.'}
+                : 'You can reopen this guide anytime from Help → Quick Start Guide (F1).'}
             </span>
             <button
               type="button"

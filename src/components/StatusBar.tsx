@@ -6,7 +6,6 @@ import {
   openSettingsModal,
   relayStatus,
   runtimeTelemetry,
-  setRelayModalOpen,
   uiScale,
   updateCheckState,
   webrtcStats,
@@ -34,18 +33,18 @@ export const StatusBar: Component = () => {
         class="nt98-status-cell win98-inset-panel nt98-status-clickable"
         role="button"
         tabIndex={0}
-        onClick={() => setRelayModalOpen(true)}
+        onClick={() => openSettingsModal('network')}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            setRelayModalOpen(true);
+            openSettingsModal('network');
           }
         }}
         data-tip-title="Relay Connection Status"
         data-tip={
           relayStatus().mode === 'LIVE'
-            ? `Connected to zero-plaintext relay (${relayStatus().baseUrl ?? 'Cloud Relay'}). Click to copy invites or change relay.`
-            : 'Not connected to a relay right now. Click to reconnect to the built-in Cloud Relay or self-host.'
+            ? `Connected to zero-plaintext relay (${relayStatus().baseUrl ?? 'Cloud Relay'}). Click to open Relay & Network settings.`
+            : 'Not connected to a relay right now. Click to open Relay & Network settings.'
         }
       >
         <span
@@ -73,7 +72,6 @@ export const StatusBar: Component = () => {
         <span class="nt98-ellipsis">
           {onlineCount()} online
           {totalCount() > onlineCount() ? ` / ${totalCount()}` : ''}
-          {webrtcStats().connectedPeers > 0 ? ` · ${webrtcStats().connectedPeers} P2P` : ''}
         </span>
       </div>
 

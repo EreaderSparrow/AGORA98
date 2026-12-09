@@ -1,9 +1,11 @@
-import { type Component, For, Show, createSignal, onCleanup, onMount } from 'solid-js';
+import { type Component, For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 import {
   availableCameras,
   availableMics,
   availableSpeakers,
   callActive,
+  callSession,
+  connectedVoiceRoomId,
   deviceState,
   hangUpCall,
   liveScreenStats,
@@ -12,6 +14,7 @@ import {
   openSettingsModal,
   refreshHardwareDevices,
   saveUserProfile,
+  servers,
   setScreenShareModalOpen,
   stopUncappedScreenShare,
   toggleCameraActive,
@@ -21,6 +24,7 @@ import {
   userProfile,
 } from '../state/consoleStore';
 import type { UserPresenceStatus } from '../types/nt98';
+import { Nt98Icon } from './Nt98Icons';
 
 type DevicePopoverKind = 'mic' | 'speaker' | 'camera' | null;
 
@@ -32,7 +36,7 @@ const PRESENCE_OPTIONS: Array<{ value: UserPresenceStatus; label: string }> = [
 ];
 
 function presenceDotColor(status: UserPresenceStatus | undefined): string {
-  if (status === 'invisible') return '#6a6a6a';
+  if (status === 'invisible') return 'var(--nt98-ui-dim)';
   if (status === 'idle') return 'var(--nt98-status-warn, #d8a234)';
   if (status === 'dnd') return 'var(--nt98-status-danger, #e05252)';
   return 'var(--nt98-status-accent, #2bd968)';
@@ -50,6 +54,32 @@ function initialsOf(name: string, handle: string): string {
 export const UserProfileHardwareDock: Component = () => {
   const [openPopover, setOpenPopover] = createSignal<DevicePopoverKind>(null);
   let dockRef: HTMLDivElement | undefined;
+
+  const activeCallTargetLabel = createMemo(() => {
+    const sess = callSession();
+    const roomId = connectedVoiceRoomId() || sess.roomId;
+    if (roomId?.startsWith('dm:')) {
+      const myH = localHandle();
+      const peer =
+        sess.peerHandle ||
+        roomId
+          .split(':')
+          .slice(1)
+          .find((h) => h && h !== myH) ||
+        'peer';
+      return sess.phase === 'outgoing_ringing' ? `Calling @${peer}...` : `Call with @${peer}`;
+    }
+    if (roomId) {
+      for (const srv of servers()) {
+        const vr = srv.voiceRooms.find((v) => v.id === roomId);
+        if (vr) return `${vr.name} — ${srv.name}`;
+      }
+      return 'Voice Room';
+    }
+    if (liveScreenStats().active) return 'Screen Share Live';
+    if (localCameraStream()) return 'Camera Active';
+    return 'Call Connected';
+  });
 
   const togglePopover = (kind: Exclude<DevicePopoverKind, null>) => {
     setOpenPopover((prev) => {
@@ -244,21 +274,30 @@ export const UserProfileHardwareDock: Component = () => {
         </div>
       </Show>
 
-      {/* Active Voice / Video Call Status Row */}
+      {/* Active Voice / Video Call Status Row — Exact Active Call Target */}
       <Show when={callActive()}>
         <div class="nt98-user-dock-call-bar">
-          <span class="nt98-ellipsis" style={{ color: 'var(--nt98-status-accent)', 'font-weight': '700' }}>
-            🔊 Call Connected
+          <span
+            class="nt98-ellipsis"
+            style={{ color: 'var(--nt98-status-accent)', 'font-weight': '700' }}
+            title={activeCallTargetLabel()}
+          >
+            <Nt98Icon name="speaker" /> {activeCallTargetLabel()}
           </span>
           <button
             type="button"
             class="win98-btn win98-btn-danger"
-            style={{ '--nt98-btn-py': '1px', '--nt98-btn-px': '6px', 'font-size': '0.66rem', 'flex-shrink': 0 }}
+            style={{
+              '--nt98-btn-py': '1px',
+              '--nt98-btn-px': '6px',
+              'font-size': '0.66rem',
+              'flex-shrink': 0,
+            }}
             onClick={() => hangUpCall()}
             data-tip-title="Disconnect Call"
-            data-tip="Leave the active voice or video call."
+            data-tip={`Leave ${activeCallTargetLabel()}.`}
           >
-            ☎ End
+            <Nt98Icon name="phone-off" /> End
           </button>
         </div>
       </Show>
@@ -338,7 +377,7 @@ export const UserProfileHardwareDock: Component = () => {
         </div>
       </div>
 
-      {/* Unified Hardware Controls: Mic ▾ | Spk ▾ | Cam ▾ | 🖥 Screen Share | ⚙ Settings */}
+      {/* Unified Hardware Controls: Mic | Spk | Cam | Screen Share | Settings (Monochrome SVG Icons) */}
       <div class="nt98-user-dock-controls">
         <div class="nt98-split-btn">
           <button
@@ -347,16 +386,18 @@ export const UserProfileHardwareDock: Component = () => {
               deviceState().micMuted ? 'win98-btn-danger is-active' : ''
             }`}
             onClick={toggleMicMute}
+            aria-pressed={deviceState().micMuted}
             aria-label={deviceState().micMuted ? 'Unmute Microphone' : 'Mute Microphone'}
             data-tip-title={deviceState().micMuted ? 'Microphone Muted' : 'Microphone Active'}
             data-tip="Click to mute or unmute your microphone."
           >
-            {deviceState().micMuted ? 'Mic✕' : 'Mic'}
+            <Nt98Icon name={deviceState().micMuted ? 'mic-off' : 'mic'} />
           </button>
           <button
             type="button"
             class={`win98-btn nt98-split-btn-caret ${openPopover() === 'mic' ? 'is-active' : ''}`}
             onClick={() => togglePopover('mic')}
+            aria-expanded={openPopover() === 'mic'}
             aria-label="Choose Microphone Device"
             data-tip-title="Choose Microphone"
             data-tip="Quickly switch between your connected microphones."
@@ -372,11 +413,12 @@ export const UserProfileHardwareDock: Component = () => {
               deviceState().speakerDeafened ? 'win98-btn-danger is-active' : ''
             }`}
             onClick={toggleSpeakerDeafen}
+            aria-pressed={deviceState().speakerDeafened}
             aria-label={deviceState().speakerDeafened ? 'Undeafen Audio' : 'Deafen Audio'}
             data-tip-title={deviceState().speakerDeafened ? 'Audio Deafened' : 'Speakers Active'}
             data-tip="Click to silence or restore all incoming voice audio."
           >
-            {deviceState().speakerDeafened ? 'Spk✕' : 'Spk'}
+            <Nt98Icon name={deviceState().speakerDeafened ? 'speaker-off' : 'speaker'} />
           </button>
           <button
             type="button"
@@ -384,6 +426,7 @@ export const UserProfileHardwareDock: Component = () => {
               openPopover() === 'speaker' ? 'is-active' : ''
             }`}
             onClick={() => togglePopover('speaker')}
+            aria-expanded={openPopover() === 'speaker'}
             aria-label="Choose Speaker Device"
             data-tip-title="Choose Speaker Output"
             data-tip="Quickly switch between your headphones and speakers."
@@ -399,11 +442,12 @@ export const UserProfileHardwareDock: Component = () => {
               localCameraStream() ? 'win98-btn-primary is-active' : ''
             }`}
             onClick={() => void toggleCameraActive()}
+            aria-pressed={Boolean(localCameraStream())}
             aria-label={localCameraStream() ? 'Turn Off Camera' : 'Turn On Camera'}
             data-tip-title={localCameraStream() ? 'Camera On' : 'Camera Off'}
             data-tip="Click to turn your webcam on or off."
           >
-            {localCameraStream() ? 'Cam●' : 'Cam'}
+            <Nt98Icon name={localCameraStream() ? 'video' : 'video-off'} />
           </button>
           <button
             type="button"
@@ -411,6 +455,7 @@ export const UserProfileHardwareDock: Component = () => {
               openPopover() === 'camera' ? 'is-active' : ''
             }`}
             onClick={() => togglePopover('camera')}
+            aria-expanded={openPopover() === 'camera'}
             aria-label="Choose Camera Device"
             data-tip-title="Choose Camera"
             data-tip="Quickly switch between your connected webcams."
@@ -428,6 +473,7 @@ export const UserProfileHardwareDock: Component = () => {
             if (liveScreenStats().active) void stopUncappedScreenShare();
             else setScreenShareModalOpen(true);
           }}
+          aria-pressed={liveScreenStats().active}
           aria-label={liveScreenStats().active ? 'Stop Screen Share' : 'Share Screen'}
           data-tip-title={liveScreenStats().active ? 'Stop Sharing Screen' : 'Share Screen'}
           data-tip={
@@ -436,7 +482,7 @@ export const UserProfileHardwareDock: Component = () => {
               : 'Pick a screen or window to share live up to 240 FPS.'
           }
         >
-          {liveScreenStats().active ? '🖥●' : '🖥'}
+          <Nt98Icon name={liveScreenStats().active ? 'monitor-live' : 'monitor'} />
         </button>
 
         <button
@@ -447,7 +493,7 @@ export const UserProfileHardwareDock: Component = () => {
           data-tip-title="Settings"
           data-tip="Configure profile, microphone, speakers, camera, screen share, theme, UI scale, network, and updates."
         >
-          ⚙
+          <Nt98Icon name="settings" />
         </button>
       </div>
     </div>

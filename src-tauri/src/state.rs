@@ -1,15 +1,26 @@
 //! Thread-safe Tauri v2 application state (`Nt98AppState`) and canonical IPC DTOs.
 //!
 //! Coordinates the MLS group engine, SFrame 3-epoch media key ring, unreliable
-//! keystroke datagram engine, zero-cache 100GB+ P2P Bao manager, uncapped
-//! hardware media pipeline, and gaming tray WebView suspension telemetry.
+//! keystroke datagram engine, zero-cache 100GB+ P2P Bao manager, direct positional
+//! P2P Downloads writer, uncapped hardware media pipeline, local relay child lifecycle,
+//! and real OS process RSS/CPU telemetry.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(target_os = "ios")]
+compile_error!("NT98 explicitly excludes iOS/iPadOS targets to preserve lean binaries, direct OS hardware encoders, and unrestricted P2P/UDP networking.");
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::process::Child;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
 use crate::crypto::{MlsEngine, SFrameCipherSuite, SFrameContext};
-use crate::error::Nt98Result;
+use crate::error::{Nt98Error, Nt98Result};
 use crate::media::uncapped_pipeline::UncappedMediaEngine;
 use crate::net::ephemeral_p2p::EphemeralP2pManager;
 use crate::net::keystroke_datagram::KeystrokeDatagramEngine;
@@ -46,6 +57,302 @@ pub struct CommittedMessageDto {
     pub committed_at_ms: u64,
 }
 
+/// Active positional file target for direct-to-Downloads P2P streaming (`0 MB` WebView Blob accumulation).
+pub struct P2pDownloadTargetHandle {
+    pub file_name: String,
+    pub dest_path: PathBuf,
+    pub expected_total_bytes: u64,
+    file: Mutex<File>,
+    written_bytes: AtomicU64,
+    highest_offset_end: AtomicU64,
+}
+
+/// Lightweight cross-platform OS process RSS and CPU sampler (zero external crates).
+struct ProcessTelemetrySampler {
+    initial_core_rss_mb: f32,
+    last_sample_at: Instant,
+    last_cpu_ns: u64,
+    cached_rss_mb: f32,
+    cached_cpu_pct: f32,
+    logical_cores: u32,
+    #[cfg(target_os = "macos")]
+    last_ps_fallback_at: Option<Instant>,
+}
+
+impl ProcessTelemetrySampler {
+    fn new() -> Self {
+        let logical_cores = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(1)
+            .max(1);
+        let now = Instant::now();
+        let (rss_mb, cpu_ns) = match query_os_process_rss_and_cpu_ns() {
+            Some((rss_bytes, cpu_ns)) => (round1((rss_bytes as f64 / 1_048_576.0) as f32).max(0.1), cpu_ns),
+            None => (12.0, 0),
+        };
+        Self {
+            initial_core_rss_mb: rss_mb,
+            last_sample_at: now,
+            last_cpu_ns: cpu_ns,
+            cached_rss_mb: rss_mb,
+            cached_cpu_pct: 0.0,
+            logical_cores,
+            #[cfg(target_os = "macos")]
+            last_ps_fallback_at: None,
+        }
+    }
+
+    fn sample(&mut self) -> (f32, f32, f32) {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last_sample_at);
+
+        if elapsed >= Duration::from_millis(250) {
+            if let Some((rss_bytes, cpu_ns)) = self.query_with_fallback(now) {
+                let rss_mb = round1((rss_bytes as f64 / 1_048_576.0) as f32).max(0.1);
+                let wall_ns = elapsed.as_nanos() as u64;
+                let delta_cpu_ns = cpu_ns.saturating_sub(self.last_cpu_ns);
+                let denom = (wall_ns.max(1) as f64) * (self.logical_cores as f64);
+                let pct = ((delta_cpu_ns as f64 / denom) * 100.0) as f32;
+
+                self.cached_rss_mb = rss_mb;
+                self.cached_cpu_pct = round2(pct.clamp(0.0, 100.0));
+                self.last_cpu_ns = cpu_ns;
+                self.last_sample_at = now;
+            }
+        } else if let Some((rss_bytes, _)) = query_os_process_rss_and_cpu_ns() {
+            // Sub-microsecond RSS refresh even on back-to-back calls.
+            self.cached_rss_mb = round1((rss_bytes as f64 / 1_048_576.0) as f32).max(0.1);
+        }
+
+        let core_mb = self.initial_core_rss_mb.min(self.cached_rss_mb);
+        (self.cached_rss_mb, round1(core_mb), self.cached_cpu_pct)
+    }
+
+    fn query_with_fallback(&mut self, now: Instant) -> Option<(u64, u64)> {
+        if let Some(sample) = query_os_process_rss_and_cpu_ns() {
+            return Some(sample);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let allow_ps = self
+                .last_ps_fallback_at
+                .map(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(3))
+                .unwrap_or(true);
+            if allow_ps {
+                self.last_ps_fallback_at = Some(now);
+                if let Some((rss_bytes, cpu_pct)) = macos_ps_fallback_rss_and_cpu() {
+                    self.cached_rss_mb = round1((rss_bytes as f64 / 1_048_576.0) as f32).max(0.1);
+                    self.cached_cpu_pct = round2((cpu_pct / self.logical_cores as f32).clamp(0.0, 100.0));
+                    self.last_sample_at = now;
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = now;
+        None
+    }
+}
+
+#[inline]
+fn round1(v: f32) -> f32 {
+    (v * 10.0).round() / 10.0
+}
+
+#[inline]
+fn round2(v: f32) -> f32 {
+    (v * 100.0).round() / 100.0
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn query_os_process_rss_and_cpu_ns() -> Option<(u64, u64)> {
+    extern "C" {
+        fn getpagesize() -> i32;
+    }
+    let page_size = {
+        // SAFETY: `getpagesize()` is a stateless libc function on Linux and Android Bionic.
+        let raw = unsafe { getpagesize() };
+        if raw > 0 {
+            raw as u64
+        } else {
+            4096
+        }
+    };
+
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    let rss_bytes = resident_pages.saturating_mul(page_size);
+
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let comm_end = stat.rfind(')')?;
+    let tail = stat.get(comm_end + 1..)?;
+    let mut fields = tail.split_whitespace();
+    // After `(comm)`, index 0 is `state` (field 3); `utime` is field 14 (index 11) and `stime` is field 15 (index 12).
+    let utime_ticks: u64 = fields.nth(11)?.parse().ok()?;
+    let stime_ticks: u64 = fields.next()?.parse().ok()?;
+    // Standard Linux/Android USER_HZ clock ticks = 100 Hz (10_000_000 ns per tick).
+    let cpu_ns = utime_ticks
+        .saturating_add(stime_ticks)
+        .saturating_mul(10_000_000);
+
+    Some((rss_bytes, cpu_ns))
+}
+
+#[cfg(target_os = "macos")]
+fn query_os_process_rss_and_cpu_ns() -> Option<(u64, u64)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct RusageInfoV0 {
+        ri_uuid: [u8; 16],
+        ri_user_time: u64,
+        ri_system_time: u64,
+        ri_pkg_idle_wkups: u64,
+        ri_interrupt_wkups: u64,
+        ri_pageins: u64,
+        ri_wired_size: u64,
+        ri_resident_size: u64,
+        ri_phys_footprint: u64,
+        ri_proc_start_abstime: u64,
+        ri_proc_exit_abstime: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+
+    extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RusageInfoV0) -> i32;
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+    }
+
+    const RUSAGE_INFO_V0: i32 = 0;
+    let pid = std::process::id() as i32;
+    let mut rusage = RusageInfoV0::default();
+    let mut tb = MachTimebaseInfo::default();
+
+    // SAFETY: `proc_pid_rusage` with `RUSAGE_INFO_V0` writes `sizeof(rusage_info_v0)` into `rusage`,
+    // and `mach_timebase_info` populates `MachTimebaseInfo` from `libSystem`.
+    let rc = unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V0, &mut rusage) };
+    if rc != 0 || rusage.ri_resident_size == 0 {
+        return None;
+    }
+    let tb_rc = unsafe { mach_timebase_info(&mut tb) };
+    let (numer, denom) = if tb_rc == 0 && tb.denom > 0 {
+        (tb.numer.max(1) as u128, tb.denom as u128)
+    } else {
+        (1u128, 1u128)
+    };
+
+    let cpu_ticks = (rusage.ri_user_time as u128).saturating_add(rusage.ri_system_time as u128);
+    let cpu_ns = (cpu_ticks.saturating_mul(numer) / denom) as u64;
+
+    Some((rusage.ri_resident_size, cpu_ns))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_ps_fallback_rss_and_cpu() -> Option<(u64, f32)> {
+    let pid_arg = std::process::id().to_string();
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=,%cpu=", "-p", &pid_arg])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.split_whitespace();
+    let rss_kb: u64 = parts.next()?.parse().ok()?;
+    let cpu_pct: f32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    Some((rss_kb.saturating_mul(1024), cpu_pct))
+}
+
+#[cfg(target_os = "windows")]
+fn query_os_process_rss_and_cpu_ns() -> Option<(u64, u64)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+        fn GetProcessTimes(
+            h_process: *mut core::ffi::c_void,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+    }
+
+    #[inline]
+    fn filetime_to_u64(ft: FileTime) -> u64 {
+        ((ft.dw_high_date_time as u64) << 32) | (ft.dw_low_date_time as u64)
+    }
+
+    let mut counters = ProcessMemoryCounters {
+        cb: core::mem::size_of::<ProcessMemoryCounters>() as u32,
+        ..Default::default()
+    };
+    let mut creation = FileTime::default();
+    let mut exit = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the lifetime of the process;
+    // `K32GetProcessMemoryInfo` and `GetProcessTimes` write into stack-allocated `#[repr(C)]` structs.
+    unsafe {
+        let proc_handle = GetCurrentProcess();
+        if K32GetProcessMemoryInfo(proc_handle, &mut counters, counters.cb) == 0 {
+            return None;
+        }
+        let cpu_ns = if GetProcessTimes(proc_handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+            // Windows FILETIME ticks are 100-nanosecond intervals.
+            filetime_to_u64(kernel)
+                .saturating_add(filetime_to_u64(user))
+                .saturating_mul(100)
+        } else {
+            0
+        };
+        Some((counters.working_set_size as u64, cpu_ns))
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "ios"
+)))]
+fn query_os_process_rss_and_cpu_ns() -> Option<(u64, u64)> {
+    None
+}
+
 /// Shared Tauri v2 managed state (`tauri::State<'_, Nt98AppState>`).
 pub struct Nt98AppState {
     pub mls: Mutex<MlsEngine>,
@@ -60,6 +367,9 @@ pub struct Nt98AppState {
     android_fgs_running: AtomicBool,
     android_fgs_pss_mb_x10: AtomicU32,
     android_screen_off: AtomicBool,
+    telemetry_sampler: Mutex<ProcessTelemetrySampler>,
+    local_relay_child: Mutex<Option<Child>>,
+    p2p_downloads: Mutex<HashMap<String, Arc<P2pDownloadTargetHandle>>>,
 }
 
 /// Snapshot of the foreground window used by the Phase 5 fullscreen-game heuristic.
@@ -115,6 +425,8 @@ impl Nt98AppState {
             sframe_ctx.install_epoch_secret(epoch, base_secret);
         }
 
+        let sampler = ProcessTelemetrySampler::new();
+
         Ok(Self {
             mls: Mutex::new(mls_engine),
             sframe: Mutex::new(sframe_ctx),
@@ -123,11 +435,14 @@ impl Nt98AppState {
             media: UncappedMediaEngine::new(),
             tray_suspended: AtomicBool::new(false),
             close_to_tray_enabled: AtomicBool::new(false),
-            blind_relay_connected: AtomicBool::new(true),
+            blind_relay_connected: AtomicBool::new(false),
             fullscreen_auto_suspended: AtomicBool::new(false),
             android_fgs_running: AtomicBool::new(false),
             android_fgs_pss_mb_x10: AtomicU32::new(0),
             android_screen_off: AtomicBool::new(false),
+            telemetry_sampler: Mutex::new(sampler),
+            local_relay_child: Mutex::new(None),
+            p2p_downloads: Mutex::new(HashMap::new()),
         })
     }
 
@@ -151,6 +466,182 @@ impl Nt98AppState {
     /// or cleanly exits AGORA98 (`false`, default).
     pub fn set_close_to_tray_enabled(&self, enabled: bool) {
         self.close_to_tray_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Updates live blind relay connection state reported by the network transport layer.
+    pub fn set_blind_relay_connected(&self, connected: bool) {
+        self.blind_relay_connected.store(connected, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_blind_relay_connected(&self) -> bool {
+        self.blind_relay_connected.load(Ordering::Acquire)
+    }
+
+    /// Stores a spawned local blind relay child process handle, terminating any prior instance first.
+    pub fn store_local_relay_child(&self, child: Child) {
+        let mut guard = self.local_relay_child.lock();
+        if let Some(mut prev) = guard.take() {
+            if matches!(prev.try_wait(), Ok(None)) {
+                let _ = prev.kill();
+            }
+            let _ = prev.wait();
+        }
+        *guard = Some(child);
+    }
+
+    /// Returns the PID of any active spawned local blind relay daemon.
+    pub fn local_relay_child_pid(&self) -> Option<u32> {
+        let mut guard = self.local_relay_child.lock();
+        if let Some(child) = guard.as_mut() {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    *guard = None;
+                    None
+                }
+                _ => Some(child.id()),
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Cleanly terminates and reaps any local blind relay daemon spawned by `one_click_setup_local_relay`.
+    pub fn terminate_local_relay_child(&self) {
+        if let Some(mut child) = self.local_relay_child.lock().take() {
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+    }
+
+    /// Opens or replaces a direct positional P2P download target in the user's Downloads folder.
+    pub fn open_p2p_download_target(
+        &self,
+        transfer_id: &str,
+        file_name: &str,
+        dest_path: PathBuf,
+        total_bytes: u64,
+    ) -> Nt98Result<()> {
+        if transfer_id.trim().is_empty() {
+            return Err(Nt98Error::P2pTransfer(
+                "transfer_id must not be empty".to_string(),
+            ));
+        }
+        if let Some(parent) = dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&dest_path)?;
+        if total_bytes > 0 {
+            let _ = file.set_len(total_bytes);
+        }
+        let handle = Arc::new(P2pDownloadTargetHandle {
+            file_name: file_name.to_string(),
+            dest_path,
+            expected_total_bytes: total_bytes,
+            file: Mutex::new(file),
+            written_bytes: AtomicU64::new(0),
+            highest_offset_end: AtomicU64::new(0),
+        });
+        self.p2p_downloads
+            .lock()
+            .insert(transfer_id.to_string(), handle);
+        Ok(())
+    }
+
+    /// Writes a decrypted chunk directly at `SeekFrom::Start(offset)` with `0 MB` WebView Blob buffering.
+    pub fn write_p2p_download_chunk(
+        &self,
+        transfer_id: &str,
+        offset: u64,
+        chunk: &[u8],
+    ) -> Nt98Result<(String, u64)> {
+        let handle = self
+            .p2p_downloads
+            .lock()
+            .get(transfer_id)
+            .cloned()
+            .ok_or_else(|| {
+                Nt98Error::P2pTransfer(format!(
+                    "No open P2P download target for transfer_id '{transfer_id}'"
+                ))
+            })?;
+
+        if handle.expected_total_bytes > 0 {
+            let end = offset
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| Nt98Error::P2pTransfer("Download byte offset overflow".to_string()))?;
+            if end > handle.expected_total_bytes {
+                return Err(Nt98Error::P2pTransfer(format!(
+                    "Chunk write end ({end}) exceeds declared total_bytes ({})",
+                    handle.expected_total_bytes
+                )));
+            }
+        }
+
+        {
+            let mut f = handle.file.lock();
+            f.seek(SeekFrom::Start(offset))?;
+            f.write_all(chunk)?;
+        }
+
+        let new_written = handle
+            .written_bytes
+            .fetch_add(chunk.len() as u64, Ordering::AcqRel)
+            .saturating_add(chunk.len() as u64);
+        let end_offset = offset.saturating_add(chunk.len() as u64);
+        handle
+            .highest_offset_end
+            .fetch_max(end_offset, Ordering::AcqRel);
+
+        Ok((handle.dest_path.display().to_string(), new_written))
+    }
+
+    /// Finalizes and flushes (or aborts and deletes) an active positional P2P download target.
+    pub fn finish_p2p_download_target(
+        &self,
+        transfer_id: &str,
+        abort: bool,
+    ) -> Nt98Result<(String, u64)> {
+        let handle = self
+            .p2p_downloads
+            .lock()
+            .remove(transfer_id)
+            .ok_or_else(|| {
+                Nt98Error::P2pTransfer(format!(
+                    "No open P2P download target for transfer_id '{transfer_id}'"
+                ))
+            })?;
+
+        let dest_str = handle.dest_path.display().to_string();
+        let written = handle.written_bytes.load(Ordering::Acquire);
+        let highest_end = handle.highest_offset_end.load(Ordering::Acquire);
+        let dest_path = handle.dest_path.clone();
+
+        if abort {
+            drop(handle);
+            let _ = std::fs::remove_file(&dest_path);
+            return Ok((dest_str, written));
+        }
+
+        {
+            let mut f = handle.file.lock();
+            f.flush()?;
+            if handle.expected_total_bytes == 0 && highest_end > 0 {
+                let _ = f.set_len(highest_end);
+            }
+            let _ = f.sync_data();
+        }
+
+        Ok((dest_str, written))
     }
 
     #[inline]
@@ -206,7 +697,7 @@ impl Nt98AppState {
         }
     }
 
-    /// Computes a snapshot of RSS memory, background CPU/GPU budgets, and active E2EE state.
+    /// Computes a real OS snapshot of process RSS memory, CPU usage, and active E2EE state.
     pub fn runtime_telemetry(&self) -> RuntimeTelemetryDto {
         let suspended = self.is_tray_suspended();
         let media_snap = self.media.telemetry();
@@ -216,24 +707,14 @@ impl Nt98AppState {
             sframe_epochs.push(1);
         }
 
-        // Core Rust Sans-I/O + OpenMLS + rtrb footprint stays ~18.4 MB RSS.
-        // Suspending/destroying the WebView when minimized to tray reclaims UI RAM to 0.0 MB.
-        let rust_core_mb: f32 = 18.4;
-        let webview_mb: f32 = if suspended {
-            0.0
-        } else if media_snap.active_stream {
-            21.2
-        } else {
-            15.8
-        };
-        let rss_memory_mb = ((rust_core_mb + webview_mb) * 10.0).round() / 10.0;
+        let (measured_rss_mb, measured_core_mb, measured_cpu_pct) =
+            self.telemetry_sampler.lock().sample();
 
-        let background_cpu_pct: f32 = if suspended {
-            0.08
-        } else if media_snap.active_stream {
-            media_snap.estimated_cpu_pct
+        let (rss_memory_mb, rust_core_mb, webview_mb) = if suspended {
+            (measured_rss_mb, measured_rss_mb, 0.0)
         } else {
-            0.21
+            let ui_mb = round1((measured_rss_mb - measured_core_mb).max(0.0));
+            (measured_rss_mb, measured_core_mb, ui_mb)
         };
 
         let gpu_compositor_pct: f32 = if suspended {
@@ -250,14 +731,20 @@ impl Nt98AppState {
             rss_memory_mb,
             rust_core_mb,
             webview_mb,
-            background_cpu_pct,
+            background_cpu_pct: measured_cpu_pct,
             gpu_compositor_pct,
             tray_suspended: suspended,
             active_mls_groups,
             sframe_key_ring_epochs: sframe_epochs,
-            blind_relay_connected: self.blind_relay_connected.load(Ordering::Relaxed),
+            blind_relay_connected: self.blind_relay_connected.load(Ordering::Acquire),
             zero_app_cache_bytes: 0,
         }
+    }
+}
+
+impl Drop for Nt98AppState {
+    fn drop(&mut self) {
+        self.terminate_local_relay_child();
     }
 }
 
@@ -333,5 +820,20 @@ mod phase5_tests {
         assert!(st.is_close_to_tray_enabled());
         st.set_close_to_tray_enabled(false);
         assert!(!st.is_close_to_tray_enabled());
+    }
+
+    #[test]
+    fn real_os_telemetry_and_relay_connection_toggle() {
+        let st = Nt98AppState::new().unwrap();
+        assert!(!st.runtime_telemetry().blind_relay_connected);
+        st.set_blind_relay_connected(true);
+        let t = st.runtime_telemetry();
+        assert!(t.blind_relay_connected);
+        assert!(t.rss_memory_mb > 0.5 && t.rss_memory_mb < 4096.0);
+        assert!(t.rust_core_mb > 0.5);
+        assert!(t.background_cpu_pct >= 0.0 && t.background_cpu_pct <= 100.0);
+
+        st.set_blind_relay_connected(false);
+        assert!(!st.runtime_telemetry().blind_relay_connected);
     }
 }

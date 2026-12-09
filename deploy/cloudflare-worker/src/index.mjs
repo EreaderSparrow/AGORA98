@@ -26,8 +26,10 @@ export const ENVELOPE_KINDS = Object.freeze([
 export const MAX_BODY_BYTES = 131_072; // 128 KiB raw HTTP JSON body cap
 export const MAX_PAYLOAD_BYTES = 65_536; // 64 KiB decoded payload_b64 cap
 export const MAX_P2P_WINDOW = 32;
+export const MAX_SSE_TAGS = 64;
 export const MAX_TRANSFERS = 256;
 export const TRANSFER_TTL_MS = 10 * 60 * 1000;
+export const TURN_CREDENTIALS_CACHE_TTL_MS = 5 * 60 * 1000;
 export const INSPECT_RING = 64;
 export const MAX_RATE_BUCKETS = 4096;
 export const DEFAULT_KEEPALIVE_MS = 15_000;
@@ -124,6 +126,59 @@ function errorResponse(status, code, extra = {}, extraHeaders = {}) {
   return jsonResponse(status, { ok: false, error: code, ...extra }, extraHeaders);
 }
 
+function extractClientIp(request) {
+  return (
+    request?.headers?.get?.('cf-connecting-ip') ??
+    request?.headers?.get?.('x-forwarded-for')?.split(',')[0]?.trim() ??
+    request?.headers?.get?.('x-real-ip') ??
+    'anonymous'
+  );
+}
+
+const edgeBootSalt = crypto.getRandomValues(new Uint8Array(32));
+const edgeRateBuckets = new Map();
+const turnCredentialsCache = new Map();
+
+export function clearTurnCredentialsCache() {
+  turnCredentialsCache.clear();
+}
+
+export async function allowRequest(ip, scope = 'relay', env = {}) {
+  const rateBurst = parsePositiveNumber(env?.RATE_LIMIT_BURST, DEFAULT_RATE_BURST);
+  const rateRefillPerSec = parsePositiveNumber(env?.RATE_LIMIT_REFILL_PER_SEC, DEFAULT_RATE_REFILL_PER_SEC);
+  const keyBytes = textEncoder.encode(`${scope}:${ip || 'anonymous'}|b=${rateBurst}|r=${rateRefillPerSec}`);
+  const combined = new Uint8Array(edgeBootSalt.length + keyBytes.length);
+  combined.set(edgeBootSalt, 0);
+  combined.set(keyBytes, edgeBootSalt.length);
+  const bucketKey = await sha256Hex(combined);
+
+  const now = Date.now();
+  let bucket = edgeRateBuckets.get(bucketKey);
+  if (bucket) {
+    const elapsedSec = Math.max(0, (now - bucket.lastMs) / 1000);
+    bucket.tokens = Math.min(rateBurst, bucket.tokens + elapsedSec * rateRefillPerSec);
+    bucket.lastMs = now;
+    edgeRateBuckets.delete(bucketKey);
+  } else {
+    bucket = { tokens: rateBurst, lastMs: now };
+  }
+
+  if (bucket.tokens < 1) {
+    edgeRateBuckets.set(bucketKey, bucket);
+    while (edgeRateBuckets.size > MAX_RATE_BUCKETS) {
+      edgeRateBuckets.delete(edgeRateBuckets.keys().next().value);
+    }
+    return false;
+  }
+
+  bucket.tokens -= 1;
+  edgeRateBuckets.set(bucketKey, bucket);
+  while (edgeRateBuckets.size > MAX_RATE_BUCKETS) {
+    edgeRateBuckets.delete(edgeRateBuckets.keys().next().value);
+  }
+  return true;
+}
+
 async function readBodyWithLimit(request, maxBytes) {
   const contentLength = request.headers.get('content-length');
   if (contentLength !== null) {
@@ -197,13 +252,9 @@ export class Agora98BlindRelayDO {
     };
   }
 
-  async allowRequest(request) {
-    const rawIp =
-      request.headers.get('cf-connecting-ip') ??
-      request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ??
-      request.headers.get('x-real-ip') ??
-      'anonymous';
-    const ipBytes = textEncoder.encode(rawIp);
+  async allowRequest(requestOrIp, scope = 'relay') {
+    const rawIp = typeof requestOrIp === 'string' ? requestOrIp : extractClientIp(requestOrIp);
+    const ipBytes = textEncoder.encode(scope === 'relay' ? rawIp : `${scope}:${rawIp}`);
     const combined = new Uint8Array(this.bootSalt.length + ipBytes.length);
     combined.set(this.bootSalt, 0);
     combined.set(ipBytes, this.bootSalt.length);
@@ -511,7 +562,7 @@ export class Agora98BlindRelayDO {
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean);
 
-    if (!tags.length || tags.length > 16 || !tags.every((t) => TAG_RE.test(t))) {
+    if (!tags.length || tags.length > MAX_SSE_TAGS || !tags.every((t) => TAG_RE.test(t))) {
       return errorResponse(400, 'INVALID_TAGS');
     }
     const client = (url.searchParams.get('client') ?? '').slice(0, 128);
@@ -584,8 +635,8 @@ export class Agora98BlindRelayDO {
     });
   }
 
-  async handleIceServers() {
-    return mintIceServersResponse(this.env);
+  async handleIceServers(request) {
+    return handleIceServers(request, this.env);
   }
 
   async fetch(request) {
@@ -601,6 +652,15 @@ export class Agora98BlindRelayDO {
       return jsonResponse(200, this.healthPayload());
     }
 
+    if ((method === 'GET' || method === 'POST') && pathname === '/v1/blind/ice-servers') {
+      const ip = extractClientIp(request);
+      const allowed = await this.allowRequest(ip, 'ice');
+      if (!allowed) {
+        return errorResponse(429, 'RATE_LIMITED', {}, { 'retry-after': '1' });
+      }
+      return this.handleIceServers(request);
+    }
+
     if (pathname.startsWith('/v1/blind/')) {
       const allowed = await this.allowRequest(request);
       if (!allowed) {
@@ -608,9 +668,6 @@ export class Agora98BlindRelayDO {
       }
     }
 
-    if ((method === 'GET' || method === 'POST') && pathname === '/v1/blind/ice-servers') {
-      return this.handleIceServers();
-    }
     if (method === 'GET' && pathname === '/v1/blind/inspect') {
       return jsonResponse(200, this.inspectPayload());
     }
@@ -651,23 +708,47 @@ export class Agora98BlindRelayDO {
   }
 }
 
-export async function mintIceServersResponse(env) {
+export async function handleIceServers(_request, env) {
   const defaultStun = [
     { urls: 'stun:stun.cloudflare.com:3478' },
     { urls: 'stun:stun.l.google.com:19302' },
   ];
-  const keyId = env?.CF_TURN_TOKEN_ID || env?.CF_TURN_KEY_ID;
-  const apiToken = env?.CF_TURN_API_TOKEN;
-  if (!keyId || !apiToken) {
+  const keyId = String(
+    env?.CLOUDFLARE_TURN_TOKEN_ID ??
+    env?.CF_TURN_TOKEN_ID ??
+    env?.CLOUDFLARE_TURN_KEY_ID ??
+    env?.CF_TURN_KEY_ID ??
+    '',
+  ).trim();
+  const apiToken = String(
+    env?.CLOUDFLARE_TURN_API_TOKEN ??
+    env?.CF_TURN_API_TOKEN ??
+    '',
+  ).trim();
+  const fetchFn = env?.fetchImpl ?? globalThis.fetch;
+  if (!keyId || !apiToken || typeof fetchFn !== 'function') {
     return jsonResponse(200, {
       ok: true,
       turn_enabled: false,
-      ttl: 86400,
+      ttl: 30,
       iceServers: defaultStun,
     });
   }
+
+  const cacheKey = await sha256Hex(textEncoder.encode(`${keyId}\0${apiToken}`));
+  const now = Date.now();
+  const cached = turnCredentialsCache.get(cacheKey);
+  if (cached && cached.fetchRef === fetchFn && cached.expiresAt > now) {
+    return jsonResponse(200, {
+      ok: true,
+      turn_enabled: true,
+      ttl: 86400,
+      iceServers: cached.iceServers.map((s) => ({ ...s })),
+    });
+  }
+
   try {
-    const resp = await fetch(
+    const resp = await fetchFn(
       `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate-ice-servers`,
       {
         method: 'POST',
@@ -682,27 +763,49 @@ export async function mintIceServersResponse(env) {
       return jsonResponse(200, {
         ok: true,
         turn_enabled: false,
-        ttl: 86400,
+        ttl: 30,
         iceServers: defaultStun,
       });
     }
     const data = await resp.json();
     const cfIce = data?.iceServers;
     const list = Array.isArray(cfIce) ? cfIce : cfIce ? [cfIce] : [];
+    if (list.length === 0) {
+      return jsonResponse(200, {
+        ok: true,
+        turn_enabled: false,
+        ttl: 30,
+        iceServers: defaultStun,
+      });
+    }
+    const combined = [...defaultStun, ...list];
+    turnCredentialsCache.delete(cacheKey);
+    turnCredentialsCache.set(cacheKey, {
+      fetchRef: fetchFn,
+      expiresAt: now + TURN_CREDENTIALS_CACHE_TTL_MS,
+      iceServers: combined,
+    });
+    while (turnCredentialsCache.size > 32) {
+      turnCredentialsCache.delete(turnCredentialsCache.keys().next().value);
+    }
     return jsonResponse(200, {
       ok: true,
-      turn_enabled: list.length > 0,
+      turn_enabled: true,
       ttl: 86400,
-      iceServers: list.length > 0 ? [...defaultStun, ...list] : defaultStun,
+      iceServers: combined,
     });
   } catch {
     return jsonResponse(200, {
       ok: true,
       turn_enabled: false,
-      ttl: 86400,
+      ttl: 30,
       iceServers: defaultStun,
     });
   }
+}
+
+export async function mintIceServersResponse(env) {
+  return handleIceServers(null, env);
 }
 
 export default {
@@ -712,10 +815,15 @@ export default {
       return new Response(null, { status: 204, headers: SECURITY_HEADERS });
     }
     const pathname = new URL(request.url).pathname;
-    if ((method === 'GET' || method === 'POST') && pathname === '/v1/blind/ice-servers') {
-      return mintIceServersResponse(env);
-    }
     const ns = env?.BLIND_RELAY_DO ?? env?.RELAY_HUB;
+    if ((method === 'GET' || method === 'POST') && pathname === '/v1/blind/ice-servers' && !ns) {
+      const ip = extractClientIp(request);
+      const allowed = await allowRequest(ip, 'ice', env);
+      if (!allowed) {
+        return errorResponse(429, 'RATE_LIMITED', {}, { 'retry-after': '1' });
+      }
+      return handleIceServers(request, env);
+    }
     if (!ns) {
       return errorResponse(500, 'BLIND_RELAY_DO_BINDING_MISSING');
     }

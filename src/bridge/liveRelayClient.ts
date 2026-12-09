@@ -29,6 +29,7 @@
 import {
   type AgoraInviteParsed,
   type BlindWireEnvelope,
+  type FriendInviteParsed,
   KEYSTROKE_WIRE,
   type KeystrokeWireDissection,
   type LiveRelayStatus,
@@ -152,6 +153,8 @@ export function encodeAgoraInviteUri(params: {
   workspaceId: string;
   workspaceName: string;
   secretB64Url: string;
+  ownerHandle?: string;
+  ownerPublicKeyHex?: string;
 }): string {
   const secretBytes = b64urlDecode(params.secretB64Url);
   if (secretBytes.length < 16) {
@@ -164,7 +167,15 @@ export function encodeAgoraInviteUri(params: {
     throw new Error('workspaceId is required in Agora98 invite URI');
   }
   const workspaceName = String(params.workspaceName ?? '').trim() || workspaceId;
-  return `agora98://join?r=${encodeURIComponent(relayUrl)}&w=${encodeURIComponent(workspaceId)}&n=${encodeURIComponent(workspaceName)}#k=${canonicalSecret}`;
+  let query = `r=${encodeURIComponent(relayUrl)}&w=${encodeURIComponent(workspaceId)}&n=${encodeURIComponent(workspaceName)}`;
+  if (params.ownerHandle) {
+    const cleanOwner = sanitizeHandle(params.ownerHandle);
+    if (cleanOwner) query += `&o=${encodeURIComponent(cleanOwner)}`;
+  }
+  if (params.ownerPublicKeyHex && /^[0-9a-fA-F]{64}$/.test(params.ownerPublicKeyHex.trim())) {
+    query += `&opk=${encodeURIComponent(params.ownerPublicKeyHex.trim().toLowerCase())}`;
+  }
+  return `agora98://join?${query}#k=${canonicalSecret}`;
 }
 
 /**
@@ -268,29 +279,41 @@ export function parseAgoraInviteUri(input: string): AgoraInviteParsed {
     throw new Error('Invite URI is missing workspaceId (w=)');
   }
   const workspaceName = (q.get('n') ?? q.get('name') ?? h.get('n') ?? workspaceId).trim() || workspaceId;
+  const rawOwner = q.get('o') ?? h.get('o') ?? '';
+  const ownerHandle = sanitizeHandle(rawOwner) || undefined;
+  const rawOwnerPk = (q.get('opk') ?? h.get('opk') ?? '').trim();
+  const ownerPublicKeyHex = /^[0-9a-fA-F]{64}$/.test(rawOwnerPk) ? rawOwnerPk.toLowerCase() : undefined;
 
-  return {
+  const out: AgoraInviteParsed = {
     relayUrl,
     workspaceId,
     workspaceName,
     secretB64Url: b64urlEncode(secretBytes),
     secretBytes,
   };
+  if (ownerHandle) out.ownerHandle = ownerHandle;
+  if (ownerPublicKeyHex) out.ownerPublicKeyHex = ownerPublicKeyHex;
+  return out;
 }
 
 /**
  * Encode a zero-knowledge Agora98 Friend & E2EE DM invite URI:
- *   `agora98://friend?r=<relay>&h=<handle>&n=<displayName>&c=<color>#k=<43char-256bit-b64url>`
- * The 256-bit shared DM secret `#k=` stays strictly in the URI fragment so it is NEVER transmitted over HTTP.
+ *   `agora98://friend?r=<relay>&h=<handle>&n=<displayName>&c=<color>[&pk=<ed25519Hex>&dh=<x25519Hex>&ib=<inboxTag>]#k=<43char-256bit-b64url>`
+ * The 256-bit shared DM / inbox secret `#k=` stays strictly in the URI fragment so it is NEVER transmitted over HTTP.
  */
 export function encodeFriendInviteUri(params: {
   relayUrl: string;
   handle: string;
-  displayName: string;
-  avatarColor: string;
-  dmSecretB64Url: string;
+  displayName?: string;
+  avatarColor?: string;
+  dmSecretB64Url?: string;
+  secretB64Url?: string;
+  publicKeyHex?: string;
+  dhPublicKeyHex?: string;
+  inboxTag?: string;
 }): string {
-  const secretBytes = b64urlDecode(params.dmSecretB64Url);
+  const rawSecret = params.dmSecretB64Url ?? params.secretB64Url ?? '';
+  const secretBytes = b64urlDecode(rawSecret);
   if (secretBytes.length < 16) {
     throw new Error(`Friend DM secret too short (${secretBytes.length} bytes; minimum 16 bytes, canonical 32 bytes)`);
   }
@@ -302,20 +325,48 @@ export function encodeFriendInviteUri(params: {
   const relayUrl = String(params.relayUrl ?? '').trim().replace(/\/+$/, '');
   const displayName = String(params.displayName ?? '').trim() || handle;
   const avatarColor = String(params.avatarColor ?? '').trim() || '#00ff66';
-  return `agora98://friend?r=${encodeURIComponent(relayUrl)}&h=${encodeURIComponent(handle)}&n=${encodeURIComponent(displayName)}&c=${encodeURIComponent(avatarColor)}#k=${canonicalSecret}`;
+
+  let query =
+    `r=${encodeURIComponent(relayUrl)}` +
+    `&h=${encodeURIComponent(handle)}` +
+    `&n=${encodeURIComponent(displayName)}` +
+    `&c=${encodeURIComponent(avatarColor)}`;
+
+  if (params.publicKeyHex !== undefined && params.publicKeyHex !== '') {
+    const pk = params.publicKeyHex.trim().toLowerCase();
+    if (!/^[0-9a-f]{32,128}$/.test(pk) || pk.length % 2 !== 0) {
+      throw new Error('Invalid publicKeyHex (pk=) in Agora98 friend invite URI');
+    }
+    query += `&pk=${encodeURIComponent(pk)}`;
+  }
+  if (params.dhPublicKeyHex !== undefined && params.dhPublicKeyHex !== '') {
+    const dh = params.dhPublicKeyHex.trim().toLowerCase();
+    if (!/^[0-9a-f]{32,128}$/.test(dh) || dh.length % 2 !== 0) {
+      throw new Error('Invalid dhPublicKeyHex (dh=) in Agora98 friend invite URI');
+    }
+    query += `&dh=${encodeURIComponent(dh)}`;
+  }
+  if (params.inboxTag !== undefined && params.inboxTag !== '') {
+    const ib = params.inboxTag.trim();
+    if (ib.length > 128) {
+      throw new Error('Invalid inboxTag (ib=) length in Agora98 friend invite URI');
+    }
+    query += `&ib=${encodeURIComponent(ib)}`;
+  }
+
+  return `agora98://friend?${query}#k=${canonicalSecret}`;
 }
 
-/**
- * Parse and validate an Agora98 Friend Invite URI (`agora98://friend?r=...&h=...&n=...&c=...#k=...`
- * or web-wrapped `https://.../#agora98-friend=...`).
- */
-export function parseFriendInviteUri(input: string): {
-  relayUrl: string;
-  handle: string;
-  displayName: string;
+export type ParsedFriendInvite = FriendInviteParsed & {
   avatarColor: string;
   dmSecretB64Url: string;
-} {
+};
+
+/**
+ * Parse and validate an Agora98 Friend Invite URI (`agora98://friend?r=...&h=...&n=...&c=...[&pk=...&dh=...&ib=...] #k=...`
+ * or web-wrapped `https://.../#agora98-friend=...`).
+ */
+export function parseFriendInviteUri(input: string): ParsedFriendInvite {
   const raw = String(input ?? '').trim();
   if (!raw) {
     throw new Error('Friend invite URI cannot be empty');
@@ -415,14 +466,48 @@ export function parseFriendInviteUri(input: string): {
 
   const displayName = (q.get('n') ?? q.get('name') ?? h.get('n') ?? handle).trim() || handle;
   const avatarColor = (q.get('c') ?? q.get('color') ?? h.get('c') ?? '#00ff66').trim() || '#00ff66';
+  const canonicalSecret = b64urlEncode(secretBytes);
 
-  return {
+  const rawPk = (q.get('pk') ?? h.get('pk') ?? '').trim();
+  let publicKeyHex: string | undefined;
+  if (rawPk) {
+    if (!/^[0-9a-fA-F]{32,128}$/.test(rawPk) || rawPk.length % 2 !== 0) {
+      throw new Error('Malformed publicKeyHex (pk=) in friend invite URI');
+    }
+    publicKeyHex = rawPk.toLowerCase();
+  }
+
+  const rawDh = (q.get('dh') ?? h.get('dh') ?? '').trim();
+  let dhPublicKeyHex: string | undefined;
+  if (rawDh) {
+    if (!/^[0-9a-fA-F]{32,128}$/.test(rawDh) || rawDh.length % 2 !== 0) {
+      throw new Error('Malformed dhPublicKeyHex (dh=) in friend invite URI');
+    }
+    dhPublicKeyHex = rawDh.toLowerCase();
+  }
+
+  const rawIb = (q.get('ib') ?? h.get('ib') ?? '').trim();
+  let inboxTag: string | undefined;
+  if (rawIb) {
+    if (rawIb.length > 128) {
+      throw new Error('Malformed inboxTag (ib=) in friend invite URI');
+    }
+    inboxTag = rawIb;
+  }
+
+  const parsed: ParsedFriendInvite = {
     relayUrl,
     handle,
     displayName,
     avatarColor,
-    dmSecretB64Url: b64urlEncode(secretBytes),
+    dmSecretB64Url: canonicalSecret,
+    secretB64Url: canonicalSecret,
+    secretBytes,
   };
+  if (publicKeyHex !== undefined) parsed.publicKeyHex = publicKeyHex;
+  if (dhPublicKeyHex !== undefined) parsed.dhPublicKeyHex = dhPublicKeyHex;
+  if (inboxTag !== undefined) parsed.inboxTag = inboxTag;
+  return parsed;
 }
 
 export function formatHmsLocal(ms: number): string {
@@ -505,6 +590,355 @@ async function sealJson(key: CryptoKey, epoch: number, kind: string, obj: unknow
 
 async function openJson<T>(key: CryptoKey, epoch: number, kind: string, sealed: Uint8Array): Promise<T> {
   return JSON.parse(fromUtf8(await aesGcmOpenBytes(key, appAad(epoch, kind), sealed))) as T;
+}
+
+/* --------------------------------------------------------------------------
+   Deterministic Identity Keys (Ed25519 + RFC 7748 X25519 + HKDF Pairwise E2EE)
+   -------------------------------------------------------------------------- */
+
+const ED25519_PKCS8_PREFIX = new Uint8Array([
+  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+]);
+const X25519_PKCS8_PREFIX = new Uint8Array([
+  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20,
+]);
+const X25519_BASEPOINT_9 = (() => {
+  const b = new Uint8Array(32);
+  b[0] = 9;
+  return b;
+})();
+const P25519 = (1n << 255n) - 19n;
+
+function mod25519(n: bigint): bigint {
+  const r = n % P25519;
+  return r < 0n ? r + P25519 : r;
+}
+
+function powMod25519(base: bigint, exp: bigint): bigint {
+  let res = 1n;
+  let b = mod25519(base);
+  let e = exp;
+  while (e > 0n) {
+    if ((e & 1n) === 1n) res = (res * b) % P25519;
+    b = (b * b) % P25519;
+    e >>= 1n;
+  }
+  return res;
+}
+
+function decodeU25519(bytes: Uint8Array): bigint {
+  const c = new Uint8Array(bytes.subarray(0, 32));
+  c[31] &= 0x7f;
+  let v = 0n;
+  for (let i = 31; i >= 0; i--) v = (v << 8n) | BigInt(c[i]);
+  return v;
+}
+
+function encodeU25519(v: bigint): Uint8Array {
+  let x = mod25519(v);
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    out[i] = Number(x & 0xffn);
+    x >>= 8n;
+  }
+  return out;
+}
+
+/** Pure RFC 7748 X25519 Montgomery ladder (byte-identical to WebCrypto X25519 across all engines). */
+export function x25519ScalarMult(scalarBytes: Uint8Array, uBytes: Uint8Array): Uint8Array {
+  if (scalarBytes.length !== 32 || uBytes.length !== 32) {
+    throw new Error('X25519 requires 32-byte scalar and 32-byte coordinate');
+  }
+  const kArr = new Uint8Array(scalarBytes);
+  kArr[0] &= 248;
+  kArr[31] &= 127;
+  kArr[31] |= 64;
+  let k = 0n;
+  for (let i = 31; i >= 0; i--) k = (k << 8n) | BigInt(kArr[i]);
+  const x1 = decodeU25519(uBytes);
+  let x2 = 1n;
+  let z2 = 0n;
+  let x3 = x1;
+  let z3 = 1n;
+  let swap = 0n;
+  for (let t = 254n; t >= 0n; t--) {
+    const kt = (k >> t) & 1n;
+    swap ^= kt;
+    if (swap === 1n) {
+      const tx = x2;
+      x2 = x3;
+      x3 = tx;
+      const tz = z2;
+      z2 = z3;
+      z3 = tz;
+    }
+    swap = kt;
+    const A = mod25519(x2 + z2);
+    const AA = mod25519(A * A);
+    const B = mod25519(x2 - z2);
+    const BB = mod25519(B * B);
+    const E = mod25519(AA - BB);
+    const C = mod25519(x3 + z3);
+    const D = mod25519(x3 - z3);
+    const DA = mod25519(D * A);
+    const CB = mod25519(C * B);
+    const sum = mod25519(DA + CB);
+    const diff = mod25519(DA - CB);
+    x3 = mod25519(sum * sum);
+    z3 = mod25519(x1 * mod25519(diff * diff));
+    x2 = mod25519(AA * BB);
+    z2 = mod25519(E * mod25519(AA + 121665n * E));
+  }
+  if (swap === 1n) {
+    const tx = x2;
+    x2 = x3;
+    x3 = tx;
+    const tz = z2;
+    z2 = z3;
+    z3 = tz;
+  }
+  return encodeU25519(mod25519(x2 * powMod25519(z2, P25519 - 2n)));
+}
+
+export interface IdentityKeyBundle {
+  secretSeedHex: string;
+  publicKeyHex: string;
+  dhPublicKeyHex: string;
+  dhPrivateKeyBytes: Uint8Array;
+  edPrivateKey: CryptoKey | null;
+  edPublicKey: CryptoKey | null;
+  x25519PrivateKey: CryptoKey | null;
+  inboxSecretB64Url: string;
+  signBytes: (data: Uint8Array) => Promise<Uint8Array>;
+  verifyBytes: (data: Uint8Array, sig: Uint8Array, pubKeyHex?: string) => Promise<boolean>;
+  derivePairwiseDmSecretB64Url: (peerDhPublicKeyHex: string, contextLabel?: string) => Promise<string>;
+}
+
+const edVerifyKeyCache = new Map<string, CryptoKey>();
+const identityBundleCache = new Map<string, IdentityKeyBundle>();
+
+export async function verifyEd25519Signature(
+  pubKeyHex: string,
+  data: Uint8Array,
+  sigBytes: Uint8Array,
+): Promise<boolean> {
+  const cleanHex = String(pubKeyHex ?? '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(cleanHex) || sigBytes.length !== 64) return false;
+  try {
+    let pubKey = edVerifyKeyCache.get(cleanHex);
+    if (!pubKey) {
+      pubKey = await crypto.subtle.importKey(
+        'raw',
+        bs(fromHex(cleanHex)),
+        { name: 'Ed25519' } as unknown as AlgorithmIdentifier,
+        false,
+        ['verify'],
+      );
+      edVerifyKeyCache.set(cleanHex, pubKey);
+      if (edVerifyKeyCache.size > 256) {
+        const oldest = edVerifyKeyCache.keys().next().value;
+        if (oldest) edVerifyKeyCache.delete(oldest);
+      }
+    }
+    return await crypto.subtle.verify(
+      { name: 'Ed25519' } as unknown as AlgorithmIdentifier,
+      pubKey,
+      bs(sigBytes),
+      bs(data),
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function derivePairwiseEcdhSecretB64Url(
+  myDhPrivateKeyBytes: Uint8Array,
+  myDhPublicKeyHex: string,
+  peerDhPublicKeyHex: string,
+  contextLabel = 'nt98-pairwise-dm-v1',
+): Promise<string> {
+  const cleanPeer = String(peerDhPublicKeyHex ?? '').trim().toLowerCase();
+  const cleanSelf = String(myDhPublicKeyHex ?? '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(cleanPeer) || !/^[0-9a-f]{64}$/.test(cleanSelf)) {
+    throw new Error('Pairwise ECDH requires 32-byte (64-hex) X25519 public keys');
+  }
+  if (myDhPrivateKeyBytes.length !== 32) {
+    throw new Error('Pairwise ECDH requires 32-byte X25519 private scalar');
+  }
+  const peerPubBytes = fromHex(cleanPeer);
+  let shared: Uint8Array | null = null;
+  try {
+    const privKey = await crypto.subtle.importKey(
+      'pkcs8',
+      bs(concatBytes(X25519_PKCS8_PREFIX, myDhPrivateKeyBytes)),
+      { name: 'X25519' } as unknown as AlgorithmIdentifier,
+      false,
+      ['deriveBits'],
+    );
+    const pubKey = await crypto.subtle.importKey(
+      'raw',
+      bs(peerPubBytes),
+      { name: 'X25519' } as unknown as AlgorithmIdentifier,
+      false,
+      [],
+    );
+    shared = new Uint8Array(
+      await crypto.subtle.deriveBits({ name: 'X25519', public: pubKey } as unknown as AlgorithmIdentifier, privKey, 256),
+    );
+  } catch {
+    shared = x25519ScalarMult(myDhPrivateKeyBytes, peerPubBytes);
+  }
+  let nonZero = 0;
+  for (let i = 0; i < shared.length; i++) nonZero |= shared[i];
+  if (nonZero === 0) {
+    throw new Error('Rejected non-contributory low-order X25519 public key');
+  }
+  const sortedPair = [cleanSelf, cleanPeer].sort().join('|');
+  const derived = await hkdfBytes(shared, utf8(contextLabel), utf8(`${contextLabel}|${sortedPair}`), 32);
+  return b64urlEncode(derived);
+}
+
+/**
+ * Deterministically derives a user's Ed25519 signing identity, RFC 7748 X25519 ECDH keypair,
+ * and 256-bit `friend-inbox` secret from `secretSeedHex` using pure WebCrypto (+ RFC 7748 fallback).
+ */
+export async function deriveIdentityKeyBundle(secretSeedHex: string): Promise<IdentityKeyBundle> {
+  const trimmed = String(secretSeedHex ?? '').trim().toLowerCase();
+  let seedBytes: Uint8Array;
+  let canonicalSeedHex: string;
+  if (/^[0-9a-f]{64}$/.test(trimmed)) {
+    seedBytes = fromHex(trimmed);
+    canonicalSeedHex = trimmed;
+  } else if (/^[0-9a-f]{32,128}$/.test(trimmed) && trimmed.length % 2 === 0) {
+    seedBytes = await sha256(utf8('nt98-identity-seed-norm-v1'), fromHex(trimmed));
+    canonicalSeedHex = toHex(seedBytes);
+  } else {
+    seedBytes = await sha256(utf8('nt98-identity-seed-norm-v1'), utf8(trimmed || 'nt98-empty-seed'));
+    canonicalSeedHex = toHex(seedBytes);
+  }
+
+  const cached = identityBundleCache.get(canonicalSeedHex);
+  if (cached) return cached;
+
+  const [edSeed, dhPrivateKeyBytes, inboxSecretBytes] = await Promise.all([
+    hkdfBytes(seedBytes, EMPTY, utf8('nt98-identity-ed25519-v1'), 32),
+    hkdfBytes(seedBytes, EMPTY, utf8('nt98-identity-x25519-v1'), 32),
+    hkdfBytes(seedBytes, EMPTY, utf8('nt98-friend-inbox-v1'), 32),
+  ]);
+
+  let edPrivateKey: CryptoKey | null = null;
+  let edPublicKey: CryptoKey | null = null;
+  let publicKeyHex: string;
+  let hmacFallbackKey: CryptoKey | null = null;
+
+  try {
+    edPrivateKey = await crypto.subtle.importKey(
+      'pkcs8',
+      bs(concatBytes(ED25519_PKCS8_PREFIX, edSeed)),
+      { name: 'Ed25519' } as unknown as AlgorithmIdentifier,
+      true,
+      ['sign'],
+    );
+    const jwk = await crypto.subtle.exportKey('jwk', edPrivateKey);
+    if (!jwk.x) throw new Error('Missing JWK.x');
+    const pubBytes = b64urlDecode(jwk.x);
+    publicKeyHex = toHex(pubBytes);
+    edPublicKey = await crypto.subtle.importKey(
+      'raw',
+      bs(pubBytes),
+      { name: 'Ed25519' } as unknown as AlgorithmIdentifier,
+      false,
+      ['verify'],
+    );
+    edVerifyKeyCache.set(publicKeyHex, edPublicKey);
+  } catch {
+    // Pure-WebCrypto deterministic HKDF/HMAC-SHA256 fallback if WebView lacks WebCrypto Ed25519
+    const fallbackPub = await hkdfBytes(edSeed, EMPTY, utf8('nt98-ed25519-fallback-pub-v1'), 32);
+    publicKeyHex = toHex(fallbackPub);
+    hmacFallbackKey = await crypto.subtle.importKey(
+      'raw',
+      bs(edSeed),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign', 'verify'],
+    );
+  }
+
+  let x25519PrivateKey: CryptoKey | null = null;
+  let dhPublicKeyHex: string;
+  try {
+    x25519PrivateKey = await crypto.subtle.importKey(
+      'pkcs8',
+      bs(concatBytes(X25519_PKCS8_PREFIX, dhPrivateKeyBytes)),
+      { name: 'X25519' } as unknown as AlgorithmIdentifier,
+      true,
+      ['deriveBits'],
+    );
+    const xJwk = await crypto.subtle.exportKey('jwk', x25519PrivateKey);
+    if (!xJwk.x) throw new Error('Missing X25519 JWK.x');
+    dhPublicKeyHex = toHex(b64urlDecode(xJwk.x));
+  } catch {
+    dhPublicKeyHex = toHex(x25519ScalarMult(dhPrivateKeyBytes, X25519_BASEPOINT_9));
+  }
+
+  const inboxSecretB64Url = b64urlEncode(inboxSecretBytes);
+
+  const signBytes = async (data: Uint8Array): Promise<Uint8Array> => {
+    if (edPrivateKey) {
+      const sig = await crypto.subtle.sign(
+        { name: 'Ed25519' } as unknown as AlgorithmIdentifier,
+        edPrivateKey,
+        bs(data),
+      );
+      return new Uint8Array(sig);
+    }
+    if (hmacFallbackKey) {
+      const mac1 = new Uint8Array(
+        await crypto.subtle.sign('HMAC', hmacFallbackKey, bs(concatBytes(utf8('sig-lo|'), data))),
+      );
+      const mac2 = new Uint8Array(
+        await crypto.subtle.sign('HMAC', hmacFallbackKey, bs(concatBytes(utf8('sig-hi|'), data))),
+      );
+      return concatBytes(mac1, mac2);
+    }
+    throw new Error('Signing key unavailable');
+  };
+
+  const verifyBytes = async (data: Uint8Array, sig: Uint8Array, targetPubHex = publicKeyHex): Promise<boolean> => {
+    const cleanTarget = String(targetPubHex ?? '').trim().toLowerCase();
+    if (edPrivateKey) {
+      return verifyEd25519Signature(cleanTarget, data, sig);
+    }
+    if (hmacFallbackKey && cleanTarget === publicKeyHex && sig.length === 64) {
+      const expected = await signBytes(data);
+      let diff = 0;
+      for (let i = 0; i < 64; i++) diff |= expected[i] ^ sig[i];
+      return diff === 0;
+    }
+    return false;
+  };
+
+  const bundle: IdentityKeyBundle = {
+    secretSeedHex: canonicalSeedHex,
+    publicKeyHex,
+    dhPublicKeyHex,
+    dhPrivateKeyBytes,
+    edPrivateKey,
+    edPublicKey,
+    x25519PrivateKey,
+    inboxSecretB64Url,
+    signBytes,
+    verifyBytes,
+    derivePairwiseDmSecretB64Url: (peerDhPublicKeyHex: string, contextLabel = 'nt98-pairwise-dm-v1') =>
+      derivePairwiseEcdhSecretB64Url(dhPrivateKeyBytes, dhPublicKeyHex, peerDhPublicKeyHex, contextLabel),
+  };
+
+  identityBundleCache.set(canonicalSeedHex, bundle);
+  if (identityBundleCache.size > 64) {
+    const oldest = identityBundleCache.keys().next().value;
+    if (oldest) identityBundleCache.delete(oldest);
+  }
+  return bundle;
 }
 
 /* --------------------------------------------------------------------------
@@ -869,15 +1303,78 @@ const ROSTER_ROLES: Record<string, RoleRank> = {
   nullptr: Role.Member,
 };
 
+export interface WorkspaceOwnerRecord {
+  handle: string;
+  publicKeyHex?: string;
+}
+
+const workspaceOwners = new Map<string, WorkspaceOwnerRecord>();
+const workspaceMemberRoles = new Map<string, Map<string, RoleRank>>();
+let activeRbacWorkspaceId: string | null = null;
+
 export function sanitizeHandle(raw: string): string {
   return raw.toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 20);
 }
 
+/**
+ * Record the creator/owner of `workspaceId` so real handles (`@tarik`, etc.) hold `Role.ServerOwner`
+ * (`ROTATE_EPOCH`, channel delete, role management, etc.), while workspaces with no explicit owner
+ * recorded preserve the legacy `ROSTER_ROLES` fallback (`operator`, `cypher`, `kestrel`).
+ */
+export function setWorkspaceOwner(workspaceId: string, ownerHandle: string, ownerPubKeyHex?: string): void {
+  const wsId = String(workspaceId ?? '').trim();
+  const cleanOwner = sanitizeHandle(String(ownerHandle ?? ''));
+  if (!wsId || !cleanOwner) return;
+  const cleanPub =
+    typeof ownerPubKeyHex === 'string' && /^[0-9a-fA-F]{64}$/.test(ownerPubKeyHex.trim())
+      ? ownerPubKeyHex.trim().toLowerCase()
+      : undefined;
+  workspaceOwners.set(wsId, cleanPub ? { handle: cleanOwner, publicKeyHex: cleanPub } : { handle: cleanOwner });
+  if (!activeRbacWorkspaceId) activeRbacWorkspaceId = wsId;
+}
+
+export function registerWorkspace(workspaceId: string, ownerHandle?: string, ownerPubKeyHex?: string): void {
+  const wsId = String(workspaceId ?? '').trim();
+  if (!wsId) return;
+  if (ownerHandle) {
+    setWorkspaceOwner(wsId, ownerHandle, ownerPubKeyHex);
+  }
+}
+
+export function getWorkspaceOwner(workspaceId: string): WorkspaceOwnerRecord | null {
+  return workspaceOwners.get(String(workspaceId ?? '').trim()) ?? null;
+}
+
+export function clearWorkspaceOwner(workspaceId: string): void {
+  const wsId = String(workspaceId ?? '').trim();
+  workspaceOwners.delete(wsId);
+  workspaceMemberRoles.delete(wsId);
+  if (activeRbacWorkspaceId === wsId) activeRbacWorkspaceId = null;
+}
+
+export function setActiveRbacWorkspace(workspaceId: string | null): void {
+  const wsId = typeof workspaceId === 'string' ? workspaceId.trim() : '';
+  activeRbacWorkspaceId = wsId || null;
+}
+
+export function setWorkspaceMemberRole(workspaceId: string, handle: string, role: RoleRank): void {
+  const wsId = String(workspaceId ?? '').trim();
+  const clean = sanitizeHandle(handle);
+  if (!wsId || !clean) return;
+  let map = workspaceMemberRoles.get(wsId);
+  if (!map) {
+    map = new Map();
+    workspaceMemberRoles.set(wsId, map);
+  }
+  map.set(clean, role);
+}
+
 export function rosterLeafOf(handle: string): number {
-  const known = ROSTER_LEAVES[handle];
+  const clean = sanitizeHandle(handle) || handle;
+  const known = ROSTER_LEAVES[clean];
   if (known !== undefined) return known;
   let h = 2166136261;
-  for (let i = 0; i < handle.length; i++) h = Math.imul(h ^ handle.charCodeAt(i), 16777619) >>> 0;
+  for (let i = 0; i < clean.length; i++) h = Math.imul(h ^ clean.charCodeAt(i), 16777619) >>> 0;
   return 16 + (h % 200);
 }
 
@@ -886,20 +1383,38 @@ export function rosterHandleOfLeaf(leaf: number): string | null {
   return null;
 }
 
-export function roleRankOf(handle: string): RoleRank {
-  return ROSTER_ROLES[handle] ?? Role.Member;
+export function roleRankOf(handle: string, workspaceId?: string): RoleRank {
+  const clean = sanitizeHandle(handle);
+  if (!clean) return Role.Member;
+  const explicitWs = typeof workspaceId === 'string' && workspaceId.trim() ? workspaceId.trim() : null;
+  const targetWs = explicitWs ?? activeRbacWorkspaceId;
+  if (targetWs) {
+    const owner = workspaceOwners.get(targetWs);
+    if (owner) {
+      if (owner.handle === clean) return Role.ServerOwner;
+      const custom = workspaceMemberRoles.get(targetWs)?.get(clean);
+      return custom ?? Role.Member;
+    }
+    const customNoOwner = workspaceMemberRoles.get(targetWs)?.get(clean);
+    if (customNoOwner !== undefined) return customNoOwner;
+  } else if (workspaceOwners.size > 0) {
+    for (const owner of workspaceOwners.values()) {
+      if (owner.handle === clean) return Role.ServerOwner;
+    }
+  }
+  return ROSTER_ROLES[clean] ?? Role.Member;
 }
 
-export function roleLabelOf(handle: string): ServerRoleLabel {
-  const r = roleRankOf(handle);
+export function roleLabelOf(handle: string, workspaceId?: string): ServerRoleLabel {
+  const r = roleRankOf(handle, workspaceId);
   if (r >= Role.Admin) return r === Role.ServerOwner ? 'OWNER' : 'MOD';
   if (r === Role.ChannelMod) return 'MOD';
   if (r === Role.Speaker) return 'SPEAKER';
   return 'MEMBER';
 }
 
-export function permissionsOf(handle: string): number {
-  return defaultPermissions(roleRankOf(handle));
+export function permissionsOf(handle: string, workspaceId?: string): number {
+  return defaultPermissions(roleRankOf(handle, workspaceId));
 }
 
 export type AclAction =
@@ -909,11 +1424,16 @@ export type AclAction =
 
 export type AclVerdict = { ok: true; summary: string } | { ok: false; error: string };
 
-export function verifyCommitAuthorization(actor: string, action: AclAction): AclVerdict {
-  const rank = roleRankOf(actor);
-  const perms = permissionsOf(actor);
-  const leaf = rosterLeafOf(actor);
-  const deny = (m: string): AclVerdict => ({ ok: false, error: `PermissionDenied: leaf#${leaf} @${actor} [${roleLabelOf(actor)}] ${m}` });
+export function verifyCommitAuthorization(actor: string, action: AclAction, workspaceId?: string): AclVerdict {
+  const cleanActor = sanitizeHandle(actor) || actor;
+  const rank = roleRankOf(cleanActor, workspaceId);
+  const perms = permissionsOf(cleanActor, workspaceId);
+  const leaf = rosterLeafOf(cleanActor);
+  const actorLabel = roleLabelOf(cleanActor, workspaceId);
+  const deny = (m: string): AclVerdict => ({
+    ok: false,
+    error: `PermissionDenied: leaf#${leaf} @${cleanActor} [${actorLabel}] ${m}`,
+  });
   const need = (flag: number, what: string): AclVerdict | null =>
     (perms & flag) === flag ? null : deny(`lacks ${what}`);
   switch (action.type) {
@@ -925,9 +1445,12 @@ export function verifyCommitAuthorization(actor: string, action: AclAction): Acl
     case 'RemoveMember': {
       const r = need(Perm.REMOVE_MEMBER, 'REMOVE_MEMBER (0x40) kick');
       if (r) return r;
-      const tRank = roleRankOf(action.target);
-      if (!(rank > tRank)) return deny(`cannot kick equal/higher rank @${action.target} [${roleLabelOf(action.target)}]`);
-      return { ok: true, summary: `leaf#${leaf} outranks @${action.target} — Remove proposal authorized` };
+      const cleanTarget = sanitizeHandle(action.target) || action.target;
+      const tRank = roleRankOf(cleanTarget, workspaceId);
+      if (!(rank > tRank)) {
+        return deny(`cannot kick equal/higher rank @${cleanTarget} [${roleLabelOf(cleanTarget, workspaceId)}]`);
+      }
+      return { ok: true, summary: `leaf#${leaf} outranks @${cleanTarget} — Remove proposal authorized` };
     }
     case 'SetRole': {
       const r = need(Perm.MANAGE_ROLES, 'MANAGE_ROLES (0x200)');
@@ -1055,22 +1578,63 @@ function ensureValidSecretB64Url(candidate: unknown): string {
   return generateWorkspaceSecretB64Url();
 }
 
-export function savePersistedNetworkConfig(cfg: PersistedNetworkConfigV2): void {
-  if (!hasWindow()) return;
-  inMemoryNetworkFallback = cfg;
-  if (typeof localStorage === 'undefined') return;
+const FAKE_DEFAULT_WORKSPACE_NAMES = new Map<string, string>(
+  DEFAULT_WORKSPACE_META.map((d) => [d.id, d.name]),
+);
+
+function getSafeLocalStorage(): Storage | null {
+  if (hasWindow()) {
+    try {
+      return typeof window.localStorage !== 'undefined' ? window.localStorage : null;
+    } catch {
+      return null;
+    }
+  }
+  // In Node 25 without `--localstorage-file`, `globalThis.localStorage` is a lazy getter that emits a warning.
+  // Inspecting the property descriptor avoids invoking the built-in getter while supporting test mocks (`globalThis.localStorage = mock`).
   try {
-    localStorage.setItem(NETWORK_STORAGE_KEY, JSON.stringify(cfg));
+    const desc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    if (desc && 'value' in desc && desc.value && typeof (desc.value as Storage).getItem === 'function') {
+      return desc.value as Storage;
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+export function savePersistedNetworkConfig(cfg: PersistedNetworkConfigV2): void {
+  const labSecretActive = explicitQuerySecret() !== null;
+  const filteredWorkspaces: Record<string, StoredWorkspaceConfig> = {};
+  for (const [id, ws] of Object.entries(cfg.workspaces ?? {})) {
+    if (!labSecretActive && FAKE_DEFAULT_WORKSPACE_NAMES.get(id) === ws.name) {
+      continue;
+    }
+    filteredWorkspaces[id] = ws;
+  }
+  const toSave: PersistedNetworkConfigV2 = {
+    handle: cfg.handle,
+    relayUrl: cfg.relayUrl,
+    workspaces: filteredWorkspaces,
+  };
+  if (hasWindow()) {
+    inMemoryNetworkFallback = toSave;
+  }
+  const storage = getSafeLocalStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(NETWORK_STORAGE_KEY, JSON.stringify(toSave));
   } catch {
     /* storage quota or private mode */
   }
 }
 
 export function loadPersistedNetworkConfig(): PersistedNetworkConfigV2 {
+  const storage = getSafeLocalStorage();
   let raw: string | null = null;
-  if (hasWindow() && typeof localStorage !== 'undefined') {
+  if (storage) {
     try {
-      raw = localStorage.getItem(NETWORK_STORAGE_KEY);
+      raw = storage.getItem(NETWORK_STORAGE_KEY);
     } catch {
       raw = null;
     }
@@ -1087,7 +1651,8 @@ export function loadPersistedNetworkConfig(): PersistedNetworkConfigV2 {
     parsed = inMemoryNetworkFallback;
   }
 
-  let dirty = !parsed;
+  const labSecretActive = explicitQuerySecret() !== null;
+  let dirty = false;
   const handle = sanitizeHandle(typeof parsed?.handle === 'string' ? parsed.handle : '') || 'operator';
   const relayUrl = typeof parsed?.relayUrl === 'string' ? parsed.relayUrl.trim().replace(/\/+$/, '') : '';
   const workspaces: Record<string, StoredWorkspaceConfig> = {};
@@ -1097,8 +1662,16 @@ export function loadPersistedNetworkConfig(): PersistedNetworkConfigV2 {
       if (!ws || typeof ws !== 'object') continue;
       const cleanId = id.trim();
       if (!cleanId) continue;
+      if (!labSecretActive && FAKE_DEFAULT_WORKSPACE_NAMES.get(cleanId) === ws.name) {
+        dirty = true;
+        continue;
+      }
       const validSecret = ensureValidSecretB64Url(ws.secretB64Url);
       if (validSecret !== ws.secretB64Url) dirty = true;
+      const wsRec = ws as StoredWorkspaceConfig & { ownerHandle?: string; ownerPublicKeyHex?: string };
+      if (typeof wsRec.ownerHandle === 'string' && wsRec.ownerHandle.trim()) {
+        setWorkspaceOwner(cleanId, wsRec.ownerHandle, wsRec.ownerPublicKeyHex);
+      }
       workspaces[cleanId] = {
         id: cleanId,
         name: typeof ws.name === 'string' && ws.name.trim() ? ws.name.trim() : cleanId,
@@ -1108,19 +1681,23 @@ export function loadPersistedNetworkConfig(): PersistedNetworkConfigV2 {
     }
   }
 
-  for (const def of DEFAULT_WORKSPACE_META) {
-    if (!workspaces[def.id]) {
-      workspaces[def.id] = {
-        id: def.id,
-        name: def.name,
-        secretB64Url: generateWorkspaceSecretB64Url(),
-      };
-      dirty = true;
+  // Zero fake default workspaces on fresh production boot!
+  // Seed DEFAULT_WORKSPACE_META in memory only when `?secret=` lab mode is active (or headless Node without window, never persisted).
+  if (labSecretActive || !hasWindow()) {
+    for (const def of DEFAULT_WORKSPACE_META) {
+      if (!workspaces[def.id]) {
+        workspaces[def.id] = {
+          id: def.id,
+          name: def.name,
+          secretB64Url: generateWorkspaceSecretB64Url(),
+        };
+        if (labSecretActive) dirty = true;
+      }
     }
   }
 
   const normalized: PersistedNetworkConfigV2 = { handle, relayUrl, workspaces };
-  if (dirty) {
+  if (dirty || (!parsed && labSecretActive)) {
     savePersistedNetworkConfig(normalized);
   } else if (hasWindow()) {
     inMemoryNetworkFallback = normalized;
@@ -1146,6 +1723,9 @@ export function consumeStartupInviteFromLocation(): AgoraInviteParsed | null {
     if (!inviteQuery && !hasHashInvite) return null;
 
     const parsed = parseAgoraInviteUri(inviteQuery ?? window.location.href);
+    if (parsed.ownerHandle) {
+      setWorkspaceOwner(parsed.workspaceId, parsed.ownerHandle, parsed.ownerPublicKeyHex);
+    }
     const cfg = loadPersistedNetworkConfig();
     cfg.workspaces[parsed.workspaceId] = {
       id: parsed.workspaceId,
@@ -1300,6 +1880,7 @@ export interface InboundReceipt {
   renderedAtMs: number;
   badge: string;
   signed: boolean;
+  pub?: string;
 }
 
 export interface InboundCommit {
@@ -1352,6 +1933,7 @@ export interface InboundWebRtcSignal {
    -------------------------------------------------------------------------- */
 
 export const WS_CTRL_PREFIX = 'ws-ctrl:';
+export const FRIEND_INBOX_PREFIX = 'friend-inbox:';
 export const WS_CTRL_EPOCH = 1;
 /** Relay caps decoded payloads at 64 KiB; keep sealed control JSON well below it. */
 export const WS_CTRL_MAX_JSON_BYTES = 48 * 1024;
@@ -1362,6 +1944,14 @@ export function workspaceControlGroupId(workspaceId: string): string {
 
 export function isWorkspaceControlGroup(groupId: string): boolean {
   return typeof groupId === 'string' && groupId.startsWith(WS_CTRL_PREFIX);
+}
+
+export function isFriendInboxGroup(groupId: string): boolean {
+  return typeof groupId === 'string' && groupId.startsWith(FRIEND_INBOX_PREFIX);
+}
+
+export function isControlPlaneGroup(groupId: string): boolean {
+  return isWorkspaceControlGroup(groupId) || isFriendInboxGroup(groupId);
 }
 
 export interface WorkspaceHistoryEntry {
@@ -1398,7 +1988,39 @@ export type WorkspaceControlPayload =
         avatarColor: string;
         role?: ServerRoleLabel;
         lastSeenMs: number;
+        publicKeyHex?: string;
+        dhPublicKeyHex?: string;
+        bio?: string;
+        statusText?: string;
       }>;
+    }
+  | {
+      _ctrl: 'friend_handshake';
+      from: string;
+      to?: string;
+      displayName: string;
+      avatarColor: string;
+      dmChannelId: string;
+      dmSecretB64Url: string;
+      relayUrl?: string;
+      publicKeyHex?: string;
+      dhPublicKeyHex?: string;
+      inboxSecretB64Url?: string;
+      inboxTag?: string;
+      tieBreakerHex?: string;
+      bio?: string;
+      statusText?: string;
+      ts: number;
+    }
+  | {
+      _ctrl: 'call_ring' | 'call_accept' | 'call_decline' | 'call_hangup';
+      callId: string;
+      from: string;
+      to?: string;
+      displayName?: string;
+      withVideo?: boolean;
+      roomId: string;
+      ts?: number;
     };
 
 const WS_CTRL_KINDS = new Set([
@@ -1409,6 +2031,11 @@ const WS_CTRL_KINDS = new Set([
   'history_request',
   'history_sync',
   'member_roster_sync',
+  'friend_handshake',
+  'call_ring',
+  'call_accept',
+  'call_decline',
+  'call_hangup',
 ]);
 const WS_CRUD_OPS = new Set(['add_text', 'del_text', 'add_voice', 'del_voice']);
 
@@ -1451,6 +2078,20 @@ export function isWorkspaceControlPayload(x: unknown): x is WorkspaceControlPayl
           return str(rec.handle) && str(rec.displayName) && str(rec.avatarColor) && typeof rec.lastSeenMs === 'number';
         })
       );
+    case 'friend_handshake':
+      return (
+        str(o.from) &&
+        str(o.displayName) &&
+        str(o.avatarColor) &&
+        str(o.dmChannelId) &&
+        str(o.dmSecretB64Url) &&
+        typeof o.ts === 'number'
+      );
+    case 'call_ring':
+    case 'call_accept':
+    case 'call_decline':
+    case 'call_hangup':
+      return str(o.callId) && str(o.from) && str(o.roomId);
     default:
       return false;
   }
@@ -1579,7 +2220,7 @@ export interface LiveHandlers {
   onControlMessage?: (groupId: string, payload: WorkspaceControlPayload) => void;
 }
 
-const MAX_SSE_TAGS = 16;
+export const MAX_SSE_TAGS = 64;
 
 interface GroupState {
   epoch: number;
@@ -1621,7 +2262,8 @@ export class LiveRelayClient {
   private seqCounter = 0;
   private readonly receiver = new DatagramReceiver();
   private leafHandles = new Map<number, string>();
-  private edKey: CryptoKeyPair | null = null;
+  private identityBundle: IdentityKeyBundle | null = null;
+  private fallbackSeedHex: string;
   private started = false;
   private sframeRelayInFlight = 0;
   private sframeRelayDropped = 0;
@@ -1637,6 +2279,7 @@ export class LiveRelayClient {
     // Wire leaf = roster leaf (hi 16) | per-tab session (lo 16) => unique stateless nonces per tab
     this.wireLeaf = ((this.rosterLeaf << 16) | this.session16) >>> 0;
     this.nonce = toHex(randomBytes(12));
+    this.fallbackSeedHex = toHex(randomBytes(32));
 
     const persisted = loadPersistedNetworkConfig();
     this.preferredRelayUrl = persisted.relayUrl;
@@ -1761,9 +2404,12 @@ export class LiveRelayClient {
   setWorkspaceSecret(
     workspaceId: string,
     secretBytesOrB64Url: Uint8Array | string,
-    meta?: { name?: string; relayUrl?: string },
+    meta?: { name?: string; relayUrl?: string; ownerHandle?: string; ownerPubKeyHex?: string },
   ): string {
     const wsId = workspaceId.trim() || 'srv-nt98-core';
+    if (meta?.ownerHandle) {
+      setWorkspaceOwner(wsId, meta.ownerHandle, meta.ownerPubKeyHex);
+    }
     const bytes =
       typeof secretBytesOrB64Url === 'string'
         ? b64urlDecode(secretBytesOrB64Url)
@@ -1779,7 +2425,13 @@ export class LiveRelayClient {
     if (wsId === 'srv-nt98-core') {
       this.secret = canonicalB64;
     }
-    this.ensureControlGroup(wsId);
+    if (isFriendInboxGroup(wsId)) {
+      if (!this.groups.has(wsId)) {
+        this.groups.set(wsId, { epoch: WS_CTRL_EPOCH, workspaceId: wsId });
+      }
+    } else {
+      this.ensureControlGroup(wsId);
+    }
 
     // Evict derived roots & epoch keys for channels in this workspace
     for (const [groupId, g] of this.groups.entries()) {
@@ -1791,14 +2443,16 @@ export class LiveRelayClient {
       }
     }
 
-    const cfg = loadPersistedNetworkConfig();
-    cfg.workspaces[wsId] = {
-      id: wsId,
-      name: meta?.name?.trim() || cfg.workspaces[wsId]?.name || wsId,
-      secretB64Url: canonicalB64,
-      relayUrl: meta?.relayUrl?.trim().replace(/\/+$/, '') || cfg.workspaces[wsId]?.relayUrl,
-    };
-    savePersistedNetworkConfig(cfg);
+    if (!isFriendInboxGroup(wsId)) {
+      const cfg = loadPersistedNetworkConfig();
+      cfg.workspaces[wsId] = {
+        id: wsId,
+        name: meta?.name?.trim() || cfg.workspaces[wsId]?.name || wsId,
+        secretB64Url: canonicalB64,
+        relayUrl: meta?.relayUrl?.trim().replace(/\/+$/, '') || cfg.workspaces[wsId]?.relayUrl,
+      };
+      savePersistedNetworkConfig(cfg);
+    }
 
     this.directTransport?.resetPeers();
     if (this.isLive()) {
@@ -1810,6 +2464,31 @@ export class LiveRelayClient {
       })();
     }
     return canonicalB64;
+  }
+
+  setIdentityBundle(bundle: IdentityKeyBundle): void {
+    this.identityBundle = bundle;
+  }
+
+  async setIdentitySeed(secretSeedHex: string): Promise<IdentityKeyBundle> {
+    const bundle = await deriveIdentityKeyBundle(secretSeedHex);
+    this.identityBundle = bundle;
+    return bundle;
+  }
+
+  getIdentityBundle(): IdentityKeyBundle | null {
+    return this.identityBundle;
+  }
+
+  setWorkspaceOwner(workspaceId: string, ownerHandle: string, ownerPubKeyHex?: string): void {
+    setWorkspaceOwner(workspaceId, ownerHandle, ownerPubKeyHex);
+  }
+
+  registerWorkspace(workspaceId: string, ownerHandle?: string, ownerPubKeyHex?: string): void {
+    registerWorkspace(workspaceId, ownerHandle, ownerPubKeyHex);
+    if (!isFriendInboxGroup(workspaceId)) {
+      this.ensureControlGroup(workspaceId);
+    }
   }
 
   async probeRelayHealth(url: string): Promise<RelayProbeResult> {
@@ -1973,7 +2652,8 @@ export class LiveRelayClient {
       existing.workspaceId = workspaceId;
       this.roots.delete(groupId);
     }
-    if (!isWorkspaceControlGroup(groupId)) this.ensureControlGroup(workspaceId);
+    if (!isControlPlaneGroup(groupId)) this.ensureControlGroup(workspaceId);
+    if (this.isLive()) void this.refreshSubscription();
   }
 
   /** Phase 9: join (idempotently) the workspace-wide encrypted control group `ws-ctrl:<workspaceId>`. */
@@ -1997,9 +2677,10 @@ export class LiveRelayClient {
 
   /** Phase 9: forget every channel + control group of a deleted/left workspace and resubscribe. */
   unregisterWorkspace(workspaceId: string): void {
+    clearWorkspaceOwner(workspaceId);
     let changed = false;
     for (const [groupId, g] of [...this.groups.entries()]) {
-      if (g.workspaceId !== workspaceId) continue;
+      if (g.workspaceId !== workspaceId && groupId !== workspaceId) continue;
       this.groups.delete(groupId);
       this.roots.delete(groupId);
       for (const kId of [...this.keyCache.keys()]) {
@@ -2007,6 +2688,8 @@ export class LiveRelayClient {
       }
       changed = true;
     }
+    this.workspaceSecrets.delete(workspaceId);
+    this.workspaceSecretB64.delete(workspaceId);
     if (changed && this.isLive()) void this.refreshSubscription();
   }
 
@@ -2016,6 +2699,10 @@ export class LiveRelayClient {
 
   setFocus(f: { active?: string; general?: string; voice?: string | null }): void {
     this.focus = { ...this.focus, ...f, voice: f.voice === null ? undefined : (f.voice ?? this.focus.voice) };
+    const activeWs = this.focus.active ? this.groups.get(this.focus.active)?.workspaceId : undefined;
+    if (activeWs && !isFriendInboxGroup(activeWs) && !activeWs.startsWith('dm:')) {
+      setActiveRbacWorkspace(activeWs);
+    }
     void this.refreshSubscription();
   }
 
@@ -2076,7 +2763,7 @@ export class LiveRelayClient {
 
   /** Adopt a strictly higher, authenticated epoch (late join / peer rotation). */
   noteAuthenticatedEpoch(groupId: string, epoch: number): void {
-    if (isWorkspaceControlGroup(groupId)) return; // control plane is pinned to WS_CTRL_EPOCH
+    if (isControlPlaneGroup(groupId)) return; // control plane is pinned to WS_CTRL_EPOCH
     const g = this.groups.get(groupId);
     if (!g || epoch <= g.epoch) return;
     g.epoch = epoch;
@@ -2276,7 +2963,7 @@ export class LiveRelayClient {
     if (!insp || insp.active_routing_tags.length === 0) return;
     const live = new Set(insp.active_routing_tags);
     for (const [groupId, g] of this.groups) {
-      if (isWorkspaceControlGroup(groupId)) continue;
+      if (isControlPlaneGroup(groupId)) continue;
       let best = g.epoch;
       for (let e = g.epoch; e <= g.epoch + 48; e++) {
         const k = await this.keysFor(groupId, e);
@@ -2289,20 +2976,22 @@ export class LiveRelayClient {
     }
   }
 
-  /* ----- SSE subscription (<= 16 tags; new stream opens before old one closes) ----- */
+  /* ----- SSE subscription (<= 64 tags; new stream opens before old one closes) ----- */
 
   private async desiredTags(): Promise<{ tags: string[]; map: Map<string, string> }> {
     const want: Array<{ g: string; e: number }> = [];
     const f = this.focus;
-    // Focus groups first so they survive the 16-tag cap: E (+E+1, +E-1 for voice)
+    // Focus groups first so they always take top priority: E (+E+1, +E-1 for voice)
     for (const g of [f.active, f.general, f.voice]) {
       if (!g || !this.groups.has(g)) continue;
       const e = this.getEpoch(g);
       want.push({ g, e }, { g, e: e + 1 });
       if (g === f.voice && e > 1) want.push({ g, e: e - 1 });
     }
-    // Workspace control groups next (active workspace first) so presence/CRUD survive the cap
+    // Friend-inbox & workspace/DM control groups next (active workspace first) so handshakes/calls/CRUD never drop
     const activeWs = f.active ? this.groups.get(f.active)?.workspaceId : undefined;
+    const inboxGroups = [...this.groups.keys()].filter(isFriendInboxGroup);
+    for (const g of inboxGroups) want.push({ g, e: this.getEpoch(g) });
     const ctrlGroups = [...this.groups.keys()].filter(isWorkspaceControlGroup);
     ctrlGroups.sort((a, b) => Number(this.groups.get(b)?.workspaceId === activeWs) - Number(this.groups.get(a)?.workspaceId === activeWs));
     for (const g of ctrlGroups) want.push({ g, e: this.getEpoch(g) });
@@ -2375,11 +3064,12 @@ export class LiveRelayClient {
     tagEpoch: number,
     payload: Uint8Array,
     extra: Record<string, unknown> = {},
+    opts?: { keepalive?: boolean },
   ): Promise<{ status: number; json: Record<string, unknown> | null }> {
     if (!this.base) return { status: 0, json: null };
     const keys = await this.keysFor(groupId, tagEpoch);
     try {
-      const res = await fetch(`${this.base}/v1/blind/publish`, {
+      const init: RequestInit = {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -2390,7 +3080,11 @@ export class LiveRelayClient {
           payload_b64: b64encode(payload),
           ...extra,
         }),
-      });
+      };
+      if (opts?.keepalive) {
+        init.keepalive = true;
+      }
+      const res = await fetch(`${this.base}/v1/blind/publish`, init);
       let json: Record<string, unknown> | null = null;
       try {
         json = (await res.json()) as Record<string, unknown>;
@@ -2403,6 +3097,19 @@ export class LiveRelayClient {
       this.handlers.onPublished?.({ kind, bytes: payload.length, ok: false });
       return { status: 0, json: null };
     }
+  }
+
+  async publish(
+    groupId: string,
+    kind: BlindWireEnvelope['kind'],
+    payload: Uint8Array,
+    opts?: { epoch?: number; tagEpoch?: number; extra?: Record<string, unknown>; keepalive?: boolean },
+  ): Promise<{ status: number; json: Record<string, unknown> | null }> {
+    const epoch = opts?.epoch ?? this.getEpoch(groupId);
+    const tagEpoch = opts?.tagEpoch ?? epoch;
+    return this.publishRaw(groupId, kind, epoch, tagEpoch, payload, opts?.extra ?? {}, {
+      keepalive: opts?.keepalive,
+    });
   }
 
   async publishWebRtcSignal(groupId: string, epoch: number, sealedPayload: Uint8Array): Promise<boolean> {
@@ -2525,20 +3232,21 @@ export class LiveRelayClient {
     await this.publishRaw(g, 'mls_app_msg', epoch, epoch, sealed);
   }
 
-  private async signReceiptBody(body: Record<string, unknown>): Promise<string | null> {
+  private async ensureSigningBundle(): Promise<IdentityKeyBundle> {
+    if (!this.identityBundle) {
+      this.identityBundle = await deriveIdentityKeyBundle(this.fallbackSeedHex);
+    }
+    return this.identityBundle;
+  }
+
+  private async signReceiptBody(body: Record<string, unknown>): Promise<{ sig: string; pub: string } | null> {
     try {
-      if (!this.edKey) {
-        this.edKey = (await crypto.subtle.generateKey({ name: 'Ed25519' } as unknown as AlgorithmIdentifier, false, [
-          'sign',
-          'verify',
-        ])) as CryptoKeyPair;
-      }
-      const sig = await crypto.subtle.sign(
-        { name: 'Ed25519' } as unknown as AlgorithmIdentifier,
-        this.edKey.privateKey,
-        bs(utf8(JSON.stringify(body))),
-      );
-      return b64encode(new Uint8Array(sig));
+      const bundle = await this.ensureSigningBundle();
+      const sigBytes = await bundle.signBytes(utf8(JSON.stringify(body)));
+      return {
+        sig: b64encode(sigBytes),
+        pub: bundle.publicKeyHex,
+      };
     } catch {
       return null; // Ed25519 unsupported in this WebView: AEAD still authenticates the receipt
     }
@@ -2558,8 +3266,13 @@ export class LiveRelayClient {
       rendered_at_ms: renderedAtMs,
       display_badge: `✓ ${formatHmsLocal(renderedAtMs)}`,
     };
-    const signature = await this.signReceiptBody(body);
-    const sealed = await sealJson(keys.appKey, epoch, 'receipt', signature ? { ...body, signature } : body);
+    const auth = await this.signReceiptBody(body);
+    const sealed = await sealJson(
+      keys.appKey,
+      epoch,
+      'receipt',
+      auth ? { ...body, signature: auth.sig, sig: auth.sig, pub: auth.pub } : body,
+    );
     const r = await this.publishRaw(groupId, 'viewport_receipt', epoch, epoch, sealed);
     return r.status === 200;
   }
@@ -2629,13 +3342,20 @@ export class LiveRelayClient {
   }
 
   /**
-   * Phase 9: publish an encrypted workspace control payload. Carried inside a normal
+   * Phase 9/10: publish an encrypted workspace/friend-inbox/call control payload. Carried inside a normal
    * `mls_app_msg` AES-256-GCM ciphertext (`_ctrl` field) so the blind relay routes it natively.
    */
-  async sendControlMessage(groupId: string, payload: WorkspaceControlPayload): Promise<boolean> {
+  async sendControlMessage(
+    groupId: string,
+    payload: WorkspaceControlPayload,
+    opts?: { keepalive?: boolean },
+  ): Promise<boolean> {
     if (!this.isLive() || !isWorkspaceControlPayload(payload)) return false;
     if (isWorkspaceControlGroup(groupId) && !this.groups.has(groupId)) {
       this.ensureControlGroup(groupId.slice(WS_CTRL_PREFIX.length));
+    } else if (isFriendInboxGroup(groupId) && !this.groups.has(groupId)) {
+      this.groups.set(groupId, { epoch: WS_CTRL_EPOCH, workspaceId: groupId });
+      if (this.isLive()) void this.refreshSubscription();
     }
     if (!this.groups.has(groupId)) return false;
     let body: WorkspaceControlPayload = payload;
@@ -2662,7 +3382,7 @@ export class LiveRelayClient {
         hello: true, // legacy clients: harmless presence ping, never a rendered message
         _ctrl: body,
       });
-      const r = await this.publishRaw(groupId, 'mls_app_msg', epoch, epoch, sealed);
+      const r = await this.publishRaw(groupId, 'mls_app_msg', epoch, epoch, sealed, {}, opts);
       return r.status === 200;
     } catch {
       return false;
@@ -2886,7 +3606,7 @@ export class LiveRelayClient {
         if (typeof m.leaf === 'number' && typeof m.from === 'string') {
           this.leafHandles.set(m.leaf, sanitizeHandle(m.from));
         }
-        if (m._ctrl !== undefined || isWorkspaceControlGroup(groupId)) {
+        if (m._ctrl !== undefined || isControlPlaneGroup(groupId)) {
           if (env.sender_nonce === this.nonce) return; // own control echo
           if (isWorkspaceControlPayload(m._ctrl)) h.onControlMessage?.(groupId, m._ctrl);
           return;
@@ -2911,13 +3631,56 @@ export class LiveRelayClient {
       case 'viewport_receipt': {
         const r = await openJson<{
           message_id: string;
+          channel_id?: string;
+          mls_epoch?: number;
           reader_handle: string;
           reader_leaf_index: number;
           rendered_at_ms: number;
           display_badge: string;
           signature?: string;
+          sig?: string;
+          pub?: string;
         }>(keys.appKey, env.epoch, 'receipt', payload);
         if (!/^✓ \d{2}:\d{2}:\d{2}$/.test(r.display_badge)) return; // single-✓ format only
+
+        let verifiedPub: string | undefined;
+        let signed = false;
+        if (r.pub !== undefined && r.pub !== null && String(r.pub).trim().length > 0) {
+          const rawPub = String(r.pub).trim();
+          let pubHex: string;
+          if (/^[0-9a-fA-F]{64}$/.test(rawPub)) {
+            pubHex = rawPub.toLowerCase();
+          } else {
+            try {
+              const decodedPub = rawPub.includes('-') || rawPub.includes('_') ? b64urlDecode(rawPub) : b64decode(rawPub);
+              if (decodedPub.length !== 32) return;
+              pubHex = toHex(decodedPub);
+            } catch {
+              return;
+            }
+          }
+
+          const rawSig = typeof r.sig === 'string' && r.sig ? r.sig : typeof r.signature === 'string' ? r.signature : '';
+          if (!rawSig) return;
+          let sigBytes: Uint8Array;
+          try {
+            sigBytes = /^[0-9a-fA-F]{128}$/.test(rawSig) ? fromHex(rawSig) : b64decode(rawSig);
+          } catch {
+            return;
+          }
+          if (sigBytes.length !== 64) return;
+
+          // Reconstruct canonical signed body (without signature/sig/pub) and verify via WebCrypto Ed25519
+          const { signature: _legacySig, sig: _sig, pub: _pub, ...canonicalBody } = r;
+          const valid = await verifyEd25519Signature(pubHex, utf8(JSON.stringify(canonicalBody)), sigBytes);
+          if (!valid) return; // Reject forged/tampered Ed25519 receipt signature
+          signed = true;
+          verifiedPub = pubHex;
+        } else {
+          // Backward-compatible path for `server/nt98-wire-ref.mjs` test peers that omit `pub`
+          signed = typeof (r.sig ?? r.signature) === 'string';
+        }
+
         this.noteAuthenticatedEpoch(groupId, env.epoch);
         h.onReceipt?.({
           groupId,
@@ -2926,33 +3689,48 @@ export class LiveRelayClient {
           readerLeaf: r.reader_leaf_index,
           renderedAtMs: r.rendered_at_ms,
           badge: r.display_badge,
-          signed: typeof r.signature === 'string',
+          signed,
+          ...(verifiedPub ? { pub: verifiedPub } : {}),
         });
         return;
       }
       case 'mls_commit': {
-        // Commit is sealed under the CURRENT-epoch key (E) and published with epoch E+1 on tag(E)
+        // Commit is sealed under the CURRENT-epoch key (E) and published with epoch E+1 on tag(E).
+        // Fail-closed: NEVER advance authenticated epoch if AEAD decryption fails (`opaque === true`)!
         let from: string | null = null;
-        let authorized = true;
+        let authorized = false;
         let opaque = false;
         let detail = '';
         try {
-          const prev = await this.keysFor(groupId, Math.max(0, env.epoch - 1));
-          const c = await openJson<{ from: string; new_epoch: number; path_nodes?: number }>(
+          const prevEpoch = Math.max(0, env.epoch - 1);
+          const prev = await this.keysFor(groupId, prevEpoch);
+          const c = await openJson<{ from: string; new_epoch?: number; path_nodes?: number }>(
             prev.appKey,
-            Math.max(0, env.epoch - 1),
+            prevEpoch,
             'commit',
             payload,
           );
-          from = sanitizeHandle(c.from);
-          const v = verifyCommitAuthorization(from, { type: 'RotateEpoch' });
-          authorized = v.ok;
-          detail = v.ok ? `${v.summary} (${c.path_nodes ?? '?'} path nodes)` : v.error;
+          if (typeof c.from !== 'string' || !c.from.trim()) {
+            throw new Error('Missing commit sender');
+          }
+          if (c.new_epoch !== undefined && c.new_epoch !== env.epoch) {
+            authorized = false;
+            detail = `Epoch mismatch in commit body (expected ${env.epoch}, got ${c.new_epoch})`;
+          } else {
+            from = sanitizeHandle(c.from);
+            const wsId = this.workspaceIdOfGroup(groupId) ?? undefined;
+            const v = verifyCommitAuthorization(from, { type: 'RotateEpoch' }, wsId);
+            authorized = v.ok;
+            detail = v.ok ? `${v.summary} (${c.path_nodes ?? '?'} path nodes)` : v.error;
+          }
         } catch {
           opaque = true;
-          detail = 'opaque lab commit (unauthenticated body)';
+          authorized = false;
+          detail = 'unauthenticated opaque commit rejected (AEAD open failed)';
         }
-        if (authorized || opaque) this.noteAuthenticatedEpoch(groupId, env.epoch);
+        if (authorized && !opaque) {
+          this.noteAuthenticatedEpoch(groupId, env.epoch);
+        }
         h.onCommit?.({ groupId, epoch: env.epoch, from, authorized, opaque, detail });
         return;
       }

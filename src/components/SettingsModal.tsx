@@ -12,13 +12,17 @@ import {
 } from 'solid-js';
 import { installOrDownloadUpdate, setupLocalPrivateRelay } from '../bridge/autoUpdater';
 import { deviceManager } from '../bridge/deviceManager';
+import { DEFAULT_WEBRTC_STUN_SERVERS } from '../bridge/webrtcPeerMesh';
 import {
   RELAY_PRESET_URLS,
+  activeChannel,
+  activeMlsExporters,
+  applyLayoutPreset,
   applyUncappedScreenShare,
   availableCameras,
   availableMics,
-  applyLayoutPreset,
   availableSpeakers,
+  callActive,
   closeSettingsModal,
   closeToTrayEnabled,
   connectToRelayEndpoint,
@@ -31,26 +35,24 @@ import {
   lastRelayProbe,
   layoutConfig,
   myFriendInviteUri,
+  openSettingsModal,
   platformMediaCaps,
   profileSetupModalOpen,
-  resetWorkspaceLayout,
-  scaledMinBounds,
-  setCloseToTrayPreference,
-  setSidetoneEnabled,
-  setUiScale,
-  sidetoneEnabled,
-  openSettingsModal,
   refreshHardwareDevices,
   relayStatus,
+  resetWorkspaceLayout,
   runAppUpdateCheck,
   runtimeTelemetry,
   saveUserProfile,
+  scaledMinBounds,
   screenShareConfig,
+  setCloseToTrayPreference,
   setCryptoModalOpen,
-  setRelayModalOpen,
-  setScreenShareModalOpen,
+  setSidetoneEnabled,
   settingsActiveTab,
   settingsModalOpen,
+  setUiScale,
+  sidetoneEnabled,
   toggleInteractiveDemoBot,
   toggleTraySuspension,
   traySuspended,
@@ -61,6 +63,7 @@ import {
   updateUserPrefs,
   userPrefs,
   userProfile,
+  webrtcCallTelemetry,
   webrtcStats,
 } from '../state/consoleStore';
 import {
@@ -75,6 +78,11 @@ import {
   type VideoCodecHw,
   type WorkspaceLayoutPresetId,
 } from '../types/nt98';
+import {
+  NT98_AVATAR_SWATCHES,
+  NT98_SCREEN_RES_PRESETS,
+  Nt98Icon,
+} from './Nt98Icons';
 
 const SETTINGS_TABS: ReadonlyArray<{
   id: SettingsTabId;
@@ -126,15 +134,6 @@ const SETTINGS_TABS: ReadonlyArray<{
   },
 ] as const;
 
-const PROFILE_SWATCHES = [
-  { hex: '#2bd968', name: 'Soft Green' },
-  { hex: '#58d1eb', name: 'Cyan' },
-  { hex: '#e6b450', name: 'Amber' },
-  { hex: '#dedede', name: 'Silver' },
-  { hex: '#c792ea', name: 'Violet' },
-  { hex: '#ff7a7a', name: 'Coral' },
-] as const;
-
 const PRESENCE_STATUS_OPTIONS: ReadonlyArray<{
   id: UserPresenceStatus;
   label: string;
@@ -178,13 +177,6 @@ const VOICE_BITRATE_PRESETS = [
   { kbps: 128, label: '128 kbps', sub: 'Crisp Voice' },
   { kbps: 256, label: '256 kbps', sub: 'High Fidelity' },
   { kbps: 510, label: '510 kbps', sub: 'Uncompressed-Grade Studio Stereo' },
-] as const;
-
-const SCREEN_RES_PRESETS = [
-  { label: '1080p', sub: '1920×1080', w: 1920, h: 1080 },
-  { label: '1440p', sub: '2560×1440', w: 2560, h: 1440 },
-  { label: '3440×1440 UWQHD', sub: '21:9 Ultrawide', w: 3440, h: 1440 },
-  { label: '4K UHD', sub: '3840×2160', w: 3840, h: 2160 },
 ] as const;
 
 const SCREEN_FPS_PRESETS = [30, 60, 120, 144, 240] as const;
@@ -280,7 +272,6 @@ export const SettingsModal: Component = () => {
   const [refreshingDevices, setRefreshingDevices] = createSignal<boolean>(false);
   const [deviceStatusNote, setDeviceStatusNote] = createSignal<string | null>(null);
   const [micTestActive, setMicTestActive] = createSignal<boolean>(false);
-  const [micLoopback, setMicLoopback] = createSignal<boolean>(false);
   const [micRmsPct, setMicRmsPct] = createSignal<number>(0);
   const [micPeakPct, setMicPeakPct] = createSignal<number>(0);
   let stopMicTestFn: (() => void) | null = null;
@@ -488,6 +479,58 @@ export const SettingsModal: Component = () => {
   });
 
   // --- Tab 1 handlers ---
+  const commitValidProfileDraftIfChanged = (patch?: {
+    presenceStatus?: UserPresenceStatus;
+    avatarColor?: string;
+  }): boolean => {
+    const cur = userProfile();
+    const nextPresence = patch?.presenceStatus ?? profPresence();
+    const nextColor = patch?.avatarColor ?? profColor();
+    const trimmedName = profName().trim();
+    const clean = sanitizeHandle(profHandle().trim() || trimmedName);
+    if (!trimmedName || !clean) {
+      // Even if text draft is empty/incomplete, still honor an explicit presence or color click
+      if (patch?.presenceStatus || patch?.avatarColor) {
+        saveUserProfile({
+          displayName: cur.displayName,
+          handle: cur.handle,
+          statusText: cur.statusText,
+          avatarColor: nextColor,
+          bio: cur.bio ?? '',
+          presenceStatus: nextPresence,
+        });
+        return true;
+      }
+      return false;
+    }
+    const nextStatus = profStatus().trim() || 'Online';
+    const nextBio = profBio().trim();
+    const changed =
+      trimmedName !== cur.displayName ||
+      clean !== cur.handle ||
+      nextStatus !== cur.statusText ||
+      nextBio !== (cur.bio ?? '') ||
+      nextPresence !== (cur.presenceStatus ?? 'online') ||
+      nextColor.toLowerCase() !== (cur.avatarColor || '').toLowerCase();
+    if (changed) {
+      saveUserProfile({
+        displayName: trimmedName,
+        handle: clean,
+        statusText: nextStatus,
+        avatarColor: nextColor,
+        bio: nextBio,
+        presenceStatus: nextPresence,
+      });
+      setProfHandle(clean);
+    }
+    return changed;
+  };
+
+  const handleDoneCloseSettings = () => {
+    commitValidProfileDraftIfChanged();
+    closeSettingsModal();
+  };
+
   const handleSaveProfile = (e?: Event) => {
     e?.preventDefault();
     const trimmedName = profName().trim();
@@ -601,9 +644,10 @@ export const SettingsModal: Component = () => {
     }
   };
 
-  const startMicTest = async (loopbackOverride?: boolean) => {
+  const startMicTest = async (sidetoneOverride?: boolean) => {
     stopMicTest();
-    const useLoopback = loopbackOverride ?? micLoopback();
+    // When already in a live call, VoiceEngine handles sidetone so we don't double-monitor here
+    const useLoopback = (sidetoneOverride ?? sidetoneEnabled()) && !callActive();
     setDeviceStatusNote(null);
     try {
       const ds = deviceState();
@@ -636,8 +680,8 @@ export const SettingsModal: Component = () => {
     }
   };
 
-  const handleToggleLoopback = async (checked: boolean) => {
-    setMicLoopback(checked);
+  const handleToggleSidetone = async (checked: boolean) => {
+    setSidetoneEnabled(checked);
     if (micTestActive()) {
       await startMicTest(checked);
     }
@@ -1039,7 +1083,12 @@ export const SettingsModal: Component = () => {
                                 : '3px solid transparent',
                             }
                       }
-                      onClick={() => openSettingsModal(tab.id)}
+                      onClick={() => {
+                        if (settingsActiveTab() === 'profile' && tab.id !== 'profile') {
+                          commitValidProfileDraftIfChanged();
+                        }
+                        openSettingsModal(tab.id);
+                      }}
                       data-tip-title={tab.label}
                       data-tip={tab.tip}
                     >
@@ -1224,7 +1273,10 @@ export const SettingsModal: Component = () => {
                                 type="button"
                                 class={`win98-btn ${selected() ? 'win98-btn-green is-active' : ''}`}
                                 style={mobileChipBtnStyle()}
-                                onClick={() => setProfPresence(opt.id)}
+                                onClick={() => {
+                                  setProfPresence(opt.id);
+                                  commitValidProfileDraftIfChanged({ presenceStatus: opt.id });
+                                }}
                                 data-tip-title={`Presence: ${opt.label}`}
                                 data-tip={opt.tip}
                               >
@@ -1244,7 +1296,7 @@ export const SettingsModal: Component = () => {
                         Name Color Swatch
                       </span>
                       <div class="nt98-chip-row">
-                        <For each={PROFILE_SWATCHES}>
+                        <For each={NT98_AVATAR_SWATCHES}>
                           {(sw) => {
                             const selected = () => profColor().toLowerCase() === sw.hex.toLowerCase();
                             return (
@@ -1258,7 +1310,10 @@ export const SettingsModal: Component = () => {
                                     ? `1px solid ${sw.hex}`
                                     : '1px solid var(--nt98-ui-bevel-hi, #383838)',
                                 }}
-                                onClick={() => setProfColor(sw.hex)}
+                                onClick={() => {
+                                  setProfColor(sw.hex);
+                                  commitValidProfileDraftIfChanged({ avatarColor: sw.hex });
+                                }}
                                 data-tip-title={`Color: ${sw.name}`}
                                 data-tip={`Use ${sw.name} (${sw.hex}) for your chat handle and profile badge.`}
                               >
@@ -1531,30 +1586,6 @@ export const SettingsModal: Component = () => {
                     TAB 2: VOICE, AUDIO & CAMERA
                    ====================================================== */}
                 <Match when={settingsActiveTab() === 'audio-video'}>
-                  <div
-                    class="nt98-fieldset"
-                    style={{
-                      'background-color': 'var(--nt98-ui-panel, #0c0c0c)',
-                      border: '2px solid var(--nt98-status-accent)',
-                      padding: '8px 10px',
-                      display: 'flex',
-                      'flex-direction': 'column',
-                      gap: '6px',
-                    }}
-                  >
-                    <button
-                      type="button"
-                      class={`win98-btn ${sidetoneEnabled() ? 'win98-btn-green is-active' : ''}`}
-                      style={mobileActionBtnStyle()}
-                      aria-pressed={sidetoneEnabled()}
-                      onClick={() => setSidetoneEnabled(!sidetoneEnabled())}
-                    >
-                      🔊 Hear Myself (Live Mic Sidetone): {sidetoneEnabled() ? 'ON' : 'OFF'}
-                    </button>
-                    <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
-                      Hear your own processed microphone locally to check clarity. Keep OFF during normal calls to avoid echo.
-                    </div>
-                  </div>
                   {/* Hardware Unlock / Refresh Header */}
                   <div
                     style={{
@@ -1704,15 +1735,17 @@ export const SettingsModal: Component = () => {
                           cursor: 'pointer',
                           color: 'var(--nt98-ui-text, #dedede)',
                         }}
-                        data-tip-title="Hear Myself (Loopback)"
-                        data-tip="Play your own microphone audio back through your speakers while testing so you can check clarity."
+                        data-tip-title="Hear Myself (Sidetone)"
+                        data-tip="Monitor your own processed microphone locally to check clarity. Keep OFF during normal calls to prevent self-echo."
                       >
                         <input
                           type="checkbox"
-                          checked={micLoopback()}
-                          onChange={(e) => void handleToggleLoopback(e.currentTarget.checked)}
+                          checked={sidetoneEnabled()}
+                          onChange={(e) => void handleToggleSidetone(e.currentTarget.checked)}
                         />
-                        <span>Hear Myself (Loopback)</span>
+                        <span>
+                          <Nt98Icon name="speaker" /> Hear Myself (Sidetone)
+                        </span>
                       </label>
 
                       <Show when={micTestActive()}>
@@ -2160,7 +2193,7 @@ export const SettingsModal: Component = () => {
                         Capture Resolution
                       </div>
                       <div class="nt98-chip-row">
-                        <For each={SCREEN_RES_PRESETS}>
+                        <For each={NT98_SCREEN_RES_PRESETS}>
                           {(preset) => {
                             const active = () =>
                               screenShareConfig().width === preset.w &&
@@ -2274,12 +2307,11 @@ export const SettingsModal: Component = () => {
                       </strong>
                     </div>
 
-                    {/* System / Game Audio Toggle + Full Launcher */}
+                    {/* System / Game Audio Toggle */}
                     <div
                       style={{
                         display: 'flex',
                         'flex-direction': isMobileViewport() ? 'column' : 'row',
-                        'justify-content': 'space-between',
                         'align-items': isMobileViewport() ? 'stretch' : 'center',
                         gap: '8px',
                         'flex-wrap': 'wrap',
@@ -2289,28 +2321,13 @@ export const SettingsModal: Component = () => {
                       <button
                         type="button"
                         class={`win98-btn ${systemAudioEnabled() ? 'win98-btn-green is-active' : ''}`}
+                        aria-pressed={systemAudioEnabled()}
                         style={mobileActionBtnStyle()}
                         onClick={toggleSystemAudioShare}
                         data-tip-title="Share System / Game Audio"
                         data-tip="Include desktop or per-app game sound alongside your screen share video."
                       >
                         Share System/Game Audio: {systemAudioEnabled() ? 'ON' : 'OFF'}
-                      </button>
-
-                      <button
-                        type="button"
-                        class="win98-btn win98-btn-green"
-                        style={mobileActionBtnStyle(true)}
-                        onClick={() => {
-                          batch(() => {
-                            closeSettingsModal();
-                            setScreenShareModalOpen(true);
-                          });
-                        }}
-                        data-tip-title="Open Full Screen Share Launcher"
-                        data-tip="Open the full Uncapped Screen Share modal to start streaming or tweak advanced VRR/4:4:4 options."
-                      >
-                        Open Full Screen Share Launcher
                       </button>
                     </div>
                   </div>
@@ -2737,9 +2754,97 @@ export const SettingsModal: Component = () => {
                             ? `${relayStatus().rttMs ?? lastRelayProbe()?.rttMs} ms`
                             : '—'}
                         </span>
-                        <span class="nt98-badge">
-                          Direct P2P Peers: {webrtcStats().connectedPeers}
+                        <span
+                          class={`nt98-badge ${
+                            webrtcStats().connectedPeers > 0 ? 'nt98-badge-green' : ''
+                          }`}
+                        >
+                          WebRTC P2P Peers: {webrtcStats().connectedPeers} (ks-dc:
+                          {webrtcStats().ksDataChannelsOpen} · swarm-dc:
+                          {webrtcStats().swarmDataChannelsOpen})
                         </span>
+                      </div>
+                      <div style={{ 'word-break': 'break-all' }}>
+                        <span style={{ color: 'var(--nt98-status-warn)' }}>
+                          Rotating 16B Blind-Routing Tag (nt98-blind-route-v1 @ E#
+                          {activeChannel().mlsEpoch}):{' '}
+                        </span>
+                        <code style={{ color: 'var(--nt98-status-accent)' }}>
+                          {activeMlsExporters().blindRoutingTagHex}
+                        </code>
+                      </div>
+                      <div style={{ color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
+                        STUN ICE: {DEFAULT_WEBRTC_STUN_SERVERS.map((s) => s.urls).join(' | ')} — SDP
+                        &amp; ICE candidates sealed with AES-256-GCM (AAD nt98-webrtc_signal-v1);
+                        automatic zero-drop fallback to Blind Relay SSE.
+                      </div>
+
+                      {/* Live WebRTC Media & Transport Telemetry */}
+                      <div
+                        style={{
+                          'margin-top': '4px',
+                          'padding-top': '6px',
+                          'border-top': '1px solid var(--nt98-ui-bevel-mid)',
+                          display: 'flex',
+                          'flex-direction': 'column',
+                          gap: '4px',
+                        }}
+                      >
+                        <div style={{ display: 'flex', gap: '6px', 'flex-wrap': 'wrap', 'align-items': 'center' }}>
+                          <strong style={{ color: 'var(--nt98-ui-text-bright)' }}>
+                            Live WebRTC Media Telemetry:
+                          </strong>
+                          <span
+                            class={`nt98-badge ${
+                              webrtcCallTelemetry().activePeers > 0
+                                ? webrtcCallTelemetry().usingTurnRelay
+                                  ? 'nt98-badge-amber'
+                                  : 'nt98-badge-green'
+                                : ''
+                            }`}
+                          >
+                            {webrtcCallTelemetry().activePeers > 0
+                              ? webrtcCallTelemetry().usingTurnRelay
+                                ? 'CLOUDFLARE TURN RELAY'
+                                : 'DIRECT P2P UDP/ICE'
+                              : 'IDLE (NO ACTIVE CALL)'}
+                          </span>
+                          <Show when={webrtcCallTelemetry().activePeers > 0}>
+                            <span class="nt98-badge nt98-badge-green">
+                              <Nt98Icon name="lock" />{' '}
+                              {webrtcCallTelemetry().sframeMediaEncrypted
+                                ? 'SFRAME E2EE'
+                                : 'DTLS-SRTP E2EE'}
+                            </span>
+                            <span class="nt98-badge">
+                              Avg RTT: {Math.round(webrtcCallTelemetry().avgRttMs)} ms
+                            </span>
+                            <span class="nt98-badge">
+                              TX {Math.round(webrtcCallTelemetry().totalTxKbps)} kbps · RX{' '}
+                              {Math.round(webrtcCallTelemetry().totalRxKbps)} kbps
+                            </span>
+                          </Show>
+                        </div>
+
+                        <Show when={Object.values(webrtcCallTelemetry().peers).length > 0}>
+                          <For each={Object.values(webrtcCallTelemetry().peers)}>
+                            {(peer) => (
+                              <div style={{ color: 'var(--nt98-ui-muted)' }}>
+                                <strong style={{ color: 'var(--nt98-ui-text)' }}>
+                                  @{peer.peerHandle}
+                                </strong>{' '}
+                                · {peer.localCandidateType || 'ice'}→{peer.remoteCandidateType || 'ice'} ({peer.transportProtocol || 'udp'}) · RTT{' '}
+                                {Math.round(peer.rttMs)} ms · Audio{' '}
+                                {Math.round(peer.rxAudioBitrateKbps || peer.txAudioBitrateKbps)} kbps{' '}
+                                {peer.audioCodec || 'opus'} (jitter {peer.rxAudioJitterMs.toFixed(1)} ms, loss{' '}
+                                {peer.rxAudioPacketLossPct.toFixed(2)}%)
+                                <Show when={peer.rxWidth > 0 || peer.txWidth > 0}>
+                                  {` · Video ${peer.rxWidth || peer.txWidth}×${peer.rxHeight || peer.txHeight} @ ${Math.round(peer.rxFps || peer.txFps)} FPS (${Math.round(peer.rxVideoBitrateKbps || peer.txVideoBitrateKbps)} kbps ${peer.videoCodec || ''})`}
+                                </Show>
+                              </div>
+                            )}
+                          </For>
+                        </Show>
                       </div>
                     </div>
 
@@ -2790,7 +2895,11 @@ export const SettingsModal: Component = () => {
                       >
                         <button
                           type="button"
-                          class="win98-btn"
+                          class={`win98-btn ${
+                            relayStatus().baseUrl === RELAY_PRESET_URLS.CLOUD_DEFAULT
+                              ? 'win98-btn-green is-active'
+                              : ''
+                          }`}
                           style={mobileActionBtnStyle()}
                           onClick={() => void handleConnectRelay(RELAY_PRESET_URLS.CLOUD_DEFAULT)}
                           data-tip-title="Use 24/7 Cloud Relay"
@@ -2798,20 +2907,35 @@ export const SettingsModal: Component = () => {
                         >
                           Use 24/7 Cloud Relay
                         </button>
+                        <Show when={!isMobileViewport()}>
+                          <button
+                            type="button"
+                            class={`win98-btn ${
+                              relayStatus().baseUrl === RELAY_PRESET_URLS.LOCALHOST
+                                ? 'win98-btn-amber is-active'
+                                : ''
+                            }`}
+                            style={mobileActionBtnStyle()}
+                            onClick={() => void handleConnectRelay(RELAY_PRESET_URLS.LOCALHOST)}
+                            data-tip-title="Localhost :4198"
+                            data-tip="Connect to a local blind relay running on http://127.0.0.1:4198."
+                          >
+                            Localhost :4198
+                          </button>
+                        </Show>
                         <button
                           type="button"
-                          class="win98-btn"
+                          class={`win98-btn ${
+                            getConfiguredRelayEndpoint() === 'offline'
+                              ? 'win98-btn-amber is-active'
+                              : ''
+                          }`}
                           style={mobileActionBtnStyle()}
-                          onClick={() => {
-                            batch(() => {
-                              closeSettingsModal();
-                              setRelayModalOpen(true);
-                            });
-                          }}
-                          data-tip-title="Open Advanced Invite & Relay Manager"
-                          data-tip="Open the full Network modal to manage 256-bit workspace keys, STUN/WebRTC telemetry, and raw invite URIs."
+                          onClick={() => void handleConnectRelay(RELAY_PRESET_URLS.OFFLINE_SIM)}
+                          data-tip-title="Offline Sim"
+                          data-tip="Disconnect network relay and run 100% offline autonomous simulator mode."
                         >
-                          Open Advanced Invite &amp; Relay Manager
+                          Offline Sim
                         </button>
                       </div>
 
@@ -2966,7 +3090,26 @@ export const SettingsModal: Component = () => {
                           {runtimeTelemetry().gpu_compositor_pct.toFixed(1)}%
                         </div>
                         <div style={{ 'font-size': '0.68rem', color: 'var(--nt98-ui-muted)' }}>
-                          0 B Disk Cache
+                          {runtimeTelemetry().platform.toUpperCase()} · 0 B Disk Cache
+                        </div>
+                      </div>
+
+                      <div
+                        class="win98-inset"
+                        style={{ padding: '8px 10px', 'background-color': 'var(--nt98-ui-bg)' }}
+                      >
+                        <div style={{ 'font-size': '0.68rem', color: 'var(--nt98-ui-muted)' }}>
+                          LIVE CALL MEDIA
+                        </div>
+                        <div style={{ 'font-size': '1rem', 'font-weight': '700', color: 'var(--nt98-status-accent)' }}>
+                          {webrtcCallTelemetry().activePeers > 0
+                            ? `${Math.round(webrtcCallTelemetry().avgRttMs)} ms RTT`
+                            : 'Standby'}
+                        </div>
+                        <div style={{ 'font-size': '0.68rem', color: 'var(--nt98-ui-muted)' }}>
+                          {webrtcCallTelemetry().activePeers > 0
+                            ? `${webrtcCallTelemetry().usingTurnRelay ? 'TURN' : 'Direct P2P'} · TX ${Math.round(webrtcCallTelemetry().totalTxKbps)} / RX ${Math.round(webrtcCallTelemetry().totalRxKbps)} kbps`
+                            : `${runtimeTelemetry().active_mls_groups} MLS groups active`}
                         </div>
                       </div>
                     </div>
@@ -3379,9 +3522,9 @@ export const SettingsModal: Component = () => {
                     }
                   : { padding: '0.35rem 0.9rem', 'font-weight': '700', 'font-size': '0.78rem' }
               }
-              onClick={closeSettingsModal}
-              data-tip-title="Close Settings"
-              data-tip="Return to the main AGORA98 window."
+              onClick={handleDoneCloseSettings}
+              data-tip-title="Save & Close Settings"
+              data-tip="Apply any pending valid edits and return to the main AGORA98 window."
             >
               Done
             </button>

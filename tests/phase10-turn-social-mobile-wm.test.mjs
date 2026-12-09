@@ -570,11 +570,15 @@ describe('Phase-10 ITEM 3: GuildRail, HomeHubView, Friends / DMs / Profile & ago
     const homeSrc = rd('src/components/HomeHubView.tsx');
     assert.match(homeSrc, /addFriendByInviteOrHandle/);
     assert.match(homeSrc, /friendsList/);
-    assert.match(homeSrc, /bio:\s*profBio\(\)/);
-    assert.match(homeSrc, /presenceStatus:\s*profPresence\(\)/);
     for (const st of ['online', 'idle', 'dnd', 'invisible']) {
       assert.ok(homeSrc.includes(`'${st}'`), `HomeHubView missing presenceStatus '${st}'`);
     }
+
+    // Profile editing (including bio & presenceStatus) is consolidated in SettingsModal.tsx
+    const settingsSrc = rd('src/components/SettingsModal.tsx');
+    assert.match(settingsSrc, /bio:\s*profBio\(\)/);
+    assert.match(settingsSrc, /presenceStatus:\s*profPresence\(\)/);
+    assert.match(settingsSrc, /NT98_AVATAR_SWATCHES/);
   });
 });
 
@@ -814,10 +818,10 @@ describe('Phase-10 ITEMS 8 & 9: Magnetic Tiling Window Manager & Multi-Window OS
 });
 
 /* ==========================================================================
-   ITEM 10 — Dedicated Android Mobile App Layout
+   ITEM 10 — Dedicated Android Mobile App Layout (Unified 3-Tab Shell)
    ========================================================================== */
-describe('Phase-10 ITEM 10: Dedicated 5-Tab Android Mobile App Shell', () => {
-  test('index.html has viewport-fit=cover, AndroidManifest.xml has adjustResize, and MobileAppShell.tsx implements all 5 tabs, safe-area insets, 48px tap targets & floating mini-call bar', () => {
+describe('Phase-10 ITEM 10: Unified 3-Tab Android Mobile App Shell (Messages | Servers | You + Expandable Call Sheet)', () => {
+  test('index.html has viewport-fit=cover, AndroidManifest.xml has adjustResize, and MobileAppShell.tsx implements unified 3-tab navigation, dmThreadsAll, openFriendDm, callFriend, expandable Call Sheet, persistent Mini-Call Bar, safe-area insets, 48px tap targets & 0px geometry', () => {
     const html = rd('index.html');
     assert.match(html, /viewport-fit=cover/);
 
@@ -825,19 +829,30 @@ describe('Phase-10 ITEM 10: Dedicated 5-Tab Android Mobile App Shell', () => {
     assert.match(manifest, /android:windowSoftInputMode="adjustResize"/);
 
     const mobileSrc = rd('src/components/MobileAppShell.tsx');
-    for (const tabId of ['friends', 'dms', 'servers', 'call', 'profile']) {
+    for (const tabId of ['messages', 'servers', 'you']) {
       assert.match(
         mobileSrc,
         new RegExp(`id:\\s*'${tabId}'`),
-        `MobileAppShell.tsx missing bottom tab '${tabId}'`,
+        `MobileAppShell.tsx missing unified bottom tab '${tabId}'`,
       );
     }
+    for (const retiredTabId of ['dms', 'call', 'profile']) {
+      assert.doesNotMatch(
+        mobileSrc,
+        new RegExp(`id:\\s*'${retiredTabId}'`),
+        `MobileAppShell.tsx must not define retired bottom tab '${retiredTabId}'`,
+      );
+    }
+    assert.match(mobileSrc, /dmThreadsAll\(\)/);
+    assert.match(mobileSrc, /openFriendDm\(/);
+    assert.match(mobileSrc, /callFriend\(/);
+    assert.match(mobileSrc, /mobileCallSheetExpanded\(\)/);
+    assert.match(mobileSrc, /setMobileCallSheetExpanded\(/);
+    assert.match(mobileSrc, /In E2EE Call/);
     assert.match(mobileSrc, /env\(safe-area-inset-top/);
     assert.match(mobileSrc, /env\(safe-area-inset-bottom/);
     assert.match(mobileSrc, /'min-height':\s*'48px'/);
     assert.match(mobileSrc, /'font-size':\s*'16px'/);
-    assert.match(mobileSrc, /voiceConnected\(\)\s*&&\s*mobileActiveTab\(\)\s*!==\s*'call'/);
-    assert.match(mobileSrc, /In E2EE Call/);
     assert.doesNotMatch(stripComments(mobileSrc), /border-radius|borderRadius/i);
   });
 });
@@ -1062,7 +1077,8 @@ describe('UI Lead Audit + 2x QA Hardening Regression Suite (Desktop & Android)',
     assert.match(serverSidebarSrc, /<UserProfileHardwareDock\s*\/>/);
     assert.match(homeSrc, /<UserProfileHardwareDock\s*\/>/);
     assert.match(homeSrc, /<RightDockPanel\s+mode="dm"/);
-    assert.match(homeSrc, /📞 Call/);
+    assert.match(homeSrc, /<Nt98Icon\s+name="phone"\s*\/>/);
+    assert.match(homeSrc, /<span>Call<\/span>/);
 
     const viewportSrc = stripComments(rd('src/components/ConsoleViewport.tsx'));
     assert.doesNotMatch(viewportSrc, /startVoiceOnlyCall/);
@@ -1082,5 +1098,97 @@ describe('UI Lead Audit + 2x QA Hardening Regression Suite (Desktop & Android)',
     assert.doesNotMatch(menuSrc, /UDP Jitter Test/);
     assert.match(menuSrc, /AI Noise Suppression \(RNNoise\)/);
     assert.match(menuSrc, /Screen Share Quality & Capture Defaults/);
+  });
+});
+
+/* ==========================================================================
+   ui-ux-pro-max Navigation, Invite Consolidation & Monochrome Icon Coherence
+   ========================================================================== */
+describe('ui-ux-pro-max Navigation, Invite Consolidation & Monochrome SVG Coherence Audit', () => {
+  test('1. Home/DM navigation is deduplicated: GuildRail [98] is sole top-level Home switch (unread-DM-only badge), Home sidebar has Friends + permanent DM list only, and Server right-dock removes "+ New DM" picker', () => {
+    const railSrc = stripComments(rd('src/components/GuildRail.tsx'));
+    assert.match(railSrc, /setActiveNavMode\('home'\)/);
+    assert.match(railSrc, /<Show when=\{totalUnreadDms\(\)\s*>\s*0\}>/);
+    assert.doesNotMatch(railSrc, /nt98-guild-settings-btn/);
+
+    const menuSrc = stripComments(rd('src/components/MenuBar.tsx'));
+    assert.doesNotMatch(menuSrc, /Home & Direct Messages/);
+    assert.doesNotMatch(menuSrc, /selectHomeDms\(/);
+
+    const homeSrc = stripComments(rd('src/components/HomeHubView.tsx'));
+    assert.doesNotMatch(homeSrc, /selectHomeDms\(/);
+    assert.doesNotMatch(homeSrc, /selectHomeProfile\(/);
+    assert.doesNotMatch(homeSrc, /homeSubView\(\)\s*===\s*'profile'/);
+    assert.match(homeSrc, /when=\{friendsTab\(\)\s*(?:!==|===)\s*'add'\}/);
+    assert.match(homeSrc, /<PanelSplitter/);
+
+    const viewportSrc = stripComments(rd('src/components/ConsoleViewport.tsx'));
+    assert.doesNotMatch(viewportSrc, /\+ New DM/);
+    assert.doesNotMatch(viewportSrc, /nt98-dm-picker/);
+  });
+
+  test('2. Server Invite is consolidated to ONE location (Active Server Header Card on Desktop & Android) opening the focused Invite-to-Server dialog', () => {
+    const serverSidebar = stripComments(rd('src/components/ServerSidebar.tsx'));
+    const mobileShell = stripComments(rd('src/components/MobileAppShell.tsx'));
+    const viewport = stripComments(rd('src/components/ConsoleViewport.tsx'));
+    const menuBar = stripComments(rd('src/components/MenuBar.tsx'));
+    const statusBar = stripComments(rd('src/components/StatusBar.tsx'));
+    const settingsModal = stripComments(rd('src/components/SettingsModal.tsx'));
+    const inviteModal = stripComments(rd('src/components/RelaySettingsModal.tsx'));
+
+    assert.match(serverSidebar, /setRelayModalOpen\(true\)/);
+    assert.match(mobileShell, /setRelayModalOpen\(true\)/);
+
+    for (const [label, src] of [
+      ['ConsoleViewport.tsx', viewport],
+      ['MenuBar.tsx', menuBar],
+      ['StatusBar.tsx', statusBar],
+      ['SettingsModal.tsx', settingsModal],
+    ]) {
+      assert.doesNotMatch(src, /setRelayModalOpen\(true\)/, `${label} must not trigger Server Invite modal`);
+    }
+    assert.doesNotMatch(viewport, /\+ Invite/);
+    assert.doesNotMatch(menuBar, /Copy Current Server Invite Link/);
+    assert.doesNotMatch(mobileShell, /Relay \/ Keys/);
+
+    // Focused Invite dialog has zero @handle / Quick Roster / Relay endpoint / Room Create-Join bloat
+    assert.match(inviteModal, /INVITE TO SERVER \/\/ 256-BIT ENCRYPTED LINK/);
+    assert.doesNotMatch(inviteModal, /KNOWN_HANDLES|Quick Roster|connectToRelayEndpoint|generateNew256BitRoom|joinWorkspaceFromInviteUri/);
+  });
+
+  test('3. Chrome, workspace widgets & icons are coherent: single Settings gear, decluttered TitleBar, P2P widget dedup + composer attach, compact Screen Share launcher, and zero OS emojis in src/', async () => {
+    const titleBar = stripComments(rd('src/components/TitleBar.tsx'));
+    assert.doesNotMatch(titleBar, /Quick Guide/);
+    assert.doesNotMatch(titleBar, /nt98-version-pill/);
+    assert.match(titleBar, /nt98-update-pill/);
+
+    const stage = stripComments(rd('src/components/LiveVoiceScreenDeck.tsx'));
+    assert.doesNotMatch(stage, /DockButtons/);
+    assert.doesNotMatch(stage, /openSettingsModal\(/);
+    assert.match(stage, /<Show when=\{callActive\(\)\}>/);
+
+    const viewport = stripComments(rd('src/components/ConsoleViewport.tsx'));
+    assert.match(viewport, /!layoutConfig\(\)\.rightPanelOpen\s*\|\|\s*isPanelPoppedOut\('files'/);
+    assert.match(viewport, /aria-label="Send Encrypted File"/);
+
+    const screenLauncher = stripComments(rd('src/components/UncappedScreenShareModal.tsx'));
+    assert.match(screenLauncher, /START SCREEN SHARE \/\/ UNCAPPED HARDWARE STREAM/);
+    assert.match(screenLauncher, /NT98_SCREEN_RES_PRESETS/);
+    assert.match(screenLauncher, /openSettingsModal\('screenshare'\)/);
+
+    // Zero OS color emojis anywhere in src/**/*.ts or src/**/*.tsx
+    const emojiRe = /[\u{1F300}-\u{1FAFF}\u{260E}\u{2699}\u{2709}]/u;
+    const stack = [path.join(ROOT, 'src')];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      for (const entry of readFileSync ? (await import('node:fs')).readdirSync(cur, { withFileTypes: true }) : []) {
+        const full = path.join(cur, entry.name);
+        if (entry.isDirectory()) stack.push(full);
+        else if (/\.(ts|tsx)$/.test(entry.name)) {
+          const code = stripComments(readFileSync(full, 'utf8'));
+          assert.doesNotMatch(code, emojiRe, `${path.relative(ROOT, full)} contains an OS emoji instead of Nt98Icon SVG`);
+        }
+      }
+    }
   });
 });

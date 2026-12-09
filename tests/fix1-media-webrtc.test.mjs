@@ -8,7 +8,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const rd = (...parts) => readFileSync(path.join(ROOT, ...parts), 'utf8');
 
-// Allow Node's native TypeScript strip loader to resolve extensionless relative TS imports inside src/.
+// Allow Node's native TypeScript strip loader to resolve extensionless relative TS imports inside src/,
+// with a zero-dep fallback for `@tauri-apps/api/*` when running in isolated git worktrees without node_modules.
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier.startsWith('.') && !path.extname(specifier) && context.parentURL) {
@@ -17,13 +18,24 @@ registerHooks({
         return { url: pathToFileURL(candidate).href, shortCircuit: true };
       }
     }
-    return nextResolve(specifier, context);
+    try {
+      return nextResolve(specifier, context);
+    } catch (err) {
+      if (specifier === '@tauri-apps/api/core') {
+        return {
+          url: 'data:text/javascript,export async function invoke(){throw new Error("headless");}',
+          shortCircuit: true,
+        };
+      }
+      throw err;
+    }
   },
 });
 
 const deviceMod = await import('../src/bridge/deviceManager.ts');
 const audioMod = await import('../src/bridge/liveMediaWebAudio.ts');
 const meshMod = await import('../src/bridge/webrtcPeerMesh.ts');
+const popoutMod = await import('../src/bridge/popoutWindowManager.ts');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -887,5 +899,233 @@ describe('Fix #1 — WebRtcPeerMesh Codec Ranking, H.264 pm=1, Zero-Frame Watchd
     assert.match(meshSrc, /crypto\.getRandomValues\(/);
     // Verify C5: sender SFrame transform no longer XORs salt with a reset-to-0 session counter for the AES-GCM IV
     assert.doesNotMatch(meshSrc, /for\s*\(let i = 0;\s*i < 8;\s*i\+\+\)\s*iv\[4 \+ i\]\s*\^=\s*ctrBytes\[i\]/);
+  });
+});
+
+/* ==========================================================================
+   5. Fix #2 — QA #2 & Review #2 Cross-Module Seam Hardening
+   ========================================================================== */
+describe('Fix #2 — Voice UX Schema, PTT Fallback Gate, Peer Gain Reset, Popout Click Restore & Fallback Notice', () => {
+  test('Seam 1: nt98.voice_ux.v1 preserves inputMode/pttKeyCode/cueJoin/cueLeave/cueMute, enforces per-cue gating, and gates PTT fallback onFrame batches', async () => {
+    const prevStorage = globalThis.localStorage;
+    const prevWin = globalThis.window;
+    const prevNav = globalThis.navigator;
+    const prevCE = globalThis.CustomEvent;
+    const prevAC = globalThis.AudioContext;
+
+    const storage = createMemoryStorage();
+    const winTarget = new FakeEventTarget();
+    winTarget.AudioContext = FakeAudioContext;
+
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage });
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: winTarget });
+    Object.defineProperty(globalThis, 'CustomEvent', { configurable: true, value: FakeCustomEvent });
+    Object.defineProperty(globalThis, 'AudioContext', { configurable: true, value: FakeAudioContext });
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        userAgent: 'Macintosh',
+        mediaDevices: {
+          async getUserMedia() {
+            return new FakeStream([new FakeTrack('audio', { id: 'fix2-ptt-mic' })]);
+          },
+        },
+      },
+    });
+
+    const fallbackFrames = [];
+    const engine = new audioMod.VoiceEngine({
+      onMeter: () => {},
+      onFrame: (body) => {
+        fallbackFrames.push(body);
+      },
+    });
+
+    try {
+      audioMod.installVoiceUxEventBridge();
+      const settingsPayload = {
+        inputMode: 'ptt',
+        pttKeyCode: 'KeyG',
+        pttReleaseDelayMs: 200,
+        cueJoin: true,
+        cueLeave: false,
+        cueMute: false,
+        retroCuesEnabled: true,
+        customUiField: 'keep-me',
+      };
+      storage.setItem('nt98.voice_ux.v1', JSON.stringify(settingsPayload));
+      winTarget.dispatchEvent(new FakeCustomEvent('nt98:voice-ux-update', { detail: settingsPayload }));
+
+      const loaded = audioMod.loadVoiceUxPreferences();
+      assert.equal(loaded.inputMode, 'ptt');
+      assert.equal(loaded.pttEnabled, true);
+      assert.equal(loaded.pttKey, 'KeyG');
+      assert.equal(loaded.pttKeyCode, 'KeyG');
+      assert.equal(loaded.cueJoin, true);
+      assert.equal(loaded.cueLeave, false);
+      assert.equal(loaded.cueMute, false);
+
+      // Per-cue enforcement: join plays, leave/mute/unmute/deafen/undeafen are suppressed!
+      const joinCtx = new FakeAudioContext();
+      assert.equal(await audioMod.playRetroSoundCue('join', { ctx: joinCtx }), true);
+      assert.ok(joinCtx.createdOscillators.length >= 2);
+
+      const muteCtx = new FakeAudioContext();
+      assert.equal(await audioMod.playRetroSoundCue('mute', { ctx: muteCtx }), false);
+      assert.equal(await audioMod.playRetroSoundCue('deafen', { ctx: muteCtx }), false);
+      assert.equal(await audioMod.playRetroSoundCue('leave', { ctx: muteCtx }), false);
+      assert.equal(muteCtx.createdOscillators.length, 0);
+
+      // Non-clobber check: patching pttReleaseDelayMs preserves cueMute=false, pttKeyCode, and customUiField
+      audioMod.setVoiceUxPreferences({ pttReleaseDelayMs: 350 });
+      const persisted = JSON.parse(storage.getItem('nt98.voice_ux.v1'));
+      assert.equal(persisted.pttReleaseDelayMs, 350);
+      assert.equal(persisted.cueMute, false);
+      assert.equal(persisted.cueLeave, false);
+      assert.equal(persisted.pttKeyCode, 'KeyG');
+      assert.equal(persisted.customUiField, 'keep-me');
+
+      // PTT fallback lane gating: ScriptProcessor frames while PTT is released MUST NOT emit fallback onFrame batches!
+      await engine.start({ inputGainPct: 100, muted: false });
+      const proc = engine.proc;
+      assert.ok(proc && typeof proc.onaudioprocess === 'function');
+      const makeAudioEvent = () => {
+        const chIn = new Float32Array(512).fill(0.25);
+        return {
+          inputBuffer: { numberOfChannels: 1, getChannelData: () => chIn },
+          outputBuffer: { getChannelData: () => new Float32Array(512) },
+        };
+      };
+
+      // Feed 24 buffers while PTT is NOT pressed -> 0 fallback packets emitted!
+      for (let i = 0; i < 24; i++) proc.onaudioprocess(makeAudioEvent());
+      assert.equal(fallbackFrames.length, 0, 'PTT released suppresses fallback onFrame batches');
+
+      // Hold PTT -> feed buffers -> emits fallback packet!
+      engine.setPttPressed(true);
+      for (let i = 0; i < 24; i++) proc.onaudioprocess(makeAudioEvent());
+      assert.ok(fallbackFrames.length >= 1, 'PTT held allows fallback onFrame batches');
+    } finally {
+      await engine.stop();
+      if (prevStorage === undefined) delete globalThis.localStorage;
+      else Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
+      if (prevWin === undefined) delete globalThis.window;
+      else Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      if (prevNav === undefined) delete globalThis.navigator;
+      else Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNav });
+      if (prevCE === undefined) delete globalThis.CustomEvent;
+      else Object.defineProperty(globalThis, 'CustomEvent', { configurable: true, value: prevCE });
+      if (prevAC === undefined) delete globalThis.AudioContext;
+      else Object.defineProperty(globalThis, 'AudioContext', { configurable: true, value: prevAC });
+    }
+  });
+
+  test('Seam 3: clearing peer from nt98.peer_audio.v1 immediately resets getPeerAudioGainSpec to 100% unmuted without stale cache resurrection', () => {
+    const prevStorage = globalThis.localStorage;
+    const prevWin = globalThis.window;
+    const prevCE = globalThis.CustomEvent;
+    const storage = createMemoryStorage();
+    const winTarget = new FakeEventTarget();
+
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage });
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: winTarget });
+    Object.defineProperty(globalThis, 'CustomEvent', { configurable: true, value: FakeCustomEvent });
+
+    try {
+      audioMod.installVoiceUxEventBridge();
+      audioMod.setPeerAudioGain('resetpeer', 175, true);
+      assert.deepEqual(audioMod.getPeerAudioGainSpec('resetpeer'), { volumePct: 175, muted: true });
+
+      // Simulate stageLayoutHelper reset-to-100% deleting key from localStorage
+      storage.setItem('nt98.peer_audio.v1', '{}');
+      assert.deepEqual(audioMod.getPeerAudioGainSpec('resetpeer'), { volumePct: 100, muted: false });
+
+      winTarget.dispatchEvent(new FakeCustomEvent('nt98:peer_audio_noop'));
+      winTarget.dispatchEvent(new FakeCustomEvent('nt98:peer-audio-update'));
+      assert.deepEqual(audioMod.getPeerAudioGainSpec('resetpeer'), { volumePct: 100, muted: false });
+    } finally {
+      if (prevStorage === undefined) delete globalThis.localStorage;
+      else Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevStorage });
+      if (prevWin === undefined) delete globalThis.window;
+      else Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      if (prevCE === undefined) delete globalThis.CustomEvent;
+      else Object.defineProperty(globalThis, 'CustomEvent', { configurable: true, value: prevCE });
+    }
+  });
+
+  test('Seam 6: MediaStreamVideo nulls srcObject on 0x0->visible rebind, and PopoutWindowManager provides WebKit-safe setParameters & cross-window restoreAllPopoutClicks', async () => {
+    const videoSrc = rd('src/components/MediaStreamVideo.tsx');
+    assert.match(
+      videoSrc,
+      /if\s*\(el\.srcObject\s*&&\s*el\.videoWidth\s*===\s*0\)\s*\{\s*const cur = el\.srcObject;\s*el\.srcObject = null;\s*el\.srcObject = cur;/,
+    );
+
+    const mgrSrc = rd('src/bridge/popoutWindowManager.ts');
+    assert.doesNotMatch(mgrSrc, /params\.encodings\s*=\s*\[\{\}\]/);
+    assert.match(mgrSrc, /delete retryParams\.degradationPreference/);
+    assert.match(mgrSrc, /restoreAllPopoutClicks/);
+
+    const prevWin = globalThis.window;
+    const prevCE = globalThis.CustomEvent;
+    const winTarget = new FakeEventTarget();
+    let restoreEvents = 0;
+    winTarget.addEventListener('nt98:restore-popout-clicks', () => {
+      restoreEvents += 1;
+    });
+
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: winTarget });
+    Object.defineProperty(globalThis, 'CustomEvent', { configurable: true, value: FakeCustomEvent });
+
+    const mgr = new popoutMod.PopoutWindowManager();
+    const child = mgr.connectAsPopoutChild('popout-stage-main', {
+      onSnapshot: () => {},
+      onRemoteStream: () => {},
+      onForceClose: () => {},
+    });
+
+    try {
+      mgr.restoreAllPopoutClicks('popout-stage-main');
+      await sleep(25);
+      assert.ok(restoreEvents >= 1, 'restoreAllPopoutClicks delivered nt98:restore-popout-clicks to popout window');
+    } finally {
+      child.dispose();
+      mgr.dispose();
+      if (prevWin === undefined) delete globalThis.window;
+      else Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      if (prevCE === undefined) delete globalThis.CustomEvent;
+      else Object.defineProperty(globalThis, 'CustomEvent', { configurable: true, value: prevCE });
+    }
+  });
+
+  test('Device fallback notice includes human-readable message for both Microphone and Camera disconnects', () => {
+    assert.equal(
+      deviceMod.formatDeviceFallbackMessage('audioinput', 'MacBook Pro Microphone'),
+      'Microphone disconnected — switched to MacBook Pro Microphone',
+    );
+    assert.equal(
+      deviceMod.formatDeviceFallbackMessage('videoinput', 'FaceTime HD Camera'),
+      'Camera disconnected — switched to FaceTime HD Camera',
+    );
+
+    const prevWin = globalThis.window;
+    const prevCE = globalThis.CustomEvent;
+    const winTarget = new FakeEventTarget();
+    const events = [];
+    winTarget.addEventListener('nt98:device-fallback-notice', (ev) => events.push(ev.detail));
+
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: winTarget });
+    Object.defineProperty(globalThis, 'CustomEvent', { configurable: true, value: FakeCustomEvent });
+    try {
+      deviceMod.dispatchDeviceFallbackNotice('videoinput', 'Built-in Camera');
+      assert.equal(events.length, 1);
+      assert.equal(events[0].kind, 'videoinput');
+      assert.equal(events[0].label, 'Built-in Camera');
+      assert.equal(events[0].message, 'Camera disconnected — switched to Built-in Camera');
+    } finally {
+      if (prevWin === undefined) delete globalThis.window;
+      else Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      if (prevCE === undefined) delete globalThis.CustomEvent;
+      else Object.defineProperty(globalThis, 'CustomEvent', { configurable: true, value: prevCE });
+    }
   });
 });

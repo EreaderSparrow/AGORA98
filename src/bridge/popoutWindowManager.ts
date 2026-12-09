@@ -26,6 +26,8 @@ import {
 import { isTauriRuntime } from './tauriIpc';
 
 export const POPOUT_BROADCAST_CHANNEL = 'agora98-popout-v1';
+export const POPOUT_BUS_CHANNEL = 'nt98-popout-bus';
+export const RESTORE_POPOUT_CLICKS_EVENT = 'nt98:restore-popout-clicks';
 
 const VALID_POPOUT_KINDS: ReadonlyArray<PopoutPanelKind> = ['stage', 'tile', 'chat', 'files'] as const;
 
@@ -173,6 +175,11 @@ type PopoutWireMessage =
       msgType: 'loopback-track-meta';
       toChildId?: string;
       trackMap: LoopbackTrackBinding[];
+    }
+  | {
+      msgType: 'restore-clicks';
+      kind?: 'restore-clicks';
+      windowLabel?: string;
     };
 
 interface HostChildLoopbackPeer {
@@ -296,6 +303,7 @@ export class PopoutWindowManager {
         .setRemoteDescription({ type: 'answer', sdp: msg.sdp })
         .then(async () => {
           peer.remoteDescSet = true;
+          this.retuneHostPeerVideoSenders(peer);
           const queued = peer.pendingIce.splice(0);
           for (const cand of queued) {
             await peer.pc.addIceCandidate(cand).catch(() => undefined);
@@ -430,19 +438,8 @@ export class PopoutWindowManager {
         try {
           const sender = peer.pc.addTrack(track, stream);
           added.push(sender);
-          if (track.kind === 'video' && typeof sender.getParameters === 'function' && typeof sender.setParameters === 'function') {
-            try {
-              const params = sender.getParameters() as RTCRtpSendParameters & {
-                degradationPreference?: RTCDegradationPreference;
-              };
-              params.degradationPreference = 'maintain-framerate';
-              if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
-              (params.encodings[0] as RTCRtpEncodingParameters & { maxFramerate?: number }).maxFramerate = 120;
-              params.encodings[0].maxBitrate = 25_000_000;
-              void sender.setParameters(params).catch(() => undefined);
-            } catch {
-              /* ignore pre-negotiation setParameters error */
-            }
+          if (track.kind === 'video') {
+            void this.tuneLoopbackVideoSender(sender);
           }
         } catch {
           /* ignore duplicate track */
@@ -455,6 +452,58 @@ export class PopoutWindowManager {
 
     if (triggerNegotiate) {
       void this.negotiateHostLoopback(peer);
+    }
+  }
+
+  /**
+   * WebKit-safe loopback sender tuning (Seam 6): never fabricates `encodings = [{}]` when empty,
+   * and retries without `degradationPreference` if `WKWebView` rejects unsupported dictionary fields.
+   */
+  private async tuneLoopbackVideoSender(sender: RTCRtpSender): Promise<void> {
+    if (typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') return;
+    try {
+      const params = sender.getParameters() as RTCRtpSendParameters & {
+        degradationPreference?: RTCDegradationPreference;
+      };
+      if (!params || !Array.isArray(params.encodings) || params.encodings.length === 0) {
+        return;
+      }
+      const enc = params.encodings[0] as RTCRtpEncodingParameters & { maxFramerate?: number };
+      const origEncKeys = new Set(Object.keys(enc));
+      params.degradationPreference = 'maintain-framerate';
+      enc.maxFramerate = 120;
+      enc.maxBitrate = 25_000_000;
+      try {
+        await sender.setParameters(params);
+      } catch {
+        const retryParams = sender.getParameters() as RTCRtpSendParameters & {
+          degradationPreference?: RTCDegradationPreference;
+        };
+        if (!retryParams || !Array.isArray(retryParams.encodings) || retryParams.encodings.length === 0) {
+          return;
+        }
+        delete retryParams.degradationPreference;
+        const retryEnc = retryParams.encodings[0] as unknown as Record<string, unknown>;
+        const allowedKeys = new Set([...origEncKeys, 'maxBitrate', 'maxFramerate']);
+        for (const k of Object.keys(retryEnc)) {
+          if (!allowedKeys.has(k)) delete retryEnc[k];
+        }
+        retryEnc.maxFramerate = 120;
+        retryEnc.maxBitrate = 25_000_000;
+        await sender.setParameters(retryParams);
+      }
+    } catch {
+      /* parameters not yet writable before SDP settles */
+    }
+  }
+
+  private retuneHostPeerVideoSenders(peer: HostChildLoopbackPeer): void {
+    for (const senders of peer.sendersByTile.values()) {
+      for (const sender of senders) {
+        if (sender.track?.kind === 'video') {
+          void this.tuneLoopbackVideoSender(sender);
+        }
+      }
     }
   }
 
@@ -475,6 +524,7 @@ export class PopoutWindowManager {
       });
       const offer = await peer.pc.createOffer();
       await peer.pc.setLocalDescription(offer);
+      this.retuneHostPeerVideoSenders(peer);
       if (peer.pc.localDescription?.sdp) {
         this.postHostMessage({
           msgType: 'loopback-sdp-offer',
@@ -704,6 +754,65 @@ export class PopoutWindowManager {
     return this.onPopoutAction(handler);
   }
 
+  /**
+   * Unlocks OS Click-Through Ghost HUD mode across one or all pop-out windows
+   * from the main console window (or global `Cmd/Ctrl+Shift+G`), broadcasting
+   * `'restore-clicks'` on both `'agora98-popout-v1'` and `'nt98-popout-bus'`
+   * AND invoking Tauri `set_window_click_through(..., ignore: false)`.
+   */
+  restoreAllPopoutClicks(windowLabel?: string): void {
+    const cleanTarget =
+      typeof windowLabel === 'string' && windowLabel.trim().length > 0
+        ? normalizePopoutWindowLabel(windowLabel)
+        : undefined;
+
+    const payload: PopoutWireMessage = cleanTarget
+      ? { msgType: 'restore-clicks', kind: 'restore-clicks', windowLabel: cleanTarget }
+      : { msgType: 'restore-clicks', kind: 'restore-clicks' };
+
+    this.postHostMessage(payload);
+
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        const bus = new BroadcastChannel(POPOUT_BUS_CHANNEL);
+        bus.postMessage(payload);
+        bus.close();
+      } catch {
+        /* ignore */
+      }
+    }
+
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      try {
+        const Ctor = (globalThis as unknown as { CustomEvent?: typeof CustomEvent }).CustomEvent;
+        if (typeof Ctor === 'function') {
+          window.dispatchEvent(new Ctor(RESTORE_POPOUT_CLICKS_EVENT, { detail: { windowLabel: cleanTarget ?? null } }));
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+
+    if (isTauriRuntime()) {
+      const labels = new Set<string>();
+      if (cleanTarget) {
+        labels.add(cleanTarget);
+      } else {
+        for (const l of this.tauriWindows.keys()) labels.add(l);
+        for (const p of this.hostPeers.values()) labels.add(p.windowLabel);
+      }
+      if (labels.size > 0) {
+        void import('@tauri-apps/api/core')
+          .then(({ invoke }) => {
+            for (const label of labels) {
+              void invoke('set_window_click_through', { windowLabel: label, ignore: false }).catch(() => undefined);
+            }
+          })
+          .catch(() => undefined);
+      }
+    }
+  }
+
   connectAsPopoutChild(
     windowLabel: string,
     handlers: {
@@ -717,6 +826,34 @@ export class PopoutWindowManager {
     const childChannel =
       typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(POPOUT_BROADCAST_CHANNEL) : null;
     (childChannel as unknown as { unref?: () => void } | null)?.unref?.();
+    const busChannel =
+      typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(POPOUT_BUS_CHANNEL) : null;
+    (busChannel as unknown as { unref?: () => void } | null)?.unref?.();
+
+    const dispatchLocalRestoreClicks = (targetRaw?: unknown): void => {
+      const target = typeof targetRaw === 'string' && targetRaw.trim().length > 0 ? normalizePopoutWindowLabel(targetRaw) : '';
+      if (target && target !== cleanLabel) return;
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        try {
+          const Ctor = (globalThis as unknown as { CustomEvent?: typeof CustomEvent }).CustomEvent;
+          if (typeof Ctor === 'function') {
+            window.dispatchEvent(new Ctor(RESTORE_POPOUT_CLICKS_EVENT, { detail: { windowLabel: cleanLabel } }));
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+
+    if (busChannel) {
+      busChannel.onmessage = (ev: MessageEvent<unknown>) => {
+        if (disposed || !ev.data || typeof ev.data !== 'object') return;
+        const data = ev.data as { kind?: unknown; msgType?: unknown; windowLabel?: unknown };
+        if (data.kind === 'restore-clicks' || data.msgType === 'restore-clicks') {
+          dispatchLocalRestoreClicks(data.windowLabel);
+        }
+      };
+    }
 
     let childPc: RTCPeerConnection | null = null;
     let remoteDescSet = false;
@@ -816,6 +953,14 @@ export class PopoutWindowManager {
               /* ignore */
             }
           }
+          return;
+        }
+
+        if (
+          msg.msgType === 'restore-clicks' ||
+          (msg as { kind?: unknown }).kind === 'restore-clicks'
+        ) {
+          dispatchLocalRestoreClicks((msg as { windowLabel?: unknown }).windowLabel);
           return;
         }
 
@@ -965,6 +1110,11 @@ export class PopoutWindowManager {
         } catch {
           /* ignore */
         }
+        try {
+          busChannel?.close();
+        } catch {
+          /* ignore */
+        }
       },
     };
   }
@@ -993,3 +1143,7 @@ export class PopoutWindowManager {
 }
 
 export const popoutManager: PopoutWindowManager = new PopoutWindowManager();
+
+export function restoreAllPopoutClicks(windowLabel?: string): void {
+  popoutManager.restoreAllPopoutClicks(windowLabel);
+}

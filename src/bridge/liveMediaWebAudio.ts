@@ -379,6 +379,9 @@ export function loadPeerAudioPrefs(): RawPeerAudioMap {
 const inMemoryPeerAudioPrefs = new Map<string, PeerAudioPreference>();
 
 function hydratePeerAudioCacheFromStorage(): void {
+  if (typeof localStorage !== 'undefined') {
+    inMemoryPeerAudioPrefs.clear();
+  }
   const stored = loadPeerAudioPrefs();
   for (const [rawKey, val] of Object.entries(stored)) {
     const key = normalizePeerHandleKey(rawKey);
@@ -393,15 +396,19 @@ function hydratePeerAudioCacheFromStorage(): void {
 export function getPeerAudioGainSpec(handle: string): PeerAudioPreference {
   const key = normalizePeerHandleKey(handle);
   if (!key) return { volumePct: 100, muted: false };
-  const stored = loadPeerAudioPrefs();
-  const rawHit = stored[key] ?? stored[handle] ?? stored[`@${key}`];
-  if (rawHit && typeof rawHit === 'object') {
-    const resolved: PeerAudioPreference = {
-      volumePct: Math.round(clampPct(typeof rawHit.volumePct === 'number' ? rawHit.volumePct : 100)),
-      muted: Boolean(rawHit.muted),
-    };
-    inMemoryPeerAudioPrefs.set(key, resolved);
-    return resolved;
+  if (typeof localStorage !== 'undefined') {
+    const stored = loadPeerAudioPrefs();
+    const rawHit = stored[key] ?? stored[handle] ?? stored[`@${key}`];
+    if (rawHit && typeof rawHit === 'object') {
+      const resolved: PeerAudioPreference = {
+        volumePct: Math.round(clampPct(typeof rawHit.volumePct === 'number' ? rawHit.volumePct : 100)),
+        muted: Boolean(rawHit.muted),
+      };
+      inMemoryPeerAudioPrefs.set(key, resolved);
+      return resolved;
+    }
+    inMemoryPeerAudioPrefs.delete(key);
+    return { volumePct: 100, muted: false };
   }
   return inMemoryPeerAudioPrefs.get(key) ?? { volumePct: 100, muted: false };
 }
@@ -472,24 +479,75 @@ export const PLAY_SOUND_CUE_EVENT = 'nt98:play-sound-cue';
 export const DEFAULT_PTT_RELEASE_DELAY_MS = 200;
 
 export interface VoiceUxPreferences {
+  inputMode: 'vad' | 'ptt';
   pttEnabled: boolean;
   pttKey: string;
+  pttKeyCode: string;
   pttReleaseDelayMs: number;
   retroCuesEnabled: boolean;
+  cueJoin: boolean;
+  cueLeave: boolean;
+  cueMute: boolean;
 }
 
 export type RetroSoundCueKind = 'join' | 'leave' | 'mute' | 'unmute' | 'deafen' | 'undeafen';
 
 const DEFAULT_VOICE_UX_PREFS: VoiceUxPreferences = {
+  inputMode: 'vad',
   pttEnabled: false,
   pttKey: 'KeyV',
+  pttKeyCode: 'KeyV',
   pttReleaseDelayMs: DEFAULT_PTT_RELEASE_DELAY_MS,
   retroCuesEnabled: true,
+  cueJoin: true,
+  cueLeave: true,
+  cueMute: true,
 };
 
 let cachedVoiceUxPrefs: VoiceUxPreferences = { ...DEFAULT_VOICE_UX_PREFS };
 const voiceUxListeners = new Set<(prefs: VoiceUxPreferences) => void>();
 let dispatchingVoiceUxEvent = false;
+
+function loadRawVoiceUxObject(): Record<string, unknown> {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(VOICE_UX_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return {};
+}
+
+function mergeVoiceUxPatch(
+  base: Record<string, unknown>,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...base, ...patch };
+  if ('pttEnabled' in patch && !('inputMode' in patch)) {
+    merged.inputMode = patch.pttEnabled ? 'ptt' : 'vad';
+  } else if ('inputMode' in patch && !('pttEnabled' in patch)) {
+    merged.pttEnabled = patch.inputMode === 'ptt';
+  }
+  if ('pttKey' in patch && !('pttKeyCode' in patch) && typeof patch.pttKey === 'string') {
+    merged.pttKeyCode = patch.pttKey;
+  } else if ('pttKeyCode' in patch && !('pttKey' in patch) && typeof patch.pttKeyCode === 'string') {
+    merged.pttKey = patch.pttKeyCode;
+  }
+  if (('cueJoin' in patch || 'cueLeave' in patch || 'cueMute' in patch) && !('retroCuesEnabled' in patch)) {
+    const cj = typeof merged.cueJoin === 'boolean' ? merged.cueJoin : true;
+    const cl = typeof merged.cueLeave === 'boolean' ? merged.cueLeave : true;
+    const cm = typeof merged.cueMute === 'boolean' ? merged.cueMute : true;
+    merged.retroCuesEnabled = Boolean(cj || cl || cm);
+  }
+  return merged;
+}
 
 function normalizeVoiceUxPrefs(raw: Record<string, unknown> | null | undefined): VoiceUxPreferences {
   const src = raw ?? {};
@@ -501,37 +559,56 @@ function normalizeVoiceUxPrefs(raw: Record<string, unknown> | null | undefined):
         : src.inputMode === 'vad'
           ? false
           : DEFAULT_VOICE_UX_PREFS.pttEnabled;
-  const pttKey =
-    typeof src.pttKey === 'string' && src.pttKey.trim().length > 0 ? src.pttKey.trim() : DEFAULT_VOICE_UX_PREFS.pttKey;
+  const inputMode: 'vad' | 'ptt' = pttEnabled ? 'ptt' : 'vad';
+  const rawKey =
+    typeof src.pttKey === 'string' && src.pttKey.trim().length > 0
+      ? src.pttKey.trim()
+      : typeof src.pttKeyCode === 'string' && src.pttKeyCode.trim().length > 0
+        ? src.pttKeyCode.trim()
+        : DEFAULT_VOICE_UX_PREFS.pttKey;
   const rawDelay = typeof src.pttReleaseDelayMs === 'number' ? src.pttReleaseDelayMs : DEFAULT_PTT_RELEASE_DELAY_MS;
   const pttReleaseDelayMs = Number.isFinite(rawDelay) ? Math.max(0, Math.min(2000, Math.round(rawDelay))) : 200;
-  const retroCuesEnabled = src.retroCuesEnabled !== false;
-  return { pttEnabled, pttKey, pttReleaseDelayMs, retroCuesEnabled };
+  const cueJoin = typeof src.cueJoin === 'boolean' ? src.cueJoin : true;
+  const cueLeave = typeof src.cueLeave === 'boolean' ? src.cueLeave : true;
+  const cueMute = typeof src.cueMute === 'boolean' ? src.cueMute : true;
+  const retroCuesEnabled =
+    typeof src.retroCuesEnabled === 'boolean' ? src.retroCuesEnabled : Boolean(cueJoin || cueLeave || cueMute);
+  return {
+    inputMode,
+    pttEnabled,
+    pttKey: rawKey,
+    pttKeyCode: rawKey,
+    pttReleaseDelayMs,
+    retroCuesEnabled,
+    cueJoin,
+    cueLeave,
+    cueMute,
+  };
 }
 
 export function loadVoiceUxPreferences(): VoiceUxPreferences {
   if (typeof localStorage !== 'undefined') {
-    try {
-      const raw = localStorage.getItem(VOICE_UX_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as Record<string, unknown>;
-        cachedVoiceUxPrefs = normalizeVoiceUxPrefs(parsed);
-        return { ...cachedVoiceUxPrefs };
-      }
-    } catch {
-      /* ignore */
+    const parsed = loadRawVoiceUxObject();
+    if (Object.keys(parsed).length > 0) {
+      cachedVoiceUxPrefs = normalizeVoiceUxPrefs(parsed);
+      return { ...cachedVoiceUxPrefs };
     }
   }
   return { ...cachedVoiceUxPrefs };
 }
 
-export function setVoiceUxPreferences(patch: Partial<VoiceUxPreferences>): VoiceUxPreferences {
+export function setVoiceUxPreferences(
+  patch: Partial<VoiceUxPreferences> & Record<string, unknown>,
+): VoiceUxPreferences {
+  const rawStored = loadRawVoiceUxObject();
   const current = loadVoiceUxPreferences();
-  const next = normalizeVoiceUxPrefs({ ...current, ...patch });
+  const mergedRaw = mergeVoiceUxPatch({ ...rawStored, ...current }, patch as Record<string, unknown>);
+  const next = normalizeVoiceUxPrefs(mergedRaw);
   cachedVoiceUxPrefs = next;
+  const persistedPayload: Record<string, unknown> = { ...rawStored, ...mergedRaw, ...next };
   if (typeof localStorage !== 'undefined') {
     try {
-      localStorage.setItem(VOICE_UX_STORAGE_KEY, JSON.stringify(next));
+      localStorage.setItem(VOICE_UX_STORAGE_KEY, JSON.stringify(persistedPayload));
     } catch {
       /* ignore */
     }
@@ -548,7 +625,7 @@ export function setVoiceUxPreferences(patch: Partial<VoiceUxPreferences>): Voice
     if (typeof Ctor === 'function') {
       dispatchingVoiceUxEvent = true;
       try {
-        window.dispatchEvent(new Ctor(VOICE_UX_UPDATE_EVENT, { detail: next }));
+        window.dispatchEvent(new Ctor(VOICE_UX_UPDATE_EVENT, { detail: persistedPayload }));
       } finally {
         dispatchingVoiceUxEvent = false;
       }
@@ -649,11 +726,18 @@ export async function playRetroSoundCue(
 ): Promise<boolean> {
   if (!isValidRetroSoundCue(cue)) return false;
   const prefs = loadVoiceUxPreferences();
-  if (!opts?.force && prefs.retroCuesEnabled === false) return false;
+  if (!opts?.force) {
+    if (prefs.retroCuesEnabled === false) return false;
+    if (cue === 'join' && prefs.cueJoin === false) return false;
+    if (cue === 'leave' && prefs.cueLeave === false) return false;
+    if ((cue === 'mute' || cue === 'unmute' || cue === 'deafen' || cue === 'undeafen') && prefs.cueMute === false) {
+      return false;
+    }
+  }
 
   const nowMs = Date.now();
   const prevMs = lastCuePlayedAtMs.get(cue) ?? 0;
-  if (!opts?.force && nowMs - prevMs < 80) return false;
+  if (!opts?.force && !opts?.ctx && nowMs - prevMs < 80) return false;
   lastCuePlayedAtMs.set(cue, nowMs);
 
   let ctx: AudioContext | null = opts?.ctx ?? null;
@@ -735,12 +819,30 @@ function ensureGlobalAudioUxListeners(): void {
     if (detail && typeof detail === 'object' && typeof detail.handle === 'string') {
       const key = normalizePeerHandleKey(detail.handle);
       if (key) {
-        const cur = getPeerAudioGainSpec(key);
-        inMemoryPeerAudioPrefs.set(key, {
+        const cur = inMemoryPeerAudioPrefs.get(key) ?? getPeerAudioGainSpec(key);
+        const nextSpec: PeerAudioPreference = {
           volumePct:
             typeof detail.volumePct === 'number' ? Math.round(clampPct(detail.volumePct)) : cur.volumePct,
           muted: typeof detail.muted === 'boolean' ? detail.muted : cur.muted,
-        });
+        };
+        if (nextSpec.volumePct === 100 && !nextSpec.muted) {
+          inMemoryPeerAudioPrefs.delete(key);
+        } else {
+          inMemoryPeerAudioPrefs.set(key, nextSpec);
+        }
+        if (typeof localStorage !== 'undefined') {
+          try {
+            const map = loadPeerAudioPrefs();
+            if (nextSpec.volumePct === 100 && !nextSpec.muted) {
+              delete map[key];
+            } else {
+              map[key] = { volumePct: nextSpec.volumePct, muted: nextSpec.muted };
+            }
+            localStorage.setItem(PEER_AUDIO_STORAGE_KEY, JSON.stringify(map));
+          } catch {
+            /* ignore */
+          }
+        }
         notifyPeerAudioListeners(key);
         return;
       }
@@ -753,7 +855,8 @@ function ensureGlobalAudioUxListeners(): void {
     if (dispatchingVoiceUxEvent) return;
     const detail = (ev as CustomEvent<Record<string, unknown>>)?.detail;
     if (detail && typeof detail === 'object') {
-      cachedVoiceUxPrefs = normalizeVoiceUxPrefs({ ...loadVoiceUxPreferences(), ...detail });
+      const merged = mergeVoiceUxPatch({ ...loadRawVoiceUxObject(), ...loadVoiceUxPreferences() }, detail);
+      cachedVoiceUxPrefs = normalizeVoiceUxPrefs(merged);
     } else {
       loadVoiceUxPreferences();
     }
@@ -1281,8 +1384,15 @@ export class VoiceEngine {
   setSuppressRelayFallback(suppress: boolean): void {
     this.suppressRelayFallback = !!suppress;
     if (this.suppressRelayFallback) this.resetFallbackBatch();
+    this.syncWorkletFallbackGate();
+  }
+
+  private syncWorkletFallbackGate(): void {
     try {
-      this.workletNode?.port.postMessage({ type: 'suppressFallback', value: this.suppressRelayFallback });
+      this.workletNode?.port.postMessage({
+        type: 'suppressFallback',
+        value: this.suppressRelayFallback || !this.isOutboundMicOpen(),
+      });
     } catch {
       /* ignore */
     }
@@ -1352,6 +1462,9 @@ export class VoiceEngine {
 
   private syncInputGain(): void {
     const open = this.isOutboundMicOpen();
+    if (!open) {
+      this.resetFallbackBatch();
+    }
     if (this.inputGainNode) {
       this.inputGainNode.gain.value = open ? this.inputGainPct / 100 : 0;
     }
@@ -1360,6 +1473,7 @@ export class VoiceEngine {
         tr.enabled = open;
       }
     }
+    this.syncWorkletFallbackGate();
   }
 
   private buildMicAudioConstraints(exactDeviceId: boolean): MediaTrackConstraints {
@@ -1658,7 +1772,7 @@ export class VoiceEngine {
     peak: number,
     gateOpen: boolean,
   ): void {
-    if (this.suppressRelayFallback || mulaw.length !== MULAW_FRAME_BYTES) return;
+    if (this.suppressRelayFallback || !this.isOutboundMicOpen() || mulaw.length !== MULAW_FRAME_BYTES) return;
     const off = this.fallbackFrames * MULAW_FRAME_BYTES;
     this.fallbackBatch.set(mulaw, off);
     this.fallbackSq[0] += sqL;
@@ -1680,6 +1794,10 @@ export class VoiceEngine {
   }
 
   private flushFallbackBatch(): void {
+    if (!this.isOutboundMicOpen()) {
+      this.resetFallbackBatch();
+      return;
+    }
     const frames = this.fallbackFrames;
     if (frames === 0) return;
     const n = frames * FRAME_SAMPLES;

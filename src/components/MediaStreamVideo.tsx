@@ -324,6 +324,7 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
             wasZeroBox = false;
             if (el.srcObject && el.videoWidth === 0) {
               const cur = el.srcObject;
+              el.srcObject = null;
               el.srcObject = cur;
             }
             tryPlay();

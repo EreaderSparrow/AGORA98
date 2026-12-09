@@ -350,7 +350,16 @@ export function buildCameraConstraintTiers(
   return tiers;
 }
 
-/** Dispatches `nt98:device-fallback-notice` so UI can show "Headset unplugged -> Switched to Default". */
+export function formatDeviceFallbackMessage(
+  kind: 'audioinput' | 'audiooutput' | 'videoinput',
+  label: string,
+): string {
+  const noun = kind === 'videoinput' ? 'Camera' : kind === 'audiooutput' ? 'Speaker' : 'Microphone';
+  const target = String(label ?? '').trim() || `Default System ${noun}`;
+  return `${noun} disconnected — switched to ${target}`;
+}
+
+/** Dispatches `nt98:device-fallback-notice` with `{ kind, label, message }` so UI toasts never hardcode headset text. */
 export function dispatchDeviceFallbackNotice(
   kind: 'audioinput' | 'audiooutput' | 'videoinput',
   label: string,
@@ -360,7 +369,15 @@ export function dispatchDeviceFallbackNotice(
   try {
     const Ctor = (globalThis as unknown as { CustomEvent?: typeof CustomEvent }).CustomEvent;
     if (typeof Ctor !== 'function') return;
-    window.dispatchEvent(new Ctor(DEVICE_FALLBACK_NOTICE_EVENT, { detail: { kind, label, ...(extra ?? {}) } }));
+    const message =
+      typeof extra?.message === 'string' && extra.message.trim().length > 0
+        ? extra.message.trim()
+        : formatDeviceFallbackMessage(kind, label);
+    window.dispatchEvent(
+      new Ctor(DEVICE_FALLBACK_NOTICE_EVENT, {
+        detail: { kind, label, ...(extra ?? {}), message },
+      }),
+    );
   } catch {
     /* ignore dispatch errors */
   }

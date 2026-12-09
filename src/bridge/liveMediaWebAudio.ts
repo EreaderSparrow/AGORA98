@@ -27,6 +27,7 @@
      nonce = salt XOR ctr (bytes 4..12);  frame = header || AES-128-GCM ct || 16B tag
    ========================================================================== */
 
+import { deviceManager } from './deviceManager';
 import {
   be32,
   be64,
@@ -260,11 +261,527 @@ type MediaElementWithSinkId = HTMLMediaElement & {
 
 type PumpedMediaStream = MediaStream & {
   __nt98WebAudioPumped?: boolean;
+  __nt98WebAudioCtxRunning?: boolean;
 };
 
 function clampPct(val: number): number {
   if (!Number.isFinite(val)) return 100;
   return Math.max(0, Math.min(200, val));
+}
+
+function createAudioContext48kOrDefault(): AudioContext {
+  if (typeof globalThis === 'undefined') throw new Error('WebAudio unavailable');
+  const g = globalThis as unknown as {
+    AudioContext?: typeof AudioContext;
+    webkitAudioContext?: typeof AudioContext;
+  };
+  const Ctor = g.AudioContext ?? g.webkitAudioContext;
+  if (!Ctor) throw new Error('WebAudio unavailable');
+  try {
+    return new Ctor({ sampleRate: 48000, latencyHint: 'interactive' });
+  } catch {
+    return new Ctor();
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Single-Owner Reactive WebAudio Stream Pump Registry (Fixes B1 & B2)
+   - Reports a MediaStream as WebAudio-pumped ONLY while its owning
+     RemoteVoicePlayer AudioContext is actively in `state === 'running'`.
+   - Notifies `RemoteVoiceAudioSinks` reactively on attach/detach/statechange.
+   -------------------------------------------------------------------------- */
+
+const activelyRunningWebAudioStreams = new Set<MediaStream>();
+const webAudioPumpListeners = new Set<() => void>();
+
+function notifyWebAudioPumpListeners(): void {
+  for (const fn of [...webAudioPumpListeners]) {
+    try {
+      fn();
+    } catch {
+      /* listener errors must not break audio routing */
+    }
+  }
+}
+
+export function setStreamWebAudioPumpRunning(stream: MediaStream | null | undefined, running: boolean): void {
+  if (!stream) return;
+  const tagged = stream as PumpedMediaStream;
+  const wasRunning = activelyRunningWebAudioStreams.has(stream);
+  if (running) {
+    activelyRunningWebAudioStreams.add(stream);
+    tagged.__nt98WebAudioPumped = true;
+    tagged.__nt98WebAudioCtxRunning = true;
+  } else {
+    activelyRunningWebAudioStreams.delete(stream);
+    tagged.__nt98WebAudioPumped = false;
+    tagged.__nt98WebAudioCtxRunning = false;
+  }
+  if (wasRunning !== running) {
+    notifyWebAudioPumpListeners();
+  }
+}
+
+export function isStreamActivelyPumpedByWebAudio(stream: MediaStream | null | undefined): boolean {
+  if (!stream) return false;
+  if (activelyRunningWebAudioStreams.has(stream)) return true;
+  const tagged = stream as PumpedMediaStream & { __nt98WebAudioAttached?: boolean };
+  if (tagged.__nt98WebAudioCtxRunning === false) return false;
+  return Boolean(tagged.__nt98WebAudioPumped || tagged.__nt98WebAudioAttached);
+}
+
+export function subscribeWebAudioPumpRegistry(listener: () => void): () => void {
+  webAudioPumpListeners.add(listener);
+  return () => {
+    webAudioPumpListeners.delete(listener);
+  };
+}
+
+/* --------------------------------------------------------------------------
+   Per-Peer 0..200% Volume & Local Mute (`nt98.peer_audio.v1` + CustomEvent)
+   -------------------------------------------------------------------------- */
+
+export const PEER_AUDIO_STORAGE_KEY = 'nt98.peer_audio.v1';
+export const PEER_AUDIO_UPDATE_EVENT = 'nt98:peer-audio-update';
+
+export interface PeerAudioPreference {
+  volumePct: number;
+  muted: boolean;
+}
+
+type RawPeerAudioMap = Record<string, { volumePct?: number; muted?: boolean }>;
+
+const peerAudioListeners = new Set<(handle?: string) => void>();
+let dispatchingPeerAudioEvent = false;
+
+export function normalizePeerHandleKey(handle: string): string {
+  return String(handle ?? '')
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase();
+}
+
+export function loadPeerAudioPrefs(): RawPeerAudioMap {
+  if (typeof localStorage === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(PEER_AUDIO_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as RawPeerAudioMap;
+    }
+  } catch {
+    /* ignore malformed or restricted storage */
+  }
+  return {};
+}
+
+const inMemoryPeerAudioPrefs = new Map<string, PeerAudioPreference>();
+
+function hydratePeerAudioCacheFromStorage(): void {
+  const stored = loadPeerAudioPrefs();
+  for (const [rawKey, val] of Object.entries(stored)) {
+    const key = normalizePeerHandleKey(rawKey);
+    if (!key || !val || typeof val !== 'object') continue;
+    inMemoryPeerAudioPrefs.set(key, {
+      volumePct: Math.round(clampPct(typeof val.volumePct === 'number' ? val.volumePct : 100)),
+      muted: Boolean(val.muted),
+    });
+  }
+}
+
+export function getPeerAudioGainSpec(handle: string): PeerAudioPreference {
+  const key = normalizePeerHandleKey(handle);
+  if (!key) return { volumePct: 100, muted: false };
+  const stored = loadPeerAudioPrefs();
+  const rawHit = stored[key] ?? stored[handle] ?? stored[`@${key}`];
+  if (rawHit && typeof rawHit === 'object') {
+    const resolved: PeerAudioPreference = {
+      volumePct: Math.round(clampPct(typeof rawHit.volumePct === 'number' ? rawHit.volumePct : 100)),
+      muted: Boolean(rawHit.muted),
+    };
+    inMemoryPeerAudioPrefs.set(key, resolved);
+    return resolved;
+  }
+  return inMemoryPeerAudioPrefs.get(key) ?? { volumePct: 100, muted: false };
+}
+
+function notifyPeerAudioListeners(handle?: string): void {
+  for (const fn of [...peerAudioListeners]) {
+    try {
+      fn(handle);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export function setPeerAudioGain(handle: string, volumePct: number, muted?: boolean): PeerAudioPreference {
+  const key = normalizePeerHandleKey(handle);
+  if (!key) return { volumePct: 100, muted: false };
+  const prev = getPeerAudioGainSpec(key);
+  const next: PeerAudioPreference = {
+    volumePct: Math.round(clampPct(volumePct)),
+    muted: typeof muted === 'boolean' ? muted : prev.muted,
+  };
+  inMemoryPeerAudioPrefs.set(key, next);
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const map = loadPeerAudioPrefs();
+      map[key] = { volumePct: next.volumePct, muted: next.muted };
+      localStorage.setItem(PEER_AUDIO_STORAGE_KEY, JSON.stringify(map));
+    } catch {
+      /* ignore private-mode storage errors */
+    }
+  }
+  notifyPeerAudioListeners(key);
+  if (!dispatchingPeerAudioEvent && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    const Ctor = (globalThis as unknown as { CustomEvent?: typeof CustomEvent }).CustomEvent;
+    if (typeof Ctor === 'function') {
+      dispatchingPeerAudioEvent = true;
+      try {
+        window.dispatchEvent(
+          new Ctor(PEER_AUDIO_UPDATE_EVENT, {
+            detail: { handle: key, volumePct: next.volumePct, muted: next.muted },
+          }),
+        );
+      } finally {
+        dispatchingPeerAudioEvent = false;
+      }
+    }
+  }
+  return next;
+}
+
+export function subscribePeerAudioPrefs(listener: (handle?: string) => void): () => void {
+  ensureGlobalAudioUxListeners();
+  peerAudioListeners.add(listener);
+  return () => {
+    peerAudioListeners.delete(listener);
+  };
+}
+
+/* --------------------------------------------------------------------------
+   Push-to-Talk (200ms Release Hold) + Retro Early-2000s WebAudio Sound Cues
+   (`nt98.voice_ux.v1`, `'nt98:voice-ux-update'`, `'nt98:play-sound-cue'`)
+   -------------------------------------------------------------------------- */
+
+export const VOICE_UX_STORAGE_KEY = 'nt98.voice_ux.v1';
+export const VOICE_UX_UPDATE_EVENT = 'nt98:voice-ux-update';
+export const PLAY_SOUND_CUE_EVENT = 'nt98:play-sound-cue';
+export const DEFAULT_PTT_RELEASE_DELAY_MS = 200;
+
+export interface VoiceUxPreferences {
+  pttEnabled: boolean;
+  pttKey: string;
+  pttReleaseDelayMs: number;
+  retroCuesEnabled: boolean;
+}
+
+export type RetroSoundCueKind = 'join' | 'leave' | 'mute' | 'unmute' | 'deafen' | 'undeafen';
+
+const DEFAULT_VOICE_UX_PREFS: VoiceUxPreferences = {
+  pttEnabled: false,
+  pttKey: 'KeyV',
+  pttReleaseDelayMs: DEFAULT_PTT_RELEASE_DELAY_MS,
+  retroCuesEnabled: true,
+};
+
+let cachedVoiceUxPrefs: VoiceUxPreferences = { ...DEFAULT_VOICE_UX_PREFS };
+const voiceUxListeners = new Set<(prefs: VoiceUxPreferences) => void>();
+let dispatchingVoiceUxEvent = false;
+
+function normalizeVoiceUxPrefs(raw: Record<string, unknown> | null | undefined): VoiceUxPreferences {
+  const src = raw ?? {};
+  const pttEnabled =
+    typeof src.pttEnabled === 'boolean'
+      ? src.pttEnabled
+      : src.inputMode === 'ptt'
+        ? true
+        : src.inputMode === 'vad'
+          ? false
+          : DEFAULT_VOICE_UX_PREFS.pttEnabled;
+  const pttKey =
+    typeof src.pttKey === 'string' && src.pttKey.trim().length > 0 ? src.pttKey.trim() : DEFAULT_VOICE_UX_PREFS.pttKey;
+  const rawDelay = typeof src.pttReleaseDelayMs === 'number' ? src.pttReleaseDelayMs : DEFAULT_PTT_RELEASE_DELAY_MS;
+  const pttReleaseDelayMs = Number.isFinite(rawDelay) ? Math.max(0, Math.min(2000, Math.round(rawDelay))) : 200;
+  const retroCuesEnabled = src.retroCuesEnabled !== false;
+  return { pttEnabled, pttKey, pttReleaseDelayMs, retroCuesEnabled };
+}
+
+export function loadVoiceUxPreferences(): VoiceUxPreferences {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(VOICE_UX_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        cachedVoiceUxPrefs = normalizeVoiceUxPrefs(parsed);
+        return { ...cachedVoiceUxPrefs };
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return { ...cachedVoiceUxPrefs };
+}
+
+export function setVoiceUxPreferences(patch: Partial<VoiceUxPreferences>): VoiceUxPreferences {
+  const current = loadVoiceUxPreferences();
+  const next = normalizeVoiceUxPrefs({ ...current, ...patch });
+  cachedVoiceUxPrefs = next;
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(VOICE_UX_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      /* ignore */
+    }
+  }
+  for (const fn of [...voiceUxListeners]) {
+    try {
+      fn(next);
+    } catch {
+      /* ignore */
+    }
+  }
+  if (!dispatchingVoiceUxEvent && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    const Ctor = (globalThis as unknown as { CustomEvent?: typeof CustomEvent }).CustomEvent;
+    if (typeof Ctor === 'function') {
+      dispatchingVoiceUxEvent = true;
+      try {
+        window.dispatchEvent(new Ctor(VOICE_UX_UPDATE_EVENT, { detail: next }));
+      } finally {
+        dispatchingVoiceUxEvent = false;
+      }
+    }
+  }
+  return { ...next };
+}
+
+export function subscribeVoiceUxPreferences(listener: (prefs: VoiceUxPreferences) => void): () => void {
+  ensureGlobalAudioUxListeners();
+  voiceUxListeners.add(listener);
+  return () => {
+    voiceUxListeners.delete(listener);
+  };
+}
+
+export function matchesPttKeyEvent(
+  ev: { code?: string; key?: string },
+  configuredKey: string,
+): boolean {
+  const target = String(configuredKey ?? '').trim();
+  if (!target) return false;
+  const code = String(ev.code ?? '').trim();
+  const key = String(ev.key ?? '');
+  if (code && code.toLowerCase() === target.toLowerCase()) return true;
+  if (target.toLowerCase() === 'space' && (code === 'Space' || key === ' ')) return true;
+  if (key && key.toLowerCase() === target.toLowerCase()) return true;
+  if (target.length === 1 && code.toLowerCase() === `key${target.toLowerCase()}`) return true;
+  return false;
+}
+
+function isEditableEventTarget(target: unknown): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as { tagName?: string; isContentEditable?: boolean; getAttribute?: (k: string) => string | null };
+  if (el.isContentEditable) return true;
+  if (typeof el.getAttribute === 'function' && el.getAttribute('contenteditable') === 'true') return true;
+  const tag = String(el.tagName ?? '').toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+interface CueToneStep {
+  freq: number;
+  offsetSec: number;
+  durSec: number;
+  pan: number;
+  wave: OscillatorType;
+}
+
+const RETRO_CUE_PATTERNS: Record<RetroSoundCueKind, ReadonlyArray<CueToneStep>> = {
+  join: [
+    { freq: 523.25, offsetSec: 0, durSec: 0.085, pan: -0.15, wave: 'triangle' },
+    { freq: 783.99, offsetSec: 0.075, durSec: 0.13, pan: 0.15, wave: 'triangle' },
+  ],
+  leave: [
+    { freq: 783.99, offsetSec: 0, durSec: 0.085, pan: 0.15, wave: 'triangle' },
+    { freq: 523.25, offsetSec: 0.075, durSec: 0.14, pan: -0.15, wave: 'triangle' },
+  ],
+  mute: [
+    { freq: 440.0, offsetSec: 0, durSec: 0.055, pan: 0, wave: 'sine' },
+    { freq: 329.63, offsetSec: 0.05, durSec: 0.075, pan: 0, wave: 'sine' },
+  ],
+  unmute: [
+    { freq: 329.63, offsetSec: 0, durSec: 0.055, pan: 0, wave: 'sine' },
+    { freq: 493.88, offsetSec: 0.05, durSec: 0.08, pan: 0, wave: 'sine' },
+  ],
+  deafen: [
+    { freq: 587.33, offsetSec: 0, durSec: 0.055, pan: 0.1, wave: 'triangle' },
+    { freq: 440.0, offsetSec: 0.05, durSec: 0.055, pan: 0, wave: 'triangle' },
+    { freq: 293.66, offsetSec: 0.1, durSec: 0.095, pan: -0.1, wave: 'triangle' },
+  ],
+  undeafen: [
+    { freq: 293.66, offsetSec: 0, durSec: 0.055, pan: -0.1, wave: 'triangle' },
+    { freq: 440.0, offsetSec: 0.05, durSec: 0.055, pan: 0, wave: 'triangle' },
+    { freq: 587.33, offsetSec: 0.1, durSec: 0.095, pan: 0.1, wave: 'triangle' },
+  ],
+};
+
+const lastCuePlayedAtMs = new Map<RetroSoundCueKind, number>();
+
+export function isValidRetroSoundCue(val: unknown): val is RetroSoundCueKind {
+  return (
+    val === 'join' ||
+    val === 'leave' ||
+    val === 'mute' ||
+    val === 'unmute' ||
+    val === 'deafen' ||
+    val === 'undeafen'
+  );
+}
+
+/**
+ * Plays a crisp, zero-asset early-2000s WebAudio console cue (`join`, `leave`,
+ * `mute`, `unmute`, `deafen`, `undeafen`) when `retroCuesEnabled !== false`.
+ */
+export async function playRetroSoundCue(
+  cue: RetroSoundCueKind,
+  opts?: { force?: boolean; ctx?: AudioContext | null; volumePct?: number },
+): Promise<boolean> {
+  if (!isValidRetroSoundCue(cue)) return false;
+  const prefs = loadVoiceUxPreferences();
+  if (!opts?.force && prefs.retroCuesEnabled === false) return false;
+
+  const nowMs = Date.now();
+  const prevMs = lastCuePlayedAtMs.get(cue) ?? 0;
+  if (!opts?.force && nowMs - prevMs < 80) return false;
+  lastCuePlayedAtMs.set(cue, nowMs);
+
+  let ctx: AudioContext | null = opts?.ctx ?? null;
+  let ownsCtx = false;
+  if (!ctx) {
+    try {
+      ctx = createAudioContext48kOrDefault();
+      ownsCtx = true;
+    } catch {
+      return false;
+    }
+  }
+  await ctx.resume().catch(() => undefined);
+
+  const steps = RETRO_CUE_PATTERNS[cue];
+  const master = ctx.createGain();
+  master.gain.value = (clampPct(opts?.volumePct ?? 100) / 100) * 0.16;
+  master.connect(ctx.destination);
+
+  const t0 = ctx.currentTime + 0.005;
+  let maxEndSec = t0;
+  for (const step of steps) {
+    const startSec = t0 + step.offsetSec;
+    const endSec = startSec + step.durSec;
+    if (endSec > maxEndSec) maxEndSec = endSec;
+    const osc = ctx.createOscillator();
+    osc.type = step.wave;
+    osc.frequency.setValueAtTime(step.freq, startSec);
+
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, startSec);
+    env.gain.linearRampToValueAtTime(1.0, startSec + 0.008);
+    env.gain.exponentialRampToValueAtTime(0.0001, endSec);
+
+    osc.connect(env);
+    if (typeof ctx.createStereoPanner === 'function' && step.pan !== 0) {
+      const panner = ctx.createStereoPanner();
+      panner.pan.setValueAtTime(step.pan, startSec);
+      env.connect(panner);
+      panner.connect(master);
+    } else {
+      env.connect(master);
+    }
+    osc.start(startSec);
+    osc.stop(endSec + 0.015);
+  }
+
+  if (ownsCtx) {
+    const closeDelayMs = Math.max(120, Math.ceil((maxEndSec - ctx.currentTime + 0.08) * 1000));
+    const timer = globalThis.setTimeout(() => {
+      try {
+        master.disconnect();
+      } catch {
+        /* ignore */
+      }
+      void ctx?.close().catch(() => undefined);
+    }, closeDelayMs);
+    (timer as unknown as { unref?: () => void })?.unref?.();
+  }
+  return true;
+}
+
+let installedGlobalAudioUxWindow: unknown = null;
+
+export function installVoiceUxEventBridge(): void {
+  ensureGlobalAudioUxListeners();
+}
+
+function ensureGlobalAudioUxListeners(): void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+  if (installedGlobalAudioUxWindow === window) return;
+  installedGlobalAudioUxWindow = window;
+  hydratePeerAudioCacheFromStorage();
+  loadVoiceUxPreferences();
+
+  window.addEventListener(PEER_AUDIO_UPDATE_EVENT, (ev: Event) => {
+    if (dispatchingPeerAudioEvent) return;
+    const detail = (ev as CustomEvent<Record<string, unknown>>)?.detail;
+    if (detail && typeof detail === 'object' && typeof detail.handle === 'string') {
+      const key = normalizePeerHandleKey(detail.handle);
+      if (key) {
+        const cur = getPeerAudioGainSpec(key);
+        inMemoryPeerAudioPrefs.set(key, {
+          volumePct:
+            typeof detail.volumePct === 'number' ? Math.round(clampPct(detail.volumePct)) : cur.volumePct,
+          muted: typeof detail.muted === 'boolean' ? detail.muted : cur.muted,
+        });
+        notifyPeerAudioListeners(key);
+        return;
+      }
+    }
+    hydratePeerAudioCacheFromStorage();
+    notifyPeerAudioListeners();
+  });
+
+  window.addEventListener(VOICE_UX_UPDATE_EVENT, (ev: Event) => {
+    if (dispatchingVoiceUxEvent) return;
+    const detail = (ev as CustomEvent<Record<string, unknown>>)?.detail;
+    if (detail && typeof detail === 'object') {
+      cachedVoiceUxPrefs = normalizeVoiceUxPrefs({ ...loadVoiceUxPreferences(), ...detail });
+    } else {
+      loadVoiceUxPreferences();
+    }
+    for (const fn of [...voiceUxListeners]) {
+      try {
+        fn({ ...cachedVoiceUxPrefs });
+      } catch {
+        /* ignore */
+      }
+    }
+  });
+
+  window.addEventListener(PLAY_SOUND_CUE_EVENT, (ev: Event) => {
+    const rawDetail = (ev as CustomEvent<unknown>)?.detail;
+    let candidate: unknown = rawDetail;
+    if (rawDetail && typeof rawDetail === 'object') {
+      const obj = rawDetail as Record<string, unknown>;
+      candidate = obj.cue ?? obj.kind ?? obj.type ?? obj.sound;
+    }
+    const cueStr = typeof candidate === 'string' ? candidate.trim().toLowerCase() : '';
+    if (isValidRetroSoundCue(cueStr)) {
+      void playRetroSoundCue(cueStr);
+    }
+  });
+}
+
+if (typeof window !== 'undefined') {
+  ensureGlobalAudioUxListeners();
 }
 
 const FRAME_SAMPLES = 960; // 20 ms @ 48 kHz
@@ -610,9 +1127,127 @@ export class VoiceEngine {
   private accFill = 0;
   private frameSeq = 0;
   private readonly ev: VoiceEngineEvents;
+  private unwatchMicRecovery: (() => void) | null = null;
+  private unsubVoiceUx: (() => void) | null = null;
+  private teardownPttDomListeners: (() => void) | null = null;
+  private pttEnabled = false;
+  private pttKey = 'KeyV';
+  private pttReleaseDelayMs = DEFAULT_PTT_RELEASE_DELAY_MS;
+  private pttKeyDown = false;
+  private pttTransmitting = false;
+  private pttReleaseTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(ev: VoiceEngineEvents) {
     this.ev = ev;
+    this.applyVoiceUxPrefs(loadVoiceUxPreferences());
+  }
+
+  private applyVoiceUxPrefs(prefs: VoiceUxPreferences): void {
+    const wasPtt = this.pttEnabled;
+    this.pttEnabled = Boolean(prefs.pttEnabled);
+    this.pttKey = prefs.pttKey || 'KeyV';
+    this.pttReleaseDelayMs = prefs.pttReleaseDelayMs;
+    if (!this.pttEnabled) {
+      this.clearPttReleaseTimer();
+      this.pttKeyDown = false;
+      this.pttTransmitting = false;
+    } else if (!wasPtt && this.pttEnabled) {
+      this.pttKeyDown = false;
+      this.pttTransmitting = false;
+    }
+    this.syncInputGain();
+  }
+
+  private clearPttReleaseTimer(): void {
+    if (this.pttReleaseTimer !== null) {
+      globalThis.clearTimeout(this.pttReleaseTimer);
+      this.pttReleaseTimer = null;
+    }
+  }
+
+  /** Programmatic or mobile Push-to-Talk trigger with 200 ms release hold delay. */
+  setPttPressed(pressed: boolean): void {
+    if (!this.pttEnabled) {
+      this.pttKeyDown = false;
+      this.pttTransmitting = false;
+      this.clearPttReleaseTimer();
+      this.syncInputGain();
+      return;
+    }
+    if (pressed) {
+      this.clearPttReleaseTimer();
+      this.pttKeyDown = true;
+      if (!this.pttTransmitting) {
+        this.pttTransmitting = true;
+        this.syncInputGain();
+      }
+      return;
+    }
+    this.pttKeyDown = false;
+    this.clearPttReleaseTimer();
+    const delay = Math.max(0, this.pttReleaseDelayMs);
+    if (delay === 0) {
+      this.pttTransmitting = false;
+      this.syncInputGain();
+      return;
+    }
+    this.pttReleaseTimer = globalThis.setTimeout(() => {
+      this.pttReleaseTimer = null;
+      if (!this.pttKeyDown) {
+        this.pttTransmitting = false;
+        this.syncInputGain();
+      }
+    }, delay);
+    (this.pttReleaseTimer as unknown as { unref?: () => void })?.unref?.();
+  }
+
+  isPttTransmitting(): boolean {
+    return this.pttEnabled ? !this.micMuted && this.pttTransmitting : !this.micMuted;
+  }
+
+  private attachPttListeners(): void {
+    this.detachPttListeners();
+    this.applyVoiceUxPrefs(loadVoiceUxPreferences());
+    this.unsubVoiceUx = subscribeVoiceUxPreferences((prefs) => {
+      this.applyVoiceUxPrefs(prefs);
+    });
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (!this.pttEnabled || this.micMuted) return;
+      if (!matchesPttKeyEvent(ev, this.pttKey)) return;
+      if (!this.pttKeyDown && isEditableEventTarget(ev.target)) return;
+      this.setPttPressed(true);
+    };
+
+    const onKeyUp = (ev: KeyboardEvent) => {
+      if (!this.pttEnabled) return;
+      if (!matchesPttKeyEvent(ev, this.pttKey)) return;
+      this.setPttPressed(false);
+    };
+
+    const onBlur = () => {
+      if (this.pttEnabled && (this.pttKeyDown || this.pttTransmitting)) {
+        this.setPttPressed(false);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    this.teardownPttDomListeners = () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }
+
+  private detachPttListeners(): void {
+    this.clearPttReleaseTimer();
+    this.unsubVoiceUx?.();
+    this.unsubVoiceUx = null;
+    this.teardownPttDomListeners?.();
+    this.teardownPttDomListeners = null;
   }
 
   get usingWorklet(): boolean {
@@ -709,9 +1344,21 @@ export class VoiceEngine {
     }
   }
 
+  private isOutboundMicOpen(): boolean {
+    if (this.micMuted) return false;
+    if (this.pttEnabled) return this.pttTransmitting;
+    return true;
+  }
+
   private syncInputGain(): void {
+    const open = this.isOutboundMicOpen();
     if (this.inputGainNode) {
-      this.inputGainNode.gain.value = this.micMuted ? 0 : this.inputGainPct / 100;
+      this.inputGainNode.gain.value = open ? this.inputGainPct / 100 : 0;
+    }
+    if (this.processedDest?.stream) {
+      for (const tr of this.processedDest.stream.getAudioTracks()) {
+        tr.enabled = open;
+      }
     }
   }
 
@@ -724,6 +1371,66 @@ export class VoiceEngine {
       autoGainControl: this.agcEnabled,
       sampleRate: 48000,
     };
+  }
+
+  private armMicAutoRecovery(stream: MediaStream | null): void {
+    this.unwatchMicRecovery?.();
+    this.unwatchMicRecovery = null;
+    const track = stream?.getAudioTracks?.()[0];
+    if (!track) return;
+    this.unwatchMicRecovery = deviceManager.watchTrackAutoRecovery({
+      track,
+      kind: 'audioinput',
+      preferredDeviceId: this.deviceId,
+      buildFallbackConstraints: () => ({
+        audio: this.buildMicAudioConstraints(false),
+        video: false,
+      }),
+      onRecovered: (fallbackStream) => {
+        if (!this.ctx || !this.inputGainNode) {
+          fallbackStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        this.deviceId = 'default';
+        this.swapLiveMicStream(fallbackStream);
+      },
+    });
+  }
+
+  private swapLiveMicStream(nextStream: MediaStream): void {
+    if (!this.ctx || !this.inputGainNode) {
+      nextStream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    this.unwatchMicRecovery?.();
+    this.unwatchMicRecovery = null;
+    const prevStream = this.stream;
+    const prevSource = this.sourceNode;
+    for (const o of this.oscs) {
+      try {
+        o.stop();
+      } catch {
+        /* already stopped */
+      }
+    }
+    this.oscs = [];
+    if (prevSource) {
+      try {
+        prevSource.disconnect();
+      } catch {
+        /* ignore */
+      }
+    }
+    prevStream?.getTracks().forEach((t) => t.stop());
+
+    const nextSource = this.ctx.createMediaStreamSource(nextStream);
+    nextSource.connect(this.inputGainNode);
+    this.stream = nextStream;
+    this.sourceNode = nextSource;
+    this.nodes = [nextSource, this.inputGainNode];
+    this.source = 'MIC';
+    this.note = `Mic live @ ${this.ctx.sampleRate} Hz — ${this.workletNode ? 'AudioWorklet 2.67ms' : 'DSP'} gate + AGC`;
+    this.armMicAutoRecovery(nextStream);
   }
 
   async setSpeakerDevice(speakerDeviceId: string): Promise<boolean> {
@@ -749,40 +1456,15 @@ export class VoiceEngine {
     try {
       let nextStream: MediaStream;
       try {
-        nextStream = await navigator.mediaDevices.getUserMedia({ audio: this.buildMicAudioConstraints(true) });
+        nextStream = await deviceManager.acquireUserMedia({ audio: this.buildMicAudioConstraints(true) });
       } catch (exactErr) {
         if (this.deviceId !== 'default') {
-          nextStream = await navigator.mediaDevices.getUserMedia({ audio: this.buildMicAudioConstraints(false) });
+          nextStream = await deviceManager.acquireUserMedia({ audio: this.buildMicAudioConstraints(false) });
         } else {
           throw exactErr;
         }
       }
-      const prevStream = this.stream;
-      const prevSource = this.sourceNode;
-      for (const o of this.oscs) {
-        try {
-          o.stop();
-        } catch {
-          /* already stopped */
-        }
-      }
-      this.oscs = [];
-      if (prevSource) {
-        try {
-          prevSource.disconnect();
-        } catch {
-          /* ignore */
-        }
-      }
-      prevStream?.getTracks().forEach((t) => t.stop());
-
-      const nextSource = this.ctx.createMediaStreamSource(nextStream);
-      nextSource.connect(this.inputGainNode);
-      this.stream = nextStream;
-      this.sourceNode = nextSource;
-      this.nodes = [nextSource, this.inputGainNode];
-      this.source = 'MIC';
-      this.note = `Mic live @ ${this.ctx.sampleRate} Hz — ${this.workletNode ? 'AudioWorklet 2.67ms' : 'DSP'} gate + AGC`;
+      this.swapLiveMicStream(nextStream);
       return true;
     } catch {
       return false;
@@ -823,10 +1505,7 @@ export class VoiceEngine {
       return;
     }
     if (typeof window === 'undefined') throw new Error('WebAudio unavailable');
-    const Ctor =
-      window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!Ctor) throw new Error('WebAudio unavailable');
-    const ctx = new Ctor({ sampleRate: 48000, latencyHint: 'interactive' });
+    const ctx = createAudioContext48kOrDefault();
     this.ctx = ctx;
     await ctx.resume().catch(() => undefined);
     if (this.speakerDeviceId && this.speakerDeviceId !== 'default') {
@@ -839,10 +1518,10 @@ export class VoiceEngine {
         throw new Error('getUserMedia unavailable');
       }
       try {
-        this.stream = await navigator.mediaDevices.getUserMedia({ audio: this.buildMicAudioConstraints(true) });
+        this.stream = await deviceManager.acquireUserMedia({ audio: this.buildMicAudioConstraints(true) });
       } catch (exactErr) {
         if (this.deviceId && this.deviceId !== 'default') {
-          this.stream = await navigator.mediaDevices.getUserMedia({
+          this.stream = await deviceManager.acquireUserMedia({
             audio: this.buildMicAudioConstraints(false),
           });
         } else {
@@ -864,7 +1543,6 @@ export class VoiceEngine {
     }
 
     const inputGain = ctx.createGain();
-    inputGain.gain.value = this.micMuted ? 0 : this.inputGainPct / 100;
     this.inputGainNode = inputGain;
     this.sourceNode = src;
     this.nodes.push(src, inputGain);
@@ -965,6 +1643,11 @@ export class VoiceEngine {
       dest.channelCount = 2;
       dspOutputNode.connect(dest);
       this.processedDest = dest;
+    }
+    this.attachPttListeners();
+    this.syncInputGain();
+    if (this.source === 'MIC' && this.stream) {
+      this.armMicAutoRecovery(this.stream);
     }
   }
 
@@ -1127,6 +1810,9 @@ export class VoiceEngine {
   }
 
   async stop(): Promise<void> {
+    this.detachPttListeners();
+    this.unwatchMicRecovery?.();
+    this.unwatchMicRecovery = null;
     try {
       if (this.workletNode) {
         this.workletNode.port.onmessage = null;
@@ -1177,6 +1863,7 @@ export class VoiceEngine {
 interface AttachedRemoteVoiceEntry {
   stream: MediaStream;
   node: MediaStreamAudioSourceNode;
+  peerGain: GainNode;
   analyser: AnalyserNode | null;
   timeBuf: Float32Array<ArrayBuffer> | null;
   el: HTMLAudioElement | null;
@@ -1189,6 +1876,7 @@ export class RemoteVoicePlayer {
   private nextAt = new Map<string, number>();
   private scheduled = new Map<string, Set<AudioBufferSourceNode>>();
   private remoteStreams = new Map<string, AttachedRemoteVoiceEntry>();
+  private peerGains = new Map<string, GainNode>();
   private meterTimer: ReturnType<typeof setInterval> | null = null;
   private resyncs = 0;
   private readonly out: GainNode;
@@ -1200,6 +1888,9 @@ export class RemoteVoicePlayer {
   private routedToDirectDest = true;
   private sinkDest: MediaStreamAudioDestinationNode | null = null;
   private sinkAudioEl: HTMLAudioElement | null = null;
+  private unsubPeerAudio: (() => void) | null = null;
+  private teardownCtxStateWatcher: (() => void) | null = null;
+  private teardownGestureUnlock: (() => void) | null = null;
 
   constructor(ctx: AudioContext, opts?: RemoteVoicePlayerOptions) {
     this.ctx = ctx;
@@ -1213,6 +1904,110 @@ export class RemoteVoicePlayer {
     if (opts?.speakerDeviceId && opts.speakerDeviceId !== 'default') {
       void this.setSpeakerDevice(opts.speakerDeviceId);
     }
+    this.unsubPeerAudio = subscribePeerAudioPrefs((changedHandle) => {
+      if (changedHandle) {
+        this.syncSinglePeerGain(changedHandle);
+      } else {
+        for (const key of this.peerGains.keys()) {
+          this.syncSinglePeerGain(key);
+        }
+      }
+    });
+    this.installContextStateWatcher();
+  }
+
+  private isContextRunning(): boolean {
+    return this.ctx.state === 'running';
+  }
+
+  private syncAllPumpFlagsWithContextState(): void {
+    const running = this.isContextRunning();
+    for (const entry of this.remoteStreams.values()) {
+      setStreamWebAudioPumpRunning(entry.stream, running);
+    }
+    const rawState = String(this.ctx.state ?? '');
+    if (rawState === 'suspended' || rawState === 'interrupted') {
+      this.armGestureUnlock();
+    } else if (running) {
+      this.teardownGestureUnlock?.();
+      this.teardownGestureUnlock = null;
+    }
+  }
+
+  private armGestureUnlock(): void {
+    if (this.teardownGestureUnlock || typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+      return;
+    }
+    const unlock = () => {
+      this.teardownGestureUnlock?.();
+      this.teardownGestureUnlock = null;
+      if (this.ctx.state !== 'closed' && this.ctx.state !== 'running') {
+        void this.ctx
+          .resume()
+          .then(() => this.syncAllPumpFlagsWithContextState())
+          .catch(() => undefined);
+      }
+    };
+    window.addEventListener('pointerdown', unlock, { once: true });
+    window.addEventListener('keydown', unlock, { once: true });
+    this.teardownGestureUnlock = () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }
+
+  private installContextStateWatcher(): void {
+    const onStateChange = () => {
+      this.syncAllPumpFlagsWithContextState();
+    };
+    if (typeof this.ctx.addEventListener === 'function') {
+      this.ctx.addEventListener('statechange', onStateChange);
+      this.teardownCtxStateWatcher = () => {
+        this.ctx.removeEventListener?.('statechange', onStateChange);
+      };
+    } else {
+      const prev = this.ctx.onstatechange;
+      this.ctx.onstatechange = (ev) => {
+        prev?.call(this.ctx, ev);
+        onStateChange();
+      };
+      this.teardownCtxStateWatcher = () => {
+        if (this.ctx.onstatechange) this.ctx.onstatechange = prev ?? null;
+      };
+    }
+    this.syncAllPumpFlagsWithContextState();
+  }
+
+  private ensurePeerGainNode(handle: string): GainNode {
+    const key = normalizePeerHandleKey(handle) || handle;
+    let gain = this.peerGains.get(key);
+    if (!gain) {
+      gain = this.ctx.createGain();
+      gain.connect(this.out);
+      this.peerGains.set(key, gain);
+    }
+    const spec = getPeerAudioGainSpec(key);
+    gain.gain.value = spec.muted ? 0 : clampPct(spec.volumePct) / 100;
+    return gain;
+  }
+
+  private syncSinglePeerGain(handle: string): void {
+    const key = normalizePeerHandleKey(handle) || handle;
+    const gain = this.peerGains.get(key);
+    if (!gain) return;
+    const spec = getPeerAudioGainSpec(key);
+    gain.gain.value = spec.muted ? 0 : clampPct(spec.volumePct) / 100;
+  }
+
+  /** Updates per-peer `0..200%` gain & local mute in `nt98.peer_audio.v1` and immediately applies to the live GainNode. */
+  setPeerVolume(handle: string, volumePct: number, muted?: boolean): void {
+    const key = normalizePeerHandleKey(handle) || handle;
+    setPeerAudioGain(key, volumePct, muted);
+    this.syncSinglePeerGain(key);
+  }
+
+  getPeerVolume(handle: string): PeerAudioPreference {
+    return getPeerAudioGainSpec(handle);
   }
 
   setOutputVolume(outputVolumePct: number): void {
@@ -1226,8 +2021,9 @@ export class RemoteVoicePlayer {
   }
 
   getPeerLevel(handle: string): { rms: number; peak: number } {
-    const entry = this.remoteStreams.get(handle);
-    if (!entry || this.muted) return { rms: 0, peak: 0 };
+    const entry = this.remoteStreams.get(handle) ?? this.remoteStreams.get(normalizePeerHandleKey(handle));
+    const peerSpec = getPeerAudioGainSpec(handle);
+    if (!entry || this.muted || peerSpec.muted || peerSpec.volumePct === 0) return { rms: 0, peak: 0 };
     return { rms: entry.rms, peak: entry.peak };
   }
 
@@ -1300,12 +2096,20 @@ export class RemoteVoicePlayer {
 
   play(handle: string, mulaw: Uint8Array): void {
     if (this.ctx.state === 'closed') return;
+    const rawState = String(this.ctx.state ?? '');
+    if (rawState === 'suspended' || rawState === 'interrupted') {
+      void this.ctx
+        .resume()
+        .then(() => this.syncAllPumpFlagsWithContextState())
+        .catch(() => this.armGestureUnlock());
+    }
     const buf = this.ctx.createBuffer(1, mulaw.length, 16000);
     const ch = buf.getChannelData(0);
     for (let i = 0; i < mulaw.length; i++) ch[i] = muLawToLinear(mulaw[i]) / 32768;
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
-    src.connect(this.out);
+    const peerGain = this.ensurePeerGainNode(handle);
+    src.connect(peerGain);
     const now = this.ctx.currentTime;
     let nextPlayTime = this.nextAt.get(handle) ?? 0;
     if (nextPlayTime < now + 0.02) nextPlayTime = now + REMOTE_VOICE_PRIME_LEAD_S;
@@ -1389,9 +2193,9 @@ export class RemoteVoicePlayer {
   }
 
   /**
-   * Route a remote WebRTC voice `MediaStream` through the same 0..200% `GainNode` / speaker sink
-   * as the fallback lane, tagging `stream.__nt98WebAudioPumped = true` so UI `<audio>` elements
-   * stay muted as pure stream pumps while sampling 20 Hz RMS/peak speaking levels via `AnalyserNode`.
+   * Route a remote WebRTC voice `MediaStream` through per-peer `0..200%` `GainNode` -> master `out`,
+   * marking the stream as WebAudio-pumped ONLY while `ctx.state === 'running'` so `RemoteVoiceAudioSinks`
+   * never double-plays (B1) and never mutes into silence on a suspended/interrupted context (B2).
    */
   attachRemoteStream(
     handle: string,
@@ -1401,11 +2205,16 @@ export class RemoteVoicePlayer {
     this.detachRemoteStream(handle);
     if (this.ctx.state === 'closed' || typeof this.ctx.createMediaStreamSource !== 'function') return;
     if (stream.getAudioTracks().length === 0) return;
-    if (this.ctx.state === 'suspended') {
-      void this.ctx.resume().catch(() => undefined);
+
+    const rawState = String(this.ctx.state ?? '');
+    if (rawState === 'suspended' || rawState === 'interrupted') {
+      void this.ctx
+        .resume()
+        .then(() => this.syncAllPumpFlagsWithContextState())
+        .catch(() => this.armGestureUnlock());
     }
 
-    (stream as PumpedMediaStream).__nt98WebAudioPumped = true;
+    setStreamWebAudioPumpRunning(stream, this.isContextRunning());
 
     let el: HTMLAudioElement | null = null;
     if (typeof Audio !== 'undefined') {
@@ -1416,8 +2225,9 @@ export class RemoteVoicePlayer {
       void el.play().catch(() => undefined);
     }
 
+    const peerGain = this.ensurePeerGainNode(handle);
     const node = this.ctx.createMediaStreamSource(stream);
-    node.connect(this.out);
+    node.connect(peerGain);
 
     let analyser: AnalyserNode | null = null;
     let timeBuf: Float32Array<ArrayBuffer> | null = null;
@@ -1426,12 +2236,13 @@ export class RemoteVoicePlayer {
       analyser.fftSize = 512;
       analyser.smoothingTimeConstant = 0.35;
       timeBuf = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
-      node.connect(analyser);
+      peerGain.connect(analyser);
     }
 
     this.remoteStreams.set(handle, {
       stream,
       node,
+      peerGain,
       analyser,
       timeBuf,
       el,
@@ -1445,14 +2256,17 @@ export class RemoteVoicePlayer {
   detachRemoteStream(handle: string): void {
     const cur = this.remoteStreams.get(handle);
     if (!cur) return;
-    (cur.stream as PumpedMediaStream).__nt98WebAudioPumped = false;
+    setStreamWebAudioPumpRunning(cur.stream, false);
     try {
       cur.node.disconnect();
     } catch {
       /* ignore */
     }
     try {
-      cur.analyser?.disconnect();
+      if (cur.analyser) {
+        cur.peerGain.disconnect(cur.analyser);
+        cur.analyser.disconnect();
+      }
     } catch {
       /* ignore */
     }
@@ -1468,9 +2282,23 @@ export class RemoteVoicePlayer {
 
   dispose(): void {
     this.stopMeterLoop();
+    this.unsubPeerAudio?.();
+    this.unsubPeerAudio = null;
+    this.teardownCtxStateWatcher?.();
+    this.teardownCtxStateWatcher = null;
+    this.teardownGestureUnlock?.();
+    this.teardownGestureUnlock = null;
     for (const h of [...this.scheduled.keys()]) this.stopScheduled(h);
     this.scheduled.clear();
     for (const h of [...this.remoteStreams.keys()]) this.detachRemoteStream(h);
+    for (const g of this.peerGains.values()) {
+      try {
+        g.disconnect();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.peerGains.clear();
     this.teardownSinkElement();
     this.out.disconnect();
     this.nextAt.clear();
@@ -1602,6 +2430,10 @@ export class ScreenShareEngine {
 
   /** Must be called directly from the click handler so getDisplayMedia keeps transient activation. */
   async start(cfg: ScreenStartConfig): Promise<ScreenStartResult> {
+    // Idempotent re-entry cleanup (C4): stop any previous timers, offscreen counter <video>, or tracks synchronously
+    if (!this.stopped || this.statsTimer !== null || this.thumbTimer !== null || this.stream !== null) {
+      this.stop();
+    }
     this.cfg = cfg;
     if (cfg.webrtcMesh !== undefined) {
       this.webrtcMesh = cfg.webrtcMesh;
@@ -1725,26 +2557,68 @@ export class ScreenShareEngine {
     }
   }
 
+  private teardownCounterVideo(): void {
+    if (!this.video) return;
+    try {
+      this.video.pause?.();
+    } catch {
+      /* ignore */
+    }
+    this.video.srcObject = null;
+    try {
+      this.video.remove?.();
+    } catch {
+      /* ignore */
+    }
+    this.video = null;
+  }
+
   private attachVideoCounter(stream: MediaStream): void {
+    this.teardownCounterVideo();
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') return;
     const v = document.createElement('video');
     v.muted = true;
+    v.defaultMuted = true;
+    v.autoplay = true;
     v.playsInline = true;
+    v.setAttribute?.('playsinline', '');
+    v.setAttribute?.('webkit-playsinline', '');
+    v.setAttribute?.('aria-hidden', 'true');
+    v.tabIndex = -1;
+    // Mount as a 1x1 offscreen DOM element (A9) so macOS WKWebView never suspends ScreenCaptureKit decode/rVFC
+    if (v.style) {
+      v.style.position = 'fixed';
+      v.style.left = '-9999px';
+      v.style.top = '0';
+      v.style.width = '1px';
+      v.style.height = '1px';
+      v.style.opacity = '0.01';
+      v.style.pointerEvents = 'none';
+      v.style.zIndex = '-1';
+    }
+    if (document.body && typeof document.body.appendChild === 'function') {
+      try {
+        document.body.appendChild(v);
+      } catch {
+        /* ignore headless DOM stub without body appendChild */
+      }
+    }
     v.srcObject = stream;
     this.video = v;
-    void v.play().catch(() => undefined);
+    void v.play?.()?.catch?.(() => undefined);
     const rvfc = (
       v as unknown as {
         requestVideoFrameCallback?: (cb: (now: number, meta: { width: number; height: number }) => void) => number;
       }
     ).requestVideoFrameCallback?.bind(v);
     const onFrame = (now: number, meta?: { width: number; height: number }) => {
-      if (this.stopped) return;
+      if (this.stopped || this.video !== v) return;
       this.noteFrame(meta?.width ?? v.videoWidth, meta?.height ?? v.videoHeight, now);
       if (rvfc) rvfc(onFrame);
-      else requestAnimationFrame((t) => onFrame(t));
+      else if (typeof requestAnimationFrame === 'function') requestAnimationFrame((t) => onFrame(t));
     };
     if (rvfc) rvfc(onFrame);
-    else requestAnimationFrame((t) => onFrame(t));
+    else if (typeof requestAnimationFrame === 'function') requestAnimationFrame((t) => onFrame(t));
   }
 
   private noteFrame(width: number, height: number, tsMs: number): void {
@@ -1899,10 +2773,7 @@ export class ScreenShareEngine {
     if (this.loopTimer !== null) globalThis.clearTimeout(this.loopTimer);
     this.statsTimer = this.thumbTimer = this.loopTimer = null;
     this.stream?.getTracks().forEach((t) => t.stop());
-    if (this.video) {
-      this.video.srcObject = null;
-      this.video = null;
-    }
+    this.teardownCounterVideo();
     this.stream = null;
     this.canvas = null;
     this.source = 'IDLE';

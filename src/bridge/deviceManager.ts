@@ -284,13 +284,146 @@ function resolutionDimensions(resolution: '720p' | '1080p' | '1440p'): { width: 
   return { width: 1920, height: 1080 };
 }
 
+/* --------------------------------------------------------------------------
+   Fix #1 — Platform-aware capture policy (macOS WKWebView / Android emulator)
+   -------------------------------------------------------------------------- */
+
+export type MediaCapturePlatform = 'mac-webkit' | 'android-emulator' | 'android' | 'windows' | 'linux' | 'other';
+
+export const DEVICE_FALLBACK_NOTICE_EVENT = 'nt98:device-fallback-notice';
+
+/** Classifies the current WebView runtime for capture-constraint tuning (pure: pass a UA for tests). */
+export function detectMediaCapturePlatform(userAgent?: string): MediaCapturePlatform {
+  const ua =
+    typeof userAgent === 'string'
+      ? userAgent
+      : typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string'
+        ? navigator.userAgent
+        : '';
+  if (/Android/i.test(ua)) {
+    return /sdk_gphone|Emulator|Android SDK built for|goldfish|ranchu/i.test(ua) ? 'android-emulator' : 'android';
+  }
+  if (/Macintosh|Mac OS X/i.test(ua) && /AppleWebKit/i.test(ua) && !/Chrome|Chromium|Edg\//i.test(ua)) {
+    return 'mac-webkit';
+  }
+  if (/Windows/i.test(ua)) return 'windows';
+  if (/Linux|X11/i.test(ua)) return 'linux';
+  return 'other';
+}
+
+/** Built-in laptop cameras (FaceTime HD / iSight) underexpose badly at 60 FPS in normal indoor light. */
+export function isBuiltInLaptopCameraLabel(label: string | null | undefined): boolean {
+  return /facetime|isight|built-?in|integrated|macbook/i.test(String(label ?? ''));
+}
+
+export interface CameraConstraintTier {
+  label: string;
+  video: MediaTrackConstraints | true;
+}
+
+/**
+ * Multi-tier camera constraint ladder: ideal -> same-res @30 -> 720p30 -> `{ video: true }`.
+ * Android emulators start at 720p30 (software VP8/VP9 encoders starve at 1080p60).
+ */
+export function buildCameraConstraintTiers(
+  cameraDeviceId: string,
+  width: number,
+  height: number,
+  fps: number,
+  platform: MediaCapturePlatform = detectMediaCapturePlatform(),
+): CameraConstraintTier[] {
+  const exact = cameraDeviceId && cameraDeviceId !== 'default' ? { deviceId: { exact: cameraDeviceId } } : {};
+  const tiers: CameraConstraintTier[] = [];
+  const push = (label: string, video: MediaTrackConstraints | true) => {
+    const key = JSON.stringify(video);
+    if (!tiers.some((t) => JSON.stringify(t.video) === key)) tiers.push({ label, video });
+  };
+  const emulator = platform === 'android-emulator';
+  const w = emulator ? Math.min(width, 1280) : width;
+  const h = emulator ? Math.min(height, 720) : height;
+  const f = emulator ? Math.min(fps, 30) : fps;
+  push('ideal', { ...exact, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: f } });
+  if (f > 30) push('30fps', { ...exact, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: 30 } });
+  push('720p30', { ...exact, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } });
+  if (cameraDeviceId && cameraDeviceId !== 'default') push('device-any', { ...exact });
+  push('any', true);
+  return tiers;
+}
+
+/** Dispatches `nt98:device-fallback-notice` so UI can show "Headset unplugged -> Switched to Default". */
+export function dispatchDeviceFallbackNotice(
+  kind: 'audioinput' | 'audiooutput' | 'videoinput',
+  label: string,
+  extra?: Record<string, unknown>,
+): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+  try {
+    const Ctor = (globalThis as unknown as { CustomEvent?: typeof CustomEvent }).CustomEvent;
+    if (typeof Ctor !== 'function') return;
+    window.dispatchEvent(new Ctor(DEVICE_FALLBACK_NOTICE_EVENT, { detail: { kind, label, ...(extra ?? {}) } }));
+  } catch {
+    /* ignore dispatch errors */
+  }
+}
+
+function makeAbortError(message: string): Error {
+  try {
+    if (typeof DOMException === 'function') return new DOMException(message, 'AbortError');
+  } catch {
+    /* fall through */
+  }
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function stopStreamTracks(stream: MediaStream | null | undefined): void {
+  if (!stream) return;
+  for (const tr of stream.getTracks()) {
+    try {
+      tr.stop();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function inferFacingFromLabel(label: string): 'user' | 'environment' | null {
+  if (/\b(back|rear|environment|world)\b/i.test(label)) return 'environment';
+  if (/\b(front|user|selfie|facetime)\b/i.test(label)) return 'user';
+  return null;
+}
+
+function createAudioContextSafe(Ctor: typeof AudioContext): AudioContext {
+  try {
+    return new Ctor({ sampleRate: 48000, latencyHint: 'interactive' });
+  } catch {
+    return new Ctor();
+  }
+}
+
+export interface WatchTrackAutoRecoveryOptions {
+  track: MediaStreamTrack;
+  kind: 'audioinput' | 'videoinput';
+  preferredDeviceId?: string;
+  buildFallbackConstraints?: () => MediaStreamConstraints;
+  onRecovered?: (stream: MediaStream, track: MediaStreamTrack) => void;
+}
+
 export class HardwareDeviceManager {
   private gumMutex: Promise<unknown> = Promise.resolve();
   private gumRequestSeq = 0;
+  private cameraRequestSeq = 0;
+  private lastActiveCameraStream: MediaStream | null = null;
 
   /** Latest monotonic `getUserMedia` request ID issued through this device manager. */
   get latestRequestId(): number {
     return this.gumRequestSeq;
+  }
+
+  /** Latest monotonic camera preview / flip request ID (used for C1 stale-request cancellation). */
+  get latestCameraRequestId(): number {
+    return this.cameraRequestSeq;
   }
 
   /** Serializes all `getUserMedia` calls through a strict FIFO async mutex with monotonic request IDs. */
@@ -307,6 +440,14 @@ export class HardwareDeviceManager {
     return run;
   }
 
+  /**
+   * Public serialized `getUserMedia` entry point so `VoiceEngine` and camera capture
+   * never contend concurrently on macOS AVFoundation / Android Camera2 + AudioRecord HALs.
+   */
+  async acquireUserMedia(constraints: MediaStreamConstraints): Promise<MediaStream> {
+    return this.callGetUserMedia(constraints);
+  }
+
   private async callGetUserMedia(constraints: MediaStreamConstraints): Promise<MediaStream> {
     return this.runSerializedUserMedia(async () => {
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
@@ -314,6 +455,21 @@ export class HardwareDeviceManager {
       }
       return navigator.mediaDevices.getUserMedia(constraints);
     });
+  }
+
+  private rememberActiveCameraStream(stream: MediaStream): void {
+    this.lastActiveCameraStream = stream;
+    for (const tr of stream.getTracks()) {
+      tr.addEventListener?.(
+        'ended',
+        () => {
+          if (this.lastActiveCameraStream === stream) {
+            this.lastActiveCameraStream = null;
+          }
+        },
+        { once: true },
+      );
+    }
   }
 
   listAndroidAudioRoutes(): AudioOutputRouteId[] {
@@ -482,6 +638,10 @@ export class HardwareDeviceManager {
         if (deviceId && deviceId !== 'default') {
           try {
             stream = await this.callGetUserMedia({ audio: true, video: false });
+            if (stream) {
+              const fbLabel = stream.getAudioTracks?.()[0]?.label || 'Default System Microphone';
+              dispatchDeviceFallbackNotice('audioinput', fbLabel, { previousDeviceId: deviceId });
+            }
           } catch (fallbackErr) {
             lastErr = fallbackErr;
             stream = null;
@@ -495,7 +655,7 @@ export class HardwareDeviceManager {
       throw (lastErr instanceof Error ? lastErr : new Error('Microphone permission denied or no microphone detected'));
     }
 
-    const ctx = new Ctor({ sampleRate: 48000, latencyHint: 'interactive' });
+    const ctx = createAudioContextSafe(Ctor);
     await ctx.resume().catch(() => undefined);
 
     let sourceNode: AudioNode | null = null;
@@ -600,7 +760,7 @@ export class HardwareDeviceManager {
       };
     }
 
-    const ctx = new Ctor({ sampleRate: 48000, latencyHint: 'interactive' }) as AudioContextWithSink;
+    const ctx = createAudioContextSafe(Ctor) as AudioContextWithSink;
     await ctx.resume().catch(() => undefined);
 
     const masterGain = ctx.createGain();
@@ -708,42 +868,65 @@ export class HardwareDeviceManager {
     opts?: CameraCaptureOptions,
   ): Promise<MediaStream> {
     const { width, height } = resolutionDimensions(resolution);
-    const reqIdAtQueue = this.gumRequestSeq + 1;
+    const myCamSeq = ++this.cameraRequestSeq;
 
-    return this.runSerializedUserMedia(async (requestId) => {
-      void reqIdAtQueue;
-      void requestId;
+    return this.runSerializedUserMedia(async () => {
       if (opts?.currentStream) {
-        for (const tr of opts.currentStream.getTracks()) {
-          try {
-            tr.stop();
-          } catch {
-            /* ignore */
-          }
-        }
+        stopStreamTracks(opts.currentStream);
+      }
+      if (myCamSeq !== this.cameraRequestSeq) {
+        throw makeAbortError('Camera preview request superseded by a newer request');
       }
 
+      const platform = detectMediaCapturePlatform();
+      const initialFps = platform === 'mac-webkit' && fps > 30 ? 30 : fps;
       let lastErr: unknown = null;
+
       if (typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getUserMedia === 'function') {
-        const videoConstraint: MediaTrackConstraints = {
-          deviceId: cameraDeviceId && cameraDeviceId !== 'default' ? { exact: cameraDeviceId } : undefined,
-          width: { ideal: width },
-          height: { ideal: height },
-          frameRate: { ideal: fps },
-        };
-        try {
-          return await navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio: false });
-        } catch (err) {
-          lastErr = err;
-          if (cameraDeviceId && cameraDeviceId !== 'default') {
-            try {
-              return await navigator.mediaDevices.getUserMedia({
-                video: { width: { ideal: width }, height: { ideal: height }, frameRate: { ideal: fps } },
-                audio: false,
-              });
-            } catch (fallbackErr) {
-              lastErr = fallbackErr;
+        const tiers = buildCameraConstraintTiers(cameraDeviceId, width, height, initialFps, platform);
+        for (const tier of tiers) {
+          if (myCamSeq !== this.cameraRequestSeq) {
+            throw makeAbortError('Camera preview request superseded by a newer request');
+          }
+          try {
+            const acquired = await navigator.mediaDevices.getUserMedia({
+              video: tier.video,
+              audio: false,
+            });
+            if (myCamSeq !== this.cameraRequestSeq) {
+              stopStreamTracks(acquired);
+              throw makeAbortError('Camera preview request superseded by a newer request');
             }
+            const vTrack = acquired.getVideoTracks?.()[0];
+            // On macOS WKWebView, upgrade external 60/120 FPS cameras after opening while keeping built-in FaceTime HD at bright 1080p30
+            if (platform === 'mac-webkit' && fps > 30 && vTrack && !isBuiltInLaptopCameraLabel(vTrack.label)) {
+              const caps = (
+                vTrack as MediaStreamTrack & {
+                  getCapabilities?: () => { frameRate?: { max?: number } };
+                }
+              ).getCapabilities?.();
+              if ((caps?.frameRate?.max ?? 0) >= fps && typeof vTrack.applyConstraints === 'function') {
+                await vTrack
+                  .applyConstraints({
+                    width: { ideal: width },
+                    height: { ideal: height },
+                    frameRate: { ideal: fps },
+                  })
+                  .catch(() => undefined);
+              }
+            }
+            if (cameraDeviceId && cameraDeviceId !== 'default' && tier.label === 'any') {
+              dispatchDeviceFallbackNotice('videoinput', vTrack?.label || 'Default System Camera', {
+                previousDeviceId: cameraDeviceId,
+              });
+            }
+            this.rememberActiveCameraStream(acquired);
+            return acquired;
+          } catch (err) {
+            if ((err as Error)?.name === 'AbortError' && myCamSeq !== this.cameraRequestSeq) {
+              throw err;
+            }
+            lastErr = err;
           }
         }
       } else {
@@ -751,7 +934,12 @@ export class HardwareDeviceManager {
       }
 
       if (opts?.allowFallback === true) {
-        return this.createFallbackCameraStream(width, height, fps);
+        if (myCamSeq !== this.cameraRequestSeq) {
+          throw makeAbortError('Camera preview request superseded by a newer request');
+        }
+        const fb = this.createFallbackCameraStream(width, height, fps);
+        this.rememberActiveCameraStream(fb);
+        return fb;
       }
       throw (lastErr instanceof Error ? lastErr : new Error('Camera permission denied or no camera detected'));
     });
@@ -765,53 +953,128 @@ export class HardwareDeviceManager {
   ): Promise<MediaStream> {
     const { width, height } = resolutionDimensions(resolution);
     const targetFacing: 'user' | 'environment' = facing === 'environment' ? 'environment' : 'user';
+    const myCamSeq = ++this.cameraRequestSeq;
 
     return this.runSerializedUserMedia(async () => {
-      // Android Camera2 HAL often requires closing the active lens before opening the opposite lens.
-      if (opts?.currentStream) {
-        for (const tr of opts.currentStream.getTracks()) {
-          try {
-            tr.stop();
-          } catch {
-            /* ignore */
-          }
+      // Android Camera2 HAL requires closing the active lens before opening the opposite lens.
+      const priorStream = opts?.currentStream ?? this.lastActiveCameraStream;
+      const priorTrack = priorStream?.getVideoTracks?.()[0];
+      const priorDeviceId =
+        typeof priorTrack?.getSettings === 'function' ? priorTrack.getSettings().deviceId : undefined;
+      if (priorStream) {
+        stopStreamTracks(priorStream);
+        if (this.lastActiveCameraStream === priorStream) {
+          this.lastActiveCameraStream = null;
         }
       }
+      if (myCamSeq !== this.cameraRequestSeq) {
+        throw makeAbortError('Camera flip superseded by a newer request');
+      }
+
+      const platform = detectMediaCapturePlatform();
+      const effW = platform === 'android-emulator' ? Math.min(width, 1280) : width;
+      const effH = platform === 'android-emulator' ? Math.min(height, 720) : height;
+      const effFps = platform === 'android-emulator' || platform === 'mac-webkit' ? Math.min(fps, 30) : fps;
 
       let lastErr: unknown = null;
       if (typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getUserMedia === 'function') {
-        try {
-          return await navigator.mediaDevices.getUserMedia({
-            video: {
-              facingMode: { exact: targetFacing },
-              width: { ideal: width },
-              height: { ideal: height },
-              frameRate: { ideal: fps },
-            },
-            audio: false,
-          });
-        } catch (exactErr) {
-          lastErr = exactErr;
-          try {
-            return await navigator.mediaDevices.getUserMedia({
-              video: {
-                facingMode: { ideal: targetFacing },
-                width: { ideal: width },
-                height: { ideal: height },
-                frameRate: { ideal: fps },
-              },
-              audio: false,
-            });
-          } catch (idealErr) {
-            lastErr = idealErr;
+        const tryVideo = async (video: MediaTrackConstraints | true): Promise<MediaStream | null> => {
+          if (myCamSeq !== this.cameraRequestSeq) {
+            throw makeAbortError('Camera flip superseded by a newer request');
           }
+          try {
+            const st = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+            if (myCamSeq !== this.cameraRequestSeq) {
+              stopStreamTracks(st);
+              throw makeAbortError('Camera flip superseded by a newer request');
+            }
+            return st;
+          } catch (err) {
+            if ((err as Error)?.name === 'AbortError' && myCamSeq !== this.cameraRequestSeq) {
+              throw err;
+            }
+            lastErr = err;
+            return null;
+          }
+        };
+
+        // 1. Exact facingMode (ideal resolution -> 720p30 fallback)
+        const exactIdeal = await tryVideo({
+          facingMode: { exact: targetFacing },
+          width: { ideal: effW },
+          height: { ideal: effH },
+          frameRate: { ideal: effFps },
+        });
+        if (exactIdeal) {
+          this.rememberActiveCameraStream(exactIdeal);
+          return exactIdeal;
+        }
+        const exact720 = await tryVideo({
+          facingMode: { exact: targetFacing },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 30 },
+        });
+        if (exact720) {
+          this.rememberActiveCameraStream(exact720);
+          return exact720;
+        }
+
+        // 2. Opposite videoinput deviceId lookup via enumerateDevices()
+        if (typeof navigator.mediaDevices.enumerateDevices === 'function') {
+          try {
+            const all = await navigator.mediaDevices.enumerateDevices();
+            const cams = all.filter((d) => d.kind === 'videoinput' && d.deviceId && d.deviceId !== 'default');
+            const opposite = [
+              ...cams.filter(
+                (d) => inferFacingFromLabel(d.label || '') === targetFacing && d.deviceId !== priorDeviceId,
+              ),
+              ...cams.filter((d) => d.deviceId !== priorDeviceId),
+            ];
+            const seenIds = new Set<string>();
+            for (const cand of opposite) {
+              if (seenIds.has(cand.deviceId)) continue;
+              seenIds.add(cand.deviceId);
+              const byId =
+                (await tryVideo({
+                  deviceId: { exact: cand.deviceId },
+                  width: { ideal: effW },
+                  height: { ideal: effH },
+                  frameRate: { ideal: Math.min(effFps, 30) },
+                })) ?? (await tryVideo({ deviceId: { exact: cand.deviceId } }));
+              if (byId) {
+                this.rememberActiveCameraStream(byId);
+                return byId;
+              }
+            }
+          } catch {
+            /* ignore enumeration failure and continue to ideal facingMode */
+          }
+        }
+
+        // 3. Ideal facingMode -> generic video fallback (single-camera device / virtual lens)
+        const idealRes =
+          (await tryVideo({
+            facingMode: { ideal: targetFacing },
+            width: { ideal: effW },
+            height: { ideal: effH },
+            frameRate: { ideal: Math.min(effFps, 30) },
+          })) ?? (await tryVideo(true));
+        if (idealRes) {
+          this.rememberActiveCameraStream(idealRes);
+          return idealRes;
         }
       } else {
         lastErr = new Error('Camera capture unavailable in this runtime');
       }
 
       if (opts?.allowFallback === true) {
-        return this.createFallbackCameraStream(width, height, fps);
+        if (myCamSeq !== this.cameraRequestSeq) {
+          throw makeAbortError('Camera flip superseded by a newer request');
+        }
+        const fb = this.createFallbackCameraStream(width, height, fps);
+        this.rememberActiveCameraStream(fb);
+        return fb;
       }
       throw (lastErr instanceof Error ? lastErr : new Error(`Unable to switch camera facingMode to ${targetFacing}`));
     });
@@ -940,9 +1203,102 @@ export class HardwareDeviceManager {
       navigator.mediaDevices.removeEventListener('devicechange', handler);
     };
   }
+
+  /**
+   * Watches a live mic/camera `MediaStreamTrack` for physical unplug (`ended` event or disappearance
+   * from `enumerateDevices()` on `devicechange`), automatically re-acquiring the OS default device
+   * through the serialized `acquireUserMedia` mutex and emitting `nt98:device-fallback-notice`.
+   */
+  watchTrackAutoRecovery(opts: WatchTrackAutoRecoveryOptions): () => void {
+    const { track, kind, preferredDeviceId, buildFallbackConstraints, onRecovered } = opts;
+    if (!track) return () => undefined;
+    let disposed = false;
+    let recovering = false;
+
+    const recoverToDefault = async () => {
+      if (disposed || recovering) return;
+      recovering = true;
+      try {
+        const constraints: MediaStreamConstraints = buildFallbackConstraints
+          ? buildFallbackConstraints()
+          : kind === 'audioinput'
+            ? { audio: true, video: false }
+            : { video: true, audio: false };
+        const fallbackStream = await this.acquireUserMedia(constraints);
+        if (disposed) {
+          stopStreamTracks(fallbackStream);
+          return;
+        }
+        const nextTrack =
+          kind === 'audioinput' ? fallbackStream.getAudioTracks?.()[0] : fallbackStream.getVideoTracks?.()[0];
+        if (!nextTrack) {
+          stopStreamTracks(fallbackStream);
+          return;
+        }
+        const fallbackLabel =
+          nextTrack.label || (kind === 'audioinput' ? 'Default System Microphone' : 'Default System Camera');
+        dispatchDeviceFallbackNotice(kind, fallbackLabel, {
+          reason: 'device-unplugged',
+          previousDeviceId: preferredDeviceId ?? 'default',
+        });
+        onRecovered?.(fallbackStream, nextTrack);
+      } catch {
+        /* no fallback hardware available */
+      } finally {
+        recovering = false;
+      }
+    };
+
+    const onTrackEnded = () => {
+      if (disposed) return;
+      void recoverToDefault();
+    };
+
+    track.addEventListener?.('ended', onTrackEnded);
+
+    const unsubDevices = this.onDevicesChanged(() => {
+      if (disposed) return;
+      if (track.readyState === 'ended') {
+        void recoverToDefault();
+        return;
+      }
+      if (
+        preferredDeviceId &&
+        preferredDeviceId !== 'default' &&
+        typeof navigator !== 'undefined' &&
+        typeof navigator.mediaDevices?.enumerateDevices === 'function'
+      ) {
+        void navigator.mediaDevices
+          .enumerateDevices()
+          .then((list) => {
+            if (disposed) return;
+            const stillPresent = list.some((d) => d.kind === kind && d.deviceId === preferredDeviceId);
+            if (!stillPresent) {
+              void recoverToDefault();
+            }
+          })
+          .catch(() => undefined);
+      }
+    });
+
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      track.removeEventListener?.('ended', onTrackEnded);
+      unsubDevices();
+    };
+  }
 }
 
 export const deviceManager = new HardwareDeviceManager();
+
+export async function acquireUserMedia(constraints: MediaStreamConstraints): Promise<MediaStream> {
+  return deviceManager.acquireUserMedia(constraints);
+}
+
+export function watchTrackAutoRecovery(opts: WatchTrackAutoRecoveryOptions): () => void {
+  return deviceManager.watchTrackAutoRecovery(opts);
+}
 
 export async function switchCameraFacingMode(
   facing: 'user' | 'environment',

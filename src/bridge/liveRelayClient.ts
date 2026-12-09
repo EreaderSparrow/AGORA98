@@ -2956,18 +2956,30 @@ export class LiveRelayClient {
     if (this.status.mode !== 'LIVE') this.emitStatus({ mode: 'LIVE' });
   }
 
-  /** Late-join epoch discovery: match relay `active_routing_tags` against tags of E0..E0+48. */
+  /** Late-join epoch discovery: match relay `active_routing_tags` / `recent_opaque_envelopes` against E0..E0+48 without mistaking E+1 lookahead for a committed epoch. */
   private async discoverEpochs(): Promise<void> {
     if (!this.base) return;
     const insp = await fetchJson<RelayInspectSnapshot>(`${this.base}/v1/blind/inspect`, 2000);
     if (!insp || insp.active_routing_tags.length === 0) return;
     const live = new Set(insp.active_routing_tags);
+    const publishedTags = new Set(
+      (insp.recent_opaque_envelopes ?? []).map((row) => row.routing_tag_hex),
+    );
     for (const [groupId, g] of this.groups) {
       if (isControlPlaneGroup(groupId)) continue;
       let best = g.epoch;
       for (let e = g.epoch; e <= g.epoch + 48; e++) {
         const k = await this.keysFor(groupId, e);
-        if (live.has(k.routeTagHex)) best = e;
+        if (!live.has(k.routeTagHex)) continue;
+        if (e === g.epoch) {
+          best = e;
+          continue;
+        }
+        // Only adopt e > g.epoch if an envelope was actually published at `e` OR a peer is subscribing to `e + 1` lookahead
+        const nextK = await this.keysFor(groupId, e + 1);
+        if (publishedTags.has(k.routeTagHex) || live.has(nextK.routeTagHex)) {
+          best = e;
+        }
       }
       if (best > g.epoch) {
         g.epoch = best;
@@ -3022,6 +3034,9 @@ export class LiveRelayClient {
       if (!force && sig === this.subSig && this.es) return true;
       const url = `${this.base}/v1/blind/stream?tags=${tags.join(',')}&client=${this.nonce}`;
       const next = new EventSource(url);
+      next.addEventListener('envelope', (ev) => {
+        void this.onEnvelopeRaw((ev as MessageEvent<string>).data);
+      });
       const ready = await new Promise<boolean>((resolve) => {
         const t = globalThis.setTimeout(() => resolve(false), 3000);
         next.addEventListener('ready', () => {
@@ -3036,9 +3051,6 @@ export class LiveRelayClient {
         next.close();
         return false;
       }
-      next.addEventListener('envelope', (ev) => {
-        void this.onEnvelopeRaw((ev as MessageEvent<string>).data);
-      });
       const old = this.es;
       this.es = next;
       this.tagMap = map;

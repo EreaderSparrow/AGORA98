@@ -1484,6 +1484,15 @@ describe('Zero-Dep Node 25 WebRTC Signaling, Glare, Renegotiation, Pairwise DM/C
       assert.equal(camMeta?.mid, originalMid, 'MetaTrackDescriptor must include transceiver mid');
     }
 
+    await until(
+      () =>
+        aliceSession.pc.signalingState === 'stable' &&
+        !aliceSession.makingOffer &&
+        !aliceSession.pendingNegotiation,
+      5000,
+      'alice signaling settled before camera flip',
+    );
+
     // Perform zero-glitch camera flip via replaceLocalVideoTrack (or replaceTrack) with a new MediaStream ID
     const rearCam = makeStream('camera', {
       streamId: 'cam-rear-new-stream-id',

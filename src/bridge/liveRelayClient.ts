@@ -700,6 +700,239 @@ export function x25519ScalarMult(scalarBytes: Uint8Array, uBytes: Uint8Array): U
   return encodeU25519(mod25519(x2 * powMod25519(z2, P25519 - 2n)));
 }
 
+const MASK64 = 0xffffffffffffffffn;
+const SHA512_IV: readonly bigint[] = [
+  0x6a09e667f3bcc908n, 0xbb67ae8584caa73bn, 0x3c6ef372fe94f82bn, 0xa54ff53a5f1d36f1n,
+  0x510e527fade682d1n, 0x9b05688c2b3e6c1fn, 0x1f83d9abfb41bd6bn, 0x5be0cd19137e2179n,
+];
+const SHA512_K: readonly bigint[] = [
+  0x428a2f98d728ae22n, 0x7137449123ef65cdn, 0xb5c0fbcfec4d3b2fn, 0xe9b5dba58189dbbcn,
+  0x3956c25bf348b538n, 0x59f111f1b605d019n, 0x923f82a4af194f9bn, 0xab1c5ed5da6d8118n,
+  0xd807aa98a3030242n, 0x12835b0145706fben, 0x243185be4ee4b28cn, 0x550c7dc3d5ffb4e2n,
+  0x72be5d74f27b896fn, 0x80deb1fe3b1696b1n, 0x9bdc06a725c71235n, 0xc19bf174cf692694n,
+  0xe49b69c19ef14ad2n, 0xefbe4786384f25e3n, 0x0fc19dc68b8cd5b5n, 0x240ca1cc77ac9c65n,
+  0x2de92c6f592b0275n, 0x4a7484aa6ea6e483n, 0x5cb0a9dcbd41fbd4n, 0x76f988da831153b5n,
+  0x983e5152ee66dfabn, 0xa831c66d2db43210n, 0xb00327c898fb213fn, 0xbf597fc7beef0ee4n,
+  0xc6e00bf33da88fc2n, 0xd5a79147930aa725n, 0x06ca6351e003826fn, 0x142929670a0e6e70n,
+  0x27b70a8546d22ffcn, 0x2e1b21385c26c926n, 0x4d2c6dfc5ac42aedn, 0x53380d139d95b3dfn,
+  0x650a73548baf63den, 0x766a0abb3c77b2a8n, 0x81c2c92e47edaee6n, 0x92722c851482353bn,
+  0xa2bfe8a14cf10364n, 0xa81a664bbc423001n, 0xc24b8b70d0f89791n, 0xc76c51a30654be30n,
+  0xd192e819d6ef5218n, 0xd69906245565a910n, 0xf40e35855771202an, 0x106aa07032bbd1b8n,
+  0x19a4c116b8d2d0c8n, 0x1e376c085141ab53n, 0x2748774cdf8eeb99n, 0x34b0bcb5e19b48a8n,
+  0x391c0cb3c5c95a63n, 0x4ed8aa4ae3418acbn, 0x5b9cca4f7763e373n, 0x682e6ff3d6b2b8a3n,
+  0x748f82ee5defb2fcn, 0x78a5636f43172f60n, 0x84c87814a1f0ab72n, 0x8cc702081a6439ecn,
+  0x90befffa23631e28n, 0xa4506cebde82bde9n, 0xbef9a3f7b2c67915n, 0xc67178f2e372532bn,
+  0xca273eceea26619cn, 0xd186b8c721c0c207n, 0xeada7dd6cde0eb1en, 0xf57d4f7fee6ed178n,
+  0x06f067aa72176fban, 0x0a637dc5a2c898a6n, 0x113f9804bef90daen, 0x1b710b35131c471bn,
+  0x28db77f523047d84n, 0x32caab7b40c72493n, 0x3c9ebe0a15c9bebcn, 0x431d67c49c100d4cn,
+  0x4cc5d4becb3e42b6n, 0x597f299cfc657e2an, 0x5fcb6fab3ad6faecn, 0x6c44198c4a475817n,
+];
+
+function rotr64(x: bigint, n: number): bigint {
+  return ((x >> BigInt(n)) | (x << BigInt(64 - n))) & MASK64;
+}
+
+/** Pure-JS FIPS 180-4 SHA-512 fallback used by RFC 8032 Ed25519 when WebCrypto lacks Ed25519. */
+function sha512Pure(msg: Uint8Array): Uint8Array {
+  const bitLen = BigInt(msg.length) * 8n;
+  const rem = (msg.length + 17) % 128;
+  const padZero = rem === 0 ? 0 : 128 - rem;
+  const padded = new Uint8Array(msg.length + 1 + padZero + 16);
+  padded.set(msg, 0);
+  padded[msg.length] = 0x80;
+  let lenRem = bitLen;
+  for (let i = padded.length - 1; i >= padded.length - 16; i--) {
+    padded[i] = Number(lenRem & 0xffn);
+    lenRem >>= 8n;
+  }
+
+  const H = [...SHA512_IV];
+  const W = new Array<bigint>(80).fill(0n);
+  for (let off = 0; off < padded.length; off += 128) {
+    for (let t = 0; t < 16; t++) {
+      const idx = off + t * 8;
+      let word = 0n;
+      for (let b = 0; b < 8; b++) word = (word << 8n) | BigInt(padded[idx + b]);
+      W[t] = word;
+    }
+    for (let t = 16; t < 80; t++) {
+      const s0 = rotr64(W[t - 15], 1) ^ rotr64(W[t - 15], 8) ^ (W[t - 15] >> 7n);
+      const s1 = rotr64(W[t - 2], 19) ^ rotr64(W[t - 2], 61) ^ (W[t - 2] >> 6n);
+      W[t] = (W[t - 16] + s0 + W[t - 7] + s1) & MASK64;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let t = 0; t < 80; t++) {
+      const S1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41);
+      const ch = (e & f) ^ ((~e & MASK64) & g);
+      const t1 = (h + S1 + ch + SHA512_K[t] + W[t]) & MASK64;
+      const S0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) & MASK64;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + t1) & MASK64;
+      d = c;
+      c = b;
+      b = a;
+      a = (t1 + t2) & MASK64;
+    }
+    H[0] = (H[0] + a) & MASK64;
+    H[1] = (H[1] + b) & MASK64;
+    H[2] = (H[2] + c) & MASK64;
+    H[3] = (H[3] + d) & MASK64;
+    H[4] = (H[4] + e) & MASK64;
+    H[5] = (H[5] + f) & MASK64;
+    H[6] = (H[6] + g) & MASK64;
+    H[7] = (H[7] + h) & MASK64;
+  }
+
+  const out = new Uint8Array(64);
+  for (let i = 0; i < 8; i++) {
+    let w = H[i];
+    for (let b = 7; b >= 0; b--) {
+      out[i * 8 + b] = Number(w & 0xffn);
+      w >>= 8n;
+    }
+  }
+  return out;
+}
+
+const ED_L = (1n << 252n) + 27742317777372353535851937790883648493n;
+const ED_D = mod25519(-121665n * powMod25519(121666n, P25519 - 2n));
+const ED_D2 = mod25519(2n * ED_D);
+const ED_SQRT_M1 = powMod25519(2n, (P25519 - 1n) / 4n);
+
+interface EdPoint {
+  X: bigint;
+  Y: bigint;
+  Z: bigint;
+  T: bigint;
+}
+
+const ED_ID: EdPoint = { X: 0n, Y: 1n, Z: 1n, T: 0n };
+const ED_G: EdPoint = (() => {
+  const gy = mod25519(4n * powMod25519(5n, P25519 - 2n));
+  const gy2 = mod25519(gy * gy);
+  const xx = mod25519((gy2 - 1n) * powMod25519(mod25519(ED_D * gy2 + 1n), P25519 - 2n));
+  let gx = powMod25519(xx, (P25519 + 3n) / 8n);
+  if (mod25519(gx * gx - xx) !== 0n) gx = mod25519(gx * ED_SQRT_M1);
+  if ((gx & 1n) !== 0n) gx = P25519 - gx;
+  return { X: gx, Y: gy, Z: 1n, T: mod25519(gx * gy) };
+})();
+
+function bytesToBigIntLE(b: Uint8Array): bigint {
+  let v = 0n;
+  for (let i = b.length - 1; i >= 0; i--) v = (v << 8n) | BigInt(b[i]);
+  return v;
+}
+
+function bigIntToBytesLE32(v: bigint): Uint8Array {
+  return encodeU25519(v);
+}
+
+function edPointAdd(p: EdPoint, q: EdPoint): EdPoint {
+  const A = mod25519((p.Y - p.X) * (q.Y - q.X));
+  const B = mod25519((p.Y + p.X) * (q.Y + q.X));
+  const C = mod25519(ED_D2 * p.T * q.T);
+  const D = mod25519(2n * p.Z * q.Z);
+  const E = mod25519(B - A);
+  const F = mod25519(D - C);
+  const G = mod25519(D + C);
+  const H = mod25519(B + A);
+  return {
+    X: mod25519(E * F),
+    Y: mod25519(G * H),
+    Z: mod25519(F * G),
+    T: mod25519(E * H),
+  };
+}
+
+function edPointMul(pt: EdPoint, scalar: bigint): EdPoint {
+  let r = ED_ID;
+  let q = pt;
+  let s = scalar;
+  while (s > 0n) {
+    if ((s & 1n) === 1n) r = edPointAdd(r, q);
+    q = edPointAdd(q, q);
+    s >>= 1n;
+  }
+  return r;
+}
+
+function edPointEncode(p: EdPoint): Uint8Array {
+  const zInv = powMod25519(p.Z, P25519 - 2n);
+  const x = mod25519(p.X * zInv);
+  const y = mod25519(p.Y * zInv);
+  const out = encodeU25519(y);
+  if ((x & 1n) === 1n) out[31] |= 0x80;
+  return out;
+}
+
+function edPointDecode(b: Uint8Array): EdPoint | null {
+  if (b.length !== 32) return null;
+  const signBit = BigInt((b[31] >> 7) & 1);
+  let y = 0n;
+  for (let i = 31; i >= 0; i--) {
+    const byte = i === 31 ? b[i] & 0x7f : b[i];
+    y = (y << 8n) | BigInt(byte);
+  }
+  if (y >= P25519) return null;
+  const y2 = mod25519(y * y);
+  const u = mod25519(y2 - 1n);
+  const v = mod25519(ED_D * y2 + 1n);
+  const xx = mod25519(u * powMod25519(v, P25519 - 2n));
+  if (xx === 0n) {
+    if (signBit === 1n) return null;
+    return { X: 0n, Y: y, Z: 1n, T: 0n };
+  }
+  let x = powMod25519(xx, (P25519 + 3n) / 8n);
+  if (mod25519(x * x - xx) !== 0n) x = mod25519(x * ED_SQRT_M1);
+  if (mod25519(x * x - xx) !== 0n) return null;
+  if ((x & 1n) !== signBit) x = P25519 - x;
+  return { X: x, Y: y, Z: 1n, T: mod25519(x * y) };
+}
+
+function ed25519ScalarAndPrefix(seed32: Uint8Array): { s: bigint; prefix: Uint8Array; pubBytes: Uint8Array } {
+  const h = sha512Pure(seed32);
+  const clamped = h.slice(0, 32);
+  clamped[0] &= 248;
+  clamped[31] &= 127;
+  clamped[31] |= 64;
+  const s = bytesToBigIntLE(clamped);
+  const pubBytes = edPointEncode(edPointMul(ED_G, s));
+  return { s, prefix: h.subarray(32, 64), pubBytes };
+}
+
+function ed25519SignPure(seed32: Uint8Array, msg: Uint8Array): Uint8Array {
+  const { s, prefix, pubBytes } = ed25519ScalarAndPrefix(seed32);
+  const r = bytesToBigIntLE(sha512Pure(concatBytes(prefix, msg))) % ED_L;
+  const rBytes = edPointEncode(edPointMul(ED_G, r));
+  const k = bytesToBigIntLE(sha512Pure(concatBytes(rBytes, pubBytes, msg))) % ED_L;
+  const S = (r + k * s) % ED_L;
+  return concatBytes(rBytes, bigIntToBytesLE32(S));
+}
+
+function ed25519VerifyPure(pub32: Uint8Array, msg: Uint8Array, sig64: Uint8Array): boolean {
+  if (pub32.length !== 32 || sig64.length !== 64) return false;
+  const A = edPointDecode(pub32);
+  const R = edPointDecode(sig64.subarray(0, 32));
+  if (!A || !R) return false;
+  const S = bytesToBigIntLE(sig64.subarray(32, 64));
+  if (S >= ED_L) return false;
+  const k = bytesToBigIntLE(sha512Pure(concatBytes(sig64.subarray(0, 32), pub32, msg))) % ED_L;
+  const lhs = edPointMul(ED_G, S);
+  const rhs = edPointAdd(R, edPointMul(A, k));
+  const negRhs: EdPoint = {
+    X: mod25519(-rhs.X),
+    Y: rhs.Y,
+    Z: rhs.Z,
+    T: mod25519(-rhs.T),
+  };
+  const check = edPointMul(edPointAdd(lhs, negRhs), 8n);
+  return check.X === 0n && check.Y === check.Z;
+}
+
 export interface IdentityKeyBundle {
   secretSeedHex: string;
   publicKeyHex: string;
@@ -746,7 +979,12 @@ export async function verifyEd25519Signature(
       bs(sigBytes),
       bs(data),
     );
-  } catch {
+  } catch (err) {
+    const errName = (err as { name?: string } | null)?.name ?? '';
+    const errMsg = String((err as { message?: string } | null)?.message ?? err ?? '');
+    if (errName === 'NotSupportedError' || /not\s*supported|unrecognized/i.test(errMsg)) {
+      return ed25519VerifyPure(fromHex(cleanHex), data, sigBytes);
+    }
     return false;
   }
 }
@@ -829,7 +1067,6 @@ export async function deriveIdentityKeyBundle(secretSeedHex: string): Promise<Id
   let edPrivateKey: CryptoKey | null = null;
   let edPublicKey: CryptoKey | null = null;
   let publicKeyHex: string;
-  let hmacFallbackKey: CryptoKey | null = null;
 
   try {
     edPrivateKey = await crypto.subtle.importKey(
@@ -852,16 +1089,9 @@ export async function deriveIdentityKeyBundle(secretSeedHex: string): Promise<Id
     );
     edVerifyKeyCache.set(publicKeyHex, edPublicKey);
   } catch {
-    // Pure-WebCrypto deterministic HKDF/HMAC-SHA256 fallback if WebView lacks WebCrypto Ed25519
-    const fallbackPub = await hkdfBytes(edSeed, EMPTY, utf8('nt98-ed25519-fallback-pub-v1'), 32);
-    publicKeyHex = toHex(fallbackPub);
-    hmacFallbackKey = await crypto.subtle.importKey(
-      'raw',
-      bs(edSeed),
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['sign', 'verify'],
-    );
+    // Pure-JS RFC 8032 Ed25519 fallback when WebView lacks WebCrypto Ed25519 (e.g. Android Chromium 133):
+    // produces the byte-identical publicKeyHex & signatures interoperable with Desktop WebCrypto Ed25519.
+    publicKeyHex = toHex(ed25519ScalarAndPrefix(edSeed).pubBytes);
   }
 
   let x25519PrivateKey: CryptoKey | null = null;
@@ -885,37 +1115,23 @@ export async function deriveIdentityKeyBundle(secretSeedHex: string): Promise<Id
 
   const signBytes = async (data: Uint8Array): Promise<Uint8Array> => {
     if (edPrivateKey) {
-      const sig = await crypto.subtle.sign(
-        { name: 'Ed25519' } as unknown as AlgorithmIdentifier,
-        edPrivateKey,
-        bs(data),
-      );
-      return new Uint8Array(sig);
+      try {
+        const sig = await crypto.subtle.sign(
+          { name: 'Ed25519' } as unknown as AlgorithmIdentifier,
+          edPrivateKey,
+          bs(data),
+        );
+        return new Uint8Array(sig);
+      } catch {
+        /* fall back to pure-JS RFC 8032 signing */
+      }
     }
-    if (hmacFallbackKey) {
-      const mac1 = new Uint8Array(
-        await crypto.subtle.sign('HMAC', hmacFallbackKey, bs(concatBytes(utf8('sig-lo|'), data))),
-      );
-      const mac2 = new Uint8Array(
-        await crypto.subtle.sign('HMAC', hmacFallbackKey, bs(concatBytes(utf8('sig-hi|'), data))),
-      );
-      return concatBytes(mac1, mac2);
-    }
-    throw new Error('Signing key unavailable');
+    return ed25519SignPure(edSeed, data);
   };
 
   const verifyBytes = async (data: Uint8Array, sig: Uint8Array, targetPubHex = publicKeyHex): Promise<boolean> => {
     const cleanTarget = String(targetPubHex ?? '').trim().toLowerCase();
-    if (edPrivateKey) {
-      return verifyEd25519Signature(cleanTarget, data, sig);
-    }
-    if (hmacFallbackKey && cleanTarget === publicKeyHex && sig.length === 64) {
-      const expected = await signBytes(data);
-      let diff = 0;
-      for (let i = 0; i < 64; i++) diff |= expected[i] ^ sig[i];
-      return diff === 0;
-    }
-    return false;
+    return verifyEd25519Signature(cleanTarget, data, sig);
   };
 
   const bundle: IdentityKeyBundle = {
@@ -2258,8 +2474,10 @@ export class LiveRelayClient {
   private initializedTags = new Set<string>();
   private refreshing = false;
   private refreshQueued = false;
-  private healthTimer: ReturnType<typeof setInterval> | null = null;
+  private healthTimer: ReturnType<typeof setTimeout> | null = null;
   private healthFails = 0;
+  private disconnectedBackoffIdx = 0;
+  private static readonly DISCONNECTED_BACKOFF_MS = [4000, 8000, 16000, 30000] as const;
   private groups = new Map<string, GroupState>();
   private roots = new Map<string, Uint8Array>();
   private keyCache = new Map<string, EpochKeys>();
@@ -2634,20 +2852,37 @@ export class LiveRelayClient {
     cfg.relayUrl = trimmed;
     savePersistedNetworkConfig(cfg);
 
-    const targetProbeUrl = trimmed || DEFAULT_PUBLIC_RELAY_URL || DEFAULT_RELAY_URL;
+    const isAndroidNative = typeof window !== 'undefined' && '__NT98_ANDROID__' in window;
+    const explicitFallbackUrl = trimmed || DEFAULT_PUBLIC_RELAY_URL || (isAndroidNative ? '' : DEFAULT_RELAY_URL);
+    const targetProbeUrl = explicitFallbackUrl;
+    this.disconnectedBackoffIdx = 0;
+    if (this.healthTimer !== null) {
+      globalThis.clearTimeout(this.healthTimer);
+      this.healthTimer = null;
+    }
     this.es?.close();
     this.es = null;
     this.subSig = '';
     this.lastMaxSeq = 0;
     this.initializedTags.clear();
     this.base = null;
-    this.directTransport?.setRelayBaseUrl?.(trimmed || DEFAULT_PUBLIC_RELAY_URL || DEFAULT_RELAY_URL);
+    this.directTransport?.setRelayBaseUrl?.(explicitFallbackUrl || null);
     this.directTransport?.onRelayDisconnected();
     this.emitStatus({ connecting: true, lastError: null });
 
-    const probeRes = await this.probeRelayHealth(targetProbeUrl);
+    const probeRes: RelayProbeResult = targetProbeUrl
+      ? await this.probeRelayHealth(targetProbeUrl)
+      : {
+          ok: false,
+          rttMs: 0,
+          tls: false,
+          version: null,
+          activeSubscribers: 0,
+          error: 'No relay URL configured on Android',
+        };
     if (this.started && webCryptoAvailable()) {
       await this.connectCycle(trimmed ? [trimmed] : undefined, probeRes);
+      this.scheduleNextHealthPoll();
     }
     return probeRes;
   }
@@ -2805,15 +3040,22 @@ export class LiveRelayClient {
       });
       return;
     }
+    this.disconnectedBackoffIdx = 0;
     if (!this.offlineForced) {
-      void this.connectCycle();
+      void this.connectCycle().finally(() => {
+        if (this.started && this.healthTimer === null) {
+          this.scheduleNextHealthPoll();
+        }
+      });
+    } else {
+      this.scheduleNextHealthPoll();
     }
-    this.healthTimer = globalThis.setInterval(() => void this.healthTick(), 4000);
   }
 
   stop(): void {
     this.started = false;
-    if (this.healthTimer !== null) globalThis.clearInterval(this.healthTimer);
+    this.disconnectedBackoffIdx = 0;
+    if (this.healthTimer !== null) globalThis.clearTimeout(this.healthTimer);
     this.healthTimer = null;
     this.es?.close();
     this.es = null;
@@ -2823,31 +3065,70 @@ export class LiveRelayClient {
     this.directTransport?.onRelayDisconnected();
   }
 
+  private scheduleNextHealthPoll(): void {
+    if (this.healthTimer !== null) {
+      globalThis.clearTimeout(this.healthTimer);
+      this.healthTimer = null;
+    }
+    if (!this.started) return;
+    let delayMs = 4000;
+    if (!this.base && !this.offlineForced) {
+      const idx = Math.min(
+        this.disconnectedBackoffIdx,
+        LiveRelayClient.DISCONNECTED_BACKOFF_MS.length - 1,
+      );
+      delayMs = LiveRelayClient.DISCONNECTED_BACKOFF_MS[idx];
+      this.disconnectedBackoffIdx = Math.min(
+        this.disconnectedBackoffIdx + 1,
+        LiveRelayClient.DISCONNECTED_BACKOFF_MS.length - 1,
+      );
+    } else {
+      this.disconnectedBackoffIdx = 0;
+    }
+    const timer = globalThis.setTimeout(() => void this.healthTick(), delayMs);
+    (timer as unknown as { unref?: () => void })?.unref?.();
+    this.healthTimer = timer;
+  }
+
   private candidateBases(): string[] {
     if (this.offlineForced) return [];
     const out: string[] = [];
+    const explicitUrls: string[] = [];
     if (hasWindow()) {
       try {
         const q = new URLSearchParams(window.location.search).get('relay');
-        if (q) out.push(q.trim().replace(/\/+$/, ''));
+        if (q) {
+          const normQ = q.trim().replace(/\/+$/, '');
+          if (normQ) explicitUrls.push(normQ);
+        }
       } catch {
         /* ignore */
       }
     }
     if (this.preferredRelayUrl && this.preferredRelayUrl !== 'offline' && this.preferredRelayUrl !== 'sim') {
-      out.push(this.preferredRelayUrl);
+      explicitUrls.push(this.preferredRelayUrl);
     }
+    out.push(...explicitUrls);
     if (DEFAULT_PUBLIC_RELAY_URL) {
       out.push(DEFAULT_PUBLIC_RELAY_URL);
     }
+    const isAndroidNative = typeof window !== 'undefined' && '__NT98_ANDROID__' in window;
+    const hasExplicitLoopback = explicitUrls.some((u) =>
+      /^https?:\/\/(?:127\.0\.0\.1|localhost)(?:[:/]|$)/i.test(u),
+    );
     if (
       hasWindow() &&
       /^https?:$/.test(window.location.protocol) &&
-      !/(?:^|\.)tauri\.localhost$|(?:^|\.)ipc\.localhost$/i.test(window.location.hostname)
+      !/(?:^|\.)tauri\.localhost$|(?:^|\.)ipc\.localhost$/i.test(window.location.hostname) &&
+      (!isAndroidNative ||
+        !/^https?:\/\/(?:127\.0\.0\.1|localhost)(?:[:/]|$)/i.test(window.location.origin) ||
+        hasExplicitLoopback)
     ) {
       out.push(window.location.origin);
     }
-    out.push(DEFAULT_RELAY_URL);
+    if (!isAndroidNative || hasExplicitLoopback) {
+      out.push(DEFAULT_RELAY_URL);
+    }
     return [...new Set(out.filter(Boolean))];
   }
 
@@ -2903,6 +3184,7 @@ export class LiveRelayClient {
     }
     const url = new URL(foundUrl);
     const isTls = url.protocol === 'https:';
+    this.disconnectedBackoffIdx = 0;
     this.emitStatus({
       mode: 'LIVE',
       baseUrl: foundUrl,
@@ -2916,15 +3198,11 @@ export class LiveRelayClient {
     });
     void this.sendHello();
     this.directTransport?.onRelayConnected(this.focus.active ?? this.focus.general ?? 'general-console');
-    void this.healthTick();
+    void this.pollConnectedHealth();
   }
 
-  private async healthTick(): Promise<void> {
-    if (!this.started || this.offlineForced) return;
-    if (!this.base) {
-      await this.connectCycle();
-      return;
-    }
+  private async pollConnectedHealth(): Promise<void> {
+    if (!this.started || this.offlineForced || !this.base) return;
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const h = await fetchJson<{
       ok: boolean;
@@ -2941,6 +3219,7 @@ export class LiveRelayClient {
       this.healthFails++;
       if (this.healthFails >= 2) {
         this.healthFails = 0;
+        this.disconnectedBackoffIdx = 0;
         this.es?.close();
         this.es = null;
         this.subSig = '';
@@ -2958,6 +3237,7 @@ export class LiveRelayClient {
     }
     const rttMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0));
     this.healthFails = 0;
+    this.disconnectedBackoffIdx = 0;
     this.emitStatus({
       activeSubscribers: h.active_subscribers,
       routedEnvelopes: h.routed_envelopes,
@@ -2971,6 +3251,26 @@ export class LiveRelayClient {
       webrtcPeers: this.directTransport ? this.directTransport.connectedPeerCount() : 0,
     });
     if (this.status.mode !== 'LIVE') this.emitStatus({ mode: 'LIVE' });
+  }
+
+  private async healthTick(): Promise<void> {
+    if (this.healthTimer !== null) {
+      globalThis.clearTimeout(this.healthTimer);
+      this.healthTimer = null;
+    }
+    if (!this.started || this.offlineForced) {
+      this.scheduleNextHealthPoll();
+      return;
+    }
+    try {
+      if (!this.base) {
+        await this.connectCycle();
+      } else {
+        await this.pollConnectedHealth();
+      }
+    } finally {
+      this.scheduleNextHealthPoll();
+    }
   }
 
   /** Late-join epoch discovery: match relay `active_routing_tags` / `recent_opaque_envelopes` against E0..E0+48 without mistaking E+1 lookahead for a committed epoch. */
@@ -3293,13 +3593,15 @@ export class LiveRelayClient {
   private async signReceiptBody(body: Record<string, unknown>): Promise<{ sig: string; pub: string } | null> {
     try {
       const bundle = await this.ensureSigningBundle();
+      if (!/^[0-9a-f]{64}$/i.test(bundle.publicKeyHex)) return null;
       const sigBytes = await bundle.signBytes(utf8(JSON.stringify(body)));
+      if (sigBytes.length !== 64) return null;
       return {
         sig: b64encode(sigBytes),
         pub: bundle.publicKeyHex,
       };
     } catch {
-      return null; // Ed25519 unsupported in this WebView: AEAD still authenticates the receipt
+      return null; // Ed25519 unsupported: AEAD still authenticates the receipt
     }
   }
 

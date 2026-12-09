@@ -1507,7 +1507,9 @@ pub mod tauri_adapters {
                 return Ok(false);
             };
             let _ = win.set_ignore_cursor_events(ignore);
-            let _ = win.set_always_on_top(true);
+            let _ = win.set_always_on_top(ignore);
+            #[cfg(target_os = "macos")]
+            let _ = win.set_visible_on_all_workspaces(ignore);
             return Ok(true);
         }
         #[cfg(target_os = "android")]

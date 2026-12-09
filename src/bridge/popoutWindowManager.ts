@@ -20,8 +20,13 @@ import {
   type ConsoleHistoricMessage,
   type EphemeralTransferDescriptor,
   type LiveTyperStream,
+  type MediaStageDockMode,
   type PopoutPanelKind,
+  type PresenceMemberState,
+  type RightPanelTabId,
+  type ServerMemberRecord,
   type ThemePresetId,
+  type UserPresenceStatus,
 } from '../types/nt98';
 import { isTauriRuntime } from './tauriIpc';
 
@@ -29,10 +34,26 @@ export const POPOUT_BROADCAST_CHANNEL = 'agora98-popout-v1';
 export const POPOUT_BUS_CHANNEL = 'nt98-popout-bus';
 export const RESTORE_POPOUT_CLICKS_EVENT = 'nt98:restore-popout-clicks';
 
-const VALID_POPOUT_KINDS: ReadonlyArray<PopoutPanelKind> = ['stage', 'tile', 'chat', 'files'] as const;
+const VALID_POPOUT_KINDS: ReadonlyArray<PopoutPanelKind> = [
+  'part1',
+  'part2',
+  'part3',
+  'stage',
+  'tile',
+  'chat',
+  'files',
+] as const;
 
 export function isPopoutPanelKind(val: unknown): val is PopoutPanelKind {
-  return val === 'stage' || val === 'tile' || val === 'chat' || val === 'files';
+  return (
+    val === 'part1' ||
+    val === 'part2' ||
+    val === 'part3' ||
+    val === 'stage' ||
+    val === 'tile' ||
+    val === 'chat' ||
+    val === 'files'
+  );
 }
 
 export function normalizePopoutWindowLabel(rawLabel: string): string {
@@ -101,6 +122,21 @@ export interface PopoutTargetChannelFeed {
 
 export interface PopoutSyncSnapshot {
   activeChannelName: string;
+  activeChannelId?: string;
+  activeServerName?: string;
+  connectedVoiceRoomId?: string | null;
+  relayLive?: boolean;
+  localHandle?: string;
+  localDisplayName?: string;
+  localAvatarColor?: string;
+  localPresence?: UserPresenceStatus;
+  textChannels?: Array<{ id: string; name: string; topic: string }>;
+  voiceRooms?: Array<{ id: string; name: string; occupantCount: number }>;
+  voiceOccupants?: PresenceMemberState[];
+  onlineMembers?: ServerMemberRecord[];
+  offlineMembers?: ServerMemberRecord[];
+  rightPanelTab?: RightPanelTabId;
+  mediaStageDock?: MediaStageDockMode;
   messages: ConsoleHistoricMessage[];
   liveTypers: LiveTyperStream[];
   transfers: EphemeralTransferDescriptor[];
@@ -132,6 +168,15 @@ export type PopoutActionType =
   | 'ack-viewport-receipt'
   | 'accept-transfer'
   | 'abort-transfer'
+  | 'select-channel'
+  | 'toggle-voice-room'
+  | 'set-presence'
+  | 'set-right-tab'
+  | 'swap-part2-vertical'
+  | 'open-friend-dm'
+  | 'call-friend'
+  | 'add-friend'
+  | 'open-settings'
   | 'request-sync';
 
 export interface PopoutActionPayload {
@@ -203,6 +248,12 @@ interface TauriWebviewWindowLike {
 
 function defaultDimensionsForKind(kind: PopoutPanelKind): { width: number; height: number } {
   switch (kind) {
+    case 'part1':
+      return { width: 420, height: 680 };
+    case 'part2':
+      return { width: 820, height: 760 };
+    case 'part3':
+      return { width: 420, height: 640 };
     case 'stage':
       return { width: 960, height: 580 };
     case 'tile':

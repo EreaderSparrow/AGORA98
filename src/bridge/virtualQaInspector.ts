@@ -773,6 +773,7 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
   const mobile = store.isMobileViewport();
   const startedNav = store.activeNavMode();
   const startedDock = store.layoutConfig().mediaStageDock;
+  const callWasActive = store.callActive();
   const cameraWasOn = store.localCameraStream() !== null;
   const screenWasOn = store.liveScreenStream() !== null && store.liveScreenStats().active;
   const minDims = { minW: mobile ? 96 : 110, minH: mobile ? 72 : 68 };
@@ -956,7 +957,46 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
       });
     }
 
-    // 2) Local camera + screen share stage tiles
+    // 2) Call-Gated Camera / Screen Share ("bread needs fire") + Live Call Stage Tiles
+    if (!callWasActive && !cameraWasOn && !screenWasOn) {
+      await col.run(
+        'camera-requires-active-call',
+        'video',
+        'Camera & Screen Share refuse to start when not in an active voice call',
+        'blocker',
+        async () => {
+          const failures: string[] = [];
+          await withTimeout(Promise.resolve(store.toggleCameraActive()), 3000, 'toggleCameraActive-no-call').catch(
+            () => undefined,
+          );
+          if (store.localCameraStream() !== null) {
+            failures.push('toggleCameraActive() turned on camera while !callActive()');
+          }
+          if (!mobile) {
+            await withTimeout(
+              Promise.resolve(store.startLiveUncappedScreenShare()),
+              3000,
+              'startLiveUncappedScreenShare-no-call',
+            ).catch(() => undefined);
+            if (store.liveScreenStats().active) {
+              failures.push('startLiveUncappedScreenShare() started screen share while !callActive()');
+            }
+          }
+          return { failures, metrics: { hint: store.hoverStatusHint() } };
+        },
+      );
+    }
+
+    // Join a DM-scoped QA voice session so callActive() === true across Server View, Home Hub, AND 0-server EmptyServersPanel
+    if (!store.callActive()) {
+      await withTimeout(
+        Promise.resolve(store.toggleVoiceRoom('dm:qa_probe:local')),
+        6000,
+        'toggleVoiceRoom-qa',
+      ).catch(() => undefined);
+      await waitFor(() => store.callActive(), 4500);
+    }
+
     if (!cameraWasOn) {
       await withTimeout(Promise.resolve(store.toggleCameraActive()), 6000, 'toggleCameraActive').catch(() => undefined);
     }
@@ -1106,37 +1146,50 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
         return { failures, metrics: metrics as unknown as Record<string, unknown> };
       });
 
-      // 4) Call Theater Mode (Server view + Home Hub while in active call)
+      // 4) Active Server Voice Room Stage (Server view + Home Hub while in active server voice call)
       const room = store.activeServer()?.voiceRooms?.[0];
       if ((opts.includeCallTheater ?? true) && store.hasAnyServer() && room) {
-        await col.run('stage-camera-call-theater', 'video', 'Call Theater Mode (Server + Home Hub): camera & screen tiles render live frames', 'blocker', async () => {
+        await col.run('stage-camera-call-theater', 'video', 'Active Voice Room Stage (Server + Home Hub): camera & screen tiles render live frames', 'blocker', async () => {
           store.setActiveNavMode('server');
-          if (store.layoutConfig().mediaStageDock === 'floating') store.updateLayoutConfig({ mediaStageDock: 'top' });
+          store.updateLayoutConfig({ mediaStageDock: 'top' });
           await withTimeout(Promise.resolve(store.toggleVoiceRoom(room.id)), 6000, 'toggleVoiceRoom').catch(() => undefined);
           const joined = await waitFor(() => store.callActive(), 4500);
-          const theater = await waitFor(() => document.querySelector('.nt98-dock-center.is-call-theater'), 3500);
+          if (joined && !store.localCameraStream()) {
+            await withTimeout(Promise.resolve(store.toggleCameraActive()), 6000, 'toggleCameraActive-room').catch(() => undefined);
+          }
+          if (joined && canScreen && !store.liveScreenStats().active) {
+            await withTimeout(Promise.resolve(store.startLiveUncappedScreenShare()), 6000, 'startLiveUncappedScreenShare-room').catch(() => undefined);
+          }
+          const dockedStage = await waitFor(() => document.querySelector('.nt98-dock-center > .nt98-dock-stage'), 3500);
           const repCam = await verifyVideoSurface(camSelector, { label: 'stage-camera-call-theater', ...minDims });
           const failures = [...repCam.failures];
           if (!joined) failures.unshift(`voice room join failed (hint: ${store.hoverStatusHint() || 'n/a'})`);
-          else if (!theater) failures.unshift('Server view .nt98-dock-center.is-call-theater never rendered while in call');
-          if (screenOn) {
+          else if (!dockedStage) failures.unshift('Server view .nt98-dock-center > .nt98-dock-stage never rendered while in call');
+          if (store.liveScreenStats().active) {
             const repScr = await verifyVideoSurface(screenSelector, { label: 'stage-screen-call-theater', ...minDims });
-            for (const f of repScr.failures) failures.push(`screen-theater: ${f}`);
+            for (const f of repScr.failures) failures.push(`screen-stage: ${f}`);
           }
-          // Switch to Home Hub mid-call to verify Home Hub Call Theater stage video too
+          // Switch to Home Hub mid-call to verify Home Hub docked stage video too
           store.setActiveNavMode('home');
           await nextFrame();
-          const homeTheater = await waitFor(() => document.querySelector('.nt98-dock-center.is-call-theater'), 2500);
-          if (!homeTheater) failures.push('Home Hub .nt98-dock-center.is-call-theater missing during active call');
+          const homeStage = await waitFor(() => document.querySelector('.nt98-dock-center > .nt98-dock-stage'), 2500);
+          if (!homeStage) failures.push('Home Hub .nt98-dock-center > .nt98-dock-stage missing during active call');
           const repHome = await verifyVideoSurface(camSelector, { label: 'home-camera-call-theater', ...minDims });
-          for (const f of repHome.failures) failures.push(`home-theater: ${f}`);
+          for (const f of repHome.failures) failures.push(`home-stage: ${f}`);
           await withTimeout(Promise.resolve(store.leaveVoiceRoom()), 3500, 'leaveVoiceRoom').catch(() => undefined);
+          // Re-establish QA call + camera stream for subsequent Popout Video Grid check
+          await withTimeout(Promise.resolve(store.toggleVoiceRoom('dm:qa_probe:local')), 5000, 'rejoin-qa-call').catch(() => undefined);
+          await waitFor(() => store.callActive(), 4000);
+          if (!store.localCameraStream()) {
+            await withTimeout(Promise.resolve(store.toggleCameraActive()), 5000, 'reacquire-qa-cam').catch(() => undefined);
+            await waitFor(() => store.localCameraStream(), 4000);
+          }
           const { failures: _f, ...metrics } = repCam;
           void _f;
           return { failures, metrics: metrics as unknown as Record<string, unknown> };
         });
       } else {
-        col.skip('stage-camera-call-theater', 'video', 'Call Theater Mode camera tile', 'no voice room available / disabled');
+        col.skip('stage-camera-call-theater', 'video', 'Active Voice Room Stage camera tile', 'no voice room available / disabled');
       }
 
       // 5) Popout Video Grid (1 / 2 / 4 / many) + Cross-Window Ghost Click-Through BroadcastChannel Unlock
@@ -1302,6 +1355,10 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
           await withTimeout(Promise.resolve(store.toggleVoiceRoom(room.id)), 6000, 'toggleVoiceRoom').catch(() => undefined);
           const joined = await waitFor(() => store.callActive(), 4500);
           if (!joined) return `voice room join failed (hint: ${store.hoverStatusHint() || 'n/a'})`;
+          if (!store.localCameraStream()) {
+            await withTimeout(Promise.resolve(store.toggleCameraActive()), 6000, 'toggleCameraActive-mobile').catch(() => undefined);
+            await waitFor(() => store.localCameraStream(), 4500);
+          }
           store.setMobileCallSheetExpanded(true);
           await nextFrame();
           return videoOutcome(
@@ -1437,6 +1494,9 @@ export async function probeVideoSurfaces(col: QaCollector, opts: QaSuiteOptions 
     if (!cameraWasOn && store.localCameraStream()) {
       await withTimeout(Promise.resolve(store.toggleCameraActive()), 3500, 'toggleCameraActive').catch(() => undefined);
     }
+    if (!callWasActive && store.callActive()) {
+      await withTimeout(Promise.resolve(store.leaveVoiceRoom()), 3500, 'leaveVoiceRoom').catch(() => undefined);
+    }
     if (store.layoutConfig().mediaStageDock !== startedDock) store.updateLayoutConfig({ mediaStageDock: startedDock });
     if (store.activeNavMode() !== startedNav) store.setActiveNavMode(startedNav);
     if (store.settingsModalOpen()) store.closeSettingsModal();
@@ -1463,36 +1523,20 @@ async function probeStageDockModes(
   navMode: 'server' | 'home',
   checkId: string,
 ): Promise<void> {
-  const modes = ['top', 'bottom', 'left', 'right', 'floating'] as const;
-  await col.run(checkId, 'geometry', `Magnetic stage dock modes (${navMode}) top/bottom/left/right/floating lay out & render video`, 'major', async () => {
+  const modes = ['top', 'bottom'] as const;
+  await col.run(checkId, 'geometry', `Section 2 vertical 2A/2B swap (${navMode}), 3-column swaps & symmetric StatusBar alignment`, 'major', async () => {
     const failures: string[] = [];
     const metrics: Record<string, unknown> = {};
-    const originalDock = store.layoutConfig().mediaStageDock;
+    const originalCfg = store.layoutConfig();
+    const originalDock = originalCfg.mediaStageDock;
+    const originalCols = originalCfg.columnOrder;
     store.setActiveNavMode(navMode);
     try {
       for (const m of modes) {
         store.updateLayoutConfig({ mediaStageDock: m });
         await nextFrame();
         await nextFrame();
-        await sleep(50);
-        if (m === 'floating') {
-          const fl = document.querySelector<HTMLElement>('.nt98-stage-panel.is-floating');
-          const r = fl?.getBoundingClientRect();
-          metrics[m] = r ? { w: round(r.width), h: round(r.height) } : null;
-          if (!fl || !r || r.width < 120 || r.height < 80) {
-            failures.push(`floating: stage panel missing or collapsed (${r ? `${round(r.width)}x${round(r.height)}` : 'absent'})`);
-          } else if (store.localCameraStream()) {
-            const fv = await verifyVideoSurface('.nt98-stage-panel.is-floating [data-tile-id="self:camera"] video', {
-              label: `floating-${navMode}`,
-              minW: 90,
-              minH: 54,
-              timeoutMs: 2500,
-              frameGapMs: 80,
-            });
-            for (const f of fv.failures) failures.push(`floating video: ${f}`);
-          }
-          continue;
-        }
+        await sleep(40);
         const center = Array.from(document.querySelectorAll<HTMLElement>('.nt98-dock-center')).find(
           (el) => el.getBoundingClientRect().width > 0,
         );
@@ -1509,15 +1553,76 @@ async function probeStageDockModes(
         if (s.width < 80 || s.height < 60) failures.push(`${m}: stage collapsed ${round(s.width)}x${round(s.height)}`);
         if (c.width < 80 || c.height < 40) failures.push(`${m}: chat collapsed ${round(c.width)}x${round(c.height)}`);
         const tol = 3;
-        const okPos =
-          m === 'top' ? s.bottom <= c.top + tol
-          : m === 'bottom' ? s.top >= c.bottom - tol
-          : m === 'left' ? s.right <= c.left + tol
-          : s.left >= c.right - tol;
+        const okPos = m === 'top' ? s.bottom <= c.top + tol : s.top >= c.bottom - tol;
         if (!okPos) failures.push(`${m}: stage not on the ${m} side of chat`);
       }
+
+      if (navMode === 'server' && store.hasAnyServer()) {
+        // Verify 3-column swaps (Part 1, Part 2, Part 3)
+        store.updateLayoutConfig({
+          leftSidebarCollapsed: false,
+          rightPanelOpen: true,
+          mediaStageDock: 'top',
+        });
+        const permutations = [
+          ['part1', 'part2', 'part3'],
+          ['part2', 'part1', 'part3'],
+          ['part3', 'part2', 'part1'],
+        ] as const;
+        for (const perm of permutations) {
+          store.updateLayoutConfig({ columnOrder: [...perm] });
+          await nextFrame();
+          await nextFrame();
+          await sleep(30);
+          const xs = perm.map((p) => {
+            const el = document.querySelector<HTMLElement>(`.nt98-workspace [data-workspace-part="${p}"]`);
+            return el ? round(el.getBoundingClientRect().left) : -1;
+          });
+          metrics[`cols_${perm.join('_')}`] = xs;
+          if (xs.some((x) => x < 0) || !(xs[0] < xs[1] && xs[1] < xs[2])) {
+            failures.push(`columnOrder ${perm.join(',')}: unexpected X positions [${xs.join(', ')}]`);
+          }
+        }
+
+        // Restore default ['part1', 'part2', 'part3'] and verify symmetric StatusBar alignment!
+        store.updateLayoutConfig({ columnOrder: ['part1', 'part2', 'part3'] });
+        await nextFrame();
+        await nextFrame();
+        await sleep(40);
+        const startEl = document.querySelector<HTMLElement>('.nt98-workspace [data-status-align-start="true"]');
+        const endEl = document.querySelector<HTMLElement>('.nt98-workspace [data-status-align-end="true"]');
+        const hintCell = document.querySelector<HTMLElement>('[data-testid="nt98-statusbar-hint"]');
+        const presCell = document.querySelector<HTMLElement>('[data-testid="nt98-statusbar-presence"]');
+        if (startEl && endEl && hintCell && presCell) {
+          const sr = startEl.getBoundingClientRect();
+          const er = endEl.getBoundingClientRect();
+          const hr = hintCell.getBoundingClientRect();
+          const pr = presCell.getBoundingClientRect();
+          const leftDelta = Math.abs(hr.left - sr.left);
+          const rightDelta = Math.abs(pr.right - er.right);
+          metrics.statusBarAlign = {
+            chatStartLeft: round(sr.left, 2),
+            hintCellLeft: round(hr.left, 2),
+            leftDeltaPx: round(leftDelta, 2),
+            sendBtnRight: round(er.right, 2),
+            presenceCellRight: round(pr.right, 2),
+            rightDeltaPx: round(rightDelta, 2),
+          };
+          if (leftDelta > 2) {
+            failures.push(`StatusBar hint cell left (${round(hr.left, 1)}px) misaligned from #general > (${round(sr.left, 1)}px) by ${round(leftDelta, 1)}px`);
+          }
+          if (rightDelta > 2) {
+            failures.push(`StatusBar presence cell right (${round(pr.right, 1)}px) misaligned from Send button (${round(er.right, 1)}px) by ${round(rightDelta, 1)}px`);
+          }
+        }
+      }
     } finally {
-      store.updateLayoutConfig({ mediaStageDock: originalDock });
+      store.updateLayoutConfig({
+        mediaStageDock: originalDock,
+        columnOrder: originalCols,
+        leftSidebarCollapsed: originalCfg.leftSidebarCollapsed,
+        rightPanelOpen: originalCfg.rightPanelOpen,
+      });
       await nextFrame();
     }
     return { failures, metrics };
@@ -1653,6 +1758,7 @@ async function probeDesktopScale150Stress(col: QaCollector, store: StoreModule):
     const origScale = store.uiScale();
     const origNav = store.activeNavMode();
     const origDock = store.layoutConfig().mediaStageDock;
+    const callWasOn = store.callActive();
     const camWasOn = store.localCameraStream() !== null;
     const failures: string[] = [];
     const metrics: Record<string, unknown> = { viewport: `${window.innerWidth}x${window.innerHeight}` };
@@ -1660,6 +1766,10 @@ async function probeDesktopScale150Stress(col: QaCollector, store: StoreModule):
       store.setUiScale(1.5);
       if (store.hasAnyServer()) store.setActiveNavMode('server');
       store.updateLayoutConfig({ mediaStageDock: 'top' });
+      if (!callWasOn) {
+        await withTimeout(Promise.resolve(store.toggleVoiceRoom('dm:qa_scale150:local')), 5000, 'toggleVoiceRoom-150').catch(() => undefined);
+        await waitFor(() => store.callActive(), 4000);
+      }
       if (!camWasOn) await store.toggleCameraActive();
       await nextFrame();
       await nextFrame();
@@ -1748,6 +1858,7 @@ async function probeDesktopScale150Stress(col: QaCollector, store: StoreModule):
     } finally {
       if (store.settingsModalOpen()) store.closeSettingsModal();
       if (!camWasOn && store.localCameraStream()) await store.toggleCameraActive();
+      if (!callWasOn && store.callActive()) await store.leaveVoiceRoom();
       store.updateLayoutConfig({ mediaStageDock: origDock });
       store.setActiveNavMode(origNav);
       store.setUiScale(origScale);
@@ -1836,7 +1947,13 @@ export async function probeGeometry(col: QaCollector): Promise<void> {
       const tops = rects.map((r) => r.top);
       if (tops.length && Math.max(...tops) - Math.min(...tops) > 1.5) failures.push('dock cells wrap onto multiple rows');
       const dr = dock.getBoundingClientRect();
-      if (dr.left > window.innerWidth / 2 || dr.bottom < window.innerHeight / 2) failures.push(`dock not bottom-left (${round(dr.left)},${round(dr.bottom)})`);
+      const part1El = dock.closest<HTMLElement>('[data-workspace-part="part1"]');
+      const part1Slot = part1El?.dataset.workspaceSlot ?? 'left';
+      if (dr.bottom < window.innerHeight / 2) {
+        failures.push(`dock not anchored at bottom (${round(dr.left)},${round(dr.bottom)})`);
+      } else if (part1Slot === 'left' && dr.left > window.innerWidth / 2) {
+        failures.push(`dock in left slot not on left half (${round(dr.left)},${round(dr.bottom)})`);
+      }
       return {
         failures,
         metrics: {

@@ -22,17 +22,15 @@ import {
 import { Portal } from 'solid-js/web';
 import { shouldMirrorCameraStream } from '../bridge/deviceManager';
 import {
-  activeDmId,
-  activeNavMode,
+  activeChannel,
   availableCameras,
   callActive,
-  callChatDrawerOpen,
   callSession,
   connectedVoiceRoomId,
   deviceState,
   dockBackOsWindow,
   friendsList,
-  homeSubView,
+  hangUpCall,
   isMobileViewport,
   isPanelPoppedOut,
   knownMembersAcrossServers,
@@ -42,7 +40,7 @@ import {
   liveVoiceStats,
   localCameraStream,
   localHandle,
-  openFriendDm,
+  normalizeColumnOrder,
   popOutPanelToOsWindow,
   poppedOutWindows,
   remoteMediaStreams,
@@ -51,12 +49,10 @@ import {
   scaledMinBounds,
   screenShareConfig,
   servers,
-  setHoverStatusHint,
+  shiftWorkspaceColumn,
   stopUncappedScreenShare,
-  toggleCallChatDrawer,
+  swapPart2VerticalOrder,
   toggleCameraActive,
-  uiScale,
-  updateLayoutConfig,
   updateVideoTileLayout,
   userProfile,
   voiceRoomOccupants,
@@ -64,7 +60,6 @@ import {
 } from '../state/consoleStore';
 import type {
   FloatingRect,
-  MediaStageDockMode,
   PresenceMemberState,
   VideoTileLayout,
   VideoTilePlacement,
@@ -304,14 +299,6 @@ function monogramOf(displayName: string, handle: string): string {
   }
   return (src.slice(0, 2) || 'A9').toUpperCase();
 }
-
-const STAGE_DOCK_ORDER: ReadonlyArray<MediaStageDockMode> = [
-  'top',
-  'bottom',
-  'left',
-  'right',
-  'floating',
-];
 
 /** Smooth rAF-throttled PointerEvent drag with pointer capture (works on WKWebView + WebView2). */
 function startPointerDrag(e: PointerEvent, move: (dx: number, dy: number) => void): void {
@@ -1021,7 +1008,7 @@ const StageTileView: Component<{
    -------------------------------------------------------------------------- */
 
 export interface LiveVoiceScreenDeckProps {
-  hideMagneticGrip?: boolean;
+  hideColumnControls?: boolean;
 }
 
 export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) => {
@@ -1029,7 +1016,6 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
   const [focusedTileId, setFocusedTileId] = createSignal<string | null>(null);
 
   const remoteVoiceList = createMemo(() => Object.values(remoteVoicePeers()));
-  const floating = () => layoutConfig().mediaStageDock === 'floating';
   const hasVideoTiles = createMemo(() => stageTileIds().length > 0);
 
   const gridIds = idsWithPlacement('grid');
@@ -1154,29 +1140,12 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
     );
   });
 
-  const cycleStageDockOnKeyDown = (e: KeyboardEvent) => {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      e.stopPropagation();
-      const cur = layoutConfig().mediaStageDock;
-      const idx = STAGE_DOCK_ORDER.indexOf(cur);
-      const next = STAGE_DOCK_ORDER[(idx + 1) % STAGE_DOCK_ORDER.length];
-      updateLayoutConfig({ mediaStageDock: next, preset: 'custom' });
-      setHoverStatusHint(`Media Stage docked: ${next}.`);
-    }
-  };
-
   // Clear focus if focused tile disappeared
   createEffect(() => {
     const focused = focusedTileId();
     if (focused && !stageTileIds().includes(focused)) {
       setFocusedTileId(null);
     }
-  });
-
-  const [viewportSize, setViewportSize] = createSignal<{ w: number; h: number }>({
-    w: typeof window !== 'undefined' ? window.innerWidth : 1280,
-    h: typeof window !== 'undefined' ? window.innerHeight : 800,
   });
 
   const [stageBodyCompact, setStageBodyCompact] = createSignal(false);
@@ -1189,11 +1158,7 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
         setFocusedTileId(null);
       }
     };
-    const onWinResize = () => {
-      setViewportSize({ w: window.innerWidth, h: window.innerHeight });
-    };
     window.addEventListener('keydown', onEsc);
-    window.addEventListener('resize', onWinResize);
 
     if (typeof ResizeObserver !== 'undefined') {
       stageBodyRo = new ResizeObserver((entries) => {
@@ -1207,7 +1172,6 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
 
     onCleanup(() => {
       window.removeEventListener('keydown', onEsc);
-      window.removeEventListener('resize', onWinResize);
       stageBodyRo?.disconnect();
       stageBodyRo = null;
     });
@@ -1221,61 +1185,6 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
       const h = el.getBoundingClientRect().height;
       if (h > 0) setStageBodyCompact(h < 196);
     }
-  };
-
-  const minFloatY = () => Math.round(Math.max(28, 28 * uiScale()) + 4);
-
-  const floatRect = (): FloatingRect => {
-    const r = layoutConfig().mediaStageFloating;
-    const bounds = scaledMinBounds();
-    const minW = Math.max(300, bounds.centerMinW);
-    const minH = hasVideoTiles() ? bounds.stageVideoMinH : bounds.stageVoiceMinH;
-    const { w: vw, h: vh } = viewportSize();
-    const topFloor = minFloatY();
-    const width = clamp(r.width, minW, Math.max(minW, vw));
-    const height = clamp(r.height, minH, Math.max(minH, vh - topFloor));
-    return {
-      width,
-      height,
-      x: clamp(r.x, 0, Math.max(0, vw - Math.min(width, 140))),
-      y: clamp(r.y, topFloor, Math.max(topFloor, vh - 60)),
-    };
-  };
-
-  const dragFloat = (e: PointerEvent) => {
-    const start = floatRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const topFloor = minFloatY();
-    startPointerDrag(e, (dx, dy) => {
-      updateLayoutConfig({
-        mediaStageFloating: {
-          ...start,
-          x: clamp(Math.round(start.x + dx), 0, Math.max(0, vw - 140)),
-          y: clamp(Math.round(start.y + dy), topFloor, Math.max(topFloor, vh - 60)),
-        },
-        preset: 'custom',
-      });
-    });
-  };
-
-  const resizeFloat = (e: PointerEvent) => {
-    const start = floatRect();
-    const bounds = scaledMinBounds();
-    const minW = Math.max(300, bounds.centerMinW);
-    const minH = hasVideoTiles() ? bounds.stageVideoMinH : bounds.stageVoiceMinH;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    startPointerDrag(e, (dx, dy) => {
-      updateLayoutConfig({
-        mediaStageFloating: {
-          ...start,
-          width: clamp(Math.round(start.width + dx), minW, Math.max(minW, vw - start.x)),
-          height: clamp(Math.round(start.height + dy), minH, Math.max(minH, vh - start.y)),
-        },
-        preset: 'custom',
-      });
-    });
   };
 
   const hasManualTileHeights = createMemo(() =>
@@ -1361,41 +1270,9 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
     return m.speaking ? Math.min(100, Math.round(36 * gainScale)) : 0;
   };
 
-  const dmCallPeerHandle = createMemo<string | null>(() => {
-    const room = connectedVoiceRoomId() ?? callSession().roomId;
-    if (!room || !room.startsWith('dm:')) return callSession().peerHandle || null;
-    const myH = localHandle();
-    return (
-      callSession().peerHandle ||
-      room
-        .split(':')
-        .slice(1)
-        .find((h) => h && h !== myH) ||
-      null
-    );
-  });
-
-  const hasSideChatTarget = createMemo<boolean>(() => {
-    if (activeNavMode() !== 'home') return true;
-    if (homeSubView() === 'dms' && activeDmId()) return true;
-    return Boolean(dmCallPeerHandle());
-  });
-
-  const handleToggleSideChat = () => {
-    if (activeNavMode() === 'home' && (homeSubView() !== 'dms' || !activeDmId())) {
-      const peer = dmCallPeerHandle();
-      if (peer) {
-        openFriendDm(peer);
-        if (!callChatDrawerOpen()) toggleCallChatDrawer();
-      }
-      return;
-    }
-    toggleCallChatDrawer();
-  };
-
   const stageInner = () => (
     <>
-      {/* Stage Header: Magnetic Drag Handle + Call Target + Live WebRTC Telemetry + Pop Out & Chat Drawer Toggle */}
+      {/* Stage Header: Call Target + Live WebRTC Telemetry + Column/Vertical Swap + Individual/Combined Pop Out */}
       <div class="nt98-media-deck-header">
         <div
           style={{
@@ -1406,21 +1283,6 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
             'min-width': 0,
           }}
         >
-          <Show when={!props.hideMagneticGrip}>
-            <span
-              class="nt98-drag-handle"
-              data-magnetic-tile="stage"
-              data-magnetic-title="Voice & Video Stage"
-              role="button"
-              tabIndex={0}
-              onKeyDown={cycleStageDockOnKeyDown}
-              aria-label="Drag Media Stage to snap or pop out (Enter or Space to cycle dock)"
-              data-tip-title="Magnetic Tile Grip"
-              data-tip="Drag (24px+) to snap the Voice & Video Stage to Top, Bottom, Left, Right, or Pop Out OS Window. Press Enter or Space to cycle dock position."
-            >
-              ⠿
-            </span>
-          </Show>
           <span class="nt98-dot is-online" aria-hidden="true" />
           <strong style={{ color: 'var(--nt98-ui-text-bright)' }}>{stageTargetTitle()}</strong>
           <Show when={displayParticipants().length > 0}>
@@ -1500,50 +1362,85 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
             </Show>
           </Show>
 
+          <Show when={!props.hideColumnControls}>
+            <button
+              type="button"
+              class="win98-btn nt98-tile-btn"
+              disabled={normalizeColumnOrder(layoutConfig().columnOrder).indexOf('part2') <= 0}
+              aria-label="Move Center Column Left"
+              onClick={() => shiftWorkspaceColumn('part2', -1)}
+              data-tip-title="Move Column Left"
+              data-tip="Swap Section 2 (Chat & Voice/Video) one column to the left."
+            >
+              <Nt98Icon name="chevron-left" size={10} />
+            </button>
+            <button
+              type="button"
+              class="win98-btn nt98-tile-btn"
+              disabled={normalizeColumnOrder(layoutConfig().columnOrder).indexOf('part2') >= 2}
+              aria-label="Move Center Column Right"
+              onClick={() => shiftWorkspaceColumn('part2', 1)}
+              data-tip-title="Move Column Right"
+              data-tip="Swap Section 2 (Chat & Voice/Video) one column to the right."
+            >
+              <Nt98Icon name="chevron-right" size={10} />
+            </button>
+          </Show>
+
+          <button
+            type="button"
+            class="win98-btn nt98-tile-btn"
+            aria-label="Swap Voice/Video and Chat Up or Down"
+            onClick={() => swapPart2VerticalOrder()}
+            data-tip-title="Swap Voice/Video & Chat (Up / Down)"
+            data-tip={
+              layoutConfig().mediaStageDock === 'top'
+                ? 'Voice & Video is on Top, Chat is on Bottom. Click to move Voice & Video to Bottom.'
+                : 'Voice & Video is on Bottom, Chat is on Top. Click to move Voice & Video to Top.'
+            }
+          >
+            <Nt98Icon name={layoutConfig().mediaStageDock === 'top' ? 'chevron-down' : 'chevron-up'} size={10} />{' '}
+            <span class="nt98-btn-label-full">Swap 2A/2B</span>
+          </button>
+
           <button
             type="button"
             class="win98-btn nt98-tile-btn"
             onClick={() =>
               void popOutPanelToOsWindow('stage', 'main', 'AGORA98 Voice & Video Stage')
             }
-            data-tip-title="Pop Out Stage to OS Window"
-            data-tip="Detach the Voice & Video Stage into its own OS window with dedicated call controls, Pin On Top, and Ghost Bar."
+            data-tip-title="Pop Out Voice & Video Only"
+            data-tip="Detach just the Voice & Video Stage into its own OS window with dedicated call controls, Pin On Top, and Ghost Bar."
           >
-            <Nt98Icon name="popout" /> <span class="nt98-btn-label-full">Pop Out</span>
+            <Nt98Icon name="popout" /> <span class="nt98-btn-label-full">Stage</span>
+          </button>
+
+          <button
+            type="button"
+            class="win98-btn nt98-tile-btn"
+            onClick={() =>
+              void popOutPanelToOsWindow(
+                'part2',
+                activeChannel()?.id || 'main',
+                `AGORA98 #${activeChannel()?.name || 'chat'} + Voice/Video`,
+              )
+            }
+            data-tip-title="Pop Out All of Section 2 (Chat + Voice/Video)"
+            data-tip="Detach both Voice/Video and Chat together into one combined OS window with vertical up/down swap, Pin On Top, and Ghost Bar."
+          >
+            <Nt98Icon name="popout" /> <span class="nt98-btn-label-full">All</span>
           </button>
 
           <Show when={callActive()}>
-            <Show when={!floating()}>
-              <button
-                type="button"
-                class={`win98-btn nt98-tile-btn ${
-                  callChatDrawerOpen() &&
-                  (activeNavMode() !== 'home' || (homeSubView() === 'dms' && Boolean(activeDmId())))
-                    ? 'win98-btn-primary is-active'
-                    : ''
-                }`}
-                disabled={!hasSideChatTarget()}
-                aria-pressed={
-                  callChatDrawerOpen() &&
-                  (activeNavMode() !== 'home' || (homeSubView() === 'dms' && Boolean(activeDmId())))
-                }
-                onClick={handleToggleSideChat}
-                data-tip-title={callChatDrawerOpen() ? 'Hide Side Chat' : 'Show Side Chat'}
-                data-tip={
-                  hasSideChatTarget()
-                    ? 'Toggle the compact side chat drawer during an active call to give full width to video streams and participant avatars.'
-                    : 'Open a Direct Message or Server Channel to show side chat alongside your call.'
-                }
-              >
-                <Nt98Icon name="chat" />{' '}
-                <span class="nt98-btn-label-full">
-                  {callChatDrawerOpen() &&
-                  (activeNavMode() !== 'home' || (homeSubView() === 'dms' && Boolean(activeDmId())))
-                    ? 'Hide Chat'
-                    : 'Chat'}
-                </span>
-              </button>
-            </Show>
+            <button
+              type="button"
+              class="win98-btn win98-btn-danger nt98-tile-btn"
+              onClick={() => hangUpCall()}
+              data-tip-title="Disconnect Call"
+              data-tip="Leave the active encrypted voice/video call."
+            >
+              <Nt98Icon name="phone-off" /> <span class="nt98-btn-label-full">End</span>
+            </button>
           </Show>
         </div>
       </div>
@@ -1954,100 +1851,12 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
 
   return (
     <Show when={mediaStageHasContent()}>
-      <Show
-        when={floating()}
-        fallback={
-          <section
-            class="nt98-media-deck nt98-stage nt98-stage-panel win98-inset"
-            aria-label="Live Voice, Camera, and Screen Share Stage"
-          >
-            {stageInner()}
-          </section>
-        }
+      <section
+        class="nt98-media-deck nt98-stage nt98-stage-panel win98-inset"
+        aria-label="Live Voice, Camera, and Screen Share Stage"
       >
-        <section
-          class="nt98-media-deck nt98-stage nt98-stage-panel is-floating win98-outset"
-          aria-label="Floating Media Stage"
-          style={{
-            left: `${floatRect().x}px`,
-            top: `${floatRect().y}px`,
-            width: `${floatRect().width}px`,
-            height: `${floatRect().height}px`,
-          }}
-        >
-          <div
-            class="nt98-float-titlebar"
-            onPointerDown={dragFloat}
-            data-tip-title="Drag Media Stage"
-            data-tip="Drag this title bar to move the floating media stage anywhere over the app."
-          >
-            <span class="nt98-float-title">
-              <Nt98Icon name="window" /> <span>{stageTargetTitle()} — Floating</span>
-            </span>
-            <button
-              type="button"
-              class="win98-btn nt98-caption-btn"
-              aria-label="Dock floating media stage back"
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={() => updateLayoutConfig({ mediaStageDock: 'top', preset: 'custom' })}
-              data-tip-title="Dock Back"
-              data-tip="Snap the floating media stage back into the top dock."
-            >
-              <Nt98Icon name="dock-return" />
-            </button>
-          </div>
-          {stageInner()}
-          <div
-            class="nt98-float-resize"
-            role="separator"
-            tabIndex={0}
-            aria-label="Resize floating media stage (Arrow keys to resize, Enter to reset size)"
-            onPointerDown={resizeFloat}
-            onKeyDown={(e) => {
-              const cur = floatRect();
-              const bounds = scaledMinBounds();
-              const minW = Math.max(300, bounds.centerMinW);
-              const minH = hasVideoTiles() ? bounds.stageVideoMinH : bounds.stageVoiceMinH;
-              const { w: vw, h: vh } = viewportSize();
-              if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-                e.preventDefault();
-                updateLayoutConfig({
-                  mediaStageFloating: {
-                    ...cur,
-                    width: clamp(
-                      cur.width + (e.key === 'ArrowRight' ? 20 : -20),
-                      minW,
-                      Math.max(minW, vw - cur.x),
-                    ),
-                  },
-                  preset: 'custom',
-                });
-              } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-                e.preventDefault();
-                updateLayoutConfig({
-                  mediaStageFloating: {
-                    ...cur,
-                    height: clamp(
-                      cur.height + (e.key === 'ArrowDown' ? 20 : -20),
-                      minH,
-                      Math.max(minH, vh - cur.y),
-                    ),
-                  },
-                  preset: 'custom',
-                });
-              } else if (e.key === 'Enter' || e.key === 'Home') {
-                e.preventDefault();
-                updateLayoutConfig({
-                  mediaStageFloating: { ...cur, width: 560, height: 360 },
-                  preset: 'custom',
-                });
-              }
-            }}
-            data-tip-title="Resize Media Stage"
-            data-tip="Drag the bottom-right corner or use Arrow keys to resize the floating media stage."
-          />
-        </section>
-      </Show>
+        {stageInner()}
+      </section>
     </Show>
   );
 };

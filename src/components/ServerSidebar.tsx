@@ -22,15 +22,19 @@ import {
   hasAnyServer,
   isChannelNotificationMuted,
   isPanelPoppedOut,
+  layoutConfig,
   liveVoiceStats,
   localHandle,
+  normalizeColumnOrder,
   onlineServerMembers,
+  popOutPanelToOsWindow,
   poppedOutWindows,
   relayStatus,
   remoteVoicePeers,
   selectChannel,
   setHoverStatusHint,
   setRelayModalOpen,
+  shiftWorkspaceColumn,
   toggleVoiceRoom,
   updateLayoutConfig,
   userProfile,
@@ -137,7 +141,7 @@ export const ServerSidebar: Component = () => {
               </strong>
             </div>
 
-            <div style={{ display: 'inline-flex', 'align-items': 'center', gap: '5px', 'flex-shrink': 0 }}>
+            <div style={{ display: 'inline-flex', 'align-items': 'center', gap: '3px', 'flex-shrink': 0 }}>
               <span
                 class={`nt98-dot ${relayStatus().mode === 'LIVE' ? 'is-online' : 'is-warn'}`}
                 data-tip-title={relayStatus().mode === 'LIVE' ? 'Cloud Relay Connected' : 'Local Mode'}
@@ -150,12 +154,50 @@ export const ServerSidebar: Component = () => {
               <button
                 type="button"
                 class="win98-btn nt98-chan-add-btn"
+                disabled={normalizeColumnOrder(layoutConfig().columnOrder).indexOf('part1') <= 0}
+                aria-label="Move Channels Column Left"
+                onClick={() => shiftWorkspaceColumn('part1', -1)}
+                data-tip-title="Move Column Left"
+                data-tip="Swap this Channels & Controls column one slot to the left."
+              >
+                <Nt98Icon name="chevron-left" size={10} />
+              </button>
+              <button
+                type="button"
+                class="win98-btn nt98-chan-add-btn"
+                disabled={normalizeColumnOrder(layoutConfig().columnOrder).indexOf('part1') >= 2}
+                aria-label="Move Channels Column Right"
+                onClick={() => shiftWorkspaceColumn('part1', 1)}
+                data-tip-title="Move Column Right"
+                data-tip="Swap this Channels & Controls column one slot to the right."
+              >
+                <Nt98Icon name="chevron-right" size={10} />
+              </button>
+              <button
+                type="button"
+                class="win98-btn nt98-chan-add-btn"
+                aria-label="Pop Out Channels and Controls Window"
+                onClick={() =>
+                  void popOutPanelToOsWindow(
+                    'part1',
+                    'main',
+                    `AGORA98 ${activeServer().name || 'Channels & Controls'}`,
+                  )
+                }
+                data-tip-title="Pop Out Channels & Controls"
+                data-tip="Detach this entire Channels, Voice Rooms & Hardware Dock column into its own freely movable OS window with Pin On Top and Ghost Bar."
+              >
+                <Nt98Icon name="popout" size={11} />
+              </button>
+              <button
+                type="button"
+                class="win98-btn nt98-chan-add-btn"
                 aria-label="Collapse Server Sidebar"
                 onClick={() => updateLayoutConfig({ leftSidebarCollapsed: true })}
                 data-tip-title="Collapse Sidebar"
-                data-tip="Hide this channels panel to give chat and video more room. Reopen it from the View menu or the left expander tab."
+                data-tip="Hide this channels panel to give chat and video more room. Reopen it from the View menu or expander tab."
               >
-                <Nt98Icon name="chevron-left" size={11} />
+                <Nt98Icon name="x" size={10} />
               </button>
             </div>
           </div>

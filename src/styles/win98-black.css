@@ -73,7 +73,6 @@ body,
   .nt98-commit-flight-ghost,
   .nt98-retro-dot,
   .nt98-call-ring-pulse,
-  .nt98-magnetic-zone,
   .nt98-vu-fill,
   .nt98-participant-meter-fill,
   *,
@@ -625,21 +624,11 @@ body,
 
 .nt98-dock-center {
   display: flex;
+  flex-direction: column;
   flex: 1 1 0;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-}
-
-.nt98-dock-center[data-dock='top'],
-.nt98-dock-center[data-dock='bottom'],
-.nt98-dock-center[data-dock='floating'] {
-  flex-direction: column;
-}
-
-.nt98-dock-center[data-dock='left'],
-.nt98-dock-center[data-dock='right'] {
-  flex-direction: row;
 }
 
 .nt98-dock-stage {
@@ -1934,6 +1923,10 @@ select option {
   overflow: hidden;
 }
 
+.nt98-statusbar.is-chat-aligned > .nt98-status-cell:last-child {
+  max-width: none;
+}
+
 .nt98-status-cell {
   display: flex;
   align-items: center;
@@ -2814,7 +2807,7 @@ select option {
   border-top-color: var(--nt98-status-accent-dim);
 }
 
-/* ----- Right Dock Panel (Members / Files / Split) ----- */
+/* ----- Right Dock Panel (Strict Members OR Files — Zero Split View) ----- */
 .nt98-rightdock {
   display: flex;
   flex-direction: column;
@@ -2867,17 +2860,6 @@ select option {
 .nt98-rightdock-body.is-members .nt98-rightdock-section,
 .nt98-rightdock-body.is-files .nt98-rightdock-section {
   flex: 1;
-}
-
-.nt98-rightdock-body.is-split .nt98-rightdock-members {
-  flex: 1 1 50%;
-}
-
-.nt98-rightdock-body.is-split .nt98-rightdock-files {
-  flex: 1 1 50%;
-  overflow-y: auto;
-  border-top: 1px solid var(--nt98-ui-bevel-mid);
-  padding-top: 4px;
 }
 
 .nt98-rightdock-body.is-files .nt98-rightdock-files {
@@ -3316,130 +3298,6 @@ select option {
   .nt98-user-dock-controls {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-}
-
-/* ---- Magnetic Tiling Window Manager & Drop Zone Overlay ---- */
-.nt98-drag-handle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 3px;
-  font-size: 0.85rem;
-  line-height: 1;
-  color: var(--nt98-ui-muted);
-  cursor: grab;
-  user-select: none;
-  touch-action: none;
-  flex-shrink: 0;
-}
-
-.nt98-drag-handle:hover {
-  color: var(--nt98-status-accent);
-  background-color: var(--nt98-status-accent-bg);
-}
-
-body.nt98-magnetic-dragging,
-body.nt98-magnetic-dragging * {
-  cursor: grabbing !important;
-  user-select: none !important;
-}
-
-.nt98-magnetic-drop-overlay {
-  position: absolute;
-  inset: 0;
-  z-index: var(--nt98-z-magnetic, 260);
-  pointer-events: none;
-  background-color: rgba(0, 0, 0, 0.56);
-}
-
-.nt98-magnetic-banner {
-  position: absolute;
-  top: 8px;
-  left: 12px;
-  max-width: calc(70% - 24px);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  padding: 5px 12px;
-  font-size: 0.74rem;
-  color: var(--nt98-ui-text-bright);
-  background-color: var(--nt98-ui-gunmetal);
-  border: 1px solid var(--nt98-status-accent);
-  white-space: nowrap;
-  z-index: 4;
-}
-
-.nt98-magnetic-zone {
-  position: absolute;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 0.78rem;
-  font-weight: 700;
-  letter-spacing: 0.4px;
-  text-transform: uppercase;
-  color: var(--nt98-status-accent);
-  background-color: var(--nt98-magnetic-bg, rgba(12, 31, 19, 0.48));
-  border: 2px dashed var(--nt98-status-accent-dim);
-  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
-}
-
-.nt98-magnetic-zone.is-left {
-  top: 40px;
-  bottom: 10px;
-  left: 10px;
-  width: 20%;
-}
-
-.nt98-magnetic-zone.is-right {
-  top: 74px;
-  bottom: 10px;
-  right: 10px;
-  width: 20%;
-}
-
-.nt98-magnetic-zone.is-top {
-  top: 40px;
-  left: 22%;
-  right: 28%;
-  height: 22%;
-}
-
-.nt98-magnetic-zone.is-bottom {
-  bottom: 10px;
-  left: 22%;
-  right: 22%;
-  height: 22%;
-}
-
-.nt98-magnetic-zone.is-center {
-  top: 30%;
-  bottom: 26%;
-  left: 26%;
-  right: 26%;
-}
-
-.nt98-magnetic-zone.is-popout {
-  top: 10px;
-  right: 10px;
-  width: 25%;
-  height: 54px;
-  color: var(--nt98-status-warn);
-  background-color: var(--nt98-status-warn-bg);
-  border-color: var(--nt98-status-warn-dim);
-  z-index: 3;
-}
-
-.nt98-magnetic-zone.is-hovered {
-  background-color: var(--nt98-magnetic-hover-bg, rgba(43, 217, 104, 0.22));
-  border: 2px solid var(--nt98-status-accent);
-  color: #ffffff;
-  box-shadow: inset 0 0 0 1px var(--nt98-status-accent);
-}
-
-.nt98-magnetic-zone.is-popout.is-hovered {
-  background-color: var(--nt98-status-warn-dim);
-  border: 2px solid var(--nt98-status-warn);
-  color: #ffffff;
 }
 
 /* ---- Docked Banner When Panel Is Popped Out to Its Own OS Window ---- */
@@ -3959,6 +3817,56 @@ body.nt98-magnetic-dragging * {
   background-color: var(--nt98-ui-bg);
 }
 
+.nt98-popout-part1-wrap,
+.nt98-popout-part3-wrap {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  gap: 4px;
+  padding: 4px;
+  background-color: var(--nt98-ui-panel);
+}
+
+.nt98-popout-part1-scroll {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  gap: 2px;
+  padding: 6px;
+  overflow-y: auto;
+  background-color: var(--nt98-ui-bg);
+}
+
+.nt98-popout-part2-wrap {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  gap: 3px;
+  background-color: var(--nt98-ui-panel);
+}
+
+.nt98-popout-part2-stage {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 46%;
+  min-height: 170px;
+  min-width: 0;
+  border-bottom: 1px solid var(--nt98-ui-bevel-mid);
+}
+
+.nt98-popout-part2-chat {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 170px;
+  min-width: 0;
+}
+
 .nt98-popout-waiting {
   display: flex;
   flex-direction: column;
@@ -4124,7 +4032,6 @@ body.nt98-magnetic-dragging * {
 .nt98-status-clickable:focus-visible,
 .nt98-splitter:focus-visible,
 .nt98-preview-splitter:focus-visible,
-.nt98-drag-handle:focus-visible,
 .nt98-tile-grip:focus-visible,
 .nt98-float-resize:focus-visible,
 .nt98-avatar-badge:focus-visible,
@@ -4274,38 +4181,7 @@ body.nt98-magnetic-dragging * {
    (Strict 0px border-radius, zero backdrop-filter / blur)
    ========================================================================== */
 
-/* Desktop Call Theater Mode: Expansive Media/Avatar Stage + Compact Side Chat */
-.nt98-dock-center.is-call-theater {
-  flex-direction: row !important;
-  align-items: stretch;
-  gap: 3px;
-}
-
-.nt98-dock-center.is-call-theater > .nt98-dock-stage {
-  flex: 1 1 0 !important;
-  width: auto !important;
-  max-width: none !important;
-  height: 100% !important;
-  max-height: none !important;
-  min-width: min(260px, 55%);
-  min-height: 0;
-  order: 0 !important;
-}
-
-.nt98-dock-center.is-call-theater > .nt98-dock-chat {
-  flex: 0 1 clamp(220px, 28%, 340px);
-  width: clamp(220px, 28%, 340px);
-  max-width: 40%;
-  min-width: 200px;
-  height: 100%;
-  order: 2 !important;
-}
-
-.nt98-dock-center.is-call-theater.is-chat-collapsed > .nt98-dock-chat {
-  display: none !important;
-}
-
-/* Spacious Voice-Only Theater Avatar Stage */
+/* Spacious Voice-Only Avatar Stage */
 .nt98-theater-voice-canvas {
   display: flex;
   flex-direction: column;

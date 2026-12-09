@@ -2,6 +2,16 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CFBundleIdentifier</key>
+	<string>io.nt98.console</string>
+	<key>CFBundleName</key>
+	<string>NT98</string>
+	<key>CFBundleDisplayName</key>
+	<string>NT98</string>
+	<key>CFBundleExecutable</key>
+	<string>nt98-console</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>NT98 needs microphone access for end-to-end encrypted voice rooms, calls and the hardware audio testbench.</string>
 	<key>NSCameraUsageDescription</key>

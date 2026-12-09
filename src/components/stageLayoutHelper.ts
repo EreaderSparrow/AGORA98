@@ -32,39 +32,27 @@ export interface DockedStageStyleInput {
   hasVideo: boolean;
 }
 
-export function isStageVerticalDock(dock: MediaStageDockMode): boolean {
-  return dock === 'left' || dock === 'right';
+export function isStageVerticalDock(_dock: MediaStageDockMode): boolean {
+  return false;
 }
 
 export function isStageFirstOrder(dock: MediaStageDockMode): boolean {
-  return dock === 'top' || dock === 'left';
+  return dock !== 'bottom';
 }
 
 export function computeDockedStageStyle(input: DockedStageStyleInput): JSX.CSSProperties {
   const { dock, cfg, bounds, stagePopped, hasVideo } = input;
-  const vertical = isStageVerticalDock(dock);
   const order = isStageFirstOrder(dock) ? 0 : 2;
 
   if (stagePopped) {
-    return vertical
-      ? { width: `${Math.max(200, bounds.sidebarMinW)}px`, 'max-width': '48%', order }
-      : { height: 'auto', order };
-  }
-
-  if (vertical) {
-    return {
-      width: `${Math.max(bounds.centerMinW, cfg.mediaStageWidthPx)}px`,
-      'min-width': 'min(220px, 46%)',
-      'max-width': '50%',
-      order,
-    };
+    return { height: 'auto', order };
   }
 
   if (!hasVideo) {
     return {
       height: 'auto',
       'min-height': `${Math.min(180, bounds.stageVoiceMinH)}px`,
-      'max-height': 'min(45%, calc(100% - 150px))',
+      'max-height': 'min(46%, calc(100% - 170px))',
       order,
     };
   }
@@ -78,24 +66,20 @@ export function computeDockedStageStyle(input: DockedStageStyleInput): JSX.CSSPr
 }
 
 export function computeDockedChatStyle(opts: {
-  isCallTheater: boolean;
+  isCallTheater?: boolean;
   stageDocked: boolean;
   dock: MediaStageDockMode;
   bounds: Pick<StageMinBoundsLike, 'centerMinW'>;
   backgroundColor?: string;
-}): JSX.CSSProperties | undefined {
+}): JSX.CSSProperties {
   const base: JSX.CSSProperties = opts.backgroundColor
     ? { 'background-color': opts.backgroundColor }
     : {};
-  if (opts.isCallTheater) {
-    return opts.backgroundColor ? base : undefined;
-  }
-  const vertical = isStageVerticalDock(opts.dock);
   const first = isStageFirstOrder(opts.dock);
   return {
     ...base,
     order: opts.stageDocked && !first ? 0 : 3,
-    'min-width': vertical ? 'min(200px, 48%)' : `${Math.min(260, opts.bounds.centerMinW)}px`,
+    'min-width': `${Math.min(260, opts.bounds.centerMinW)}px`,
   };
 }
 

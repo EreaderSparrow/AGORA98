@@ -108,7 +108,6 @@ import {
   type CallSessionState,
   type CommitFlightGhost,
   type ConsoleHistoricMessage,
-  type DesktopTileId,
   type DeviceSelectionState,
   type DirectMessageThread,
   type EphemeralTransferDescriptor,
@@ -123,7 +122,6 @@ import {
   type LiveScreenStats,
   type LiveTyperStream,
   type LiveVoiceStats,
-  type MagneticSnapZone,
   type MediaDeviceOption,
   type MediaStageDockMode,
   type MediaTelemetrySnapshot,
@@ -158,6 +156,7 @@ import {
   type VideoTileLayout,
   type WebRtcCallTelemetrySnapshot,
   type WebRtcMeshStats,
+  type WorkspaceColumnId,
   type WorkspaceLayoutConfig,
   type WorkspaceLayoutPresetId,
 } from '../types/nt98';
@@ -1519,14 +1518,37 @@ function clampNum(v: unknown, min: number, max: number, fallback: number): numbe
   return Math.max(min, Math.min(max, Math.round(n)));
 }
 
+export const DEFAULT_COLUMN_ORDER: [WorkspaceColumnId, WorkspaceColumnId, WorkspaceColumnId] = [
+  'part1',
+  'part2',
+  'part3',
+];
+
+export function normalizeColumnOrder(
+  raw: unknown,
+): [WorkspaceColumnId, WorkspaceColumnId, WorkspaceColumnId] {
+  const valid: WorkspaceColumnId[] = ['part1', 'part2', 'part3'];
+  if (Array.isArray(raw) && raw.length === 3) {
+    const cleaned = raw.filter((x): x is WorkspaceColumnId =>
+      valid.includes(x as WorkspaceColumnId),
+    );
+    const uniq = Array.from(new Set(cleaned));
+    if (uniq.length === 3) {
+      return [uniq[0], uniq[1], uniq[2]];
+    }
+  }
+  return [...DEFAULT_COLUMN_ORDER];
+}
+
 function defaultLayoutConfig(): WorkspaceLayoutConfig {
   return {
     preset: 'discord',
+    columnOrder: [...DEFAULT_COLUMN_ORDER],
     leftSidebarWidthPx: 248,
     leftSidebarCollapsed: false,
     rightPanelWidthPx: 276,
     rightPanelOpen: true,
-    rightPanelTab: 'split',
+    rightPanelTab: 'members',
     mediaStageDock: 'top',
     mediaStageHeightPx: 280,
     mediaStageWidthPx: 460,
@@ -1560,8 +1582,8 @@ function normalizeLayout(
   const d = defaultLayoutConfig();
   const r = raw ?? {};
   const bounds = computeScaledMinBounds(scale);
-  const docks: MediaStageDockMode[] = ['top', 'bottom', 'left', 'right', 'floating'];
-  const tabs: RightPanelTabId[] = ['members', 'files', 'split'];
+  const docks: MediaStageDockMode[] = ['top', 'bottom'];
+  const tabs: RightPanelTabId[] = ['members', 'files'];
   const presets: WorkspaceLayoutPresetId[] = ['discord', 'streamer', 'studio', 'compact', 'custom'];
   const tiles: Record<string, VideoTileLayout> = {};
   if (r.tileLayouts && typeof r.tileLayouts === 'object') {
@@ -1581,6 +1603,7 @@ function normalizeLayout(
     preset: presets.includes(r.preset as WorkspaceLayoutPresetId)
       ? (r.preset as WorkspaceLayoutPresetId)
       : d.preset,
+    columnOrder: normalizeColumnOrder(r.columnOrder),
     leftSidebarWidthPx: clampNum(
       r.leftSidebarWidthPx,
       bounds.sidebarMinW,
@@ -1597,10 +1620,10 @@ function normalizeLayout(
     rightPanelOpen: r.rightPanelOpen === undefined ? d.rightPanelOpen : Boolean(r.rightPanelOpen),
     rightPanelTab: tabs.includes(r.rightPanelTab as RightPanelTabId)
       ? (r.rightPanelTab as RightPanelTabId)
-      : d.rightPanelTab,
+      : 'members',
     mediaStageDock: docks.includes(r.mediaStageDock as MediaStageDockMode)
       ? (r.mediaStageDock as MediaStageDockMode)
-      : d.mediaStageDock,
+      : 'top',
     mediaStageHeightPx: clampNum(
       r.mediaStageHeightPx,
       bounds.stageVoiceMinH,
@@ -1684,9 +1707,10 @@ function layoutForPreset(id: WorkspaceLayoutPresetId): WorkspaceLayoutConfig {
       return normalizeLayout({
         ...base,
         preset: 'streamer',
+        columnOrder: ['part1', 'part2', 'part3'],
         leftSidebarWidthPx: 230,
-        mediaStageDock: 'left',
-        mediaStageWidthPx: 600,
+        mediaStageDock: 'top',
+        mediaStageHeightPx: 360,
         rightPanelOpen: false,
         rightPanelTab: 'members',
         tileLayouts: {
@@ -1702,21 +1726,22 @@ function layoutForPreset(id: WorkspaceLayoutPresetId): WorkspaceLayoutConfig {
       return normalizeLayout({
         ...base,
         preset: 'studio',
+        columnOrder: ['part1', 'part2', 'part3'],
         mediaStageDock: 'top',
         mediaStageHeightPx: 320,
         rightPanelOpen: true,
-        rightPanelTab: 'split',
-        rightPanelWidthPx: 360,
+        rightPanelTab: 'files',
+        rightPanelWidthPx: 340,
         previewDeckHeightPx: 110,
       });
     case 'compact':
       return normalizeLayout({
         ...base,
         preset: 'compact',
+        columnOrder: ['part1', 'part2', 'part3'],
         leftSidebarCollapsed: true,
         rightPanelOpen: false,
-        mediaStageDock: 'floating',
-        mediaStageFloating: { x: 90, y: 90, width: 360, height: 270 },
+        mediaStageDock: 'bottom',
         previewDeckHeightPx: 80,
       });
     case 'custom':
@@ -1769,12 +1794,13 @@ export function updateVideoTileLayout(tileId: string, patch: Partial<VideoTileLa
 }
 
 export function setRightPanelTab(tab: RightPanelTabId): void {
-  setLayoutAndPersist(normalizeLayout({ ...layoutConfig(), rightPanelTab: tab, rightPanelOpen: true }));
+  const cleanTab: RightPanelTabId = tab === 'files' ? 'files' : 'members';
+  setLayoutAndPersist(normalizeLayout({ ...layoutConfig(), rightPanelTab: cleanTab, rightPanelOpen: true }));
 }
 
 export function openFileSharePanel(): void {
   const cur = layoutConfig();
-  setLayoutAndPersist(normalizeLayout({ ...cur, rightPanelTab: 'split', rightPanelOpen: true }));
+  setLayoutAndPersist(normalizeLayout({ ...cur, rightPanelTab: 'files', rightPanelOpen: true }));
 }
 
 const memberListOpen = (): boolean => layoutConfig().rightPanelOpen;
@@ -1786,8 +1812,58 @@ function setMemberListOpen(next: boolean | ((prev: boolean) => boolean)): void {
     normalizeLayout({
       ...cur,
       rightPanelOpen: value,
-      rightPanelTab: 'split',
+      rightPanelTab: cur.rightPanelTab === 'files' ? 'files' : 'members',
     }),
+  );
+}
+
+export function swapWorkspaceColumns(a: WorkspaceColumnId, b: WorkspaceColumnId): void {
+  if (a === b) return;
+  const order = [...normalizeColumnOrder(layoutConfig().columnOrder)] as [
+    WorkspaceColumnId,
+    WorkspaceColumnId,
+    WorkspaceColumnId,
+  ];
+  const idxA = order.indexOf(a);
+  const idxB = order.indexOf(b);
+  if (idxA < 0 || idxB < 0) return;
+  order[idxA] = b;
+  order[idxB] = a;
+  updateLayoutConfig({ columnOrder: order, preset: 'custom' });
+}
+
+export function moveWorkspaceColumnToSlot(col: WorkspaceColumnId, targetSlot: 0 | 1 | 2): void {
+  const order = [...normalizeColumnOrder(layoutConfig().columnOrder)] as [
+    WorkspaceColumnId,
+    WorkspaceColumnId,
+    WorkspaceColumnId,
+  ];
+  const curIdx = order.indexOf(col);
+  if (curIdx < 0 || curIdx === targetSlot) return;
+  const other = order[targetSlot];
+  order[targetSlot] = col;
+  order[curIdx] = other;
+  const slotNames = ['Left', 'Middle', 'Right'] as const;
+  updateLayoutConfig({ columnOrder: order, preset: 'custom' });
+  setHoverStatusHint(`Moved panel to ${slotNames[targetSlot]} column.`);
+}
+
+export function shiftWorkspaceColumn(col: WorkspaceColumnId, dir: -1 | 1): void {
+  const order = normalizeColumnOrder(layoutConfig().columnOrder);
+  const idx = order.indexOf(col);
+  if (idx < 0) return;
+  const nextIdx = idx + dir;
+  if (nextIdx < 0 || nextIdx > 2) return;
+  moveWorkspaceColumnToSlot(col, nextIdx as 0 | 1 | 2);
+}
+
+export function swapPart2VerticalOrder(): void {
+  const next: MediaStageDockMode = layoutConfig().mediaStageDock === 'top' ? 'bottom' : 'top';
+  updateLayoutConfig({ mediaStageDock: next, preset: 'custom' });
+  setHoverStatusHint(
+    next === 'top'
+      ? 'Swapped Section 2: Voice & Video on Top · Chat on Bottom.'
+      : 'Swapped Section 2: Chat on Top · Voice & Video on Bottom.',
   );
 }
 
@@ -1871,9 +1947,6 @@ export async function setCloseToTrayPreference(enabled: boolean): Promise<void> 
   await ipcSetCloseToTrayEnabled(flag);
 }
 
-const [activeMagneticDragTile, setActiveMagneticDragTile] = createSignal<DesktopTileId | null>(null);
-const [hoveredMagneticZone, setHoveredMagneticZone] = createSignal<MagneticSnapZone | null>(null);
-
 const [poppedOutWindows, setPoppedOutWindows] = createSignal<PopoutWindowSpec[]>([]);
 const [popoutLiveStreamsByChannel, setPopoutLiveStreamsByChannel] = createSignal<
   Record<string, LiveTyperStream | undefined>
@@ -1932,8 +2005,12 @@ function buildChannelFeedForPopout(targetId: string) {
 
 function buildPopoutSnapshot(): PopoutSyncSnapshot {
   const ch = activeChannel();
+  const srv = activeServer();
+  const prof = userProfile();
   const p = userPrefs();
   const dev = deviceState();
+  const cfg = layoutConfig();
+  const vRoom = connectedVoiceRoomId();
   const byTargetId: NonNullable<PopoutSyncSnapshot['byTargetId']> = {};
   const targetIds = new Set<string>([ch.id]);
   for (const w of poppedOutWindows()) {
@@ -1948,6 +2025,29 @@ function buildPopoutSnapshot(): PopoutSyncSnapshot {
   }
   return {
     activeChannelName: ch.id.startsWith('dm:') ? ch.name : `#${ch.name}`,
+    activeChannelId: ch.id,
+    activeServerName: srv.name,
+    connectedVoiceRoomId: vRoom,
+    relayLive: relayStatus().mode === 'LIVE',
+    localHandle: localHandle(),
+    localDisplayName: prof.displayName,
+    localAvatarColor: prof.avatarColor,
+    localPresence: prof.presenceStatus ?? 'online',
+    textChannels: srv.textChannels.map((tc) => ({
+      id: tc.id,
+      name: tc.name,
+      topic: tc.topic,
+    })),
+    voiceRooms: srv.voiceRooms.map((vr) => ({
+      id: vr.id,
+      name: vr.name,
+      occupantCount: voiceRoomOccupants(vr.id).length,
+    })),
+    voiceOccupants: vRoom ? voiceRoomOccupants(vRoom) : [],
+    onlineMembers: onlineServerMembers(),
+    offlineMembers: offlineServerMembers(),
+    rightPanelTab: cfg.rightPanelTab,
+    mediaStageDock: cfg.mediaStageDock,
     messages: activeChannelMessages(),
     liveTypers: combinedLiveStreams(),
     transfers: ephemeralTransfers(),
@@ -1988,10 +2088,7 @@ export async function popOutPanelToOsWindow(
 ): Promise<void> {
   const res = await popoutManager.openPopout({ kind, targetId, title });
   if (res.mode === 'inline-fallback') {
-    if (kind === 'stage') {
-      updateLayoutConfig({ mediaStageDock: 'floating', preset: 'custom' });
-    }
-    setHoverStatusHint('Browser popup blocked — floated panel inside workspace instead.');
+    setHoverStatusHint('Browser popup blocked — allow pop-ups or use native AGORA98 desktop app.');
     return;
   }
   const spec: PopoutWindowSpec = {
@@ -2016,83 +2113,6 @@ export function isPanelPoppedOut(kind: PopoutPanelKind, targetId?: string): bool
   return poppedOutWindows().some(
     (w) => w.kind === kind && (targetId === undefined || w.targetId === targetId),
   );
-}
-
-export function commitMagneticTileDrop(tile: DesktopTileId, zone: MagneticSnapZone): void {
-  try {
-    if (zone === 'popout') {
-      const ch = activeChannel();
-      const specMap: Record<DesktopTileId, { kind: PopoutPanelKind; targetId: string; title: string }> = {
-        stage: { kind: 'stage', targetId: 'main', title: 'Media Stage' },
-        chat: {
-          kind: 'chat',
-          targetId: ch.id || 'main',
-          title: ch.id.startsWith('dm:') ? ch.name : `#${ch.name}`,
-        },
-        files: { kind: 'files', targetId: ch.id || 'main', title: 'P2P File Share' },
-        members: { kind: 'tile', targetId: 'members', title: 'Server Members' },
-        nav: { kind: 'tile', targetId: 'nav', title: 'Channels & Rooms' },
-      };
-      const target = specMap[tile];
-      void popOutPanelToOsWindow(target.kind, target.targetId, target.title);
-      return;
-    }
-
-    const s = uiScale();
-    if (tile === 'stage') {
-      if (zone === 'top' || zone === 'bottom' || zone === 'left' || zone === 'right') {
-        updateLayoutConfig({
-          mediaStageDock: zone,
-          mediaStageHeightPx:
-            zone === 'top' || zone === 'bottom'
-              ? Math.max(layoutConfig().mediaStageHeightPx, Math.round(300 * s))
-              : layoutConfig().mediaStageHeightPx,
-          preset: 'custom',
-        });
-      } else if (zone === 'center') {
-        updateLayoutConfig({
-          mediaStageDock: 'top',
-          mediaStageHeightPx: Math.max(layoutConfig().mediaStageHeightPx, Math.round(360 * s)),
-          preset: 'custom',
-        });
-      }
-      return;
-    }
-
-    if (tile === 'nav') {
-      updateLayoutConfig({
-        leftSidebarCollapsed: false,
-        preset: 'custom',
-      });
-      return;
-    }
-
-    if (tile === 'members' || tile === 'files') {
-      updateLayoutConfig({
-        rightPanelOpen: true,
-        rightPanelTab: zone === 'center' ? 'split' : tile === 'files' ? 'files' : 'members',
-        preset: 'custom',
-      });
-      return;
-    }
-
-    if (tile === 'chat') {
-      const dockFlip: Record<Exclude<MagneticSnapZone, 'popout'>, MediaStageDockMode> = {
-        top: 'bottom',
-        bottom: 'top',
-        left: 'right',
-        right: 'left',
-        center: 'top',
-      };
-      updateLayoutConfig({
-        mediaStageDock: dockFlip[zone],
-        preset: 'custom',
-      });
-    }
-  } finally {
-    setActiveMagneticDragTile(null);
-    setHoveredMagneticZone(null);
-  }
 }
 
 const [_viewportWidth, setViewportWidth] = createSignal<number>(
@@ -6018,6 +6038,13 @@ export async function toggleCameraActive(): Promise<void> {
       return;
     }
 
+    // Feature Dependency Rule ("Bread needs fire"): Video calling cannot be enabled outside an active call!
+    if (!callActive()) {
+      updateDeviceState({ cameraActive: false });
+      setHoverStatusHint('Join a voice room or start a call first to enable video.');
+      return;
+    }
+
     const st = deviceState();
     const stream = await deviceManager.startCameraPreview(
       st.cameraDeviceId,
@@ -6883,6 +6910,21 @@ export async function toggleVoiceRoom(roomId: string): Promise<void> {
 
 export async function leaveVoiceRoom(): Promise<void> {
   const wasConnected = connectedVoiceRoomId() !== null;
+  if (screenEngine?.active) {
+    await stopUncappedScreenShare();
+  }
+  const activeCam = localCameraStream();
+  if (activeCam) {
+    for (const track of activeCam.getTracks()) {
+      try {
+        track.stop();
+      } catch {
+        /* ignore */
+      }
+    }
+    setLocalCameraStream(null);
+    updateDeviceState({ cameraActive: false });
+  }
   if (voiceBatchTimer !== null) {
     globalThis.clearInterval(voiceBatchTimer);
     voiceBatchTimer = null;
@@ -6946,6 +6988,10 @@ export async function startLiveUncappedScreenShare(
 ): Promise<void> {
   setScreenShareConfig(nextConfig);
   syncMediaQualityToWebRtcMesh();
+  if (!screenEngine?.active && !callActive()) {
+    setHoverStatusHint('Join a voice room or start a call first to share your screen.');
+    return;
+  }
   const mediaGrp = mediaGroup();
 
   if (screenEngine?.active) {
@@ -9217,6 +9263,84 @@ export function initConsoleRuntime(): () => void {
       case 'hang-up':
         hangUpCall();
         break;
+      case 'select-channel': {
+        const chId =
+          typeof action.payload === 'string'
+            ? action.payload
+            : typeof (action.payload as { channelId?: unknown } | undefined)?.channelId === 'string'
+              ? String((action.payload as { channelId: string }).channelId)
+              : '';
+        if (chId) {
+          selectChannel(chId);
+        }
+        break;
+      }
+      case 'toggle-voice-room': {
+        const roomId =
+          typeof action.payload === 'string'
+            ? action.payload
+            : typeof (action.payload as { roomId?: unknown } | undefined)?.roomId === 'string'
+              ? String((action.payload as { roomId: string }).roomId)
+              : '';
+        if (roomId) {
+          void toggleVoiceRoom(roomId);
+        }
+        break;
+      }
+      case 'set-presence': {
+        const status =
+          typeof action.payload === 'string'
+            ? (action.payload as UserPresenceStatus)
+            : ((action.payload as { status?: UserPresenceStatus } | undefined)?.status ?? 'online');
+        saveUserProfile({
+          displayName: userProfile().displayName,
+          handle: userProfile().handle,
+          presenceStatus: status,
+        });
+        break;
+      }
+      case 'set-right-tab': {
+        const tabRaw =
+          typeof action.payload === 'string'
+            ? action.payload
+            : String((action.payload as { tab?: unknown } | undefined)?.tab ?? 'members');
+        setRightPanelTab(tabRaw === 'files' ? 'files' : 'members');
+        break;
+      }
+      case 'swap-part2-vertical':
+        swapPart2VerticalOrder();
+        break;
+      case 'open-friend-dm': {
+        const handle =
+          typeof action.payload === 'string'
+            ? action.payload
+            : String((action.payload as { handle?: unknown } | undefined)?.handle ?? '');
+        if (handle) openFriendDm(handle);
+        break;
+      }
+      case 'call-friend': {
+        const handle =
+          typeof action.payload === 'string'
+            ? action.payload
+            : String((action.payload as { handle?: unknown } | undefined)?.handle ?? '');
+        if (handle) void callFriend(handle, false);
+        break;
+      }
+      case 'add-friend': {
+        const raw = action.payload as { handle?: unknown; displayName?: unknown } | string | undefined;
+        const handle = typeof raw === 'string' ? raw : String(raw?.handle ?? '');
+        const displayName = typeof raw === 'object' && raw ? String(raw.displayName ?? '') : undefined;
+        if (handle) void addFriendByInviteOrHandle(handle, displayName);
+        break;
+      }
+      case 'open-settings': {
+        const tab =
+          typeof action.payload === 'string'
+            ? (action.payload as SettingsTabId)
+            : 'audio-video';
+        openSettingsModal(tab);
+        break;
+      }
       case 'request-sync':
         popoutManager.broadcastSnapshot(buildPopoutSnapshot());
         pushActiveMediaStreamsToPopouts();
@@ -9437,10 +9561,6 @@ export {
   homeSubView,
   setHomeSubView,
   dmThreadsAll,
-  activeMagneticDragTile,
-  setActiveMagneticDragTile,
-  hoveredMagneticZone,
-  setHoveredMagneticZone,
   poppedOutWindows,
   mobileActiveTab,
   setMobileActiveTab,

@@ -964,6 +964,17 @@ export async function ipcCloseCurrentWindow(): Promise<boolean> {
   return false;
 }
 
+export async function ipcStartDragging(): Promise<void> {
+  if (isTauriRuntime()) {
+    try {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      await getCurrentWindow().startDragging();
+    } catch {
+      // Ignore if capability or platform window drag unavailable
+    }
+  }
+}
+
 export async function ipcStartResizeDragging(
   direction:
     | 'East'

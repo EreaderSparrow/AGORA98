@@ -1,13 +1,13 @@
 /* ==========================================================================
-   AGORA98 / NT98 v0.5.1 — Native OS Pop-Out Window Shell
-   - Renders popped-out `stage`, `tile`, `chat`, or `files` in its own OS window
-   - Custom top bar with [Pin On Top] (independent of Ghost Bar!), [Ghost Bar]
-     (fades to opacity 0.04 when mouse leaves, restores on hover), [_], and [↙ Dock Back]/[×]
-   - Chat popout: 0.85 IntersectionObserver emitting 'ack-viewport-receipt' for single-`✓`
-     read receipts, [Paperclip] file attach, and live BACKSPACE badge
-   - Files popout: interactive Accept & Save, Cancel, and file drop/pick controls
-   - Stage popout: voice participant cards + speaking indicators during voice-only calls
-     and Screen Share toggle ('toggle-screen')
+   AGORA98 / NT98 v0.5.2 — Native OS Pop-Out Window Shell
+   - Renders popped-out `part1`, `part2` (combined 2A + 2B), `part3`, `stage`,
+     `tile`, `chat`, or `files` in its own freely movable OS window
+   - Custom top bar with free OS drag (`data-tauri-drag-region` + `ipcStartDragging`),
+     [Pin On Top] (independent of Ghost Bar), [Ghost Bar] (fades to 0.04 opacity
+     when mouse leaves, restores on hover), [Ghost Click-Through], and [Dock Back]
+   - Part 2 popout supports vertical 2A/2B swapping (Voice/Video <-> Chat up & down)
+   - Part 3 popout enforces strict 2-tab [Members] OR [Files] view (zero Split view)
+   - Camera & Screen Share controls strictly require an active voice call first
    ========================================================================== */
 
 import {
@@ -30,6 +30,7 @@ import {
   ipcCloseCurrentWindow,
   ipcMinimizeWindow,
   ipcSetAlwaysOnTop,
+  ipcStartDragging,
   ipcStartResizeDragging,
   ipcToggleMaximizeWindow,
   isMacOsPlatform,
@@ -39,6 +40,9 @@ import type {
   EphemeralTransferDescriptor,
   PopoutPanelKind,
   PresenceMemberState,
+  RightPanelTabId,
+  ServerMemberRecord,
+  UserPresenceStatus,
 } from '../types/nt98';
 import { MediaStreamVideo } from './MediaStreamVideo';
 import { Nt98Icon } from './Nt98Icons';
@@ -92,6 +96,21 @@ function monogramOf(displayName: string, handle: string): string {
 
 const DEFAULT_SNAPSHOT: PopoutSyncSnapshot = {
   activeChannelName: '#general',
+  activeChannelId: 'general',
+  activeServerName: 'AGORA98 Server',
+  connectedVoiceRoomId: null,
+  relayLive: false,
+  localHandle: 'you',
+  localDisplayName: 'Operator',
+  localAvatarColor: '#2bd968',
+  localPresence: 'online',
+  textChannels: [],
+  voiceRooms: [],
+  voiceOccupants: [],
+  onlineMembers: [],
+  offlineMembers: [],
+  rightPanelTab: 'members',
+  mediaStageDock: 'top',
   messages: [],
   liveTypers: [],
   transfers: [],
@@ -134,6 +153,17 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
   const ackedReceiptIds = new Set<string>();
   let sendChildAction: ((type: string, payload?: unknown) => void) | null = null;
   let pinnedBeforeClickThrough = false;
+
+  const hasChatFeed = () => props.kind === 'chat' || props.kind === 'part2';
+  const followsActiveChannel = () =>
+    props.kind === 'part1' || props.kind === 'part2' || props.kind === 'part3';
+
+  const effectiveChannelId = createMemo(() => {
+    if (followsActiveChannel()) {
+      return snapshot().activeChannelId || props.targetId || 'general';
+    }
+    return props.targetId || snapshot().activeChannelId || 'general';
+  });
 
   const observePopoutMessageRow = (el: HTMLDivElement, channelId: string, messageId: string) => {
     if (!intersectionObserver) return;
@@ -282,14 +312,14 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     };
     sendChildAction('request-sync', { kind: props.kind, targetId: props.targetId });
 
-    // 0.85-threshold IntersectionObserver in detached Chat window for single-✓ read receipts
-    if (props.kind === 'chat' && typeof IntersectionObserver !== 'undefined' && logScrollRef) {
+    // 0.85-threshold IntersectionObserver in detached Chat / Part 2 window for single-✓ read receipts
+    if (hasChatFeed() && typeof IntersectionObserver !== 'undefined' && logScrollRef) {
       intersectionObserver = new IntersectionObserver(
         (entries) => {
           for (const entry of entries) {
             if (entry.isIntersecting && entry.intersectionRatio >= 0.85) {
               const target = entry.target as HTMLElement;
-              const chId = target.dataset.channelId || props.targetId;
+              const chId = target.dataset.channelId || effectiveChannelId();
               const msgId = target.dataset.messageId;
               if (chId && msgId) {
                 const key = `${chId}::${msgId}`;
@@ -362,7 +392,10 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     });
   });
 
-  const targetFeed = createMemo(() => snapshot().byTargetId?.[props.targetId]);
+  const targetFeed = createMemo(() => {
+    if (followsActiveChannel()) return undefined;
+    return snapshot().byTargetId?.[props.targetId];
+  });
   const chatChannelName = createMemo(
     () => targetFeed()?.channelName || snapshot().activeChannelName,
   );
@@ -370,31 +403,31 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
   const chatLiveTypers = createMemo(() => targetFeed()?.liveTypers ?? snapshot().liveTypers);
   const activeTransfers = createMemo(() => targetFeed()?.transfers ?? snapshot().transfers);
 
-  // Synthesize or read voice participants for voice-only Stage popout
+  const activeRightTab = createMemo<RightPanelTabId>(() =>
+    snapshot().rightPanelTab === 'files' ? 'files' : 'members',
+  );
+  const isStageFirstInPart2 = createMemo(() => snapshot().mediaStageDock !== 'bottom');
+
   const stageVoiceParticipants = createMemo<PresenceMemberState[]>(() => {
-    const ext = snapshot() as PopoutSyncSnapshot & {
-      voiceOccupants?: PresenceMemberState[];
-      localDisplayName?: string;
-      localHandle?: string;
-    };
+    const ext = snapshot();
     if (Array.isArray(ext.voiceOccupants) && ext.voiceOccupants.length > 0) {
       return ext.voiceOccupants;
     }
-    if (!snapshot().callActive) return [];
+    if (!ext.callActive) return [];
     const selfHandle = ext.localHandle || 'you';
     const selfName = ext.localDisplayName || 'You (Connected)';
     return [
       {
         handle: selfHandle,
         displayName: selfName,
-        avatarColor: '#2bd968',
+        avatarColor: ext.localAvatarColor || '#2bd968',
         online: true,
-        voiceRoomId: 'active',
-        micMuted: snapshot().micMuted,
-        speakerDeafened: snapshot().speakerDeafened,
-        cameraOn: snapshot().cameraActive,
-        screenOn: snapshot().screenActive,
-        speaking: !snapshot().micMuted,
+        voiceRoomId: ext.connectedVoiceRoomId || 'active',
+        micMuted: ext.micMuted,
+        speakerDeafened: ext.speakerDeafened,
+        cameraOn: ext.cameraActive,
+        screenOn: ext.screenActive,
+        speaking: !ext.micMuted,
         lastSeenMs: Date.now(),
       },
     ];
@@ -402,7 +435,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
 
   createEffect(() => {
     const msgCount = chatMessages().length;
-    if (props.kind === 'chat' && msgCount >= 0 && logScrollRef) {
+    if (hasChatFeed() && msgCount >= 0 && logScrollRef) {
       queueMicrotask(() => {
         if (logScrollRef) logScrollRef.scrollTop = logScrollRef.scrollHeight;
       });
@@ -413,7 +446,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     const streamSig = chatLiveTypers()
       .map((s) => `${s.senderHandle}:${s.liveText.length}:${s.cursorPos}:${s.isBackspace ? 1 : 0}`)
       .join('|');
-    if (props.kind === 'chat' && streamSig.length >= 0 && liveStreamsScrollRef) {
+    if (hasChatFeed() && streamSig.length >= 0 && liveStreamsScrollRef) {
       liveStreamsScrollRef.scrollTop = liveStreamsScrollRef.scrollHeight;
       queueMicrotask(() => {
         if (liveStreamsScrollRef) {
@@ -439,7 +472,11 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     const entries = Object.entries(streams()).filter(([tileId, st]) => {
       if (tileId.endsWith(':voice')) return false;
       const vTracks = st?.getVideoTracks?.();
-      if (Array.isArray(vTracks) && vTracks.length > 0 && vTracks.every((t) => t.readyState === 'ended')) {
+      if (
+        Array.isArray(vTracks) &&
+        vTracks.length > 0 &&
+        vTracks.every((t) => t.readyState === 'ended')
+      ) {
         return false;
       }
       return true;
@@ -464,7 +501,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     sendChildAction?.('send-file', {
       file,
       fileName: file.name,
-      channelId: props.targetId,
+      channelId: followsActiveChannel() ? effectiveChannelId() : props.targetId,
     });
   };
 
@@ -472,7 +509,11 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     e.preventDefault();
     const text = draft().trim();
     if (!text) return;
-    sendChildAction?.('send-msg', { text, channelId: props.targetId });
+    if (followsActiveChannel()) {
+      sendChildAction?.('send-msg', { text, channelId: effectiveChannelId() });
+    } else {
+      sendChildAction?.('send-msg', { text, channelId: props.targetId });
+    }
     setDraft('');
   };
 
@@ -492,6 +533,607 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     };
   });
 
+  const camDisabled = () => !snapshot().callActive && !snapshot().cameraActive;
+  const screenDisabled = () => !snapshot().callActive && !snapshot().screenActive;
+
+  /* ------------------------------------------------------------------------
+     Shared Sub-Surfaces (reused cleanly across `stage`, `chat`, `files`,
+     `part2` [combined 2A + 2B], and `part3` [Members OR Files])
+     ------------------------------------------------------------------------ */
+
+  const renderStageSurface = (inPart2 = false) => (
+    <div class={`nt98-popout-media-wrap ${inPart2 ? 'is-in-part2' : ''}`}>
+      <Show
+        when={visibleVideoStreams().length > 0}
+        fallback={
+          <Show
+            when={(props.kind === 'stage' || props.kind === 'part2') && snapshot().callActive}
+            fallback={
+              <div class="nt98-popout-waiting">
+                <strong>
+                  {inPart2 ? 'Voice & Video Stage (2A)' : props.title}
+                </strong>
+                <span>
+                  Voice &amp; Video Stage ready — join a voice room first, then turn on Camera or
+                  Screen Share to stream here.
+                </span>
+              </div>
+            }
+          >
+            <div
+              style={{
+                display: 'flex',
+                'flex-direction': 'column',
+                'justify-content': 'center',
+                gap: '10px',
+                flex: '1 1 0',
+                padding: inPart2 ? '10px 14px' : '16px',
+                'max-width': '640px',
+                width: '100%',
+                margin: '0 auto',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  'align-items': 'center',
+                  'justify-content': 'space-between',
+                  gap: '8px',
+                  'flex-wrap': 'wrap',
+                }}
+              >
+                <strong style={{ color: 'var(--nt98-ui-text-bright)', 'font-size': '0.85rem' }}>
+                  <Nt98Icon name="speaker" /> Encrypted Voice Call Active
+                </strong>
+                <span class="nt98-badge nt98-badge-green">
+                  <Nt98Icon name="lock" /> 48 kHz Opus · E2EE
+                </span>
+              </div>
+
+              <div class="nt98-stage-voice-cards">
+                <For each={stageVoiceParticipants()}>
+                  {(m) => (
+                    <div class={`nt98-stage-voice-card ${m.speaking ? 'is-speaking' : ''}`}>
+                      <span
+                        class="nt98-stage-voice-card-avatar"
+                        style={{ 'background-color': m.avatarColor || '#2bd968' }}
+                      >
+                        {monogramOf(m.displayName, m.handle)}
+                      </span>
+                      <div class="nt98-stage-voice-card-meta">
+                        <span
+                          class="nt98-ellipsis"
+                          style={{
+                            'font-size': '0.78rem',
+                            'font-weight': '700',
+                            color: 'var(--nt98-ui-text-bright)',
+                          }}
+                        >
+                          {m.displayName}
+                        </span>
+                        <span
+                          class="nt98-ellipsis"
+                          style={{
+                            'font-size': '0.68rem',
+                            color: m.micMuted
+                              ? 'var(--nt98-status-danger)'
+                              : m.speaking
+                                ? 'var(--nt98-status-accent)'
+                                : 'var(--nt98-ui-muted)',
+                          }}
+                        >
+                          {m.micMuted
+                            ? 'Mic Muted'
+                            : m.speakerDeafened
+                              ? 'Audio Deafened'
+                              : m.speaking
+                                ? 'Live Audio Active'
+                                : 'Connected'}
+                        </span>
+                      </div>
+                      <Nt98Icon name={m.micMuted ? 'mic-off' : 'mic'} />
+                    </div>
+                  )}
+                </For>
+              </div>
+
+              <Show when={snapshot().cameraActive || snapshot().screenActive}>
+                <div style={{ 'font-size': '0.72rem', color: 'var(--nt98-ui-muted)' }}>
+                  Connecting local video stream...
+                </div>
+              </Show>
+            </div>
+          </Show>
+        }
+      >
+        <div
+          class={`nt98-popout-video-grid ${visibleVideoStreams().length === 1 ? 'is-single' : ''}`}
+          data-tile-count={popoutTileCountAttr()}
+        >
+          <For each={visibleVideoStreams()}>
+            {([tileId, stream]) => (
+              <div class="nt98-popout-video-cell">
+                <MediaStreamVideo
+                  stream={stream}
+                  fit={fitMode()}
+                  muted={true}
+                  mirror={tileId === 'self:camera' && shouldMirrorCameraStream(stream)}
+                />
+                <span class="nt98-popout-tile-tag">{friendlyPopoutTileTag(tileId)}</span>
+              </div>
+            )}
+          </For>
+        </div>
+      </Show>
+
+      {/* Call Controls Bar — Camera & Screen Share require an active call first */}
+      <div class="nt98-popout-media-controls win98-outset">
+        <button
+          type="button"
+          class={`win98-btn ${fitMode() === 'cover' ? 'is-active' : ''}`}
+          aria-pressed={fitMode() === 'cover'}
+          onClick={() => setFitMode((m) => (m === 'contain' ? 'cover' : 'contain'))}
+        >
+          {fitMode() === 'contain' ? 'Fit' : 'Fill'}
+        </button>
+        <button
+          type="button"
+          class={`win98-btn ${snapshot().micMuted ? 'win98-btn-danger is-active' : ''}`}
+          aria-pressed={snapshot().micMuted}
+          onClick={() => sendChildAction?.('toggle-mic')}
+        >
+          <Nt98Icon name={snapshot().micMuted ? 'mic-off' : 'mic'} />{' '}
+          {snapshot().micMuted ? 'Unmute' : 'Mute'}
+        </button>
+        <button
+          type="button"
+          class={`win98-btn ${snapshot().speakerDeafened ? 'win98-btn-danger is-active' : ''}`}
+          aria-pressed={snapshot().speakerDeafened}
+          onClick={() => sendChildAction?.('toggle-deafen')}
+        >
+          <Nt98Icon name={snapshot().speakerDeafened ? 'speaker-off' : 'speaker'} />{' '}
+          {snapshot().speakerDeafened ? 'Undeafen' : 'Deafen'}
+        </button>
+        <button
+          type="button"
+          class={`win98-btn ${snapshot().cameraActive ? 'win98-btn-primary is-active' : ''}`}
+          disabled={camDisabled()}
+          aria-pressed={snapshot().cameraActive}
+          onClick={() => {
+            if (camDisabled()) return;
+            sendChildAction?.('toggle-cam');
+          }}
+          data-tip-title={
+            camDisabled() ? 'Join a Call First to Enable Camera' : 'Toggle Video Camera'
+          }
+          data-tip={
+            camDisabled()
+              ? 'Video calling requires an active voice call first.'
+              : 'Turn your camera on or off in the current call.'
+          }
+        >
+          <Nt98Icon name="video" /> {snapshot().cameraActive ? 'Cam On' : 'Camera'}
+        </button>
+        <button
+          type="button"
+          class={`win98-btn ${snapshot().screenActive ? 'win98-btn-amber is-active' : ''}`}
+          disabled={screenDisabled()}
+          aria-pressed={snapshot().screenActive}
+          onClick={() => {
+            if (screenDisabled()) return;
+            sendChildAction?.('toggle-screen');
+          }}
+          data-tip-title={
+            screenDisabled() ? 'Join a Call First to Share Screen' : 'Toggle Screen Share'
+          }
+          data-tip={
+            screenDisabled()
+              ? 'Screen sharing requires an active voice call first.'
+              : 'Start or stop uncapped screen sharing in the current call.'
+          }
+        >
+          <Nt98Icon name={snapshot().screenActive ? 'monitor-live' : 'monitor'} />{' '}
+          {snapshot().screenActive ? 'Stop Share' : 'Screen Share'}
+        </button>
+        <Show when={snapshot().callActive}>
+          <button
+            type="button"
+            class="win98-btn win98-btn-danger"
+            onClick={() => sendChildAction?.('hang-up')}
+          >
+            <Nt98Icon name="phone-off" /> Hang Up
+          </button>
+        </Show>
+        <Show when={inPart2}>
+          <button
+            type="button"
+            class="win98-btn"
+            aria-label="Swap Voice/Video and Chat Up or Down"
+            onClick={() => sendChildAction?.('swap-part2-vertical')}
+            data-tip-title="Swap 2A / 2B (Up & Down)"
+            data-tip="Swap the Voice/Video Stage and Chat Console vertically."
+          >
+            <Nt98Icon name={isStageFirstInPart2() ? 'chevron-down' : 'chevron-up'} size={10} />{' '}
+            Swap 2A/2B
+          </button>
+        </Show>
+      </div>
+    </div>
+  );
+
+  const renderChatSurface = () => (
+    <div
+      class="nt98-popout-chat-wrap"
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types.includes('Files')) {
+          e.preventDefault();
+          setFileDropHover(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        const next = e.relatedTarget as Node | null;
+        if (!next || !e.currentTarget.contains(next)) {
+          setFileDropHover(false);
+        }
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setFileDropHover(false);
+        forwardFileToMain(e.dataTransfer?.files?.[0]);
+      }}
+    >
+      <input
+        ref={chatFileInputRef}
+        type="file"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          forwardFileToMain(e.currentTarget.files?.[0]);
+          e.currentTarget.value = '';
+        }}
+      />
+
+      <div ref={logScrollRef} class="nt98-historic-log win98-inset">
+        <For each={chatMessages()}>
+          {(msg, idx) => (
+            <div
+              ref={(el) =>
+                observePopoutMessageRow(el, msg.channelId || effectiveChannelId(), msg.id)
+              }
+              class="nt98-msg-row"
+            >
+              <div class="nt98-msg-main">
+                <span class="nt98-msg-ts">[{msg.timestampHms}]</span>
+                <span class={`nt98-msg-handle ${msg.isSelf ? 'is-self' : ''}`}>
+                  &lt;@{msg.senderHandle}&gt;
+                </span>
+                <span class="nt98-msg-body">{msg.body}</span>
+              </div>
+              <div class="nt98-receipt-slot">
+                <Show when={msg.firstSeenHms}>
+                  <span class="nt98-single-check" tabIndex={0} aria-label="Seen on screen">
+                    <span class="nt98-receipt" aria-hidden="true">
+                      ✓
+                    </span>
+                    <div
+                      class="nt98-receipt-tooltip"
+                      classList={{ 'is-below': idx() < 2 && chatMessages().length > 2 }}
+                      role="tooltip"
+                    >
+                      <div class="nt98-receipt-tooltip-title">Seen On Screen (Encrypted)</div>
+                      <Show
+                        when={msg.seenByMembers.length > 0}
+                        fallback={
+                          <div class="nt98-receipt-member-row">
+                            <span style={{ color: 'var(--nt98-status-accent)' }}>
+                              Seen on screen
+                            </span>
+                            <span style={{ color: 'var(--nt98-ui-muted)' }}>
+                              at {msg.firstSeenHms}
+                            </span>
+                          </div>
+                        }
+                      >
+                        <For each={msg.seenByMembers}>
+                          {(entry) => (
+                            <div class="nt98-receipt-member-row">
+                              <span style={{ color: 'var(--nt98-status-accent)' }}>
+                                Seen by @{entry.reader_handle}
+                              </span>
+                              <span style={{ color: 'var(--nt98-ui-muted)' }}>
+                                at {entry.formatted_hms}
+                              </span>
+                            </div>
+                          )}
+                        </For>
+                      </Show>
+                    </div>
+                  </span>
+                </Show>
+              </div>
+            </div>
+          )}
+        </For>
+      </div>
+
+      {/* Live Preview Deck in Pop-Out */}
+      <div class="nt98-live-deck win98-inset" style={{ 'min-height': '58px', 'max-height': '116px' }}>
+        <div ref={liveStreamsScrollRef} class="nt98-live-deck-streams">
+          <Show
+            when={chatLiveTypers().length > 0}
+            fallback={
+              <div class="nt98-live-idle-placeholder">
+                Live typing preview active
+                <span class="nt98-retro-dots" aria-hidden="true">
+                  <span class="nt98-retro-dot">.</span>
+                  <span class="nt98-retro-dot">.</span>
+                  <span class="nt98-retro-dot">.</span>
+                </span>
+              </div>
+            }
+          >
+            <div class="nt98-live-streams-stack">
+              <For each={chatLiveTypers()}>
+                {(stream) => (
+                  <div class={`nt98-live-stream-line ${stream.isSelf ? 'is-self-stream' : ''}`}>
+                    <span class="nt98-live-stream-user">@{stream.senderHandle}:</span>
+                    <span>{stream.liveText}</span>
+                    <span class="nt98-retro-dots" aria-hidden="true">
+                      <span class="nt98-retro-dot">.</span>
+                      <span class="nt98-retro-dot">.</span>
+                      <span class="nt98-retro-dot">.</span>
+                    </span>
+                    <Show when={stream.isBackspace}>
+                      <span class="nt98-live-backspace-tag">BACKSPACE</span>
+                    </Show>
+                  </div>
+                )}
+              </For>
+            </div>
+          </Show>
+        </div>
+      </div>
+
+      <form class="nt98-input-bar win98-outset-thin" onSubmit={submitChat}>
+        <div class="nt98-input-field-wrap win98-inset">
+          <span class="nt98-prompt-prefix">{chatChannelName()} &gt;</span>
+          <input
+            type="text"
+            class="nt98-console-input"
+            aria-label={`Message ${chatChannelName()}`}
+            value={draft()}
+            onInput={(e) => {
+              const val = e.currentTarget.value;
+              setDraft(val);
+              sendChildAction?.('send-keystroke', {
+                text: val,
+                cursorPos: e.currentTarget.selectionStart ?? val.length,
+                channelId: effectiveChannelId(),
+              });
+            }}
+            placeholder={`Message ${chatChannelName()} (Enter to send)...`}
+            autocomplete="off"
+            spellcheck={false}
+          />
+        </div>
+
+        <button
+          type="button"
+          class="win98-btn"
+          onClick={() => chatFileInputRef?.click()}
+          aria-label="Send Encrypted File"
+          data-tip-title="Send Encrypted File (Direct P2P)"
+          data-tip="Pick any file to stream directly peer-to-peer with zero cloud storage."
+        >
+          <Nt98Icon name="paperclip" />
+        </button>
+
+        <button type="submit" class="win98-btn win98-btn-primary">
+          Send ↵
+        </button>
+      </form>
+    </div>
+  );
+
+  const renderFilesSurface = () => (
+    <div class="nt98-popout-files-wrap win98-inset">
+      <input
+        ref={filesPickerRef}
+        type="file"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          forwardFileToMain(e.currentTarget.files?.[0]);
+          e.currentTarget.value = '';
+        }}
+      />
+
+      <div class="nt98-filehub-head">
+        <strong>
+          <Nt98Icon name="folder" /> P2P File Share ({activeTransfers().length} active)
+        </strong>
+        <span class="nt98-filehub-target">→ {chatChannelName()}</span>
+      </div>
+
+      <div
+        class={`nt98-filehub-drop win98-inset ${fileDropHover() ? 'is-hover' : ''}`}
+        onDragOver={(e) => {
+          if (e.dataTransfer?.types.includes('Files')) {
+            e.preventDefault();
+            e.stopPropagation();
+            setFileDropHover(true);
+          }
+        }}
+        onDragLeave={(e) => {
+          const next = e.relatedTarget as Node | null;
+          if (!next || !e.currentTarget.contains(next)) {
+            setFileDropHover(false);
+          }
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setFileDropHover(false);
+          forwardFileToMain(e.dataTransfer?.files?.[0]);
+        }}
+      >
+        <div class="nt98-filehub-drop-title">Drag &amp; drop a file here</div>
+        <div class="nt98-filehub-drop-sub">
+          Direct peer-to-peer · end-to-end encrypted · zero cloud storage
+        </div>
+        <button
+          type="button"
+          class="win98-btn win98-btn-primary"
+          onClick={() => filesPickerRef?.click()}
+        >
+          Select File to Send (Direct P2P)
+        </button>
+      </div>
+
+      <Show
+        when={activeTransfers().length > 0}
+        fallback={
+          <div class="nt98-filehub-empty">
+            No active P2P transfers. Completed transfers vanish automatically with zero file
+            history left behind.
+          </div>
+        }
+      >
+        <div class="nt98-filehub-list" role="list" aria-label="Active file transfers">
+          <For each={activeTransfers()}>
+            {(t) => (
+              <div class="nt98-filehub-card win98-outset-thin" role="listitem">
+                <div class="nt98-filehub-card-top">
+                  <strong
+                    class="nt98-filehub-file"
+                    title={t.file_name}
+                    style={{
+                      'min-width': '0',
+                      'overflow-wrap': 'anywhere',
+                      'word-break': 'break-word',
+                    }}
+                  >
+                    {t.file_name}
+                  </strong>
+                  <span class="nt98-filehub-size">
+                    {formatBytes(t.transferred_bytes)} / {formatBytes(t.total_bytes)}
+                  </span>
+                </div>
+                <div class="nt98-filehub-phase">
+                  {phaseLabel(t)}
+                  <Show when={t.sender_handle}> · @{t.sender_handle}</Show>
+                </div>
+                <div class="nt98-filehub-bar" aria-label="Transfer progress">
+                  <div
+                    class="nt98-filehub-bar-fill"
+                    style={{ width: `${ratioPct(t).toFixed(1)}%` }}
+                  />
+                  <span class="nt98-filehub-bar-text">{ratioPct(t).toFixed(1)}%</span>
+                </div>
+                <div class="nt98-filehub-meta">
+                  <span>{t.throughput_mbps.toFixed(1)} MB/s</span>
+                  <span>
+                    {t.chunks_done ?? 0}/{t.total_chunks ?? '?'} chunks · Cache: 0 B
+                  </span>
+                </div>
+                <Show when={t.status_note}>
+                  <div class="nt98-filehub-note">{t.status_note}</div>
+                </Show>
+                <div class="nt98-filehub-actions">
+                  <Show when={t.can_accept}>
+                    <button
+                      type="button"
+                      class="win98-btn win98-btn-green"
+                      onClick={() =>
+                        sendChildAction?.('accept-transfer', {
+                          transferId: t.transfer_id,
+                          channelId: effectiveChannelId(),
+                        })
+                      }
+                    >
+                      Accept &amp; Save
+                    </button>
+                  </Show>
+                  <button
+                    type="button"
+                    class="win98-btn win98-btn-danger"
+                    onClick={() =>
+                      sendChildAction?.('abort-transfer', {
+                        transferId: t.transfer_id,
+                        channelId: effectiveChannelId(),
+                      })
+                    }
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+          </For>
+        </div>
+      </Show>
+    </div>
+  );
+
+  const renderMemberCard = (m: ServerMemberRecord) => (
+    <div
+      class={`nt98-member-row nt98-rightdock-member ${m.online ? 'is-online' : 'is-offline'} ${
+        m.speaking ? 'is-speaking' : ''
+      }`}
+    >
+      <div class="nt98-rightdock-member-main">
+        <span
+          class="nt98-member-avatar-monogram"
+          style={{ 'background-color': m.avatarColor || '#2bd968' }}
+        >
+          {monogramOf(m.displayName, m.handle)}
+        </span>
+        <span class={`nt98-dot nt98-member-presence-dot ${m.online ? 'is-online' : ''}`} />
+        <div class="nt98-member-identity">
+          <span class="nt98-rightdock-member-name">
+            {m.displayName}
+            {m.handle === snapshot().localHandle ? ' (you)' : ''}
+          </span>
+          <span class="nt98-member-handle-sub">@{m.handle}</span>
+        </div>
+        <Show when={m.handle !== snapshot().localHandle}>
+          <div class="nt98-member-quick-actions">
+            <button
+              type="button"
+              class="win98-btn nt98-rightdock-dm-btn"
+              aria-label={`Message @${m.handle}`}
+              onClick={() => sendChildAction?.('open-friend-dm', m.handle)}
+              data-tip-title={`Message @${m.handle}`}
+              data-tip="Open a private end-to-end encrypted Direct Message."
+            >
+              <Nt98Icon name="chat" />
+            </button>
+            <button
+              type="button"
+              class="win98-btn nt98-rightdock-dm-btn"
+              aria-label={`Call @${m.handle}`}
+              onClick={() => sendChildAction?.('call-friend', m.handle)}
+              data-tip-title={`Call @${m.handle}`}
+              data-tip="Start an end-to-end encrypted voice call."
+            >
+              <Nt98Icon name="phone" />
+            </button>
+            <button
+              type="button"
+              class="win98-btn nt98-rightdock-dm-btn"
+              aria-label={`Add Friend @${m.handle}`}
+              onClick={() =>
+                sendChildAction?.('add-friend', { handle: m.handle, displayName: m.displayName })
+              }
+              data-tip-title={`Send Friend Request to @${m.handle}`}
+              data-tip="Send an encrypted friend request."
+            >
+              <Nt98Icon name="user-plus" />
+            </button>
+          </div>
+        </Show>
+      </div>
+    </div>
+  );
+
   return (
     <main
       class={`nt98-popout-shell win98-window-frame ${
@@ -499,12 +1141,19 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
       } ${snapshot().reduceAnimations ? 'nt98-reduce-motion' : ''}`}
       data-theme={snapshot().themePreset}
       data-accent={snapshot().accentIntensity}
+      data-popout-kind={props.kind}
       style={popoutRootStyle()}
     >
-      {/* Sleek Custom Pop-Out Top Bar with Pin On Top & Ghost Bar */}
+      {/* Sleek Custom Pop-Out Top Bar with Free Drag, Pin On Top & Ghost Bar */}
       <header
         class={`nt98-popout-topbar ${ghostBar() ? 'is-ghost' : ''}`}
         data-tauri-drag-region
+        onMouseDown={(e) => {
+          if (e.button !== 0 || e.detail > 1) return;
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('button, input, select, textarea, a, [role="button"]')) return;
+          void ipcStartDragging();
+        }}
         onDblClick={(e) => {
           const target = e.target as HTMLElement | null;
           if (target?.closest('button')) return;
@@ -564,6 +1213,25 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
         </div>
 
         <div class="nt98-popout-topbar-actions">
+          <Show when={props.kind === 'part2'}>
+            <button
+              type="button"
+              class="win98-btn nt98-popout-btn"
+              onClick={() => sendChildAction?.('swap-part2-vertical')}
+              aria-label="Swap Voice/Video and Chat Up or Down"
+              data-tip-title="Swap 2A / 2B (Up & Down)"
+              data-tip="Swap the Voice/Video Console and Chat Console vertically."
+            >
+              <span class="nt98-btn-label-full">
+                <Nt98Icon name={isStageFirstInPart2() ? 'chevron-down' : 'chevron-up'} size={10} />{' '}
+                Swap 2A/2B
+              </span>
+              <span class="nt98-btn-label-short">
+                <Nt98Icon name={isStageFirstInPart2() ? 'chevron-down' : 'chevron-up'} size={10} />
+              </span>
+            </button>
+          </Show>
+
           <button
             type="button"
             class={`win98-btn nt98-popout-btn ${pinned() ? 'win98-btn-primary is-active' : ''}`}
@@ -708,502 +1376,261 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
 
       {/* POPOUT BODY */}
       <div class="nt98-popout-body">
-        {/* STAGE / TILE POP-OUT */}
-        <Show when={props.kind === 'stage' || props.kind === 'tile'}>
-          <div class="nt98-popout-media-wrap">
-            <Show
-              when={visibleVideoStreams().length > 0}
-              fallback={
-                <Show
-                  when={props.kind === 'stage' && snapshot().callActive}
-                  fallback={
-                    <div class="nt98-popout-waiting">
-                      <strong>{props.title}</strong>
-                      <span>
-                        Voice &amp; Video Stage ready — join a voice room or turn on Camera or
-                        Screen Share to stream here.
-                      </span>
-                    </div>
-                  }
-                >
-                  <div
-                    style={{
-                      display: 'flex',
-                      'flex-direction': 'column',
-                      'justify-content': 'center',
-                      gap: '10px',
-                      flex: '1 1 0',
-                      padding: '16px',
-                      'max-width': '620px',
-                      width: '100%',
-                      margin: '0 auto',
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: 'flex',
-                        'align-items': 'center',
-                        'justify-content': 'space-between',
-                        gap: '8px',
-                        'flex-wrap': 'wrap',
-                      }}
-                    >
-                      <strong style={{ color: 'var(--nt98-ui-text-bright)', 'font-size': '0.85rem' }}>
-                        <Nt98Icon name="speaker" /> Encrypted Voice Call Active
-                      </strong>
-                      <span class="nt98-badge nt98-badge-green">
-                        <Nt98Icon name="lock" /> 48 kHz Opus · E2EE
-                      </span>
-                    </div>
-
-                    <div class="nt98-stage-voice-cards">
-                      <For each={stageVoiceParticipants()}>
-                        {(m) => (
-                          <div class={`nt98-stage-voice-card ${m.speaking ? 'is-speaking' : ''}`}>
-                            <span
-                              class="nt98-stage-voice-card-avatar"
-                              style={{ 'background-color': m.avatarColor || '#2bd968' }}
-                            >
-                              {monogramOf(m.displayName, m.handle)}
-                            </span>
-                            <div class="nt98-stage-voice-card-meta">
-                              <span
-                                class="nt98-ellipsis"
-                                style={{
-                                  'font-size': '0.78rem',
-                                  'font-weight': '700',
-                                  color: 'var(--nt98-ui-text-bright)',
-                                }}
-                              >
-                                {m.displayName}
-                              </span>
-                              <span
-                                class="nt98-ellipsis"
-                                style={{
-                                  'font-size': '0.68rem',
-                                  color: m.micMuted
-                                    ? 'var(--nt98-status-danger)'
-                                    : m.speaking
-                                      ? 'var(--nt98-status-accent)'
-                                      : 'var(--nt98-ui-muted)',
-                                }}
-                              >
-                                {m.micMuted
-                                  ? 'Mic Muted'
-                                  : m.speakerDeafened
-                                    ? 'Audio Deafened'
-                                    : m.speaking
-                                      ? 'Live Audio Active'
-                                      : 'Connected'}
-                              </span>
-                            </div>
-                            <Nt98Icon name={m.micMuted ? 'mic-off' : 'mic'} />
-                          </div>
-                        )}
-                      </For>
-                    </div>
-
-                    <Show when={snapshot().cameraActive || snapshot().screenActive}>
-                      <div style={{ 'font-size': '0.72rem', color: 'var(--nt98-ui-muted)' }}>
-                        Connecting local video stream...
-                      </div>
-                    </Show>
-                  </div>
-                </Show>
-              }
-            >
-              <div
-                class={`nt98-popout-video-grid ${
-                  visibleVideoStreams().length === 1 ? 'is-single' : ''
-                }`}
-                data-tile-count={popoutTileCountAttr()}
-              >
-                <For each={visibleVideoStreams()}>
-                  {([tileId, stream]) => (
-                    <div class="nt98-popout-video-cell">
-                      <MediaStreamVideo
-                        stream={stream}
-                        fit={fitMode()}
-                        muted={true}
-                        mirror={tileId === 'self:camera' && shouldMirrorCameraStream(stream)}
-                      />
-                      <span class="nt98-popout-tile-tag">{friendlyPopoutTileTag(tileId)}</span>
-                    </div>
-                  )}
-                </For>
+        {/* PART 1 POP-OUT: Channels, Voice Rooms & User Hardware Dock */}
+        <Show when={props.kind === 'part1'}>
+          <div class="nt98-popout-part1-wrap">
+            <div class="nt98-server-header win98-outset-thin">
+              <div class="nt98-server-header-top">
+                <strong class="nt98-ellipsis">{snapshot().activeServerName || 'AGORA98'}</strong>
+                <span
+                  class={`nt98-dot ${snapshot().relayLive ? 'is-online' : 'is-warn'}`}
+                  aria-hidden="true"
+                />
               </div>
-            </Show>
-
-            {/* Hover Call Controls Overlay */}
-            <div class="nt98-popout-media-controls win98-outset">
-              <button
-                type="button"
-                class={`win98-btn ${fitMode() === 'cover' ? 'is-active' : ''}`}
-                aria-pressed={fitMode() === 'cover'}
-                onClick={() => setFitMode((m) => (m === 'contain' ? 'cover' : 'contain'))}
-              >
-                {fitMode() === 'contain' ? 'Fit' : 'Fill'}
-              </button>
-              <button
-                type="button"
-                class={`win98-btn ${snapshot().micMuted ? 'win98-btn-danger is-active' : ''}`}
-                aria-pressed={snapshot().micMuted}
-                onClick={() => sendChildAction?.('toggle-mic')}
-              >
-                <Nt98Icon name={snapshot().micMuted ? 'mic-off' : 'mic'} />{' '}
-                {snapshot().micMuted ? 'Unmute' : 'Mute'}
-              </button>
-              <button
-                type="button"
-                class={`win98-btn ${snapshot().speakerDeafened ? 'win98-btn-danger is-active' : ''}`}
-                aria-pressed={snapshot().speakerDeafened}
-                onClick={() => sendChildAction?.('toggle-deafen')}
-              >
-                <Nt98Icon name={snapshot().speakerDeafened ? 'speaker-off' : 'speaker'} />{' '}
-                {snapshot().speakerDeafened ? 'Undeafen' : 'Deafen'}
-              </button>
-              <button
-                type="button"
-                class={`win98-btn ${snapshot().cameraActive ? 'win98-btn-primary is-active' : ''}`}
-                aria-pressed={snapshot().cameraActive}
-                onClick={() => sendChildAction?.('toggle-cam')}
-              >
-                <Nt98Icon name="video" /> {snapshot().cameraActive ? 'Cam On' : 'Camera'}
-              </button>
-              <button
-                type="button"
-                class={`win98-btn ${snapshot().screenActive ? 'win98-btn-amber is-active' : ''}`}
-                aria-pressed={snapshot().screenActive}
-                onClick={() => sendChildAction?.('toggle-screen')}
-              >
-                <Nt98Icon name={snapshot().screenActive ? 'monitor-live' : 'monitor'} />{' '}
-                {snapshot().screenActive ? 'Stop Share' : 'Screen Share'}
-              </button>
-              <Show when={snapshot().callActive}>
-                <button
-                  type="button"
-                  class="win98-btn win98-btn-danger"
-                  onClick={() => sendChildAction?.('hang-up')}
-                >
-                  <Nt98Icon name="phone-off" /> Hang Up
-                </button>
-              </Show>
             </div>
-          </div>
-        </Show>
 
-        {/* CHAT POP-OUT */}
-        <Show when={props.kind === 'chat'}>
-          <div
-            class="nt98-popout-chat-wrap"
-            onDragOver={(e) => {
-              if (e.dataTransfer?.types.includes('Files')) {
-                e.preventDefault();
-                setFileDropHover(true);
-              }
-            }}
-            onDragLeave={(e) => {
-              const next = e.relatedTarget as Node | null;
-              if (!next || !e.currentTarget.contains(next)) {
-                setFileDropHover(false);
-              }
-            }}
-            onDrop={(e) => {
-              e.preventDefault();
-              setFileDropHover(false);
-              forwardFileToMain(e.dataTransfer?.files?.[0]);
-            }}
-          >
-            <input
-              ref={chatFileInputRef}
-              type="file"
-              style={{ display: 'none' }}
-              onChange={(e) => {
-                forwardFileToMain(e.currentTarget.files?.[0]);
-                e.currentTarget.value = '';
-              }}
-            />
-
-            <div ref={logScrollRef} class="nt98-historic-log win98-inset">
-              <For each={chatMessages()}>
-                {(msg, idx) => (
-                  <div
-                    ref={(el) =>
-                      observePopoutMessageRow(el, msg.channelId || props.targetId, msg.id)
-                    }
-                    class="nt98-msg-row"
+            <div class="nt98-popout-part1-scroll win98-inset">
+              <div class="nt98-sidebar-section-header">
+                <span># TEXT CHANNELS</span>
+              </div>
+              <For each={snapshot().textChannels ?? []}>
+                {(ch) => (
+                  <button
+                    type="button"
+                    class={`nt98-channel-item ${
+                      snapshot().activeChannelId === ch.id ? 'is-active' : ''
+                    }`}
+                    onClick={() => sendChildAction?.('select-channel', ch.id)}
                   >
-                    <div class="nt98-msg-main">
-                      <span class="nt98-msg-ts">[{msg.timestampHms}]</span>
-                      <span class={`nt98-msg-handle ${msg.isSelf ? 'is-self' : ''}`}>
-                        &lt;@{msg.senderHandle}&gt;
-                      </span>
-                      <span class="nt98-msg-body">{msg.body}</span>
-                    </div>
-                    <div class="nt98-receipt-slot">
-                      <Show when={msg.firstSeenHms}>
-                        <span class="nt98-single-check" tabIndex={0} aria-label="Seen on screen">
-                          <span class="nt98-receipt" aria-hidden="true">
-                            ✓
-                          </span>
-                          <div
-                            class="nt98-receipt-tooltip"
-                            classList={{ 'is-below': idx() < 2 && chatMessages().length > 2 }}
-                            role="tooltip"
-                          >
-                            <div class="nt98-receipt-tooltip-title">Seen On Screen (Encrypted)</div>
-                            <Show
-                              when={msg.seenByMembers.length > 0}
-                              fallback={
-                                <div class="nt98-receipt-member-row">
-                                  <span style={{ color: 'var(--nt98-status-accent)' }}>
-                                    Seen on screen
-                                  </span>
-                                  <span style={{ color: 'var(--nt98-ui-muted)' }}>
-                                    at {msg.firstSeenHms}
-                                  </span>
-                                </div>
-                              }
-                            >
-                              <For each={msg.seenByMembers}>
-                                {(entry) => (
-                                  <div class="nt98-receipt-member-row">
-                                    <span style={{ color: 'var(--nt98-status-accent)' }}>
-                                      Seen by @{entry.reader_handle}
-                                    </span>
-                                    <span style={{ color: 'var(--nt98-ui-muted)' }}>
-                                      at {entry.formatted_hms}
-                                    </span>
-                                  </div>
-                                )}
-                              </For>
-                            </Show>
-                          </div>
-                        </span>
-                      </Show>
-                    </div>
-                  </div>
+                    <span class="nt98-ellipsis"># {ch.name}</span>
+                  </button>
                 )}
+              </For>
+
+              <div class="nt98-sidebar-section-header" style={{ 'margin-top': '10px' }}>
+                <span>VOICE ROOMS</span>
+                <Show when={snapshot().connectedVoiceRoomId}>
+                  <button
+                    type="button"
+                    class="win98-btn win98-btn-danger nt98-tile-btn"
+                    onClick={() => sendChildAction?.('hang-up')}
+                  >
+                    Disconnect
+                  </button>
+                </Show>
+              </div>
+              <For each={snapshot().voiceRooms ?? []}>
+                {(vr) => {
+                  const isConnected = () => snapshot().connectedVoiceRoomId === vr.id;
+                  return (
+                    <button
+                      type="button"
+                      class={`nt98-channel-item ${isConnected() ? 'is-active' : ''}`}
+                      onClick={() => sendChildAction?.('toggle-voice-room', vr.id)}
+                    >
+                      <span
+                        class="nt98-ellipsis"
+                        style={{ display: 'inline-flex', 'align-items': 'center', gap: '5px' }}
+                      >
+                        <Nt98Icon name="speaker" /> {vr.name}
+                      </span>
+                      <span class={`nt98-badge ${isConnected() ? 'nt98-badge-green' : ''}`}>
+                        {isConnected() ? 'LIVE' : vr.occupantCount > 0 ? vr.occupantCount : 'Join'}
+                      </span>
+                    </button>
+                  );
+                }}
               </For>
             </div>
 
-            {/* Live Preview Deck in Pop-Out */}
-            <div class="nt98-live-deck win98-inset" style={{ 'min-height': '64px', 'max-height': '120px' }}>
-              <div ref={liveStreamsScrollRef} class="nt98-live-deck-streams">
-                <Show
-                  when={chatLiveTypers().length > 0}
-                  fallback={
-                    <div class="nt98-live-idle-placeholder">
-                      Live typing preview active
-                      <span class="nt98-retro-dots" aria-hidden="true">
-                        <span class="nt98-retro-dot">.</span>
-                        <span class="nt98-retro-dot">.</span>
-                        <span class="nt98-retro-dot">.</span>
-                      </span>
-                    </div>
+            {/* Bottom User Profile & Call-Gated Hardware Dock */}
+            <div class="nt98-user-dock win98-outset-thin">
+              <div class="nt98-user-dock-profile">
+                <span
+                  class="nt98-avatar-badge"
+                  style={{ 'background-color': snapshot().localAvatarColor || '#2bd968' }}
+                >
+                  {monogramOf(snapshot().localDisplayName || '', snapshot().localHandle || '')}
+                </span>
+                <div class="nt98-user-dock-meta">
+                  <strong class="nt98-ellipsis">{snapshot().localDisplayName || 'Operator'}</strong>
+                  <div style={{ display: 'flex', 'align-items': 'center', gap: '4px' }}>
+                    <span class="nt98-ellipsis" style={{ 'font-size': '0.66rem', color: 'var(--nt98-ui-muted)' }}>
+                      @{snapshot().localHandle || 'you'}
+                    </span>
+                    <select
+                      class="nt98-select"
+                      aria-label="Presence Status"
+                      style={{ padding: '1px 18px 1px 4px', 'font-size': '0.66rem' }}
+                      value={snapshot().localPresence || 'online'}
+                      onChange={(e) =>
+                        sendChildAction?.(
+                          'set-presence',
+                          e.currentTarget.value as UserPresenceStatus,
+                        )
+                      }
+                    >
+                      <option value="online">Online</option>
+                      <option value="idle">Idle</option>
+                      <option value="dnd">Do Not Disturb</option>
+                      <option value="invisible">Invisible</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              <div class="nt98-user-dock-controls">
+                <button
+                  type="button"
+                  class={`win98-btn ${snapshot().micMuted ? 'win98-btn-danger is-active' : ''}`}
+                  aria-label={snapshot().micMuted ? 'Unmute Microphone' : 'Mute Microphone'}
+                  onClick={() => sendChildAction?.('toggle-mic')}
+                >
+                  <Nt98Icon name={snapshot().micMuted ? 'mic-off' : 'mic'} />
+                </button>
+                <button
+                  type="button"
+                  class={`win98-btn ${snapshot().speakerDeafened ? 'win98-btn-danger is-active' : ''}`}
+                  aria-label={snapshot().speakerDeafened ? 'Undeafen Audio' : 'Deafen Audio'}
+                  onClick={() => sendChildAction?.('toggle-deafen')}
+                >
+                  <Nt98Icon name={snapshot().speakerDeafened ? 'speaker-off' : 'speaker'} />
+                </button>
+                <button
+                  type="button"
+                  class={`win98-btn ${snapshot().cameraActive ? 'win98-btn-primary is-active' : ''}`}
+                  disabled={camDisabled()}
+                  aria-label="Toggle Video Camera"
+                  onClick={() => {
+                    if (camDisabled()) return;
+                    sendChildAction?.('toggle-cam');
+                  }}
+                  data-tip-title={
+                    camDisabled() ? 'Join a Call First to Enable Camera' : 'Toggle Video Camera'
+                  }
+                  data-tip={
+                    camDisabled()
+                      ? 'Video calling requires an active voice call first.'
+                      : 'Turn your camera on or off in the active call.'
                   }
                 >
-                  <div class="nt98-live-streams-stack">
-                    <For each={chatLiveTypers()}>
-                      {(stream) => (
-                        <div class={`nt98-live-stream-line ${stream.isSelf ? 'is-self-stream' : ''}`}>
-                          <span class="nt98-live-stream-user">@{stream.senderHandle}:</span>
-                          <span>{stream.liveText}</span>
-                          <span class="nt98-retro-dots" aria-hidden="true">
-                            <span class="nt98-retro-dot">.</span>
-                            <span class="nt98-retro-dot">.</span>
-                            <span class="nt98-retro-dot">.</span>
-                          </span>
-                          <Show when={stream.isBackspace}>
-                            <span class="nt98-live-backspace-tag">BACKSPACE</span>
-                          </Show>
-                        </div>
-                      )}
-                    </For>
-                  </div>
-                </Show>
+                  <Nt98Icon name={snapshot().cameraActive ? 'video' : 'video-off'} />
+                </button>
+                <button
+                  type="button"
+                  class={`win98-btn ${snapshot().screenActive ? 'win98-btn-amber is-active' : ''}`}
+                  disabled={screenDisabled()}
+                  aria-label="Toggle Screen Share"
+                  onClick={() => {
+                    if (screenDisabled()) return;
+                    sendChildAction?.('toggle-screen');
+                  }}
+                  data-tip-title={
+                    screenDisabled() ? 'Join a Call First to Share Screen' : 'Toggle Screen Share'
+                  }
+                  data-tip={
+                    screenDisabled()
+                      ? 'Screen sharing requires an active voice call first.'
+                      : 'Start or stop uncapped screen sharing in the active call.'
+                  }
+                >
+                  <Nt98Icon name={snapshot().screenActive ? 'monitor-live' : 'monitor'} />
+                </button>
+                <button
+                  type="button"
+                  class="win98-btn"
+                  aria-label="Open Settings"
+                  onClick={() => sendChildAction?.('open-settings', 'audio-video')}
+                >
+                  <Nt98Icon name="settings" />
+                </button>
               </div>
             </div>
-
-            <form class="nt98-input-bar win98-outset-thin" onSubmit={submitChat}>
-              <div class="nt98-input-field-wrap win98-inset">
-                <span class="nt98-prompt-prefix">{chatChannelName()} &gt;</span>
-                <input
-                  type="text"
-                  class="nt98-console-input"
-                  aria-label={`Message ${chatChannelName()}`}
-                  value={draft()}
-                  onInput={(e) => {
-                    const val = e.currentTarget.value;
-                    setDraft(val);
-                    sendChildAction?.('send-keystroke', {
-                      text: val,
-                      cursorPos: e.currentTarget.selectionStart ?? val.length,
-                      channelId: props.targetId,
-                    });
-                  }}
-                  placeholder={`Message ${chatChannelName()} (Enter to send)...`}
-                  autocomplete="off"
-                  spellcheck={false}
-                />
-              </div>
-
-              <button
-                type="button"
-                class="win98-btn"
-                onClick={() => chatFileInputRef?.click()}
-                aria-label="Send Encrypted File"
-                data-tip-title="Send Encrypted File (Direct P2P)"
-                data-tip="Pick any file to stream directly peer-to-peer with zero cloud storage."
-              >
-                <Nt98Icon name="paperclip" />
-              </button>
-
-              <button type="submit" class="win98-btn win98-btn-primary">
-                Send ↵
-              </button>
-            </form>
           </div>
         </Show>
 
-        {/* FILES POP-OUT */}
-        <Show when={props.kind === 'files'}>
-          <div class="nt98-popout-files-wrap win98-inset">
-            <input
-              ref={filesPickerRef}
-              type="file"
-              style={{ display: 'none' }}
-              onChange={(e) => {
-                forwardFileToMain(e.currentTarget.files?.[0]);
-                e.currentTarget.value = '';
-              }}
-            />
-
-            <div class="nt98-filehub-head">
-              <strong>
-                <Nt98Icon name="folder" /> P2P File Share ({activeTransfers().length} active)
-              </strong>
-              <span class="nt98-filehub-target">→ {chatChannelName()}</span>
-            </div>
-
+        {/* PART 2 POP-OUT: Combined Voice/Video (2A) + Chat (2B) with Vertical Up/Down Swap */}
+        <Show when={props.kind === 'part2'}>
+          <div
+            class="nt98-popout-part2-wrap"
+            data-dock={snapshot().mediaStageDock || 'top'}
+          >
             <div
-              class={`nt98-filehub-drop win98-inset ${fileDropHover() ? 'is-hover' : ''}`}
-              onDragOver={(e) => {
-                if (e.dataTransfer?.types.includes('Files')) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setFileDropHover(true);
-                }
-              }}
-              onDragLeave={(e) => {
-                const next = e.relatedTarget as Node | null;
-                if (!next || !e.currentTarget.contains(next)) {
-                  setFileDropHover(false);
-                }
-              }}
-              onDrop={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                setFileDropHover(false);
-                forwardFileToMain(e.dataTransfer?.files?.[0]);
-              }}
+              class="nt98-popout-part2-stage"
+              style={{ order: isStageFirstInPart2() ? 0 : 2 }}
             >
-              <div class="nt98-filehub-drop-title">Drag &amp; drop a file here</div>
-              <div class="nt98-filehub-drop-sub">
-                Direct peer-to-peer · end-to-end encrypted · zero cloud storage
-              </div>
+              {renderStageSurface(true)}
+            </div>
+            <div
+              class="nt98-popout-part2-chat"
+              style={{ order: isStageFirstInPart2() ? 1 : 0 }}
+            >
+              {renderChatSurface()}
+            </div>
+          </div>
+        </Show>
+
+        {/* PART 3 POP-OUT: Strict Two-Tab Members OR Files (Zero Split View) */}
+        <Show when={props.kind === 'part3'}>
+          <div class="nt98-popout-part3-wrap">
+            <div class="nt98-rightdock-tabs win98-outset-thin" style={{ padding: '3px' }}>
               <button
                 type="button"
-                class="win98-btn win98-btn-primary"
-                onClick={() => filesPickerRef?.click()}
+                class={`win98-btn nt98-rightdock-tab ${
+                  activeRightTab() === 'members' ? 'win98-btn-primary is-active' : ''
+                }`}
+                aria-pressed={activeRightTab() === 'members'}
+                onClick={() => sendChildAction?.('set-right-tab', 'members')}
               >
-                Select File to Send (Direct P2P)
+                <Nt98Icon name="users" /> Members ({(snapshot().onlineMembers?.length ?? 0) + (snapshot().offlineMembers?.length ?? 0)})
+              </button>
+              <button
+                type="button"
+                class={`win98-btn nt98-rightdock-tab ${
+                  activeRightTab() === 'files' ? 'win98-btn-primary is-active' : ''
+                }`}
+                aria-pressed={activeRightTab() === 'files'}
+                onClick={() => sendChildAction?.('set-right-tab', 'files')}
+              >
+                <Nt98Icon name="folder" /> Files ({activeTransfers().length})
               </button>
             </div>
 
-            <Show
-              when={activeTransfers().length > 0}
-              fallback={
-                <div class="nt98-filehub-empty">
-                  No active P2P transfers. Completed transfers vanish automatically with zero file
-                  history left behind.
+            <Show when={activeRightTab() === 'members'} fallback={renderFilesSurface()}>
+              <div class="nt98-member-list-scroll win98-inset" style={{ flex: '1 1 0', 'min-height': 0, padding: '6px' }}>
+                <div class="nt98-member-group-header">
+                  ONLINE — {snapshot().onlineMembers?.length ?? 0}
                 </div>
-              }
-            >
-              <div class="nt98-filehub-list" role="list" aria-label="Active file transfers">
-                <For each={activeTransfers()}>
-                  {(t) => (
-                    <div class="nt98-filehub-card win98-outset-thin" role="listitem">
-                      <div class="nt98-filehub-card-top">
-                        <strong
-                          class="nt98-filehub-file"
-                          title={t.file_name}
-                          style={{
-                            'min-width': '0',
-                            'overflow-wrap': 'anywhere',
-                            'word-break': 'break-word',
-                          }}
-                        >
-                          {t.file_name}
-                        </strong>
-                        <span class="nt98-filehub-size">
-                          {formatBytes(t.transferred_bytes)} / {formatBytes(t.total_bytes)}
-                        </span>
-                      </div>
-                      <div class="nt98-filehub-phase">
-                        {phaseLabel(t)}
-                        <Show when={t.sender_handle}> · @{t.sender_handle}</Show>
-                      </div>
-                      <div class="nt98-filehub-bar" aria-label="Transfer progress">
-                        <div
-                          class="nt98-filehub-bar-fill"
-                          style={{ width: `${ratioPct(t).toFixed(1)}%` }}
-                        />
-                        <span class="nt98-filehub-bar-text">{ratioPct(t).toFixed(1)}%</span>
-                      </div>
-                      <div class="nt98-filehub-meta">
-                        <span>{t.throughput_mbps.toFixed(1)} MB/s</span>
-                        <span>
-                          {t.chunks_done ?? 0}/{t.total_chunks ?? '?'} chunks · Cache: 0 B
-                        </span>
-                      </div>
-                      <Show when={t.status_note}>
-                        <div class="nt98-filehub-note">{t.status_note}</div>
-                      </Show>
-                      <div class="nt98-filehub-actions">
-                        <Show when={t.can_accept}>
-                          <button
-                            type="button"
-                            class="win98-btn win98-btn-green"
-                            onClick={() =>
-                              sendChildAction?.('accept-transfer', {
-                                transferId: t.transfer_id,
-                                channelId: props.targetId,
-                              })
-                            }
-                          >
-                            Accept &amp; Save
-                          </button>
-                        </Show>
-                        <button
-                          type="button"
-                          class="win98-btn win98-btn-danger"
-                          onClick={() =>
-                            sendChildAction?.('abort-transfer', {
-                              transferId: t.transfer_id,
-                              channelId: props.targetId,
-                            })
-                          }
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  )}
+                <For each={snapshot().onlineMembers ?? []}>
+                  {(m) => renderMemberCard(m)}
                 </For>
+
+                <Show when={(snapshot().offlineMembers?.length ?? 0) > 0}>
+                  <div class="nt98-member-group-header is-offline-group">
+                    OFFLINE — {snapshot().offlineMembers?.length ?? 0}
+                  </div>
+                  <For each={snapshot().offlineMembers ?? []}>
+                    {(m) => renderMemberCard(m)}
+                  </For>
+                </Show>
               </div>
             </Show>
           </div>
+        </Show>
+
+        {/* INDIVIDUAL STAGE / TILE POP-OUT */}
+        <Show when={props.kind === 'stage' || props.kind === 'tile'}>
+          {renderStageSurface(false)}
+        </Show>
+
+        {/* INDIVIDUAL CHAT POP-OUT */}
+        <Show when={props.kind === 'chat'}>
+          {renderChatSurface()}
+        </Show>
+
+        {/* INDIVIDUAL FILES POP-OUT */}
+        <Show when={props.kind === 'files'}>
+          {renderFilesSurface()}
         </Show>
       </div>
 

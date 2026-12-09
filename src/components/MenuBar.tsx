@@ -26,6 +26,8 @@ import {
   hasAnyServer,
   hasCompletedProfileSetup,
   layoutConfig,
+  moveWorkspaceColumnToSlot,
+  normalizeColumnOrder,
   openGettingStartedModal,
   openSettingsModal,
   popOutPanelToOsWindow,
@@ -49,6 +51,7 @@ import {
   setUiScale,
   settingsModalOpen,
   sidetoneEnabled,
+  swapPart2VerticalOrder,
   toggleMicMute,
   toggleSpeakerDeafen,
   toggleTraySuspension,
@@ -129,11 +132,8 @@ const LAYOUT_PRESETS: Array<{
 ];
 
 const DOCK_MODES: Array<{ mode: MediaStageDockMode; label: string }> = [
-  { mode: 'top', label: 'Dock Media Stage: Top' },
-  { mode: 'bottom', label: 'Dock Media Stage: Bottom' },
-  { mode: 'left', label: 'Dock Media Stage: Left' },
-  { mode: 'right', label: 'Dock Media Stage: Right' },
-  { mode: 'floating', label: 'Float Media Stage Window' },
+  { mode: 'top', label: 'Section 2: Voice & Video on Top · Chat on Bottom' },
+  { mode: 'bottom', label: 'Section 2: Chat on Top · Voice & Video on Bottom' },
 ];
 
 const UI_SCALE_PRESETS: Array<{ value: number; label: string }> = [
@@ -634,7 +634,7 @@ export const MenuBar: Component = () => {
                     hint={layoutConfig().mediaStageDock === d.mode ? 'Active' : ''}
                     checked={layoutConfig().mediaStageDock === d.mode}
                     tipTitle={d.label}
-                    tip="Choose where the active voice, camera, and screen-share stage docks during calls."
+                    tip="Swap Section 2A and 2B vertically (Voice/Video vs Chat)."
                     onSelect={() =>
                       closeAndRun(() =>
                         updateLayoutConfig({ mediaStageDock: d.mode, preset: 'custom' }),
@@ -642,17 +642,107 @@ export const MenuBar: Component = () => {
                     }
                   />
                 ))}
+                <MenuItem
+                  title="Swap Section 2A / 2B (Up ↔ Down)"
+                  sub="Flip Chat and Voice/Video vertically"
+                  hint="⇅"
+                  tipTitle="Swap Section 2A / 2B"
+                  tip="Swap the vertical position of Chat and Voice/Video in Section 2."
+                  onSelect={() => closeAndRun(() => swapPart2VerticalOrder())}
+                />
+                <div class="nt98-menu-sep" />
+                <MenuItem
+                  title="Move Part 1 (Channels & Controls) → Left / Middle / Right"
+                  sub={`Currently in ${['Left', 'Middle', 'Right'][normalizeColumnOrder(layoutConfig().columnOrder).indexOf('part1')]} slot`}
+                  hint="Cycle"
+                  tipTitle="Cycle Part 1 Column"
+                  tip="Move Part 1 (Channels, Voice Rooms & Hardware Dock) to the next column slot."
+                  onSelect={() =>
+                    closeAndRun(() => {
+                      const cur = normalizeColumnOrder(layoutConfig().columnOrder).indexOf('part1');
+                      moveWorkspaceColumnToSlot('part1', ((cur + 1) % 3) as 0 | 1 | 2);
+                    })
+                  }
+                />
+                <MenuItem
+                  title="Move Part 2 (Chat & Voice/Video) → Left / Middle / Right"
+                  sub={`Currently in ${['Left', 'Middle', 'Right'][normalizeColumnOrder(layoutConfig().columnOrder).indexOf('part2')]} slot`}
+                  hint="Cycle"
+                  tipTitle="Cycle Part 2 Column"
+                  tip="Move Part 2 (Chat & Voice/Video Console) to the next column slot."
+                  onSelect={() =>
+                    closeAndRun(() => {
+                      const cur = normalizeColumnOrder(layoutConfig().columnOrder).indexOf('part2');
+                      moveWorkspaceColumnToSlot('part2', ((cur + 1) % 3) as 0 | 1 | 2);
+                    })
+                  }
+                />
+                <MenuItem
+                  title="Move Part 3 (Members / Files) → Left / Middle / Right"
+                  sub={`Currently in ${['Left', 'Middle', 'Right'][normalizeColumnOrder(layoutConfig().columnOrder).indexOf('part3')]} slot`}
+                  hint="Cycle"
+                  tipTitle="Cycle Part 3 Column"
+                  tip="Move Part 3 (Members / Files) to the next column slot."
+                  onSelect={() =>
+                    closeAndRun(() => {
+                      const cur = normalizeColumnOrder(layoutConfig().columnOrder).indexOf('part3');
+                      moveWorkspaceColumnToSlot('part3', ((cur + 1) % 3) as 0 | 1 | 2);
+                    })
+                  }
+                />
                 <div class="nt98-menu-sep" />
                 <MenuItem
                   title={
                     <>
-                      <Nt98Icon name="popout" /> Pop Out Active Chat Window
+                      <Nt98Icon name="popout" /> Pop Out Part 1 (Channels &amp; Controls)
+                    </>
+                  }
+                  sub="Freely movable OS window with Pin On Top & Ghost Bar"
+                  hint="Pop Out"
+                  tipTitle="Pop Out Part 1"
+                  tip="Detach Channels, Voice Rooms, and Hardware Controls into an OS window."
+                  onSelect={() =>
+                    closeAndRun(() =>
+                      void popOutPanelToOsWindow(
+                        'part1',
+                        'main',
+                        `AGORA98 ${activeServer().name || 'Channels & Controls'}`,
+                      ),
+                    )
+                  }
+                />
+                <MenuItem
+                  title={
+                    <>
+                      <Nt98Icon name="popout" /> Pop Out Part 2 Together (Chat + Voice/Video)
+                    </>
+                  }
+                  sub="Combined Chat + Stage OS window with vertical swap"
+                  hint="Pop Out"
+                  tipTitle="Pop Out Part 2 (All)"
+                  tip="Detach both Chat and Voice/Video together in one OS window."
+                  onSelect={() =>
+                    closeAndRun(() => {
+                      const ch = activeChannel();
+                      const label = ch.id.startsWith('dm:') ? ch.name : `#${ch.name || 'chat'}`;
+                      void popOutPanelToOsWindow(
+                        'part2',
+                        ch.id || 'general',
+                        `AGORA98 ${label} + Voice/Video`,
+                      );
+                    })
+                  }
+                />
+                <MenuItem
+                  title={
+                    <>
+                      <Nt98Icon name="popout" /> Pop Out Active Chat Only (Part 2B)
                     </>
                   }
                   sub="Separate always-on-top OS window with Ghost Bar"
                   hint="Pop Out"
                   tipTitle="Pop Out Chat"
-                  tip="Detach the active channel or private DM into its own OS window."
+                  tip="Detach just the active channel or private DM chat into its own OS window."
                   onSelect={() =>
                     closeAndRun(() => {
                       const ch = activeChannel();
@@ -664,41 +754,39 @@ export const MenuBar: Component = () => {
                 <MenuItem
                   title={
                     <>
-                      <Nt98Icon name="popout" /> Pop Out P2P File Share Window
+                      <Nt98Icon name="popout" /> Pop Out Voice &amp; Video Stage Only (Part 2A)
                     </>
                   }
-                  sub="Separate zero-cache transfer monitor"
+                  sub="Pin active call video over games"
                   hint="Pop Out"
-                  tipTitle="Pop Out File Share"
-                  tip="Detach P2P File Share into its own OS window."
+                  tipTitle="Pop Out Media Stage"
+                  tip="Detach just the Voice & Video Stage into its own OS window."
+                  onSelect={() =>
+                    closeAndRun(() =>
+                      void popOutPanelToOsWindow('stage', 'main', 'AGORA98 Voice & Video Stage'),
+                    )
+                  }
+                />
+                <MenuItem
+                  title={
+                    <>
+                      <Nt98Icon name="popout" /> Pop Out Part 3 (Members &amp; Files)
+                    </>
+                  }
+                  sub="Separate Members / P2P File Share OS window"
+                  hint="Pop Out"
+                  tipTitle="Pop Out Part 3"
+                  tip="Detach Members & P2P File Share into its own OS window."
                   onSelect={() =>
                     closeAndRun(() =>
                       void popOutPanelToOsWindow(
-                        'files',
+                        'part3',
                         activeChannel()?.id || 'files',
-                        'AGORA98 P2P File Share',
+                        'AGORA98 Members & P2P Files',
                       ),
                     )
                   }
                 />
-                <Show when={callActive()}>
-                  <MenuItem
-                    title={
-                      <>
-                        <Nt98Icon name="popout" /> Pop Out Active Call Stage
-                      </>
-                    }
-                    sub="Pin active call video over games"
-                    hint="Pop Out"
-                    tipTitle="Pop Out Media Stage"
-                    tip="Detach the active call stage into its own OS window."
-                    onSelect={() =>
-                      closeAndRun(() =>
-                        void popOutPanelToOsWindow('stage', 'main', 'AGORA98 Voice & Video Stage'),
-                      )
-                    }
-                  />
-                </Show>
                 <Show when={poppedOutWindows().length > 0}>
                   <MenuItem
                     title={

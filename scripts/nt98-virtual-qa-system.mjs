@@ -968,7 +968,7 @@ app.run()
 
 async function runMacosWkWebViewSuite({ relayUrl, realCapture, log }) {
   if (process.platform !== 'darwin') return { skipped: 'not macOS' };
-  const swiftBin = ensureSwiftWkWebViewRunner();
+  const swiftBin = realCapture ? null : ensureSwiftWkWebViewRunner();
   if (swiftBin) {
     return runBrowserEngineSuite({
       name: 'macos-wkwebview',

@@ -71,15 +71,11 @@ describe('Phase 12 — Call Theater Overhaul, Media/WebRTC Fixes, Friend Request
     const stageSrc = rd('src/components/LiveVoiceScreenDeck.tsx');
     const popoutSrc = rd('src/components/PopoutShell.tsx');
 
-    // 1. Call Theater Mode wired on both Server & DM views
-    assert.match(css, /\.nt98-dock-center\.is-call-theater\s*\{[\s\S]*?flex-direction:\s*row/);
-    assert.match(css, /\.nt98-dock-center\.is-call-theater\s*>\s*\.nt98-dock-stage/);
-    assert.match(
-      css,
-      /\.nt98-dock-center\.is-call-theater\.is-chat-collapsed\s*>\s*\.nt98-dock-chat/,
-    );
-    assert.match(appSrc, /isCallTheater\(\)\s*\?\s*'is-call-theater'/);
-    assert.match(homeSrc, /isCallTheater\(\)\s*\?\s*'is-call-theater'/);
+    // 1. Vertical Section 2 (2A Voice/Video + 2B Chat) stack wired on both Server & DM views
+    assert.match(css, /\.nt98-dock-center\s*\{[\s\S]*?flex-direction:\s*column/);
+    assert.doesNotMatch(css, /\.nt98-dock-center\.is-call-theater/);
+    assert.match(appSrc, /data-dock=\{dock\(\)\}/);
+    assert.match(homeSrc, /data-dock=\{dock\(\)\}/);
 
     // 2. Stage bottom call controls bar ONLY when popped out
     assert.doesNotMatch(stageSrc, /renderCallControlsToolbar/);

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.5.2)'
+        description: 'Release tag (e.g. v0.5.3)'
         required: false
-        default: 'v0.5.2'
+        default: 'v0.5.3'
 
 permissions:
   contents: write
@@ -397,5 +397,5 @@ jobs:
           } > checksum-stage/COMBINED_RELEASE_NOTES.md
           gh release edit "${RELEASE_TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "AGORA98 (NT98) ${RELEASE_TAG} — Full-Stack Unification, 3-Tab Mobile Shell, Pairwise E2EE & AudioWorklet WebRTC" \
+            --title "AGORA98 (NT98) ${RELEASE_TAG} — Modular 3-Column & Pop-Out Layout, macOS Live Video Fix & Status Bar Symmetry" \
             --notes-file checksum-stage/COMBINED_RELEASE_NOTES.md

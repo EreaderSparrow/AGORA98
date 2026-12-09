@@ -169,6 +169,23 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
     const el = videoEl();
     if (!el || !el.srcObject) return;
     reportIntrinsicSize();
+    // SolidJS executes `ref={setVideoEl}` before inserting `<Show>` children into the document;
+    // Apple WKWebView drops `play()` calls made while `!el.isConnected`, so defer until connected!
+    if (typeof el.isConnected === 'boolean' && !el.isConnected) {
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          const cur = videoEl();
+          if (cur && cur.srcObject) {
+            reportIntrinsicSize();
+            void cur.play().catch(() => {
+              cur.muted = true;
+              void cur.play().catch(() => undefined);
+            });
+          }
+        });
+      }
+      return;
+    }
     void el.play().catch(() => {
       // Autoplay with sound can be blocked until a user gesture: fall back to muted playback
       // so the picture ALWAYS renders immediately, and arm reactive gesture unmute recovery.
@@ -247,7 +264,20 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
       raw.removeEventListener?.('removetrack', onTrackChange);
     });
 
-    // 1.5s first-frame watchdog: nudges WKWebView VideoToolbox layer if videoWidth stays 0 on a live track
+    // Non-destructive play() nudges during MacBook FaceTime HD 1.2s–1.5s AVCaptureSession spin-up,
+    // plus a 4.0s async two-frame watchdog ONLY if videoWidth is still 0 after hardware warm-up.
+    const nudgeTimer1 = globalThis.setTimeout(() => {
+      const curEl = videoEl();
+      if (curEl && curEl === el && curEl.srcObject && (curEl.paused || curEl.videoWidth === 0)) {
+        tryPlay();
+      }
+    }, 650);
+    const nudgeTimer2 = globalThis.setTimeout(() => {
+      const curEl = videoEl();
+      if (curEl && curEl === el && curEl.srcObject && (curEl.paused || curEl.videoWidth === 0)) {
+        tryPlay();
+      }
+    }, 1750);
     const watchdogTimer = globalThis.setTimeout(() => {
       const curEl = videoEl();
       if (!curEl || curEl !== el || !curEl.srcObject) return;
@@ -255,12 +285,24 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
       if (hasLiveVideo && curEl.videoWidth === 0) {
         const activeBound = curEl.srcObject;
         curEl.srcObject = null;
-        curEl.srcObject = activeBound;
-        tryPlay();
+        const rebind = () => {
+          if (videoEl() === curEl) {
+            curEl.srcObject = activeBound;
+            tryPlay();
+          }
+        };
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(rebind);
+        else globalThis.setTimeout(rebind, 16);
       }
-    }, 1500);
+    }, 4000);
+    (nudgeTimer1 as unknown as { unref?: () => void })?.unref?.();
+    (nudgeTimer2 as unknown as { unref?: () => void })?.unref?.();
     (watchdogTimer as unknown as { unref?: () => void })?.unref?.();
-    cleanups.push(() => globalThis.clearTimeout(watchdogTimer));
+    cleanups.push(() => {
+      globalThis.clearTimeout(nudgeTimer1);
+      globalThis.clearTimeout(nudgeTimer2);
+      globalThis.clearTimeout(watchdogTimer);
+    });
 
     onCleanup(() => {
       for (const fn of cleanups) fn();
@@ -322,11 +364,7 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
         if (w > 0 && h > 0) {
           if (wasZeroBox) {
             wasZeroBox = false;
-            if (el.srcObject && el.videoWidth === 0) {
-              const cur = el.srcObject;
-              el.srcObject = null;
-              el.srcObject = cur;
-            }
+            // Never null out srcObject here — resetting srcObject during macOS AVCaptureSession warm-up aborts first-frame decode!
             tryPlay();
           }
           reportIntrinsicSize();
@@ -426,6 +464,7 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
       muted={effectiveMuted() || autoplayForcedMute()}
       onLoadedMetadata={tryPlay}
       onLoadedData={reportIntrinsicSize}
+      onPlaying={reportIntrinsicSize}
       onCanPlay={tryPlay}
     />
   );

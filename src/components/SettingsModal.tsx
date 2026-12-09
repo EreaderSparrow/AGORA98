@@ -40,6 +40,7 @@ import {
   isMobileViewport,
   lastRelayProbe,
   layoutConfig,
+  localCameraStream,
   myFriendInviteUri,
   notificationPrefs,
   openSettingsModal,
@@ -962,7 +963,8 @@ export const SettingsModal: Component = () => {
 
   const stopCameraTest = () => {
     const stream = cameraPreviewStream();
-    if (stream) {
+    // Never stop tracks if borrowing the active call's `localCameraStream()`!
+    if (stream && stream !== localCameraStream()) {
       for (const track of stream.getTracks()) {
         try {
           track.stop();
@@ -1603,6 +1605,14 @@ export const SettingsModal: Component = () => {
   const startCameraTest = async () => {
     stopCameraTest();
     setCameraPreviewError(null);
+    const activeCallCam = localCameraStream();
+    if (activeCallCam && activeCallCam.getVideoTracks().some((t) => t.readyState === 'live')) {
+      batch(() => {
+        setCameraPreviewActive(true);
+        setCameraPreviewStream(activeCallCam);
+      });
+      return;
+    }
     try {
       const ds = deviceState();
       const stream = await deviceManager.startCameraPreview(

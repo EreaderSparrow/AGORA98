@@ -5745,6 +5745,7 @@ export const MobileAppShell: Component = () => {
 
             <button
               type="button"
+              disabled={!callActive() && !deviceState().cameraActive}
               aria-pressed={deviceState().cameraActive}
               class={`win98-btn ${deviceState().cameraActive ? 'win98-btn-green is-active' : ''}`}
               style={{

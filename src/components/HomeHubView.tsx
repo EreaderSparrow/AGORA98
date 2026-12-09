@@ -3,7 +3,6 @@ import {
   For,
   type JSX,
   Show,
-  createEffect,
   createMemo,
   createSignal,
 } from 'solid-js';
@@ -12,8 +11,6 @@ import {
   acceptedFriendsList,
   activeDmId,
   addFriendByInviteOrHandle,
-  callActive,
-  callChatDrawerOpen,
   callFriend,
   connectedVoiceRoomId,
   declineFriendRequest,
@@ -38,6 +35,7 @@ import {
   scaledMinBounds,
   seedRealLocalFile,
   selectHomeFriends,
+  swapPart2VerticalOrder,
   updateLayoutConfig,
 } from '../state/consoleStore';
 import type { FriendRecord, UserPresenceStatus } from '../types/nt98';
@@ -54,9 +52,7 @@ import {
   computeDockedChatStyle,
   computeDockedStageStyle,
   isStageFirstOrder,
-  isStageVerticalDock,
   restoreAllPopoutHudClicks,
-  shouldCollapseCallTheaterChat,
 } from './stageLayoutHelper';
 import { UserProfileHardwareDock } from './UserProfileHardwareDock';
 
@@ -143,15 +139,9 @@ export const HomeHubView: Component = () => {
   const dock = () => cfg().mediaStageDock;
   const stagePopped = () => isPanelPoppedOut('stage', 'main');
   const stagePoppedWin = () => poppedOutWindows().find((w) => w.kind === 'stage');
-  const stageDocked = () => dock() !== 'floating' && (mediaStageHasContent() || stagePopped());
-  const stageVertical = () => isStageVerticalDock(dock());
+  const stageDocked = () => mediaStageHasContent() || stagePopped();
   const stageFirst = () => isStageFirstOrder(dock());
-  const isCallTheater = () => callActive() && !stagePopped() && dock() !== 'floating';
-  const [theaterRightOpen, setTheaterRightOpen] = createSignal(false);
-  createEffect(() => {
-    if (!callActive()) setTheaterRightOpen(false);
-  });
-  const showRightPanel = () => (isCallTheater() ? theaterRightOpen() : cfg().rightPanelOpen);
+  const showRightPanel = () => cfg().rightPanelOpen;
 
   const stageStyle = (): JSX.CSSProperties =>
     computeDockedStageStyle({
@@ -479,20 +469,12 @@ export const HomeHubView: Component = () => {
 
       {/* CENTER: Persistent Media Stage Dock + (Active DM Conversation OR Friends View) */}
       <div
-        class={`nt98-dock-center ${isCallTheater() ? 'is-call-theater' : ''} ${
-          shouldCollapseCallTheaterChat({
-            isCallTheater: isCallTheater(),
-            callChatDrawerOpen: callChatDrawerOpen(),
-            hasChatTarget: homeSubView() === 'dms' && activeDmThread() !== null,
-          })
-            ? 'is-chat-collapsed'
-            : ''
-        }`}
+        class="nt98-dock-center"
         data-dock={dock()}
         style={{ 'min-width': `${Math.min(280, bounds().centerMinW)}px` }}
       >
         <Show when={stageDocked()}>
-          <div class="nt98-dock-stage" style={isCallTheater() ? undefined : stageStyle()}>
+          <div class="nt98-dock-stage" style={stageStyle()}>
             <Show
               when={!stagePopped()}
               fallback={
@@ -531,27 +513,19 @@ export const HomeHubView: Component = () => {
             </Show>
           </div>
 
-          <Show
-            when={!isCallTheater() && !stagePopped() && (stageVertical() || mediaStageHasVideo())}
-          >
+          <Show when={!stagePopped()}>
             <PanelSplitter
-              axis={stageVertical() ? 'x' : 'y'}
+              axis="y"
               measureSelector=".nt98-dock-stage"
-              value={() => (stageVertical() ? cfg().mediaStageWidthPx : cfg().mediaStageHeightPx)}
-              min={() => (stageVertical() ? bounds().centerMinW : bounds().stageVideoMinH)}
-              max={stageVertical() ? 920 : 680}
+              value={() => cfg().mediaStageHeightPx}
+              min={() => (mediaStageHasVideo() ? bounds().stageVideoMinH : bounds().stageVoiceMinH)}
+              max={680}
               invert={!stageFirst()}
-              defaultValue={stageVertical() ? 460 : 380}
+              defaultValue={340}
               order={1}
-              onChange={(v) =>
-                updateLayoutConfig(
-                  stageVertical()
-                    ? { mediaStageWidthPx: v, preset: 'custom' }
-                    : { mediaStageHeightPx: v, preset: 'custom' },
-                )
-              }
+              onChange={(v) => updateLayoutConfig({ mediaStageHeightPx: v, preset: 'custom' })}
               tipTitle="Resize Media Stage"
-              tip="Drag to resize the voice, camera and screen-share stage."
+              tip="Drag up or down to resize the voice, camera and screen-share stage."
             />
           </Show>
         </Show>
@@ -560,7 +534,6 @@ export const HomeHubView: Component = () => {
           class="nt98-dock-chat nt98-home-main win98-outset-thin"
           aria-label="Home Workspace"
           style={computeDockedChatStyle({
-            isCallTheater: isCallTheater(),
             stageDocked: stageDocked(),
             dock: dock(),
             bounds: bounds(),
@@ -1260,7 +1233,19 @@ export const HomeHubView: Component = () => {
 
                       <button
                         type="button"
-                        class="win98-btn"
+                        class="win98-btn nt98-tile-btn"
+                        aria-label="Swap DM Chat and Voice/Video Up or Down"
+                        onClick={() => swapPart2VerticalOrder()}
+                        data-tip-title="Swap Chat & Voice/Video (Up / Down)"
+                        data-tip="Swap the vertical order of DM Chat and Voice/Video."
+                      >
+                        <Nt98Icon name={dock() === 'top' ? 'chevron-up' : 'chevron-down'} size={10} />{' '}
+                        <span class="nt98-btn-label-full">Swap 2A/2B</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        class="win98-btn nt98-tile-btn"
                         aria-label="Pop Out DM Window"
                         onClick={() =>
                           void popOutPanelToOsWindow(
@@ -1269,10 +1254,26 @@ export const HomeHubView: Component = () => {
                             `AGORA98 @${thread().peerHandle}`,
                           )
                         }
-                        data-tip-title="Pop Out DM Window"
+                        data-tip-title="Pop Out DM Chat"
                         data-tip="Detach this private conversation into its own always-on-top OS window."
                       >
-                        <Nt98Icon name="popout" />
+                        <Nt98Icon name="popout" /> <span class="nt98-btn-label-full">Chat</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="win98-btn nt98-tile-btn"
+                        aria-label="Pop Out DM and Call Stage Together"
+                        onClick={() =>
+                          void popOutPanelToOsWindow(
+                            'part2',
+                            thread().id,
+                            `AGORA98 @${thread().peerHandle} + Call`,
+                          )
+                        }
+                        data-tip-title="Pop Out DM + Voice/Video"
+                        data-tip="Detach both DM Chat and Voice/Video together into one OS window."
+                      >
+                        <Nt98Icon name="popout" /> <span class="nt98-btn-label-full">All</span>
                       </button>
                     </div>
                   </div>
@@ -1396,12 +1397,7 @@ export const HomeHubView: Component = () => {
         </section>
       </div>
 
-      {/* Floating Live Media Stage */}
-      <Show when={dock() === 'floating' && mediaStageHasContent() && !stagePopped()}>
-        <LiveVoiceScreenDeck />
-      </Show>
-
-      {/* RIGHT: Collapsible Participants & P2P File Share Dock in DM Mode (auto-collapsed during Call Theater Mode unless expanded) */}
+      {/* RIGHT: Collapsible Participants & P2P File Share Dock in DM Mode */}
       <Show when={isDmConversationActive() ? activeDmThread() : null}>
         {(thread) => (
           <Show
@@ -1411,10 +1407,7 @@ export const HomeHubView: Component = () => {
                 type="button"
                 class="win98-btn nt98-dock-expander is-right"
                 aria-label="Show Right Panel"
-                onClick={() => {
-                  if (isCallTheater()) setTheaterRightOpen(true);
-                  else updateLayoutConfig({ rightPanelOpen: true });
-                }}
+                onClick={() => updateLayoutConfig({ rightPanelOpen: true })}
                 data-tip-title="Show Right Panel"
                 data-tip="Open the Participants and P2P File Share panel."
               >

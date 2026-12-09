@@ -831,14 +831,51 @@ describe('Phase-10 ITEMS 8 & 9: Magnetic Tiling Window Manager & Multi-Window OS
     }
   });
 
-  test('Magnetic 24px snap zones in App.tsx, Tauri multi-window capabilities in default.json, and Pin On Top + Ghost Bar (0.04 opacity) in PopoutShell.tsx', () => {
+  test('3-Column (Part 1, Part 2 [2A/2B], Part 3) Moveable Workspace, Magnetic Drag & Split Removal, Call-Gated Camera, Symmetric StatusBar & PopoutShell (Pin + Ghost Bar 0.04)', async () => {
     const appSrc = rd('src/App.tsx');
-    assert.match(appSrc, /MAGNETIC_DRAG_THRESHOLD_PX\s*=\s*24/);
-    assert.match(appSrc, /data-magnetic-tile/);
-    assert.match(appSrc, /commitMagneticTileDrop/);
-    for (const zone of ['is-left', 'is-right', 'is-top', 'is-bottom', 'is-center', 'is-popout']) {
-      assert.ok(appSrc.includes(`nt98-magnetic-zone ${zone}`), `App.tsx missing magnetic zone ${zone}`);
+    // Magnetic drag-and-drop is completely removed
+    assert.doesNotMatch(appSrc, /MAGNETIC_DRAG_THRESHOLD_PX/);
+    assert.doesNotMatch(appSrc, /data-magnetic-tile/);
+    assert.doesNotMatch(appSrc, /commitMagneticTileDrop/);
+    assert.doesNotMatch(appSrc, /nt98-magnetic-zone/);
+
+    // New 3-column (part1, part2, part3) workspace + vertical 2A/2B stacking
+    assert.match(appSrc, /data-workspace-part="part1"/);
+    assert.match(appSrc, /data-workspace-part="part2"/);
+    assert.match(appSrc, /data-workspace-part="part3"/);
+    assert.match(appSrc, /data-column-order=/);
+
+    // parsePopoutQuery supports part1, part2, and part3 OS pop-out windows
+    for (const k of ['part1', 'part2', 'part3', 'stage', 'chat', 'files', 'tile']) {
+      const parsed = popoutMod.parsePopoutQuery(`?popout=${k}&target=main&title=Test`);
+      assert.equal(parsed?.kind, k);
     }
+
+    // Store column swapping, vertical 2A/2B swap, and call-gated camera/screen ("bread needs fire")
+    storeMod.updateLayoutConfig({ columnOrder: ['part1', 'part2', 'part3'], mediaStageDock: 'top' });
+    storeMod.shiftWorkspaceColumn('part1', 1);
+    assert.deepEqual(storeMod.layoutConfig().columnOrder, ['part2', 'part1', 'part3']);
+    storeMod.swapWorkspaceColumns('part2', 'part3');
+    assert.deepEqual(storeMod.layoutConfig().columnOrder, ['part3', 'part1', 'part2']);
+    storeMod.swapPart2VerticalOrder();
+    assert.equal(storeMod.layoutConfig().mediaStageDock, 'bottom');
+    storeMod.swapPart2VerticalOrder();
+    assert.equal(storeMod.layoutConfig().mediaStageDock, 'top');
+    storeMod.updateLayoutConfig({ columnOrder: ['part1', 'part2', 'part3'] });
+
+    // Camera cannot turn on when not in a voice call
+    if (storeMod.callActive()) await storeMod.leaveVoiceRoom();
+    assert.equal(storeMod.callActive(), false);
+    await storeMod.toggleCameraActive();
+    assert.equal(storeMod.localCameraStream(), null);
+
+    // Symmetric StatusBar alignment anchors on #general > and Send ↵
+    const viewportRaw = rd('src/components/ConsoleViewport.tsx');
+    const statusBarRaw = rd('src/components/StatusBar.tsx');
+    assert.match(viewportRaw, /data-status-align-start="true"/);
+    assert.match(viewportRaw, /data-status-align-end="true"/);
+    assert.match(statusBarRaw, /data-status-align-start="true"/);
+    assert.match(statusBarRaw, /data-status-align-end="true"/);
 
     const cap = JSON.parse(rd('src-tauri/capabilities/default.json'));
     assert.deepEqual(cap.windows, ['*']);
@@ -846,12 +883,18 @@ describe('Phase-10 ITEMS 8 & 9: Magnetic Tiling Window Manager & Multi-Window OS
     assert.ok(cap.permissions.includes('core:webview:allow-create-webview-window'));
 
     const popoutShellSrc = rd('src/components/PopoutShell.tsx');
+    assert.match(popoutShellSrc, /ipcStartDragging/);
     assert.match(popoutShellSrc, /ipcSetAlwaysOnTop/);
     assert.match(popoutShellSrc, /Pin On Top/);
     assert.match(popoutShellSrc, /Ghost Bar/);
     assert.match(popoutShellSrc, /is-ghost/);
+    assert.match(popoutShellSrc, /props\.kind === 'part1'/);
+    assert.match(popoutShellSrc, /props\.kind === 'part2'/);
+    assert.match(popoutShellSrc, /props\.kind === 'part3'/);
 
     const css = rd('src/styles/win98-black.css');
+    assert.doesNotMatch(css, /\.nt98-magnetic-zone/);
+    assert.doesNotMatch(css, /\.nt98-rightdock-body\.is-split/);
     assert.match(css, /\.nt98-popout-topbar\.is-ghost\s*\{\s*opacity:\s*0\.04;/);
   });
 });
@@ -974,7 +1017,7 @@ describe('UI Lead Fixes 1–6: Desktop Min Window Lock, macOS Chrome, Desktop-On
     assert.match(css, /\.nt98-console-column\s*\{[^}]*flex:\s*1\s+1\s+0;[^}]*width:\s*100%;/);
     assert.match(css, /\.nt98-sidebar\s*\{[^}]*width:\s*100%;/);
     assert.match(css, /\.nt98-rightdock\s*\{[^}]*width:\s*100%;/);
-    assert.match(css, /\.nt98-stage:not\(\.is-floating\)\s*\{\s*width:\s*100%;/);
+    assert.match(css, /\.nt98-stage\s*\{[\s\S]*?flex-direction:\s*column;/);
     assert.match(css, /\.nt98-stage-floating-toolbar\.is-docked\s*\{[\s\S]*?position:\s*static;/);
 
     const stageSrc = rd('src/components/LiveVoiceScreenDeck.tsx');
@@ -1133,7 +1176,9 @@ describe('UI Lead Audit + 2x QA Hardening Regression Suite (Desktop & Android)',
     assert.doesNotMatch(viewportSrc, /startVoiceOnlyCall/);
     assert.doesNotMatch(viewportSrc, /startVideoCall/);
     assert.match(viewportSrc, /liveStreamsScrollRef\.scrollTop\s*=\s*liveStreamsScrollRef\.scrollHeight/);
-    assert.match(viewportSrc, /class="nt98-rightdock-body is-split"/);
+    assert.doesNotMatch(viewportSrc, /is-split/);
+    assert.match(viewportSrc, /class="nt98-rightdock-body is-members"/);
+    assert.match(viewportSrc, /class="nt98-rightdock-body is-files"/);
     assert.match(viewportSrc, /aria-label="Collapse Right Panel"/);
 
     const css = stripComments(rd('src/styles/win98-black.css'));

@@ -1,8 +1,9 @@
 import {
   type Component,
+  For,
   type JSX,
   Show,
-  createEffect,
+  createMemo,
   createSignal,
   onCleanup,
   onMount,
@@ -38,147 +39,39 @@ import { Win98Tooltip } from './components/Win98Tooltip';
 import {
   computeDockedChatStyle,
   computeDockedStageStyle,
+  isStageFirstOrder,
   restoreAllPopoutHudClicks,
 } from './components/stageLayoutHelper';
 import {
   activeChannel,
-  activeMagneticDragTile,
   activeNavMode,
-  callActive,
-  callChatDrawerOpen,
-  commitMagneticTileDrop,
   crispPixelMode,
   dockBackOsWindow,
   hasAnyServer,
-  hoveredMagneticZone,
   initConsoleRuntime,
   isMobileViewport,
   isPanelPoppedOut,
   layoutConfig,
+  normalizeColumnOrder,
   openGettingStartedModal,
-  popOutPanelToOsWindow,
   poppedOutWindows,
   scaledMinBounds,
-  setActiveMagneticDragTile,
   setHoverStatusHint,
-  setHoveredMagneticZone,
   setUiScale,
   traySuspended,
   uiScale,
   updateLayoutConfig,
   userPrefs,
 } from './state/consoleStore';
-import type {
-  DesktopTileId,
-  MagneticSnapZone,
-  MediaStageDockMode,
-  PopoutPanelKind,
-  RightPanelTabId,
-} from './types/nt98';
+import type { WorkspaceColumnId } from './types/nt98';
 
-/* ==========================================================================
-   Magnetic Drop Zone Hit-Testing (24px Drag Threshold)
-   ========================================================================== */
-
-const MAGNETIC_DRAG_THRESHOLD_PX = 24;
-
-const STAGE_DOCK_CYCLE: ReadonlyArray<MediaStageDockMode> = [
-  'top',
-  'bottom',
-  'left',
-  'right',
-  'floating',
-];
-
-const RIGHT_TAB_CYCLE: ReadonlyArray<RightPanelTabId> = ['split', 'members', 'files'];
-
-function resolveZoneForPointer(
-  clientX: number,
-  clientY: number,
-  rect: DOMRect,
-  tile?: DesktopTileId | null,
-): MagneticSnapZone {
-  const relX = (clientX - rect.left) / Math.max(1, rect.width);
-  const relY = (clientY - rect.top) / Math.max(1, rect.height);
-  const offsetY = clientY - rect.top;
-
-  // Top-right corner `.nt98-magnetic-zone.is-popout` (`top: 10px; height: 54px; width: 25%`) or outside workspace bounds
-  if (
-    clientX < rect.left - 18 ||
-    clientX > rect.right + 18 ||
-    clientY < rect.top - 18 ||
-    clientY > rect.bottom + 18 ||
-    (relX > 0.73 && offsetY <= 68)
-  ) {
-    return 'popout';
-  }
-  if (tile === 'files') {
-    return relX > 0.68 ? 'right' : 'center';
-  }
-  if (relX < 0.22) return 'left';
-  if (relX > 0.78) return 'right';
-  if (relY < 0.26) return 'top';
-  if (relY > 0.74) return 'bottom';
-  return 'center';
-}
-
-function popoutSpecForTile(
-  tile: DesktopTileId,
-  customTitle?: string,
-): { kind: PopoutPanelKind; targetId: string; title: string } {
-  if (tile === 'stage') {
-    return {
-      kind: 'stage',
-      targetId: 'main',
-      title: customTitle || 'AGORA98 Voice & Video Stage',
-    };
-  }
-  if (tile === 'files') {
-    return {
-      kind: 'files',
-      targetId: activeChannel()?.id || 'files',
-      title: customTitle || 'AGORA98 P2P File Share',
-    };
-  }
-  return {
-    kind: 'chat',
-    targetId: activeChannel()?.id || 'general',
-    title: customTitle || `AGORA98 #${activeChannel()?.name || 'chat'}`,
-  };
-}
-
-export function cycleMagneticTileDockByKeyboard(tile: DesktopTileId): void {
-  const cur = layoutConfig();
-  if (tile === 'files') {
-    const idx = RIGHT_TAB_CYCLE.indexOf(cur.rightPanelTab);
-    const nextTab = RIGHT_TAB_CYCLE[(idx + 1) % RIGHT_TAB_CYCLE.length];
-    updateLayoutConfig({ rightPanelOpen: true, rightPanelTab: nextTab, preset: 'custom' });
-    setHoverStatusHint(`Right panel view switched to ${nextTab}.`);
-    return;
-  }
-  if (tile === 'stage') {
-    const idx = STAGE_DOCK_CYCLE.indexOf(cur.mediaStageDock);
-    const nextDock = STAGE_DOCK_CYCLE[(idx + 1) % STAGE_DOCK_CYCLE.length];
-    updateLayoutConfig({ mediaStageDock: nextDock, preset: 'custom' });
-    setHoverStatusHint(`Media Stage docked: ${nextDock}.`);
-    return;
-  }
-  if (tile === 'chat') {
-    const nonFloat: ReadonlyArray<MediaStageDockMode> = ['top', 'bottom', 'left', 'right'];
-    const idx = nonFloat.indexOf(cur.mediaStageDock);
-    const nextDock = nonFloat[(idx + 1) % nonFloat.length];
-    updateLayoutConfig({ mediaStageDock: nextDock, preset: 'custom' });
-    setHoverStatusHint(`Chat & Stage split rotated (Stage: ${nextDock}).`);
-  }
-}
+const SLOT_NAMES = ['left', 'middle', 'right'] as const;
 
 /* ==========================================================================
    Main Desktop & Mobile Console Shell
    ========================================================================== */
 
 const MainConsoleApp: Component = () => {
-  let workspaceRef: HTMLDivElement | undefined;
-  const [draggedTitle, setDraggedTitle] = createSignal('');
   const [autotestBanner, setAutotestBanner] = createSignal<string | null>(null);
   const [qaBanner, setQaBanner] = createSignal<string | null>(null);
 
@@ -219,7 +112,6 @@ const MainConsoleApp: Component = () => {
       }
 
       // Virtual QA & Pixel-Truth Inspector v1 (`?autotest=qa` or `window.__NT98_QA_ENABLE__`)
-      // Lazily imported: zero bytes parsed and zero work done in production startup.
       const qaFlag = (window as unknown as { __NT98_QA_ENABLE__?: unknown }).__NT98_QA_ENABLE__;
       if (searchParams.get('autotest') === 'qa' || Boolean(qaFlag)) {
         setQaBanner('VIRTUAL QA v1: Loading pixel-truth inspector...');
@@ -282,101 +174,34 @@ const MainConsoleApp: Component = () => {
     });
   });
 
-  // Delegated 24px-threshold Magnetic Tile Drag from any `⠿` `[data-magnetic-tile]` grip
-  const handleWorkspacePointerDown = (e: PointerEvent) => {
-    if (e.button !== 0) return;
-    const target = e.target as HTMLElement | null;
-    const grip = target?.closest('[data-magnetic-tile]') as HTMLElement | null;
-    if (!grip) return;
-    const tile = grip.dataset.magneticTile as DesktopTileId | undefined;
-    if (!tile) return;
-
-    const title = grip.dataset.magneticTitle || tile;
-    const startX = e.clientX;
-    const startY = e.clientY;
-    let activated = false;
-
-    const onMove = (ev: PointerEvent) => {
-      const dist = Math.hypot(ev.clientX - startX, ev.clientY - startY);
-      if (!activated) {
-        if (dist < MAGNETIC_DRAG_THRESHOLD_PX) return;
-        activated = true;
-        setDraggedTitle(title);
-        setActiveMagneticDragTile(tile);
-        document.body.classList.add('nt98-magnetic-dragging');
-      }
-      const rect = workspaceRef?.getBoundingClientRect();
-      if (rect) {
-        setHoveredMagneticZone(resolveZoneForPointer(ev.clientX, ev.clientY, rect, tile));
-      }
-    };
-
-    const cleanupDrag = () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onCancel);
-      window.removeEventListener('keydown', onEsc);
-      document.body.classList.remove('nt98-magnetic-dragging');
-      setActiveMagneticDragTile(null);
-      setHoveredMagneticZone(null);
-    };
-
-    const onUp = () => {
-      if (activated) {
-        const zone = hoveredMagneticZone();
-        if (zone === 'popout') {
-          const spec = popoutSpecForTile(tile, title);
-          void popOutPanelToOsWindow(spec.kind, spec.targetId, spec.title);
-        } else if (zone) {
-          commitMagneticTileDrop(tile, zone);
-        }
-      }
-      cleanupDrag();
-    };
-
-    const onCancel = () => {
-      cleanupDrag();
-    };
-
-    const onEsc = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') cleanupDrag();
-    };
-
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onCancel);
-    window.addEventListener('keydown', onEsc);
-  };
-
-  // Delegated Enter / Space keyboard dock-cycle on any `⠿` `[data-magnetic-tile]` grip
-  const handleWorkspaceKeyDown = (e: KeyboardEvent) => {
-    if (e.defaultPrevented) return;
-    if (e.key !== 'Enter' && e.key !== ' ') return;
-    const target = e.target as HTMLElement | null;
-    if (!target || !target.hasAttribute('data-magnetic-tile')) return;
-    const tile = target.dataset.magneticTile as DesktopTileId | undefined;
-    if (!tile) return;
-    e.preventDefault();
-    cycleMagneticTileDockByKeyboard(tile);
-  };
-
   const cfg = layoutConfig;
   const bounds = scaledMinBounds;
   const dock = () => cfg().mediaStageDock;
+  const orderedCols = createMemo(() => normalizeColumnOrder(cfg().columnOrder));
+
+  const part1Popped = () => isPanelPoppedOut('part1', 'main');
+  const part1PoppedWin = () => poppedOutWindows().find((w) => w.kind === 'part1');
+
+  const part2Popped = () => isPanelPoppedOut('part2');
+  const part2PoppedWin = () => poppedOutWindows().find((w) => w.kind === 'part2');
+
+  const part3Popped = () => isPanelPoppedOut('part3');
+  const part3PoppedWin = () => poppedOutWindows().find((w) => w.kind === 'part3');
+
   const stagePopped = () => isPanelPoppedOut('stage', 'main');
   const stagePoppedWin = () => poppedOutWindows().find((w) => w.kind === 'stage');
   const chatPopped = () => isPanelPoppedOut('chat', activeChannel()?.id);
   const chatPoppedWin = () =>
     poppedOutWindows().find((w) => w.kind === 'chat' && w.targetId === activeChannel()?.id);
-  const stageDocked = () => dock() !== 'floating' && (mediaStageHasContent() || stagePopped());
-  const stageVertical = () => dock() === 'left' || dock() === 'right';
-  const stageFirst = () => dock() === 'top' || dock() === 'left';
-  const isCallTheater = () => callActive() && !stagePopped() && dock() !== 'floating';
-  const [theaterRightOpen, setTheaterRightOpen] = createSignal(false);
-  createEffect(() => {
-    if (!callActive()) setTheaterRightOpen(false);
-  });
-  const showRightPanel = () => (isCallTheater() ? theaterRightOpen() : cfg().rightPanelOpen);
+
+  const stageDocked = () => mediaStageHasContent() || stagePopped();
+  const stageFirst = () => isStageFirstOrder(dock());
+
+  const isFixedColumnExpanded = (col: WorkspaceColumnId): boolean => {
+    if (col === 'part1') return !cfg().leftSidebarCollapsed && !part1Popped();
+    if (col === 'part3') return cfg().rightPanelOpen && !part3Popped();
+    return false;
+  };
 
   const stageStyle = (): JSX.CSSProperties =>
     computeDockedStageStyle({
@@ -391,6 +216,8 @@ const MainConsoleApp: Component = () => {
     <div style={{ display: 'flex', flex: '1 1 0', 'min-width': 0, 'min-height': 0 }}>
       <div
         class="nt98-dock-left"
+        data-workspace-slot="left"
+        data-workspace-part="part1"
         style={{
           width: `${Math.max(bounds().sidebarMinW, cfg().leftSidebarWidthPx)}px`,
           'min-width': `${Math.min(184, bounds().sidebarMinW)}px`,
@@ -410,6 +237,8 @@ const MainConsoleApp: Component = () => {
       </div>
 
       <div
+        data-workspace-slot="middle"
+        data-workspace-part="part2"
         style={{
           display: 'flex',
           'flex-direction': 'column',
@@ -420,7 +249,7 @@ const MainConsoleApp: Component = () => {
         }}
       >
         <Show when={mediaStageHasContent() || stagePopped()}>
-          <div class="nt98-dock-stage" style={dock() === 'floating' ? undefined : stageStyle()}>
+          <div class="nt98-dock-stage" style={stageStyle()}>
             <Show
               when={!stagePopped()}
               fallback={
@@ -505,6 +334,361 @@ const MainConsoleApp: Component = () => {
     </div>
   );
 
+  const renderColumnPart = (part: WorkspaceColumnId, slotIdx: number) => {
+    const slotName = () => SLOT_NAMES[slotIdx] ?? 'middle';
+
+    if (part === 'part1') {
+      return (
+        <Show
+          when={!part1Popped()}
+          fallback={
+            <div
+              class="nt98-dock-left"
+              data-workspace-slot={slotName()}
+              data-workspace-part="part1"
+              style={{
+                width: `${Math.max(196, Math.min(248, cfg().leftSidebarWidthPx))}px`,
+                'min-width': '184px',
+              }}
+            >
+              <div class="nt98-popped-out-banner nt98-popped-out-banner-full win98-inset">
+                <strong>
+                  <Nt98Icon name="popout" /> Channels &amp; Controls popped out
+                </strong>
+                <span>Active in its own movable OS window.</span>
+                <div style={{ display: 'inline-flex', gap: '6px', 'flex-wrap': 'wrap' }}>
+                  <button
+                    type="button"
+                    class="win98-btn"
+                    onClick={() => {
+                      const w = part1PoppedWin();
+                      void restoreAllPopoutHudClicks(w ? [w.windowLabel] : []);
+                    }}
+                  >
+                    <Nt98Icon name="ghost" /> <span>Restore Clicks</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="win98-btn win98-btn-primary"
+                    onClick={() => {
+                      const w = part1PoppedWin();
+                      if (w) void dockBackOsWindow(w.windowLabel);
+                    }}
+                  >
+                    <Nt98Icon name="dock-return" /> <span>Dock Back</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          }
+        >
+          <Show
+            when={!cfg().leftSidebarCollapsed}
+            fallback={
+              <button
+                type="button"
+                class="win98-btn nt98-dock-expander is-left"
+                data-workspace-slot={slotName()}
+                data-workspace-part="part1"
+                aria-label="Show Servers Sidebar"
+                onClick={() => updateLayoutConfig({ leftSidebarCollapsed: false })}
+                data-tip-title="Show Channels & Controls"
+                data-tip="Expand the servers, channels, voice rooms, and hardware dock column."
+              >
+                <Nt98Icon name={slotIdx === 2 ? 'chevron-left' : 'chevron-right'} size={11} />
+              </button>
+            }
+          >
+            <div
+              class="nt98-dock-left"
+              data-workspace-slot={slotName()}
+              data-workspace-part="part1"
+              style={{
+                width: `${Math.max(bounds().sidebarMinW, cfg().leftSidebarWidthPx)}px`,
+                'min-width': `${Math.min(184, bounds().sidebarMinW)}px`,
+              }}
+            >
+              <ServerSidebar />
+            </div>
+          </Show>
+        </Show>
+      );
+    }
+
+    if (part === 'part3') {
+      return (
+        <Show
+          when={!part3Popped()}
+          fallback={
+            <div
+              class="nt98-dock-right"
+              data-workspace-slot={slotName()}
+              data-workspace-part="part3"
+              style={{
+                width: `${Math.max(196, Math.min(264, cfg().rightPanelWidthPx))}px`,
+                'min-width': '184px',
+              }}
+            >
+              <div class="nt98-popped-out-banner nt98-popped-out-banner-full win98-inset">
+                <strong>
+                  <Nt98Icon name="popout" /> Members &amp; Files popped out
+                </strong>
+                <span>Active in its own movable OS window.</span>
+                <div style={{ display: 'inline-flex', gap: '6px', 'flex-wrap': 'wrap' }}>
+                  <button
+                    type="button"
+                    class="win98-btn"
+                    onClick={() => {
+                      const w = part3PoppedWin();
+                      void restoreAllPopoutHudClicks(w ? [w.windowLabel] : []);
+                    }}
+                  >
+                    <Nt98Icon name="ghost" /> <span>Restore Clicks</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="win98-btn win98-btn-primary"
+                    onClick={() => {
+                      const w = part3PoppedWin();
+                      if (w) void dockBackOsWindow(w.windowLabel);
+                    }}
+                  >
+                    <Nt98Icon name="dock-return" /> <span>Dock Back</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          }
+        >
+          <Show
+            when={cfg().rightPanelOpen}
+            fallback={
+              <button
+                type="button"
+                class="win98-btn nt98-dock-expander is-right"
+                data-workspace-slot={slotName()}
+                data-workspace-part="part3"
+                aria-label="Show Right Panel"
+                onClick={() => updateLayoutConfig({ rightPanelOpen: true })}
+                data-tip-title="Show Members & Files"
+                data-tip="Open the Members and P2P File Share column."
+              >
+                <Nt98Icon name={slotIdx === 0 ? 'chevron-right' : 'chevron-left'} size={11} />
+              </button>
+            }
+          >
+            <div
+              class="nt98-dock-right"
+              data-workspace-slot={slotName()}
+              data-workspace-part="part3"
+              style={{
+                width: `${Math.max(bounds().rightMinW, cfg().rightPanelWidthPx)}px`,
+                'min-width': `${Math.min(184, bounds().rightMinW)}px`,
+              }}
+            >
+              <RightDockPanel />
+            </div>
+          </Show>
+        </Show>
+      );
+    }
+
+    // Part 2: Combined Voice/Video Console (2A) + Chat Console (2B) stacked vertically
+    return (
+      <div
+        class="nt98-dock-center"
+        data-workspace-slot={slotName()}
+        data-workspace-part="part2"
+        data-dock={dock()}
+        style={{ 'min-width': `${Math.min(280, bounds().centerMinW)}px` }}
+      >
+        <Show
+          when={!part2Popped()}
+          fallback={
+            <div class="nt98-popped-out-banner nt98-popped-out-banner-full win98-inset">
+              <strong>
+                <Nt98Icon name="popout" /> Chat &amp; Voice/Video Console popped out in an OS window
+              </strong>
+              <span>
+                Both Chat and Voice/Video are active together in your detached OS window.
+              </span>
+              <div style={{ display: 'inline-flex', gap: '6px', 'flex-wrap': 'wrap' }}>
+                <button
+                  type="button"
+                  class="win98-btn"
+                  data-testid="nt98-restore-clicks"
+                  onClick={() => {
+                    const w = part2PoppedWin();
+                    void restoreAllPopoutHudClicks(w ? [w.windowLabel] : []);
+                  }}
+                >
+                  <Nt98Icon name="ghost" /> <span>Restore HUD Clicks</span>
+                </button>
+                <button
+                  type="button"
+                  class="win98-btn win98-btn-primary"
+                  onClick={() => {
+                    const w = part2PoppedWin();
+                    if (w) void dockBackOsWindow(w.windowLabel);
+                  }}
+                >
+                  <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
+                </button>
+              </div>
+            </div>
+          }
+        >
+          <Show when={stageDocked()}>
+            <div class="nt98-dock-stage" style={stageStyle()}>
+              <Show
+                when={!stagePopped()}
+                fallback={
+                  <div class="nt98-popped-out-banner win98-inset">
+                    <span>
+                      <Nt98Icon name="popout" /> Media Stage is popped out to its own OS window.
+                    </span>
+                    <div style={{ display: 'inline-flex', gap: '6px', 'flex-wrap': 'wrap' }}>
+                      <button
+                        type="button"
+                        class="win98-btn"
+                        data-testid="nt98-restore-clicks"
+                        onClick={() => {
+                          const w = stagePoppedWin();
+                          void restoreAllPopoutHudClicks(w ? [w.windowLabel] : []);
+                        }}
+                      >
+                        <Nt98Icon name="ghost" /> <span>Restore HUD Clicks</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="win98-btn win98-btn-primary"
+                        onClick={() => {
+                          const w = stagePoppedWin();
+                          if (w) void dockBackOsWindow(w.windowLabel);
+                        }}
+                      >
+                        <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
+                      </button>
+                    </div>
+                  </div>
+                }
+              >
+                <LiveVoiceScreenDeck />
+              </Show>
+            </div>
+
+            <Show when={!stagePopped()}>
+              <PanelSplitter
+                axis="y"
+                measureSelector=".nt98-dock-stage"
+                value={() => cfg().mediaStageHeightPx}
+                min={() =>
+                  mediaStageHasVideo() ? bounds().stageVideoMinH : bounds().stageVoiceMinH
+                }
+                max={680}
+                invert={!stageFirst()}
+                defaultValue={340}
+                order={1}
+                onChange={(v) => updateLayoutConfig({ mediaStageHeightPx: v, preset: 'custom' })}
+                tipTitle="Resize Voice & Video Stage"
+                tip="Drag up or down to resize the Voice & Video Stage."
+              />
+            </Show>
+          </Show>
+
+          <div
+            class="nt98-dock-chat"
+            style={computeDockedChatStyle({
+              stageDocked: stageDocked(),
+              dock: dock(),
+              bounds: bounds(),
+            })}
+          >
+            <Show
+              when={!chatPopped()}
+              fallback={
+                <div class="nt98-popped-out-banner nt98-popped-out-banner-full win98-inset">
+                  <strong>
+                    <Nt98Icon name="popout" /> Chat Console is popped out in an OS window
+                  </strong>
+                  <span>
+                    Messages, live typing previews, and read receipts are active in your detached
+                    window.
+                  </span>
+                  <div style={{ display: 'inline-flex', gap: '6px', 'flex-wrap': 'wrap' }}>
+                    <button
+                      type="button"
+                      class="win98-btn"
+                      data-testid="nt98-restore-clicks"
+                      onClick={() => {
+                        const w = chatPoppedWin();
+                        void restoreAllPopoutHudClicks(w ? [w.windowLabel] : []);
+                      }}
+                    >
+                      <Nt98Icon name="ghost" /> <span>Restore HUD Clicks</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="win98-btn win98-btn-primary"
+                      onClick={() => {
+                        const w = chatPoppedWin();
+                        if (w) void dockBackOsWindow(w.windowLabel);
+                      }}
+                    >
+                      <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
+                    </button>
+                  </div>
+                </div>
+              }
+            >
+              <ConsoleViewport />
+            </Show>
+          </div>
+        </Show>
+      </div>
+    );
+  };
+
+  const renderColumnSeamSplitter = (seamIdx: 0 | 1) => {
+    const cols = () => orderedCols();
+    const leftCol = () => cols()[seamIdx];
+    const rightCol = () => cols()[seamIdx + 1];
+
+    return (
+      <Show when={isFixedColumnExpanded(leftCol()) || isFixedColumnExpanded(rightCol())}>
+        {(() => {
+          const resizeLeft = () => isFixedColumnExpanded(leftCol());
+          const targetCol = () => (resizeLeft() ? leftCol() : rightCol());
+          const isPart1 = () => targetCol() === 'part1';
+          return (
+            <PanelSplitter
+              axis="x"
+              invert={!resizeLeft()}
+              measureSelector={isPart1() ? '.nt98-dock-left' : '.nt98-dock-right'}
+              value={() =>
+                isPart1()
+                  ? Math.max(bounds().sidebarMinW, cfg().leftSidebarWidthPx)
+                  : Math.max(bounds().rightMinW, cfg().rightPanelWidthPx)
+              }
+              min={() => (isPart1() ? bounds().sidebarMinW : bounds().rightMinW)}
+              max={isPart1() ? 480 : 560}
+              defaultValue={isPart1() ? 248 : 268}
+              onChange={(v) =>
+                updateLayoutConfig(
+                  isPart1()
+                    ? { leftSidebarWidthPx: v, preset: 'custom' }
+                    : { rightPanelWidthPx: v, preset: 'custom' },
+                )
+              }
+              tipTitle={isPart1() ? 'Resize Channels Column' : 'Resize Members & Files Column'}
+              tip="Drag left or right to resize this workspace column."
+            />
+          );
+        })()}
+      </Show>
+    );
+  };
+
   const rootStyle = (): JSX.CSSProperties => ({
     '--nt98-ui-scale': String(uiScale()),
     '--nt98-chat-font-size': `calc(${userPrefs().chatFontSizePx}px * var(--nt98-ui-scale, 1))`,
@@ -570,10 +754,7 @@ const MainConsoleApp: Component = () => {
       <IncomingCallBanner />
       <InAppNotificationToasts />
 
-      <Show
-        when={!isMobileViewport()}
-        fallback={<MobileAppShell />}
-      >
+      <Show when={!isMobileViewport()} fallback={<MobileAppShell />}>
         <TitleBar />
         <MenuBar />
 
@@ -581,13 +762,11 @@ const MainConsoleApp: Component = () => {
           {/* Far-Left Guild & Home Rail */}
           <GuildRail />
 
-          {/* Unified 3-Column Workspace Shell (Shared across Home Social Hub & Magnetic Server Mode) */}
+          {/* Unified 3-Column Moveable Workspace Shell (Part 1, Part 2 [2A + 2B], Part 3) */}
           <div
-            ref={workspaceRef}
             class="nt98-workspace nt98-dock-workspace"
             data-preset={cfg().preset}
-            onPointerDown={handleWorkspacePointerDown}
-            onKeyDown={handleWorkspaceKeyDown}
+            data-column-order={orderedCols().join(',')}
           >
             <Show
               when={activeNavMode() === 'server'}
@@ -598,301 +777,16 @@ const MainConsoleApp: Component = () => {
               }
             >
               <Show when={hasAnyServer()} fallback={<EmptyServersPanel />}>
-                {/* LEFT: Servers & Channels sidebar (drag-resizable / collapsible / scale-aware min) */}
-                <Show
-                  when={!cfg().leftSidebarCollapsed}
-                  fallback={
-                    <button
-                      type="button"
-                      class="win98-btn nt98-dock-expander is-left"
-                      aria-label="Show Servers Sidebar"
-                      onClick={() => updateLayoutConfig({ leftSidebarCollapsed: false })}
-                      data-tip-title="Show Servers Sidebar"
-                      data-tip="Expand the servers, channels and voice rooms sidebar."
-                    >
-                      <Nt98Icon name="chevron-right" size={11} />
-                    </button>
-                  }
-                >
-                  <div
-                    class="nt98-dock-left"
-                    style={{
-                      width: `${Math.max(bounds().sidebarMinW, cfg().leftSidebarWidthPx)}px`,
-                      'min-width': `${Math.min(184, bounds().sidebarMinW)}px`,
-                    }}
-                  >
-                    <ServerSidebar />
-                  </div>
-                  <PanelSplitter
-                    axis="x"
-                    measureSelector=".nt98-dock-left"
-                    value={() => Math.max(bounds().sidebarMinW, cfg().leftSidebarWidthPx)}
-                    min={() => bounds().sidebarMinW}
-                    max={480}
-                    defaultValue={248}
-                    onChange={(v) => updateLayoutConfig({ leftSidebarWidthPx: v, preset: 'custom' })}
-                    tipTitle="Resize Sidebar"
-                    tip="Drag left or right to resize the servers and channels sidebar."
-                  />
-                </Show>
-
-                {/* CENTER: Media Stage dock + Chat console (switches to Call Theater Mode when in call) */}
-                <div
-                  class={`nt98-dock-center ${isCallTheater() ? 'is-call-theater' : ''} ${
-                    isCallTheater() && !callChatDrawerOpen() ? 'is-chat-collapsed' : ''
-                  }`}
-                  data-dock={dock()}
-                  style={{ 'min-width': `${Math.min(280, bounds().centerMinW)}px` }}
-                >
-                  <Show when={stageDocked()}>
-                    <div
-                      class="nt98-dock-stage"
-                      style={isCallTheater() ? undefined : stageStyle()}
-                    >
-                      <Show
-                        when={!stagePopped()}
-                        fallback={
-                          <div class="nt98-popped-out-banner win98-inset">
-                            <span>
-                              <Nt98Icon name="popout" /> Media Stage is popped out to its own OS
-                              window.
-                            </span>
-                            <div style={{ display: 'inline-flex', gap: '6px', 'flex-wrap': 'wrap' }}>
-                              <button
-                                type="button"
-                                class="win98-btn"
-                                data-testid="nt98-restore-clicks"
-                                onClick={() => {
-                                  const w = stagePoppedWin();
-                                  void restoreAllPopoutHudClicks(w ? [w.windowLabel] : []);
-                                }}
-                              >
-                                <Nt98Icon name="ghost" /> <span>Restore HUD Clicks</span>
-                              </button>
-                              <button
-                                type="button"
-                                class="win98-btn win98-btn-primary"
-                                onClick={() => {
-                                  const w = stagePoppedWin();
-                                  if (w) void dockBackOsWindow(w.windowLabel);
-                                }}
-                              >
-                                <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
-                              </button>
-                            </div>
-                          </div>
-                        }
-                      >
-                        <LiveVoiceScreenDeck />
-                      </Show>
-                    </div>
-                    <Show
-                      when={
-                        !isCallTheater() &&
-                        !stagePopped() &&
-                        (stageVertical() || mediaStageHasVideo())
-                      }
-                    >
-                      <PanelSplitter
-                        axis={stageVertical() ? 'x' : 'y'}
-                        measureSelector=".nt98-dock-stage"
-                        value={() =>
-                          stageVertical() ? cfg().mediaStageWidthPx : cfg().mediaStageHeightPx
-                        }
-                        min={() =>
-                          stageVertical() ? bounds().centerMinW : bounds().stageVideoMinH
-                        }
-                        max={stageVertical() ? 920 : 680}
-                        invert={!stageFirst()}
-                        defaultValue={stageVertical() ? 460 : 380}
-                        order={1}
-                        onChange={(v) =>
-                          updateLayoutConfig(
-                            stageVertical()
-                              ? { mediaStageWidthPx: v, preset: 'custom' }
-                              : { mediaStageHeightPx: v, preset: 'custom' },
-                          )
-                        }
-                        tipTitle="Resize Media Stage"
-                        tip="Drag to resize the voice, camera and screen-share stage."
-                      />
-                    </Show>
-                  </Show>
-
-                  <div
-                    class="nt98-dock-chat"
-                    style={computeDockedChatStyle({
-                      isCallTheater: isCallTheater(),
-                      stageDocked: stageDocked(),
-                      dock: dock(),
-                      bounds: bounds(),
-                    })}
-                  >
-                    <Show
-                      when={!chatPopped()}
-                      fallback={
-                        <div class="nt98-popped-out-banner nt98-popped-out-banner-full win98-inset">
-                          <strong>
-                            <Nt98Icon name="popout" /> Chat Console is popped out in an OS window
-                          </strong>
-                          <span>
-                            Messages, live typing previews, and read receipts are active in your
-                            detached window.
-                          </span>
-                          <div style={{ display: 'inline-flex', gap: '6px', 'flex-wrap': 'wrap' }}>
-                            <button
-                              type="button"
-                              class="win98-btn"
-                              data-testid="nt98-restore-clicks"
-                              onClick={() => {
-                                const w = chatPoppedWin();
-                                void restoreAllPopoutHudClicks(w ? [w.windowLabel] : []);
-                              }}
-                            >
-                              <Nt98Icon name="ghost" /> <span>Restore HUD Clicks</span>
-                            </button>
-                            <button
-                              type="button"
-                              class="win98-btn win98-btn-primary"
-                              onClick={() => {
-                                const w = chatPoppedWin();
-                                if (w) void dockBackOsWindow(w.windowLabel);
-                              }}
-                            >
-                              <Nt98Icon name="dock-return" /> <span>Click to Dock Back</span>
-                            </button>
-                          </div>
-                        </div>
-                      }
-                    >
-                      <ConsoleViewport />
-                    </Show>
-                  </div>
-                </div>
-
-                {/* Floating media stage window (rendered over the entire app when not OS popped out) */}
-                <Show when={dock() === 'floating' && mediaStageHasContent() && !stagePopped()}>
-                  <LiveVoiceScreenDeck />
-                </Show>
-
-                {/* RIGHT: Persistent Members & P2P File Share dock panel (auto-collapsed during Call Theater Mode unless expanded) */}
-                <Show
-                  when={showRightPanel()}
-                  fallback={
-                    <button
-                      type="button"
-                      class="win98-btn nt98-dock-expander is-right"
-                      aria-label="Show Right Panel"
-                      onClick={() => {
-                        if (isCallTheater()) setTheaterRightOpen(true);
-                        else updateLayoutConfig({ rightPanelOpen: true });
-                      }}
-                      data-tip-title="Show Right Panel"
-                      data-tip="Open the Members and P2P File Share panel."
-                    >
-                      <Nt98Icon name="chevron-left" size={11} />
-                    </button>
-                  }
-                >
-                  <PanelSplitter
-                    axis="x"
-                    invert
-                    measureSelector=".nt98-dock-right"
-                    value={() => Math.max(bounds().rightMinW, cfg().rightPanelWidthPx)}
-                    min={() => bounds().rightMinW}
-                    max={560}
-                    defaultValue={268}
-                    onChange={(v) => updateLayoutConfig({ rightPanelWidthPx: v, preset: 'custom' })}
-                    tipTitle="Resize Right Panel"
-                    tip="Drag left or right to resize the Members and P2P File Share panel."
-                  />
-                  <div
-                    class="nt98-dock-right"
-                    style={{
-                      width: `${Math.max(bounds().rightMinW, cfg().rightPanelWidthPx)}px`,
-                      'min-width': `${Math.min(184, bounds().rightMinW)}px`,
-                    }}
-                  >
-                    <RightDockPanel />
-                  </div>
-                </Show>
+                <For each={orderedCols()}>
+                  {(part, idx) => (
+                    <>
+                      <Show when={idx() === 1}>{renderColumnSeamSplitter(0)}</Show>
+                      <Show when={idx() === 2}>{renderColumnSeamSplitter(1)}</Show>
+                      {renderColumnPart(part, idx())}
+                    </>
+                  )}
+                </For>
               </Show>
-            </Show>
-
-            {/* Magnetic Drop Zone Overlay (active while dragging a tile grip >= 24px across Server or Home) */}
-            <Show when={activeMagneticDragTile()}>
-              <div class="nt98-magnetic-drop-overlay" aria-live="polite">
-                <div class="nt98-magnetic-banner win98-outset">
-                  Dragging <strong>{draggedTitle()}</strong> — drop on a glowing zone to snap or
-                  pop out (Esc to cancel)
-                </div>
-
-                <Show when={activeMagneticDragTile() !== 'files'}>
-                  <div
-                    class={`nt98-magnetic-zone is-left ${
-                      hoveredMagneticZone() === 'left' ? 'is-hovered' : ''
-                    }`}
-                  >
-                    <span>
-                      <Nt98Icon name="chevron-left" size={12} /> Left Column
-                    </span>
-                  </div>
-                </Show>
-
-                <div
-                  class={`nt98-magnetic-zone is-right ${
-                    hoveredMagneticZone() === 'right' ? 'is-hovered' : ''
-                  }`}
-                >
-                  <span>
-                    <Nt98Icon name="chevron-right" size={12} />{' '}
-                    {activeMagneticDragTile() === 'files' ? 'Files Tab' : 'Right Column'}
-                  </span>
-                </div>
-
-                <Show when={activeMagneticDragTile() !== 'files'}>
-                  <div
-                    class={`nt98-magnetic-zone is-top ${
-                      hoveredMagneticZone() === 'top' ? 'is-hovered' : ''
-                    }`}
-                  >
-                    <span>
-                      <Nt98Icon name="chevron-up" size={12} /> Top Stage
-                    </span>
-                  </div>
-
-                  <div
-                    class={`nt98-magnetic-zone is-bottom ${
-                      hoveredMagneticZone() === 'bottom' ? 'is-hovered' : ''
-                    }`}
-                  >
-                    <span>
-                      <Nt98Icon name="chevron-down" size={12} /> Bottom Deck
-                    </span>
-                  </div>
-                </Show>
-
-                <div
-                  class={`nt98-magnetic-zone is-center ${
-                    hoveredMagneticZone() === 'center' ? 'is-hovered' : ''
-                  }`}
-                >
-                  <span>
-                    <Nt98Icon name="window" size={12} />{' '}
-                    {activeMagneticDragTile() === 'files' ? 'Split Members + Files' : 'Center Swap'}
-                  </span>
-                </div>
-
-                <div
-                  class={`nt98-magnetic-zone is-popout ${
-                    hoveredMagneticZone() === 'popout' ? 'is-hovered' : ''
-                  }`}
-                >
-                  <span>
-                    <Nt98Icon name="popout" size={12} /> Pop Out OS Window
-                  </span>
-                </div>
-              </div>
             </Show>
           </div>
         </div>
@@ -924,9 +818,7 @@ const MainConsoleApp: Component = () => {
 export const App: Component = () => {
   const popout = parsePopoutQuery();
   if (popout && popout.isPopout) {
-    return (
-      <PopoutShell kind={popout.kind} targetId={popout.targetId} title={popout.title} />
-    );
+    return <PopoutShell kind={popout.kind} targetId={popout.targetId} title={popout.title} />;
   }
   return <MainConsoleApp />;
 };

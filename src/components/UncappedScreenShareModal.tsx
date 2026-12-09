@@ -9,6 +9,7 @@ import {
 } from 'solid-js';
 import {
   applyUncappedScreenShare,
+  callActive,
   hasCompletedProfileSetup,
   isMobileViewport,
   liveScreenStats,
@@ -420,7 +421,9 @@ export const UncappedScreenShareModal: Component = () => {
               <Nt98Icon name={liveScreenStats().active ? 'monitor-live' : 'monitor'} />{' '}
               {liveScreenStats().active
                 ? `LIVE ${screenShareConfig().width}×${screenShareConfig().height} @ ${liveScreenStats().measuredFps.toFixed(0)} FPS`
-                : `Ready: ${screenShareConfig().width}×${screenShareConfig().height} @ ${screenShareConfig().fps} FPS`}
+                : callActive()
+                  ? `Ready: ${screenShareConfig().width}×${screenShareConfig().height} @ ${screenShareConfig().fps} FPS`
+                  : 'Join a voice room or start a call first to broadcast your screen.'}
             </span>
 
             <div
@@ -437,6 +440,7 @@ export const UncappedScreenShareModal: Component = () => {
                 fallback={
                   <button
                     type="button"
+                    disabled={!callActive()}
                     class="win98-btn win98-btn-green"
                     style={
                       isMobileViewport()

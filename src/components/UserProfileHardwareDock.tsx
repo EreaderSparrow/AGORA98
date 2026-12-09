@@ -701,14 +701,31 @@ export const UserProfileHardwareDock: Component = () => {
         <div class="nt98-split-btn">
           <button
             type="button"
+            disabled={!callActive() && !localCameraStream()}
             class={`win98-btn nt98-split-btn-main ${
               localCameraStream() ? 'win98-btn-primary is-active' : ''
             }`}
-            onClick={() => void toggleCameraActive()}
+            onClick={() => {
+              if (!callActive() && !localCameraStream()) {
+                setHoverStatusHint('Join a voice room or start a call first to enable video.');
+                return;
+              }
+              void toggleCameraActive();
+            }}
             aria-pressed={Boolean(localCameraStream())}
             aria-label={localCameraStream() ? 'Turn Off Camera' : 'Turn On Camera'}
-            data-tip-title={localCameraStream() ? 'Camera On' : 'Camera Off'}
-            data-tip="Click to turn your webcam on or off."
+            data-tip-title={
+              localCameraStream()
+                ? 'Camera On'
+                : callActive()
+                  ? 'Camera Off'
+                  : 'Camera Requires Active Call'
+            }
+            data-tip={
+              callActive() || localCameraStream()
+                ? 'Click to turn your webcam on or off during this call.'
+                : 'Join a voice room or start a call first before enabling video.'
+            }
           >
             <Nt98Icon name={localCameraStream() ? 'video' : 'video-off'} />
           </button>
@@ -722,7 +739,7 @@ export const UserProfileHardwareDock: Component = () => {
             aria-expanded={openPopover() === 'camera'}
             aria-label="Choose Camera Device"
             data-tip-title="Choose Camera"
-            data-tip="Quickly switch between your connected webcams."
+            data-tip="Quickly switch between your connected webcams or run a quick mirror check."
           >
             <Nt98Icon name="chevron-down" size={10} />
           </button>
@@ -730,20 +747,36 @@ export const UserProfileHardwareDock: Component = () => {
 
         <button
           type="button"
+          disabled={!callActive() && !liveScreenStats().active}
           class={`win98-btn nt98-dock-icon-btn ${
             liveScreenStats().active ? 'win98-btn-amber is-active' : ''
           }`}
           onClick={() => {
-            if (liveScreenStats().active) void stopUncappedScreenShare();
-            else setScreenShareModalOpen(true);
+            if (liveScreenStats().active) {
+              void stopUncappedScreenShare();
+              return;
+            }
+            if (!callActive()) {
+              setHoverStatusHint('Join a voice room or start a call first to share your screen.');
+              return;
+            }
+            setScreenShareModalOpen(true);
           }}
           aria-pressed={liveScreenStats().active}
           aria-label={liveScreenStats().active ? 'Stop Screen Share' : 'Share Screen'}
-          data-tip-title={liveScreenStats().active ? 'Stop Sharing Screen' : 'Share Screen'}
+          data-tip-title={
+            liveScreenStats().active
+              ? 'Stop Sharing Screen'
+              : callActive()
+                ? 'Share Screen'
+                : 'Screen Share Requires Active Call'
+          }
           data-tip={
             liveScreenStats().active
               ? 'You are sharing your screen. Click to stop sharing.'
-              : 'Pick a screen or window to share live up to 240 FPS.'
+              : callActive()
+                ? 'Pick a screen or window to share live up to 240 FPS.'
+                : 'Join a voice room or start a call first before sharing your screen.'
           }
         >
           <Nt98Icon name={liveScreenStats().active ? 'monitor-live' : 'monitor'} />

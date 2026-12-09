@@ -345,7 +345,11 @@ export function buildCameraConstraintTiers(
   push('ideal', { ...exact, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: f } });
   if (f > 30) push('30fps', { ...exact, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: 30 } });
   push('720p30', { ...exact, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } });
-  if (cameraDeviceId && cameraDeviceId !== 'default') push('device-any', { ...exact });
+  if (cameraDeviceId && cameraDeviceId !== 'default') {
+    push('device-any', { ...exact });
+    // If a persisted WebKit deviceId hash rotated across sessions, fall back to full ideal resolution on default camera before bare `true`
+    push('default-ideal', { width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: Math.min(f, 30) } });
+  }
   push('any', true);
   return tiers;
 }

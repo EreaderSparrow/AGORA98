@@ -496,7 +496,7 @@ export interface MlsExporterPreviewSet {
 }
 
 /* 8. Phase 8–10 (v0.5.0) — Profile, Preferences, Hardware Devices, Auto-Updater & Local Relay */
-export const APP_VERSION = '0.5.2';
+export const APP_VERSION = '0.5.3';
 export const GITHUB_REPO_SLUG = 'EreaderSparrow/AGORA98';
 export const GITHUB_LATEST_RELEASE_URL = 'https://github.com/EreaderSparrow/AGORA98/releases/latest';
 
@@ -543,9 +543,8 @@ export type UserPresenceStatus = 'online' | 'idle' | 'dnd' | 'invisible';
 export type MobileTabId = 'messages' | 'servers' | 'you';
 export type AudioOutputRouteId = 'speaker' | 'earpiece' | 'bluetooth';
 export type CallPhase = 'idle' | 'outgoing_ringing' | 'incoming_ringing' | 'active';
-export type MagneticSnapZone = 'left' | 'right' | 'top' | 'bottom' | 'center' | 'popout';
-export type DesktopTileId = 'nav' | 'stage' | 'chat' | 'members' | 'files';
-export type PopoutPanelKind = 'stage' | 'tile' | 'chat' | 'files';
+export type WorkspaceColumnId = 'part1' | 'part2' | 'part3';
+export type PopoutPanelKind = 'part1' | 'part2' | 'part3' | 'stage' | 'tile' | 'chat' | 'files';
 
 export interface CallSessionState {
   callId: string | null;
@@ -672,10 +671,10 @@ export interface LocalRelaySetupStatus {
   detail: string;
 }
 
-// ─── Phase 9 (v0.4.0): dockable workspace layout, presence, DMs, remote media ───
-export type MediaStageDockMode = 'top' | 'bottom' | 'left' | 'right' | 'floating';
+// ─── Phase 9–13: 3-column moveable workspace layout, presence, DMs, remote media ───
+export type MediaStageDockMode = 'top' | 'bottom';
 export type WorkspaceLayoutPresetId = 'discord' | 'streamer' | 'studio' | 'compact' | 'custom';
-export type RightPanelTabId = 'members' | 'files' | 'split';
+export type RightPanelTabId = 'members' | 'files';
 export type VideoTilePlacement = 'grid' | 'dock-left' | 'dock-right' | 'pip';
 
 export interface FloatingRect {
@@ -694,12 +693,13 @@ export interface VideoTileLayout {
 
 export interface WorkspaceLayoutConfig {
   preset: WorkspaceLayoutPresetId;
+  columnOrder: [WorkspaceColumnId, WorkspaceColumnId, WorkspaceColumnId];
   leftSidebarWidthPx: number;      // 180..420, default 248
   leftSidebarCollapsed: boolean;
   rightPanelWidthPx: number;       // 220..520, default 268
   rightPanelOpen: boolean;
-  rightPanelTab: RightPanelTabId;  // 'members' | 'files' | 'split'
-  mediaStageDock: MediaStageDockMode; // default 'top'
+  rightPanelTab: RightPanelTabId;  // 'members' | 'files' (strictly one or the other — no split view)
+  mediaStageDock: MediaStageDockMode; // 'top' | 'bottom' (Part 2A / 2B vertical order)
   mediaStageHeightPx: number;      // 150..640, default 280
   mediaStageWidthPx: number;       // 280..860, default 460
   mediaStageFloating: FloatingRect;

@@ -1053,9 +1053,11 @@ describe('Fix #2 — Voice UX Schema, PTT Fallback Gate, Peer Gain Reset, Popout
     }
   });
 
-  test('Seam 6: MediaStreamVideo nulls srcObject on 0x0->visible rebind, and PopoutWindowManager provides WebKit-safe setParameters & cross-window restoreAllPopoutClicks', async () => {
+  test('Seam 6: MediaStreamVideo defers disconnected WKWebView play() & avoids destructive ResizeObserver srcObject nulling during AVCaptureSession warm-up, and PopoutWindowManager provides WebKit-safe setParameters & cross-window restoreAllPopoutClicks', async () => {
     const videoSrc = rd('src/components/MediaStreamVideo.tsx');
-    assert.match(
+    assert.match(videoSrc, /!el\.isConnected/);
+    assert.match(videoSrc, /4000/);
+    assert.doesNotMatch(
       videoSrc,
       /if\s*\(el\.srcObject\s*&&\s*el\.videoWidth\s*===\s*0\)\s*\{\s*const cur = el\.srcObject;\s*el\.srcObject = null;\s*el\.srcObject = cur;/,
     );

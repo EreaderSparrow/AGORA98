@@ -46,13 +46,9 @@ const STRICT = process.env.NT98_QA_STRICT === '1';
 
 /**
  * QA #3 residual defects empirically caught on `176270e`.
- * Tracked as node:test TODOs until Fix #3 lands; `NT98_QA_STRICT=1` enforces 100% hard gate.
+ * All 3 fixed in Fix #3 — promoted to active hard launch gates (`0 todo`).
  */
-const KNOWN_QA3_DEFECTS = new Set([
-  'ed25519-small-order-pubkey-rejection',
-  'relay-start-vs-setrelayurl-race',
-  'seam-popout-click-through-recovery',
-]);
+const KNOWN_QA3_DEFECTS = new Set([]);
 const gate = (id) => (!STRICT && KNOWN_QA3_DEFECTS.has(id) ? { todo: `known QA #3 defect: ${id}` } : {});
 
 installNodeTsRuntime();

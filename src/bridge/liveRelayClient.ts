@@ -3411,11 +3411,29 @@ export class LiveRelayClient {
       want.push({ g, e }, { g, e: e + 1 });
       if (g === f.voice && e > 1) want.push({ g, e: e - 1 });
     }
-    // Friend-inbox & server control groups first, then server channels, then accepted DM ctrl/chat groups
+    // Own friend-inbox & server control groups first, then server channels, then accepted DM ctrl/chat groups.
+    // Foreign `friend-inbox:<other>` groups are outbound-only publish targets and must never consume MAX_SSE_TAGS slots.
     const activeWs = f.active ? this.groups.get(f.active)?.workspaceId : undefined;
-    const inboxGroups = [...this.groups.keys()].filter(isFriendInboxGroup);
+    const ownInboxId = `friend-inbox:${this.handle}`;
+    const ownInboxCtrl = workspaceControlGroupId(ownInboxId);
+    const hasOwnInbox = this.groups.has(ownInboxId) || this.groups.has(ownInboxCtrl);
+    const isForeignFriendInbox = (g: string): boolean => {
+      if (!hasOwnInbox) return false;
+      if (isFriendInboxGroup(g)) return g !== ownInboxId;
+      if (isWorkspaceControlGroup(g)) {
+        const inner = g.slice(WS_CTRL_PREFIX.length);
+        return isFriendInboxGroup(inner) && inner !== ownInboxId;
+      }
+      return false;
+    };
+    for (const g of [ownInboxId, ownInboxCtrl]) {
+      if (this.groups.has(g)) want.push({ g, e: this.getEpoch(g) });
+    }
+    const inboxGroups = [...this.groups.keys()].filter((g) => isFriendInboxGroup(g) && !isForeignFriendInbox(g));
     for (const g of inboxGroups) want.push({ g, e: this.getEpoch(g) });
-    const allCtrlGroups = [...this.groups.keys()].filter(isWorkspaceControlGroup);
+    const allCtrlGroups = [...this.groups.keys()].filter(
+      (g) => isWorkspaceControlGroup(g) && !isForeignFriendInbox(g),
+    );
     const serverCtrlGroups = allCtrlGroups.filter((g) => !g.slice(WS_CTRL_PREFIX.length).startsWith('dm:'));
     const dmCtrlGroups = allCtrlGroups.filter((g) => g.slice(WS_CTRL_PREFIX.length).startsWith('dm:'));
     serverCtrlGroups.sort((a, b) => Number(this.groups.get(b)?.workspaceId === activeWs) - Number(this.groups.get(a)?.workspaceId === activeWs));
@@ -3427,7 +3445,9 @@ export class LiveRelayClient {
     }
     dmCtrlGroups.sort((a, b) => Number(this.groups.get(b)?.workspaceId === activeWs) - Number(this.groups.get(a)?.workspaceId === activeWs));
     for (const g of dmCtrlGroups) want.push({ g, e: this.getEpoch(g) });
-    for (const g of this.groups.keys()) want.push({ g, e: this.getEpoch(g) });
+    for (const g of this.groups.keys()) {
+      if (!isForeignFriendInbox(g)) want.push({ g, e: this.getEpoch(g) });
+    }
     const tags: string[] = [];
     const map = new Map<string, string>();
     for (const w of want) {

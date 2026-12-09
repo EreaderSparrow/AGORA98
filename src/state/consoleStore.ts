@@ -3253,7 +3253,16 @@ export async function addFriendByInviteOrHandle(
 export function removeFriend(handle: string): void {
   const clean = sanitizeHandle(handle);
   if (!clean) return;
+  const existing = friendsRaw().find((f) => f.handle === clean);
   friendInboxSecretsByHandle.delete(clean);
+  if (clean !== localHandle()) {
+    const peerInboxId = friendInboxGroupId(clean);
+    relayClient.unregisterWorkspace(peerInboxId);
+    installedWorkspaceSecrets.delete(peerInboxId);
+    const dmId = existing?.dmChannelId || canonicalDmChannelId(localHandle(), clean);
+    relayClient.unregisterWorkspace(dmId);
+    installedWorkspaceSecrets.delete(dmId);
+  }
   setFriendsRaw((prev) => prev.filter((f) => f.handle !== clean));
   persistFriendsSoon();
 }

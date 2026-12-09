@@ -883,7 +883,7 @@ function locateDebugBinary() {
 
 function ensureSwiftWkWebViewRunner() {
   if (process.platform !== 'darwin' || !existsSync('/usr/bin/swiftc')) return null;
-  const binPath = path.join(os.tmpdir(), 'nt98-qa-wkwebview-runner-v3d');
+  const binPath = path.join(os.tmpdir(), 'nt98-qa-wkwebview-runner-v3e');
   if (existsSync(binPath)) return binPath;
   const srcPath = `${binPath}.swift`;
   const swiftSrc = `
@@ -917,6 +917,11 @@ class QaMediaDelegate: NSObject, WKUIDelegate, WKNavigationDelegate {
   }
 }
 
+let qaActivity = ProcessInfo.processInfo.beginActivity(
+  options: [.userInitiated, .latencyCritical],
+  reason: "NT98 Virtual QA"
+)
+_ = qaActivity
 let urlStr = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "about:blank"
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)

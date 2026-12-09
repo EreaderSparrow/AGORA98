@@ -278,6 +278,23 @@ jobs:
           export ANDROID_SDK_ROOT="${ANDROID_HOME}"
           export NDK_HOME="${ANDROID_HOME}/ndk/27.2.12479018"
           export ANDROID_NDK_HOME="${NDK_HOME}"
+          VERSION="${RELEASE_TAG#v}"
+          BASE_VER="${VERSION%%[-+]*}"
+          IFS='.' read -r V_MAJ V_MIN V_PAT <<< "${BASE_VER}"
+          V_MAJ="${V_MAJ:-0}"
+          V_MIN="${V_MIN:-0}"
+          V_PAT="${V_PAT:-0}"
+          COMPUTED_CODE=$(( V_MAJ * 1000000 + V_MIN * 1000 + V_PAT ))
+          if [ "${COMPUTED_CODE}" -lt 8 ]; then
+            COMPUTED_CODE=8
+          fi
+          export NT98_ANDROID_VERSION_NAME="${VERSION}"
+          export NT98_ANDROID_VERSION_CODE="${COMPUTED_CODE}"
+          cat > src-tauri/gen/android/app/tauri.properties <<EOF
+          tauri.android.versionName=${VERSION}
+          tauri.android.versionCode=${COMPUTED_CODE}
+          EOF
+          echo "Synced Android release versionName=${VERSION} versionCode=${COMPUTED_CODE}"
           chmod +x src-tauri/gen/android/gradlew
           npx tauri android build --apk -t aarch64 -t x86_64
 
@@ -294,6 +311,16 @@ jobs:
           export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           BUILD_TOOLS="${ANDROID_HOME}/build-tools/35.0.0"
 
+          # Fail closed if the permanent release signing keystore is missing:
+          # NEVER mint a random ephemeral keypair on releases, which causes
+          # INSTALL_FAILED_UPDATE_INCOMPATIBLE and wipes user accounts on upgrade.
+          if [ -z "${ANDROID_KEYSTORE_BASE64}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD}" ] || [ -z "${ANDROID_KEY_ALIAS}" ]; then
+            echo "ERROR: Missing required Android release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS)." >&2
+            echo "       Refusing to generate an ephemeral random keypair because changing APK signing certificates breaks in-place Android OTA updates (INSTALL_FAILED_UPDATE_INCOMPATIBLE)." >&2
+            echo "       Run ./scripts/setup-android-keystore.sh locally once and upload secrets with 'gh secret set'." >&2
+            exit 1
+          fi
+
           UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*universal*release*.apk' -print -quit)"
           if [ -z "$UNSIGNED_APK" ]; then
             UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*universal*.apk' -print -quit)"
@@ -308,28 +335,17 @@ jobs:
 
           "${BUILD_TOOLS}/zipalign" -f -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
 
-          if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
-            echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_PATH}"
-            KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
-            KEY_ALIAS="${ANDROID_KEY_ALIAS}"
-            KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
-          else
-            KS_PASS="nt98ci00"
-            KEY_ALIAS="nt98ci"
-            KEY_PASS="nt98ci00"
-            keytool -genkeypair -v \
-              -keystore "${KEYSTORE_PATH}" \
-              -storepass "${KS_PASS}" \
-              -keypass "${KEY_PASS}" \
-              -alias "${KEY_ALIAS}" \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=NT98 CI, O=NT98, C=US"
-          fi
+          echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_PATH}"
+          chmod 600 "${KEYSTORE_PATH}"
+          KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
+          KEY_ALIAS="${ANDROID_KEY_ALIAS}"
+          KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
 
           "${BUILD_TOOLS}/apksigner" sign \
-            --min-sdk-version 24 \
+            --min-sdk-version 29 \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
             --v4-signing-enabled false \
             --ks "${KEYSTORE_PATH}" \
             --ks-pass "pass:${KS_PASS}" \
@@ -338,7 +354,7 @@ jobs:
             --out "release-stage/NT98_${VERSION}_android_universal.apk" \
             "${ALIGNED_APK}"
 
-          "${BUILD_TOOLS}/apksigner" verify --min-sdk-version 24 "release-stage/NT98_${VERSION}_android_universal.apk"
+          "${BUILD_TOOLS}/apksigner" verify --min-sdk-version 29 --print-certs "release-stage/NT98_${VERSION}_android_universal.apk"
           rm -f "${ALIGNED_APK}" "${KEYSTORE_PATH}"
           ls -lh release-stage
 

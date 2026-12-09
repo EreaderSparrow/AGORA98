@@ -913,11 +913,18 @@ function ed25519SignPure(seed32: Uint8Array, msg: Uint8Array): Uint8Array {
   return concatBytes(rBytes, bigIntToBytesLE32(S));
 }
 
+function isSmallOrderEdPoint(p: EdPoint): boolean {
+  let cur = p;
+  for (let i = 0; i < 3; i++) cur = edPointAdd(cur, cur);
+  return cur.X === 0n && cur.Y === cur.Z;
+}
+
 function ed25519VerifyPure(pub32: Uint8Array, msg: Uint8Array, sig64: Uint8Array): boolean {
   if (pub32.length !== 32 || sig64.length !== 64) return false;
   const A = edPointDecode(pub32);
   const R = edPointDecode(sig64.subarray(0, 32));
   if (!A || !R) return false;
+  if (isSmallOrderEdPoint(A) || isSmallOrderEdPoint(R)) return false;
   const S = bytesToBigIntLE(sig64.subarray(32, 64));
   if (S >= ED_L) return false;
   const k = bytesToBigIntLE(sha512Pure(concatBytes(sig64.subarray(0, 32), pub32, msg))) % ED_L;
@@ -2476,6 +2483,7 @@ export class LiveRelayClient {
   private refreshQueued = false;
   private healthTimer: ReturnType<typeof setTimeout> | null = null;
   private healthFails = 0;
+  private connectEpoch = 0;
   private disconnectedBackoffIdx = 0;
   private static readonly DISCONNECTED_BACKOFF_MS = [4000, 8000, 16000, 30000] as const;
   private groups = new Map<string, GroupState>();
@@ -2814,10 +2822,15 @@ export class LiveRelayClient {
     const cfg = loadPersistedNetworkConfig();
 
     if (trimmed === 'offline' || trimmed === 'sim') {
+      this.connectEpoch++;
       this.offlineForced = true;
       this.preferredRelayUrl = 'offline';
       cfg.relayUrl = 'offline';
       savePersistedNetworkConfig(cfg);
+      if (this.healthTimer !== null) {
+        globalThis.clearTimeout(this.healthTimer);
+        this.healthTimer = null;
+      }
       this.es?.close();
       this.es = null;
       this.subSig = '';
@@ -2847,6 +2860,7 @@ export class LiveRelayClient {
       };
     }
 
+    const myEpoch = ++this.connectEpoch;
     this.offlineForced = false;
     this.preferredRelayUrl = trimmed;
     cfg.relayUrl = trimmed;
@@ -2880,9 +2894,14 @@ export class LiveRelayClient {
           activeSubscribers: 0,
           error: 'No relay URL configured on Android',
         };
+    if (myEpoch !== this.connectEpoch || this.offlineForced) {
+      return probeRes;
+    }
     if (this.started && webCryptoAvailable()) {
-      await this.connectCycle(trimmed ? [trimmed] : undefined, probeRes);
-      this.scheduleNextHealthPoll();
+      await this.connectCycle(trimmed ? [trimmed] : undefined, probeRes, myEpoch);
+      if (this.started && !this.offlineForced && myEpoch === this.connectEpoch) {
+        this.scheduleNextHealthPoll();
+      }
     }
     return probeRes;
   }
@@ -3041,9 +3060,15 @@ export class LiveRelayClient {
       return;
     }
     this.disconnectedBackoffIdx = 0;
+    const myEpoch = ++this.connectEpoch;
     if (!this.offlineForced) {
-      void this.connectCycle().finally(() => {
-        if (this.started && this.healthTimer === null) {
+      void this.connectCycle(undefined, undefined, myEpoch).finally(() => {
+        if (
+          this.started &&
+          !this.offlineForced &&
+          myEpoch === this.connectEpoch &&
+          this.healthTimer === null
+        ) {
           this.scheduleNextHealthPoll();
         }
       });
@@ -3053,6 +3078,7 @@ export class LiveRelayClient {
   }
 
   stop(): void {
+    this.connectEpoch++;
     this.started = false;
     this.disconnectedBackoffIdx = 0;
     if (this.healthTimer !== null) globalThis.clearTimeout(this.healthTimer);
@@ -3140,8 +3166,16 @@ export class LiveRelayClient {
     return null;
   }
 
-  private async connectCycle(explicitCandidates?: string[], preProbed?: RelayProbeResult): Promise<void> {
-    if (this.offlineForced) return;
+  private async connectCycle(
+    explicitCandidates?: string[],
+    preProbed?: RelayProbeResult,
+    callerEpoch?: number,
+  ): Promise<void> {
+    if (this.offlineForced || !this.started) return;
+    const myEpoch = callerEpoch ?? ++this.connectEpoch;
+    const isStale = () => myEpoch !== this.connectEpoch || !this.started || this.offlineForced;
+    if (isStale()) return;
+
     let foundUrl: string | null = null;
     let probeMeta: RelayProbeResult | null = null;
 
@@ -3150,6 +3184,7 @@ export class LiveRelayClient {
       probeMeta = preProbed;
     } else {
       const discovered = await this.probe(explicitCandidates);
+      if (isStale()) return;
       if (discovered) {
         foundUrl = discovered.url;
         probeMeta = discovered.probe;
@@ -3157,16 +3192,21 @@ export class LiveRelayClient {
     }
 
     if (!foundUrl || typeof EventSource === 'undefined') {
-      this.emitStatus({
-        mode: 'SIM',
-        baseUrl: null,
-        portLabel: 'SIM',
-        connecting: false,
-        tls: false,
-        lastError: preProbed?.error ?? 'No Blind Relay reachable — autonomous peer simulator active',
-      });
+      if (!isStale()) {
+        this.base = null;
+        this.directTransport?.setRelayBaseUrl?.(null);
+        this.emitStatus({
+          mode: 'SIM',
+          baseUrl: null,
+          portLabel: 'SIM',
+          connecting: false,
+          tls: false,
+          lastError: preProbed?.error ?? 'No Blind Relay reachable — autonomous peer simulator active',
+        });
+      }
       return;
     }
+    if (isStale()) return;
     if (this.base !== foundUrl) {
       this.lastMaxSeq = 0;
       this.initializedTags.clear();
@@ -3174,8 +3214,10 @@ export class LiveRelayClient {
     this.base = foundUrl;
     this.directTransport?.setRelayBaseUrl?.(foundUrl);
     await this.discoverEpochs();
+    if (isStale()) return;
     this.subSig = '';
     const ok = await this.refreshSubscription(true);
+    if (isStale()) return;
     if (!ok) {
       this.base = null;
       this.directTransport?.setRelayBaseUrl?.(null);
@@ -3198,11 +3240,19 @@ export class LiveRelayClient {
     });
     void this.sendHello();
     this.directTransport?.onRelayConnected(this.focus.active ?? this.focus.general ?? 'general-console');
-    void this.pollConnectedHealth();
+    void this.pollConnectedHealth(myEpoch);
   }
 
-  private async pollConnectedHealth(): Promise<void> {
-    if (!this.started || this.offlineForced || !this.base) return;
+  private async pollConnectedHealth(expectedEpoch = this.connectEpoch): Promise<void> {
+    if (
+      expectedEpoch !== this.connectEpoch ||
+      !this.started ||
+      this.offlineForced ||
+      !this.base
+    ) {
+      return;
+    }
+    const targetBase = this.base;
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const h = await fetchJson<{
       ok: boolean;
@@ -3214,7 +3264,15 @@ export class LiveRelayClient {
       routed_p2p_chunks: number;
       cas_epoch_conflicts_rejected: number;
       memory_rss_mb: number;
-    }>(`${this.base}/health`, 1500);
+    }>(`${targetBase}/health`, 1500);
+    if (
+      expectedEpoch !== this.connectEpoch ||
+      !this.started ||
+      this.offlineForced ||
+      this.base !== targetBase
+    ) {
+      return;
+    }
     if (!h?.ok) {
       this.healthFails++;
       if (this.healthFails >= 2) {
@@ -3258,18 +3316,21 @@ export class LiveRelayClient {
       globalThis.clearTimeout(this.healthTimer);
       this.healthTimer = null;
     }
+    const myEpoch = this.connectEpoch;
     if (!this.started || this.offlineForced) {
-      this.scheduleNextHealthPoll();
+      if (this.started && myEpoch === this.connectEpoch) this.scheduleNextHealthPoll();
       return;
     }
     try {
       if (!this.base) {
-        await this.connectCycle();
+        await this.connectCycle(undefined, undefined, myEpoch);
       } else {
-        await this.pollConnectedHealth();
+        await this.pollConnectedHealth(myEpoch);
       }
     } finally {
-      this.scheduleNextHealthPoll();
+      if (this.started && myEpoch === this.connectEpoch) {
+        this.scheduleNextHealthPoll();
+      }
     }
   }
 
@@ -3359,8 +3420,13 @@ export class LiveRelayClient {
       return true;
     }
     this.refreshing = true;
+    const myEpoch = this.connectEpoch;
+    const baseUrl = this.base;
     try {
       const { tags, map } = await this.desiredTags();
+      if (!this.started || this.offlineForced || myEpoch !== this.connectEpoch || this.base !== baseUrl) {
+        return false;
+      }
       const sig = tags.slice().sort().join(',');
       if (!force && sig === this.subSig && this.es) return true;
       const allInitialized = tags.length > 0 && tags.every((t) => this.initializedTags.has(t));
@@ -3369,7 +3435,7 @@ export class LiveRelayClient {
       const preReadyMap = new Map(prevMap);
       for (const [tag, gId] of map) preReadyMap.set(tag, gId);
       this.tagMap = preReadyMap;
-      const url = `${this.base}/v1/blind/stream?tags=${tags.join(',')}&client=${this.nonce}&replay=1${sinceSuffix}`;
+      const url = `${baseUrl}/v1/blind/stream?tags=${tags.join(',')}&client=${this.nonce}&replay=1${sinceSuffix}`;
       const next = new EventSource(url);
       next.addEventListener('envelope', (ev) => {
         void this.onEnvelopeRaw((ev as MessageEvent<string>).data);
@@ -3384,7 +3450,7 @@ export class LiveRelayClient {
           /* EventSource auto-reconnects; readiness timeout covers the first connect */
         };
       });
-      if (!ready) {
+      if (!ready || !this.started || this.offlineForced || myEpoch !== this.connectEpoch || this.base !== baseUrl) {
         this.tagMap = prevMap;
         next.close();
         return false;

@@ -270,6 +270,78 @@ describe('Fix #2 — Android <-> Desktop Ed25519 RFC 8032 Receipt Interop & Rela
       false,
       'Desktop WebCrypto MUST reject tampered Ed25519 signature',
     );
+
+    // 8-torsion small-order points (0,1), (0,-1), 00..00, and order-8 point must be rejected identically on Desktop and Android NotSupportedError fallback
+    const torsionKeysHex = [
+      '01' + '00'.repeat(31), // (0, 1) identity
+      'ec' + 'ff'.repeat(30) + '7f', // (0, -1) order 2
+      '00'.repeat(32), // non-canonical zero
+      'c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a', // order-8 point
+    ];
+    const zeroScalarSig = new Uint8Array(64);
+    zeroScalarSig[0] = 0x01; // R = (0, 1), S = 0
+    for (const badPubHex of torsionKeysHex) {
+      assert.equal(
+        await relayMod.verifyEd25519Signature(badPubHex, payload, zeroScalarSig),
+        false,
+        `Desktop WebCrypto MUST reject small-order pubkey ${badPubHex.slice(0, 12)}`,
+      );
+      await withMockedEd25519Unsupported(async () => {
+        assert.equal(
+          await relayMod.verifyEd25519Signature(badPubHex, payload, zeroScalarSig),
+          false,
+          `Android NotSupportedError fallback MUST reject small-order pubkey ${badPubHex.slice(0, 12)}`,
+        );
+      });
+    }
+    // Valid keypair with small-order R = (0,1) & S = 0 must also be rejected
+    await withMockedEd25519Unsupported(async () => {
+      assert.equal(
+        await relayMod.verifyEd25519Signature(desktopBundle.publicKeyHex, payload, zeroScalarSig),
+        false,
+        'Android fallback MUST reject small-order R signature component',
+      );
+    });
+  });
+
+  test('LiveRelayClient connectEpoch cancels stale slow start() probe when setRelayUrl() already connected LIVE', async () => {
+    const srv = createBlindRelayServer();
+    const { url: liveRelayUrl } = await srv.start(0);
+    serversToStop.push(srv);
+    const origFetch = globalThis.fetch;
+    const roomId = 'chan-fix3-epoch-race';
+    const wsSecret = relayMod.generateWorkspaceSecretB64Url();
+
+    globalThis.fetch = async (input, init) => {
+      const target = String(input);
+      // Force default public/local probes to lag 60ms behind fast explicit liveRelayUrl, then fail
+      if (!target.startsWith(liveRelayUrl)) {
+        await sleep(60);
+        throw new Error('slow default probe failed after setRelayUrl');
+      }
+      return origFetch(input, init);
+    };
+
+    const client = new relayMod.LiveRelayClient('race_tester');
+    clientsToStop.push(client);
+    try {
+      client.setWorkspaceSecret('srv-race', wsSecret, { name: 'Race Guild', relayUrl: liveRelayUrl });
+      client.registerGroup(roomId, 1, 'srv-race');
+      client.setFocus({ active: roomId });
+      client.start(); // starts slow background probe
+      const probeRes = await client.setRelayUrl(liveRelayUrl);
+      assert.equal(probeRes.ok, true);
+      assert.equal(client.isLive(), true, 'setRelayUrl must enter LIVE immediately');
+      // Wait well past slow start() probe rejection (60ms)
+      await sleep(110);
+      assert.equal(client.isLive(), true, 'stale start() connectCycle must NOT overwrite LIVE -> SIM');
+      const sent = await client.sendReceipt(roomId, 'msg-race-1', Date.now());
+      assert.equal(sent, true, 'sendReceipt succeeds after superseded start() probe finishes');
+    } finally {
+      client.stop();
+      globalThis.fetch = origFetch;
+      await srv.stop().catch(() => undefined);
+    }
   });
 
   test('live Blind Relay Android <-> Desktop bidirectional ✓ viewport_receipt delivery', async () => {
@@ -601,15 +673,29 @@ describe('Fix #2 — Desktop Vault Split-Brain, Live Rehydrate, Voice Cues & Tau
     );
 
     // Also test native vault JSON format (`agora98-native-vault-v1`) accepted by `importIdentityBackupJson`
+    // and ensure prior account stale `nt98.*` keys + `activeDmId` are purged cleanly on import.
     const nativeSnap = vaultMod.collectVaultSnapshot(memoryStorage);
     assert.equal(nativeSnap.format, 'agora98-native-vault-v1');
     memoryStorage.clear();
+    memoryStorage.setItem('nt98.enc_hist.v4:stale_srv:stale_chan', 'stale-cipher-blob');
+    memoryStorage.setItem('nt98.members.v5:stale_srv', '{}');
 
     const imported = storeMod.importIdentityBackupJson(JSON.stringify(nativeSnap));
     assert.equal(imported.ok, true, `Expected agora98-native-vault-v1 import ok, got ${imported.error}`);
+    assert.equal(
+      memoryStorage.getItem('nt98.enc_hist.v4:stale_srv:stale_chan'),
+      null,
+      'stale previous-account history key must be purged on native-vault import',
+    );
+    assert.equal(
+      memoryStorage.getItem('nt98.members.v5:stale_srv'),
+      null,
+      'stale previous-account member roster key must be purged on native-vault import',
+    );
 
     const rehydrated = await globalThis.window.__NT98_REHYDRATE_STORE_FROM_STORAGE__();
     assert.equal(rehydrated, true);
+    assert.equal(storeMod.activeDmId(), null, 'activeDmId resets cleanly on account swap');
     assert.equal(storeMod.userProfile().handle, restoredHandle);
     assert.equal(storeMod.hasCompletedProfileSetup(), true);
     assert.equal(storeMod.userPrefs().chatFontSizePx, 15);
@@ -811,8 +897,9 @@ describe('Fix #2 — Desktop Vault Split-Brain, Live Rehydrate, Voice Cues & Tau
     const commandsRs = rd('src-tauri/src/ipc/commands.rs');
     const clickThroughIdx = commandsRs.indexOf('pub fn set_window_click_through');
     assert.notEqual(clickThroughIdx, -1);
-    const fnSlice = commandsRs.slice(clickThroughIdx, clickThroughIdx + 900);
-    assert.equal(fnSlice.includes('win.set_always_on_top(ignore)'), true);
+    const fnSlice = commandsRs.slice(clickThroughIdx, clickThroughIdx + 950);
+    assert.equal(fnSlice.includes('always_on_top: Option<bool>'), true);
+    assert.equal(fnSlice.includes('win.set_always_on_top(always_on_top.unwrap_or(ignore))'), true);
     assert.equal(fnSlice.includes('win.set_always_on_top(true)'), false);
     assert.equal(fnSlice.includes('win.set_visible_on_all_workspaces(ignore)'), true);
 

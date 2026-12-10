@@ -44,6 +44,8 @@ pub struct LocalRelaySetupStatus {
     pub supported_in_tauri: bool,
     pub running: bool,
     pub local_endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_endpoint: Option<String>,
     pub detail: String,
 }
 
@@ -81,7 +83,7 @@ pub struct P2pDownloadFinishDto {
 pub mod direct {
     use std::collections::HashMap;
     use std::io::{Read, Write};
-    use std::net::{SocketAddr, TcpStream};
+    use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
     use std::path::{Component, Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -420,6 +422,62 @@ pub mod direct {
             }
         }
         PathBuf::from("node")
+    }
+
+    fn detect_local_lan_ipv4_endpoint(port: u16) -> Option<String> {
+        for probe_target in ["1.1.1.1:80", "192.168.1.1:80", "10.0.0.1:80"] {
+            let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+                continue;
+            };
+            if sock.connect(probe_target).is_err() {
+                continue;
+            }
+            if let Ok(local_addr) = sock.local_addr() {
+                if let IpAddr::V4(v4) = local_addr.ip() {
+                    if !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local() {
+                        return Some(format!("http://{v4}:{port}"));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn locate_nt98_relayd_binary() -> Option<PathBuf> {
+        let bin_name = if cfg!(target_os = "windows") {
+            "nt98-relayd.exe"
+        } else {
+            "nt98-relayd"
+        };
+        if let Some(env_bin) = std::env::var_os("NT98_RELAYD_BIN") {
+            let p = PathBuf::from(env_bin);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join(bin_name));
+            }
+            let mut cur = exe.parent();
+            for _ in 0..6 {
+                if let Some(dir) = cur {
+                    candidates.push(dir.join("target/release").join(bin_name));
+                    candidates.push(dir.join("target/debug").join(bin_name));
+                    cur = dir.parent();
+                }
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("target/release").join(bin_name));
+            candidates.push(cwd.join("target/debug").join(bin_name));
+            if let Some(parent) = cwd.parent() {
+                candidates.push(parent.join("target/release").join(bin_name));
+                candidates.push(parent.join("target/debug").join(bin_name));
+            }
+        }
+        candidates.into_iter().find(|p| p.is_file())
     }
 
     fn locate_relay_script() -> Option<PathBuf> {
@@ -1019,17 +1077,28 @@ pub mod direct {
         }
     }
 
-    /// 15. Detects or launches the local zero-trust blind relay on `http://127.0.0.1:4198`
-    /// (also honoring any active legacy instance on `:8798`) so users can self-host an instant private LAN/local server.
+    /// 15. Detects or launches the local zero-trust blind relay (`nt98-relayd` or Node blind relay)
+    /// bound on `0.0.0.0:4198` (returning `http://127.0.0.1:4198` plus any detected LAN IPv4 endpoint
+    /// `http://<LAN-IP>:4198`) so users can self-host an instant private LAN/community server.
     /// Stores any spawned child daemon handle in [`Nt98AppState`] for clean shutdown on `RunEvent::Exit`.
     pub fn one_click_setup_local_relay(state: &Nt98AppState) -> Nt98Result<LocalRelaySetupStatus> {
+        let detected_lan = detect_local_lan_ipv4_endpoint(4198);
         if let Some(active_endpoint) = probe_active_local_relay_endpoint() {
+            let active_port = if active_endpoint.ends_with(":8798") { 8798 } else { 4198 };
+            let lan_for_port = detect_local_lan_ipv4_endpoint(active_port);
             state.set_blind_relay_connected(true);
+            let lan_suffix = lan_for_port
+                .as_deref()
+                .map(|u| format!(" (LAN invite URL: {u})"))
+                .unwrap_or_default();
             return Ok(LocalRelaySetupStatus {
                 supported_in_tauri: true,
                 running: true,
                 local_endpoint: active_endpoint.to_string(),
-                detail: format!("Local zero-trust blind relay is already active on {active_endpoint}"),
+                lan_endpoint: lan_for_port,
+                detail: format!(
+                    "Local zero-trust blind relay is already active on {active_endpoint}{lan_suffix}"
+                ),
             });
         }
 
@@ -1038,40 +1107,50 @@ pub mod direct {
                 supported_in_tauri: true,
                 running: false,
                 local_endpoint: LOCAL_RELAY_ENDPOINT.to_string(),
+                lan_endpoint: detected_lan,
                 detail: "Local relay probe complete (auto-spawn skipped by environment guard)"
                     .to_string(),
             });
         }
 
-        let Some(script_path) = locate_relay_script() else {
+        // Prefer native Rust `nt98-relayd --bind 0.0.0.0:4198` when available, then fall back to Node blind relay.
+        let (spawn_res, daemon_label) = if let Some(relayd_bin) = locate_nt98_relayd_binary() {
+            let mut cmd = Command::new(&relayd_bin);
+            cmd.args(["--bind", "0.0.0.0:4198"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            (configure_hidden_cmd(&mut cmd).spawn(), "nt98-relayd")
+        } else if let Some(script_path) = locate_relay_script() {
+            let existing_path = std::env::var("PATH").unwrap_or_default();
+            let node_prefix = "/opt/homebrew/opt/node@24/bin:/usr/local/opt/node@24/bin:/opt/homebrew/bin:/usr/local/bin";
+            let augmented_path = if existing_path.is_empty() {
+                format!("{node_prefix}:/usr/bin:/bin")
+            } else {
+                format!("{node_prefix}:{existing_path}")
+            };
+
+            let mut cmd = Command::new(resolve_node_binary());
+            cmd.arg(&script_path)
+                .env("PATH", augmented_path)
+                .env("NT98_HOST", "0.0.0.0")
+                .env("NT98_PORT", "4198")
+                .env("HOST", "0.0.0.0")
+                .env("PORT", "4198")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            (configure_hidden_cmd(&mut cmd).spawn(), "nt98-blind-relay")
+        } else {
             return Ok(LocalRelaySetupStatus {
                 supported_in_tauri: true,
                 running: false,
                 local_endpoint: LOCAL_RELAY_ENDPOINT.to_string(),
-                detail: "Relay script not bundled alongside binary; run `npm run relay` from your AGORA98 checkout."
+                lan_endpoint: detected_lan,
+                detail: "Relay daemon not bundled alongside binary; run `nt98-relayd --bind 0.0.0.0:4198` or `npm run relay`."
                     .to_string(),
             });
         };
-
-        let existing_path = std::env::var("PATH").unwrap_or_default();
-        let node_prefix = "/opt/homebrew/opt/node@24/bin:/usr/local/opt/node@24/bin:/opt/homebrew/bin:/usr/local/bin";
-        let augmented_path = if existing_path.is_empty() {
-            format!("{node_prefix}:/usr/bin:/bin")
-        } else {
-            format!("{node_prefix}:{existing_path}")
-        };
-
-        let mut cmd = Command::new(resolve_node_binary());
-        cmd.arg(&script_path)
-            .env("PATH", augmented_path)
-            .env("NT98_HOST", "127.0.0.1")
-            .env("NT98_PORT", "4198")
-            .env("HOST", "127.0.0.1")
-            .env("PORT", "4198")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let spawn_res = configure_hidden_cmd(&mut cmd).spawn();
 
         match spawn_res {
             Ok(child) => {
@@ -1079,12 +1158,18 @@ pub mod direct {
                 for _ in 0..25 {
                     if is_relay_port_healthy(4198) {
                         state.set_blind_relay_connected(true);
+                        let lan_suffix = detected_lan
+                            .as_deref()
+                            .map(|u| format!(" (LAN invite URL: {u})"))
+                            .unwrap_or_default();
                         return Ok(LocalRelaySetupStatus {
                             supported_in_tauri: true,
                             running: true,
                             local_endpoint: LOCAL_RELAY_ENDPOINT.to_string(),
-                            detail: "Started local zero-trust blind relay on http://127.0.0.1:4198"
-                                .to_string(),
+                            lan_endpoint: detected_lan,
+                            detail: format!(
+                                "Started {daemon_label} on http://127.0.0.1:4198{lan_suffix}"
+                            ),
                         });
                     }
                     std::thread::sleep(Duration::from_millis(60));
@@ -1093,16 +1178,19 @@ pub mod direct {
                     supported_in_tauri: true,
                     running: false,
                     local_endpoint: LOCAL_RELAY_ENDPOINT.to_string(),
-                    detail: "Launched local relay process, waiting for http://127.0.0.1:4198/health to respond."
-                        .to_string(),
+                    lan_endpoint: detected_lan,
+                    detail: format!(
+                        "Launched {daemon_label}, waiting for http://127.0.0.1:4198/health to respond."
+                    ),
                 })
             }
             Err(err) => Ok(LocalRelaySetupStatus {
                 supported_in_tauri: true,
                 running: false,
                 local_endpoint: LOCAL_RELAY_ENDPOINT.to_string(),
+                lan_endpoint: detected_lan,
                 detail: format!(
-                    "Could not start Node.js local relay ({err}); install Node.js or run `npm run relay`."
+                    "Could not start local relay ({err}); run `nt98-relayd --bind 0.0.0.0:4198` or `npm run relay`."
                 ),
             }),
         }

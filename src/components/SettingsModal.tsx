@@ -13,8 +13,9 @@ import {
   onMount,
   untrack,
 } from 'solid-js';
-import { installOrDownloadUpdate, setupLocalPrivateRelay } from '../bridge/autoUpdater';
+import { installOrDownloadUpdate } from '../bridge/autoUpdater';
 import { deviceManager } from '../bridge/deviceManager';
+import { ipcOneClickSetupLocalRelay } from '../bridge/tauriIpc';
 import { DEFAULT_WEBRTC_STUN_SERVERS } from '../bridge/webrtcPeerMesh';
 import { MediaStreamVideo } from './MediaStreamVideo';
 import {
@@ -47,6 +48,7 @@ import {
   platformMediaCaps,
   profileSetupModalOpen,
   refreshHardwareDevices,
+  relayPoolStatuses,
   relayStatus,
   resetWorkspaceLayout,
   runAppUpdateCheck,
@@ -61,6 +63,7 @@ import {
   settingsModalOpen,
   setUiScale,
   sidetoneEnabled,
+  socialRelaySlotStatus,
   toggleInteractiveDemoBot,
   toggleTraySuspension,
   traySuspended,
@@ -1697,10 +1700,10 @@ export const SettingsModal: Component = () => {
   const handleOneClickLocalRelay = async () => {
     setLocalRelayBusy(true);
     try {
-      const status = await setupLocalPrivateRelay();
+      const status = await ipcOneClickSetupLocalRelay();
       setLocalRelayInfo(status);
-      if (status.running && status.localEndpoint) {
-        setRelayUrlInput(status.localEndpoint);
+      if (status.running && (status.lanEndpoint || status.localEndpoint)) {
+        setRelayUrlInput(status.lanEndpoint || status.localEndpoint);
       }
     } finally {
       setLocalRelayBusy(false);
@@ -4434,10 +4437,10 @@ export const SettingsModal: Component = () => {
                         class="nt98-fieldset-title"
                         style={{ color: 'var(--nt98-ui-text, #dedede)', margin: 0 }}
                       >
-                        Active 24/7 Cloud Relay
+                        Social &amp; Friends Relay + Multi-Relay Server Pool
                       </span>
                       <span
-                        class={`nt98-badge ${relayStatus().mode === 'LIVE' ? 'nt98-badge-green' : 'nt98-badge-amber'}`}
+                        class={`nt98-badge ${socialRelaySlotStatus().mode === 'LIVE' ? 'nt98-badge-green' : 'nt98-badge-amber'}`}
                         style={{ display: 'inline-flex', 'align-items': 'center', gap: '5px' }}
                       >
                         <svg width="8" height="8" viewBox="0 0 8 8" aria-hidden="true">
@@ -4445,13 +4448,15 @@ export const SettingsModal: Component = () => {
                             cx="4"
                             cy="4"
                             r="3.5"
-                            fill={relayStatus().mode === 'LIVE' ? 'currentColor' : 'none'}
+                            fill={socialRelaySlotStatus().mode === 'LIVE' ? 'currentColor' : 'none'}
                             stroke="currentColor"
                             stroke-width="1"
                           />
                         </svg>
                         <span>
-                          {relayStatus().mode === 'LIVE' ? 'CONNECTED (LIVE)' : 'STANDBY / OFFLINE'}
+                          {socialRelaySlotStatus().mode === 'LIVE'
+                            ? 'SOCIAL RELAY LIVE'
+                            : 'STANDBY / OFFLINE'}
                         </span>
                       </span>
                     </div>
@@ -4469,14 +4474,16 @@ export const SettingsModal: Component = () => {
                       }}
                     >
                       <div>
-                        <span style={{ color: 'var(--nt98-ui-muted, #8a8a8a)' }}>Default Cloud Relay: </span>
+                        <span style={{ color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
+                          Social &amp; Friends Relay (@handle DMs &amp; TURN):{' '}
+                        </span>
                         <code style={{ color: 'var(--nt98-ui-text, #dedede)' }}>
                           https://relay.agora98.workers.dev
                         </code>
                       </div>
                       <div style={{ display: 'flex', gap: '8px', 'flex-wrap': 'wrap' }}>
                         <span class="nt98-badge">
-                          Active URL: {relayStatus().baseUrl || 'Offline Standby'}
+                          Active Social URL: {relayStatus().baseUrl || 'Offline Standby'}
                         </span>
                         <span class="nt98-badge">
                           TLS:{' '}
@@ -4496,9 +4503,58 @@ export const SettingsModal: Component = () => {
                           }`}
                         >
                           WebRTC P2P Peers: {webrtcStats().connectedPeers} (ks-dc:
-                          {webrtcStats().ksDataChannelsOpen} · swarm-dc:
+                          {webrtcStats().ksDataChannelsOpen} · ctrl-dc:
+                          {webrtcStats().ctrlDataChannelsOpen ?? 0} · swarm-dc:
                           {webrtcStats().swarmDataChannelsOpen})
                         </span>
+                      </div>
+
+                      {/* Multi-Relay Pool Connections */}
+                      <div
+                        style={{
+                          'margin-top': '4px',
+                          'padding-top': '6px',
+                          'border-top': '1px solid var(--nt98-ui-bevel-mid)',
+                          display: 'flex',
+                          'flex-direction': 'column',
+                          gap: '4px',
+                        }}
+                      >
+                        <strong style={{ color: 'var(--nt98-ui-text-bright)' }}>
+                          Active Multi-Relay Pool ({relayPoolStatuses().length} connection
+                          {relayPoolStatuses().length === 1 ? '' : 's'}):
+                        </strong>
+                        <For each={relayPoolStatuses()}>
+                          {(slot) => (
+                            <div
+                              style={{
+                                display: 'flex',
+                                'justify-content': 'space-between',
+                                'align-items': 'center',
+                                gap: '6px',
+                                'flex-wrap': 'wrap',
+                              }}
+                            >
+                              <span>
+                                <strong style={{ color: 'var(--nt98-ui-text)' }}>
+                                  {slot.role === 'social' ? '[SOCIAL]' : '[HOSTED SERVER]'}
+                                </strong>{' '}
+                                <code>{slot.relayUrl}</code>
+                              </span>
+                              <span
+                                class={`nt98-badge ${
+                                  slot.mode === 'LIVE' ? 'nt98-badge-green' : 'nt98-badge-amber'
+                                }`}
+                              >
+                                {slot.mode === 'LIVE'
+                                  ? `LIVE · ${slot.subscribedTagCount} tags${slot.rttMs ? ` · ${slot.rttMs} ms` : ''}`
+                                  : slot.connecting
+                                    ? 'CONNECTING...'
+                                    : 'OFFLINE · RECONNECTING'}
+                              </span>
+                            </div>
+                          )}
+                        </For>
                       </div>
                       <div style={{ 'word-break': 'break-all' }}>
                         <span style={{ color: 'var(--nt98-status-warn)' }}>
@@ -4767,6 +4823,11 @@ export const SettingsModal: Component = () => {
                               )}
                             </strong>
                             {st().detail}
+                            <Show when={st().lanEndpoint}>
+                              <div style={{ 'margin-top': '4px' }}>
+                                LAN Server Relay URL for Friends: <code>{st().lanEndpoint}</code>
+                              </div>
+                            </Show>
                           </div>
                         )}
                       </Show>

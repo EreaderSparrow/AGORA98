@@ -1582,37 +1582,60 @@ async function probeStageDockModes(
           if (xs.some((x) => x < 0) || !(xs[0] < xs[1] && xs[1] < xs[2])) {
             failures.push(`columnOrder ${perm.join(',')}: unexpected X positions [${xs.join(', ')}]`);
           }
+          // Verify dynamic column-locked StatusBar reorders & matches part1/part2/part3 column edges in EVERY permutation!
+          for (const partId of perm) {
+            const colEl = document.querySelector<HTMLElement>(`.nt98-workspace [data-workspace-part="${partId}"]`);
+            const zoneEl = document.querySelector<HTMLElement>(`.nt98-statusbar [data-statusbar-zone="${partId}"]`);
+            if (colEl && zoneEl) {
+              const cr = colEl.getBoundingClientRect();
+              const zr = zoneEl.getBoundingClientRect();
+              if (Math.abs(zr.left - cr.left) > 2 || Math.abs(zr.right - cr.right) > 2) {
+                failures.push(
+                  `StatusBar zone ${partId} [${round(zr.left, 1)}..${round(zr.right, 1)}] misaligned from column ${partId} [${round(cr.left, 1)}..${round(cr.right, 1)}] under order ${perm.join(',')}`,
+                );
+              }
+            }
+          }
         }
 
-        // Restore default ['part1', 'part2', 'part3'] and verify symmetric StatusBar alignment!
+        // Restore default ['part1', 'part2', 'part3'] and verify 4-zone column-locked StatusBar alignment!
         store.updateLayoutConfig({ columnOrder: ['part1', 'part2', 'part3'] });
         await nextFrame();
         await nextFrame();
         await sleep(40);
-        const startEl = document.querySelector<HTMLElement>('.nt98-workspace [data-status-align-start="true"]');
-        const endEl = document.querySelector<HTMLElement>('.nt98-workspace [data-status-align-end="true"]');
+        const guildEl = document.querySelector<HTMLElement>('.nt98-guild-rail');
+        const verCell = document.querySelector<HTMLElement>('[data-statusbar-zone="guild"]');
+        const part2El = document.querySelector<HTMLElement>('.nt98-workspace [data-workspace-part="part2"]');
         const hintCell = document.querySelector<HTMLElement>('[data-testid="nt98-statusbar-hint"]');
         const presCell = document.querySelector<HTMLElement>('[data-testid="nt98-statusbar-presence"]');
-        if (startEl && endEl && hintCell && presCell) {
-          const sr = startEl.getBoundingClientRect();
-          const er = endEl.getBoundingClientRect();
+        if (guildEl && verCell) {
+          const gr = guildEl.getBoundingClientRect();
+          const vr = verCell.getBoundingClientRect();
+          if (Math.abs(vr.left - gr.left) > 2 || Math.abs(vr.right - gr.right) > 2) {
+            failures.push(
+              `StatusBar guild version cell [${round(vr.left, 1)}..${round(vr.right, 1)}] misaligned from GuildRail [${round(gr.left, 1)}..${round(gr.right, 1)}]`,
+            );
+          }
+        }
+        if (part2El && hintCell && presCell) {
+          const p2r = part2El.getBoundingClientRect();
           const hr = hintCell.getBoundingClientRect();
           const pr = presCell.getBoundingClientRect();
-          const leftDelta = Math.abs(hr.left - sr.left);
-          const rightDelta = Math.abs(pr.right - er.right);
+          const leftDelta = Math.abs(hr.left - p2r.left);
+          const rightDelta = Math.abs(pr.right - p2r.right);
           metrics.statusBarAlign = {
-            chatStartLeft: round(sr.left, 2),
+            part2Left: round(p2r.left, 2),
             hintCellLeft: round(hr.left, 2),
             leftDeltaPx: round(leftDelta, 2),
-            sendBtnRight: round(er.right, 2),
+            part2Right: round(p2r.right, 2),
             presenceCellRight: round(pr.right, 2),
             rightDeltaPx: round(rightDelta, 2),
           };
           if (leftDelta > 2) {
-            failures.push(`StatusBar hint cell left (${round(hr.left, 1)}px) misaligned from #general > (${round(sr.left, 1)}px) by ${round(leftDelta, 1)}px`);
+            failures.push(`StatusBar hint cell left (${round(hr.left, 1)}px) misaligned from part2 (${round(p2r.left, 1)}px) by ${round(leftDelta, 1)}px`);
           }
           if (rightDelta > 2) {
-            failures.push(`StatusBar presence cell right (${round(pr.right, 1)}px) misaligned from Send button (${round(er.right, 1)}px) by ${round(rightDelta, 1)}px`);
+            failures.push(`StatusBar presence cell right (${round(pr.right, 1)}px) misaligned from part2 (${round(p2r.right, 1)}px) by ${round(rightDelta, 1)}px`);
           }
         }
       }

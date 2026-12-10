@@ -288,8 +288,22 @@ export interface Nt98Server {
   voiceRooms: Nt98VoiceRoom[];
 }
 
-/* 7. Live Blind Relay (HTTP + SSE) — Phase 1–5 live E2EE client domain models */
+/* 7. Live Blind Relay (HTTP + SSE / WS Multi-Relay Pool) — Phase 1–5 live E2EE client domain models */
 export type RelayMode = 'LIVE' | 'SIM';
+
+export interface RelaySlotStatus {
+  relayUrl: string;
+  mode: RelayMode;
+  connecting: boolean;
+  lastError: string | null;
+  subscribedTagCount: number;
+  tls: boolean;
+  rttMs: number;
+  relayVersion: string | null;
+  activeSubscribers: number;
+  transport?: 'sse' | 'ws' | 'none';
+  role: 'social' | 'server' | 'shared';
+}
 
 export interface LiveRelayStatus {
   mode: RelayMode;
@@ -309,6 +323,9 @@ export interface LiveRelayStatus {
   rttMs?: number;
   relayVersion?: string | null;
   webrtcPeers?: number;
+  socialMode?: RelayMode;
+  socialBaseUrl?: string | null;
+  relayPool?: Record<string, RelaySlotStatus>;
 }
 
 export type BlindEnvelopeKind =
@@ -386,10 +403,13 @@ export interface WebRtcMeshStats {
   peerHandles: string[];
   ksDataChannelsOpen: number;
   swarmDataChannelsOpen: number;
+  ctrlDataChannelsOpen?: number;
   txKsP2p: number;
   rxKsP2p: number;
   txSwarmP2p: number;
   rxSwarmP2p: number;
+  txCtrlP2p?: number;
+  rxCtrlP2p?: number;
   signalsSent: number;
   signalsReceived: number;
 }
@@ -496,7 +516,7 @@ export interface MlsExporterPreviewSet {
 }
 
 /* 8. Phase 8–10 (v0.5.0) — Profile, Preferences, Hardware Devices, Auto-Updater & Local Relay */
-export const APP_VERSION = '0.5.3';
+export const APP_VERSION = '0.5.4';
 export const GITHUB_REPO_SLUG = 'EreaderSparrow/AGORA98';
 export const GITHUB_LATEST_RELEASE_URL = 'https://github.com/EreaderSparrow/AGORA98/releases/latest';
 
@@ -668,6 +688,7 @@ export interface LocalRelaySetupStatus {
   supportedInTauri: boolean;
   running: boolean;
   localEndpoint: string;
+  lanEndpoint?: string | null;
   detail: string;
 }
 

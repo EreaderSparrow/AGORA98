@@ -241,6 +241,7 @@ export const HomeHubView: Component = () => {
           <button
             type="button"
             class="win98-btn nt98-dock-expander is-left"
+            data-workspace-part="part1"
             aria-label="Show Home Sidebar"
             onClick={() => updateLayoutConfig({ leftSidebarCollapsed: false })}
             data-tip-title="Show Home Sidebar"
@@ -252,6 +253,7 @@ export const HomeHubView: Component = () => {
       >
         <div
           class="nt98-dock-left"
+          data-workspace-part="part1"
           style={{
             width: `${Math.max(bounds().sidebarMinW, cfg().leftSidebarWidthPx)}px`,
             'min-width': `${Math.min(184, bounds().sidebarMinW)}px`,
@@ -470,6 +472,7 @@ export const HomeHubView: Component = () => {
       {/* CENTER: Persistent Media Stage Dock + (Active DM Conversation OR Friends View) */}
       <div
         class="nt98-dock-center"
+        data-workspace-part="part2"
         data-dock={dock()}
         style={{ 'min-width': `${Math.min(280, bounds().centerMinW)}px` }}
       >
@@ -1406,6 +1409,7 @@ export const HomeHubView: Component = () => {
               <button
                 type="button"
                 class="win98-btn nt98-dock-expander is-right"
+                data-workspace-part="part3"
                 aria-label="Show Right Panel"
                 onClick={() => updateLayoutConfig({ rightPanelOpen: true })}
                 data-tip-title="Show Right Panel"
@@ -1429,6 +1433,7 @@ export const HomeHubView: Component = () => {
             />
             <div
               class="nt98-dock-right"
+              data-workspace-part="part3"
               style={{
                 width: `${Math.max(bounds().rightMinW, cfg().rightPanelWidthPx)}px`,
                 'min-width': `${Math.min(184, bounds().rightMinW)}px`,

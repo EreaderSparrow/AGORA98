@@ -1175,7 +1175,8 @@ describe('UI Lead Audit + 2x QA Hardening Regression Suite (Desktop & Android)',
     const viewportSrc = stripComments(rd('src/components/ConsoleViewport.tsx'));
     assert.doesNotMatch(viewportSrc, /startVoiceOnlyCall/);
     assert.doesNotMatch(viewportSrc, /startVideoCall/);
-    assert.match(viewportSrc, /liveStreamsScrollRef\.scrollTop\s*=\s*liveStreamsScrollRef\.scrollHeight/);
+    assert.match(viewportSrc, /<LivePreviewDeck\s+streams=\{combinedLiveStreams\(\)\}\s*\/>/);
+    assert.doesNotMatch(viewportSrc, /liveStreamsScrollRef/);
     assert.doesNotMatch(viewportSrc, /is-split/);
     assert.match(viewportSrc, /class="nt98-rightdock-body is-members"/);
     assert.match(viewportSrc, /class="nt98-rightdock-body is-files"/);

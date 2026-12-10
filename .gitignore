@@ -1,4 +1,5 @@
 # Dependencies & build caches
+.agents/
 node_modules/
 .vite/
 target/

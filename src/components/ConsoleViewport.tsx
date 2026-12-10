@@ -52,6 +52,7 @@ import {
 } from '../state/consoleStore';
 import type { RightPanelTabId, ServerMemberRecord } from '../types/nt98';
 import { EphemeralTransferWidget } from './EphemeralTransferWidget';
+import { LivePreviewDeck } from './LivePreviewDeck';
 import { NotificationMuteButton } from './NotificationMuteMenu';
 import { Nt98Icon } from './Nt98Icons';
 import { P2pFileHubPanel } from './P2pFileHubPanel';
@@ -66,7 +67,6 @@ function memberInitials(displayName: string, handle: string): string {
 
 export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
   let logScrollRef: HTMLDivElement | undefined;
-  let liveStreamsScrollRef: HTMLDivElement | undefined;
   let inputRef: HTMLInputElement | undefined;
   let fileInputRef: HTMLInputElement | undefined;
   let intersectionObserver: IntersectionObserver | null = null;
@@ -123,27 +123,6 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
       queueMicrotask(() => {
         if (logScrollRef) {
           logScrollRef.scrollTop = logScrollRef.scrollHeight;
-        }
-      });
-    }
-  });
-
-  // Auto-scroll Live Preview Deck to the bottom line as characters stream in
-  createEffect(() => {
-    const streamSig = combinedLiveStreams()
-      .map((s) => `${s.senderHandle}:${s.liveText.length}:${s.cursorPos}:${s.isBackspace ? 1 : 0}`)
-      .join('|');
-    const deckH = layoutConfig().previewDeckHeightPx;
-    if ((streamSig.length >= 0 || deckH > 0) && liveStreamsScrollRef) {
-      liveStreamsScrollRef.scrollTop = liveStreamsScrollRef.scrollHeight;
-      queueMicrotask(() => {
-        if (liveStreamsScrollRef) {
-          liveStreamsScrollRef.scrollTop = liveStreamsScrollRef.scrollHeight;
-        }
-      });
-      requestAnimationFrame(() => {
-        if (liveStreamsScrollRef) {
-          liveStreamsScrollRef.scrollTop = liveStreamsScrollRef.scrollHeight;
         }
       });
     }
@@ -530,41 +509,7 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
           <span style={{ color: 'var(--nt98-ui-dim)' }}>Press Enter to send</span>
         </div>
 
-        <div ref={liveStreamsScrollRef} class="nt98-live-deck-streams">
-          <Show
-            when={combinedLiveStreams().length > 0}
-            fallback={
-              <div class="nt98-live-idle-placeholder">
-                Start typing below to see live character-by-character preview
-                <span class="nt98-retro-dots" aria-hidden="true">
-                  <span class="nt98-retro-dot">.</span>
-                  <span class="nt98-retro-dot">.</span>
-                  <span class="nt98-retro-dot">.</span>
-                </span>
-              </div>
-            }
-          >
-            <div class="nt98-live-streams-stack">
-              <For each={combinedLiveStreams()}>
-                {(stream) => (
-                  <div class={`nt98-live-stream-line ${stream.isSelf ? 'is-self-stream' : ''}`}>
-                    <span class="nt98-live-stream-user">@{stream.senderHandle}:</span>
-                    <span>{stream.liveText}</span>
-                    {/* Signature Mechanic #3: 3 Animated Retro Dots */}
-                    <span class="nt98-retro-dots" aria-hidden="true">
-                      <span class="nt98-retro-dot">.</span>
-                      <span class="nt98-retro-dot">.</span>
-                      <span class="nt98-retro-dot">.</span>
-                    </span>
-                    <Show when={stream.isBackspace}>
-                      <span class="nt98-live-backspace-tag">BACKSPACE</span>
-                    </Show>
-                  </div>
-                )}
-              </For>
-            </div>
-          </Show>
-        </div>
+        <LivePreviewDeck streams={combinedLiveStreams()} />
       </div>
 
       {/* Clean Console Message Input Bar */}

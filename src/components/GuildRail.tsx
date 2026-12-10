@@ -5,6 +5,7 @@ import {
   connectedVoiceRoomId,
   dmThreadsAll,
   friendsList,
+  getServerRelaySlotStatus,
   openGettingStartedModal,
   pendingIncomingFriends,
   selectServer,
@@ -47,6 +48,7 @@ export const GuildRail: Component = () => {
   return (
     <nav
       class="nt98-guild-rail win98-outset-thin"
+      data-workspace-part="guild"
       aria-label="Home and Server Navigation Rail"
       style={{
         width: 'calc(52px * var(--nt98-ui-scale, 1))',
@@ -172,6 +174,7 @@ export const GuildRail: Component = () => {
             const isActive = () =>
               activeNavMode() === 'server' && activeServerId() === srv.id;
             const voiceLive = () => serverHasVoice(srv);
+            const srvRelay = () => getServerRelaySlotStatus(srv.id);
             return (
               <div
                 role="listitem"
@@ -205,11 +208,11 @@ export const GuildRail: Component = () => {
                     setActiveNavMode('server');
                     selectServer(srv.id);
                   }}
-                  title={srv.name}
+                  title={`${srv.name} (${srvRelay().mode === 'LIVE' ? 'Relay LIVE' : 'Host Offline'} · ${srvRelay().relayUrl})`}
                   aria-label={`Server: ${srv.name}`}
                   aria-current={isActive() ? 'page' : undefined}
                   data-tip-title={srv.name}
-                  data-tip={`Switch to encrypted server "${srv.name}" (${srv.textChannels.length} channels).`}
+                  data-tip={`Switch to encrypted server "${srv.name}" (${srv.textChannels.length} channels · Relay: ${srvRelay().relayUrl} [${srvRelay().mode}]).`}
                   style={{
                     position: 'relative',
                     width: 'calc(38px * var(--nt98-ui-scale, 1))',
@@ -221,6 +224,21 @@ export const GuildRail: Component = () => {
                   }}
                 >
                   <span>{serverMonogram(srv)}</span>
+                  <Show when={srvRelay().mode !== 'LIVE'}>
+                    <span
+                      title="Hosted Server Relay offline (reconnecting)"
+                      aria-hidden="true"
+                      style={{
+                        position: 'absolute',
+                        right: '2px',
+                        bottom: '2px',
+                        width: '6px',
+                        height: '6px',
+                        'background-color': 'var(--nt98-status-warn)',
+                        border: '1px solid #050505',
+                      }}
+                    />
+                  </Show>
                   <Show when={voiceLive()}>
                     <span
                       title="Voice room active"

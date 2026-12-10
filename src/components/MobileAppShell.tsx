@@ -32,6 +32,7 @@ import {
   activeDmId,
   activeServer,
   activeServerId,
+  activeServerRelaySlotStatus,
   addFriendByInviteOrHandle,
   androidAudioRoute,
   availableCameras,
@@ -109,6 +110,7 @@ import {
   setScreenShareModalOpen,
   setUiScale,
   settingsModalOpen,
+  socialRelaySlotStatus,
   startLiveUncappedScreenShare,
   stopUncappedScreenShare,
   toggleCameraActive,
@@ -134,6 +136,7 @@ import {
   type WebRtcPeerMediaMetrics,
 } from '../types/nt98';
 import { EphemeralTransferWidget } from './EphemeralTransferWidget';
+import { LivePreviewDeck } from './LivePreviewDeck';
 import { MediaStreamVideo } from './MediaStreamVideo';
 import { NotificationMuteButton } from './NotificationMuteMenu';
 import { Nt98Icon, type Nt98IconName } from './Nt98Icons';
@@ -625,60 +628,23 @@ const MobileChatStream: Component<{
         )}
       </Show>
 
-      {/* Live Keystroke Preview Bar (with amber BACKSPACE badge, clamped while soft keyboard is open) */}
+      {/* Live Keystroke Preview Bar (non-scrolling, dynamic head-truncation & multi-chatter layout) */}
       <div
         aria-label="Live Keystroke Preview"
         style={{
-          padding: props.compactKeyboard ? '4px 10px' : '8px 10px',
-          'min-height': props.compactKeyboard ? '34px' : '48px',
+          display: 'flex',
+          'flex-direction': 'column',
+          height: props.compactKeyboard ? '40px' : '58px',
+          'min-height': props.compactKeyboard ? '36px' : '52px',
           'max-height': props.compactKeyboard ? '44px' : '96px',
-          'overflow-y': 'auto',
+          overflow: 'hidden',
           'background-color': 'var(--nt98-ui-bg, #050505)',
           'border-top': '1px solid var(--nt98-status-accent-dim, #0b5e2d)',
           'border-bottom': '1px solid var(--nt98-ui-bevel-mid, #222222)',
           'flex-shrink': '0',
         }}
       >
-        <Show
-          when={combinedLiveStreams().length > 0}
-          fallback={
-            <div style={{ 'font-size': scaledPx(13), color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
-              Live preview ready...
-            </div>
-          }
-        >
-          <For each={combinedLiveStreams()}>
-            {(stream) => (
-              <div
-                style={{
-                  'font-size': 'var(--nt98-preview-font-size, calc(18px * var(--nt98-ui-scale, 1)))',
-                  'line-height': '1.3',
-                  'font-weight': '700',
-                  color: 'var(--nt98-ui-text-bright, #f2f2f2)',
-                  'word-break': 'break-word',
-                }}
-              >
-                <span
-                  style={{
-                    color: 'var(--nt98-status-accent, #2bd968)',
-                    'margin-right': '6px',
-                  }}
-                >
-                  @{stream.senderHandle}:
-                </span>
-                <span>{stream.liveText}</span>
-                <span class="nt98-retro-dots" aria-hidden="true">
-                  <span class="nt98-retro-dot">.</span>
-                  <span class="nt98-retro-dot">.</span>
-                  <span class="nt98-retro-dot">.</span>
-                </span>
-                <Show when={stream.isBackspace}>
-                  <span class="nt98-live-backspace-tag">BACKSPACE</span>
-                </Show>
-              </div>
-            )}
-          </For>
-        </Show>
+        <LivePreviewDeck streams={combinedLiveStreams()} compact />
       </div>
 
       {/* Thumb-Friendly 16px Message Composer + [Paperclip] Encrypted File Attach */}
@@ -2169,20 +2135,22 @@ export const MobileAppShell: Component = () => {
                           gap: '5px',
                           'font-size': scaledChromePx(11),
                           color:
-                            relayStatus().mode === 'LIVE'
+                            socialRelaySlotStatus().mode === 'LIVE'
                               ? 'var(--nt98-status-accent, #00ff66)'
                               : 'var(--nt98-status-warn, #ffb000)',
                         }}
                       >
                         <PresenceDot
                           color={
-                            relayStatus().mode === 'LIVE'
+                            socialRelaySlotStatus().mode === 'LIVE'
                               ? 'var(--nt98-status-accent, #00ff66)'
                               : 'var(--nt98-status-warn, #ffb000)'
                           }
                           size={8}
                         />
-                        <span>{relayStatus().mode === 'LIVE' ? 'LIVE' : 'STANDBY'}</span>
+                        <span>
+                          {socialRelaySlotStatus().mode === 'LIVE' ? 'SOCIAL LIVE' : 'STANDBY'}
+                        </span>
                       </span>
                     </div>
 
@@ -3476,6 +3444,40 @@ export const MobileAppShell: Component = () => {
                             >
                               {onlineServerMembers().length} online ·{' '}
                               {serverMembersDirectory().length} total members
+                            </div>
+                            <div
+                              style={{
+                                display: 'flex',
+                                'align-items': 'center',
+                                gap: '6px',
+                                'flex-wrap': 'wrap',
+                                'margin-top': '4px',
+                                'font-size': scaledPx(11),
+                              }}
+                            >
+                              <span
+                                class={`nt98-badge ${
+                                  activeServerRelaySlotStatus().mode === 'LIVE'
+                                    ? 'nt98-badge-green'
+                                    : 'nt98-badge-amber'
+                                }`}
+                              >
+                                {activeServerRelaySlotStatus().mode === 'LIVE'
+                                  ? activeServerRelaySlotStatus().role === 'server'
+                                    ? 'HOST RELAY LIVE'
+                                    : 'RELAY LIVE'
+                                  : activeServerRelaySlotStatus().connecting
+                                    ? 'CONNECTING...'
+                                    : 'HOST OFFLINE · RECONNECTING'}
+                              </span>
+                              <code
+                                style={{
+                                  color: 'var(--nt98-ui-muted, #8a8a8a)',
+                                  'word-break': 'break-all',
+                                }}
+                              >
+                                {activeServerRelaySlotStatus().relayUrl}
+                              </code>
                             </div>
                           </div>
                           <button

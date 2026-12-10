@@ -240,8 +240,12 @@ export const UserProfileHardwareDock: Component = () => {
         label?: string;
         previousLabel?: string;
         nextLabel?: string;
+        nextDeviceId?: string;
         message?: string;
       }>).detail;
+      if (detail?.kind === 'videoinput' && detail.nextDeviceId) {
+        updateDeviceState({ cameraDeviceId: detail.nextDeviceId });
+      }
       const kindName =
         detail?.kind === 'videoinput'
           ? 'Camera'

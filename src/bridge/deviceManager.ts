@@ -415,6 +415,14 @@ function inferFacingFromLabel(label: string): 'user' | 'environment' | null {
   return null;
 }
 
+async function resumeAudioContextBounded(ctx: AudioContext, maxWaitMs = 220): Promise<void> {
+  if (ctx.state === 'running') return;
+  await Promise.race([
+    ctx.resume().catch(() => undefined),
+    new Promise<void>((resolve) => globalThis.setTimeout(resolve, maxWaitMs)),
+  ]);
+}
+
 function createAudioContextSafe(Ctor: typeof AudioContext): AudioContext {
   try {
     return new Ctor({ sampleRate: 48000, latencyHint: 'interactive' });
@@ -677,7 +685,7 @@ export class HardwareDeviceManager {
     }
 
     const ctx = createAudioContextSafe(Ctor);
-    await ctx.resume().catch(() => undefined);
+    await resumeAudioContextBounded(ctx);
 
     let sourceNode: AudioNode | null = null;
     const synthNodes: AudioScheduledSourceNode[] = [];
@@ -782,7 +790,7 @@ export class HardwareDeviceManager {
     }
 
     const ctx = createAudioContextSafe(Ctor) as AudioContextWithSink;
-    await ctx.resume().catch(() => undefined);
+    await resumeAudioContextBounded(ctx);
 
     const masterGain = ctx.createGain();
     const scaledVolume = (clampNumber(volumePct, 0, 200, 100) / 100) * 0.24;
@@ -936,9 +944,18 @@ export class HardwareDeviceManager {
                   .catch(() => undefined);
               }
             }
-            if (cameraDeviceId && cameraDeviceId !== 'default' && tier.label === 'any') {
+            if (
+              cameraDeviceId &&
+              cameraDeviceId !== 'default' &&
+              (tier.label === 'default-ideal' || tier.label === 'any')
+            ) {
+              const healedDeviceId =
+                typeof vTrack?.getSettings === 'function'
+                  ? vTrack.getSettings().deviceId || 'default'
+                  : 'default';
               dispatchDeviceFallbackNotice('videoinput', vTrack?.label || 'Default System Camera', {
                 previousDeviceId: cameraDeviceId,
+                nextDeviceId: healedDeviceId,
               });
             }
             this.rememberActiveCameraStream(acquired);

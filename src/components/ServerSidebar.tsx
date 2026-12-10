@@ -10,6 +10,7 @@ import {
 import {
   activeChannel,
   activeServer,
+  activeServerRelaySlotStatus,
   connectedVoiceRoomId,
   createTextChannel,
   createVoiceRoom,
@@ -29,12 +30,12 @@ import {
   onlineServerMembers,
   popOutPanelToOsWindow,
   poppedOutWindows,
-  relayStatus,
   remoteVoicePeers,
   selectChannel,
   setHoverStatusHint,
   setRelayModalOpen,
   shiftWorkspaceColumn,
+  socialRelaySlotStatus,
   toggleVoiceRoom,
   updateLayoutConfig,
   userProfile,
@@ -143,12 +144,16 @@ export const ServerSidebar: Component = () => {
 
             <div style={{ display: 'inline-flex', 'align-items': 'center', gap: '3px', 'flex-shrink': 0 }}>
               <span
-                class={`nt98-dot ${relayStatus().mode === 'LIVE' ? 'is-online' : 'is-warn'}`}
-                data-tip-title={relayStatus().mode === 'LIVE' ? 'Cloud Relay Connected' : 'Local Mode'}
+                class={`nt98-dot ${activeServerRelaySlotStatus().mode === 'LIVE' ? 'is-online' : 'is-warn'}`}
+                data-tip-title={
+                  activeServerRelaySlotStatus().mode === 'LIVE'
+                    ? 'Hosted Server Relay Connected'
+                    : 'Hosted Server Relay Offline (Reconnecting)'
+                }
                 data-tip={
-                  relayStatus().mode === 'LIVE'
-                    ? 'Connected to the zero-plaintext relay for live encrypted messaging.'
-                    : 'Currently offline. Open Getting Started or Network Settings to reconnect.'
+                  activeServerRelaySlotStatus().mode === 'LIVE'
+                    ? `Server Relay LIVE: ${activeServerRelaySlotStatus().relayUrl} (Social Relay: ${socialRelaySlotStatus().mode}).`
+                    : `Server Relay unreachable (${activeServerRelaySlotStatus().relayUrl}) — auto-reconnecting without spilling traffic to Social Relay.`
                 }
               />
               <button
@@ -210,8 +215,14 @@ export const ServerSidebar: Component = () => {
               'text-overflow': 'ellipsis',
               'white-space': 'nowrap',
             }}
+            title={activeServerRelaySlotStatus().relayUrl}
           >
-            E2EE · {activeServer().textChannels.length} ch · {onlineServerMembers().length} online
+            {activeServerRelaySlotStatus().mode === 'LIVE'
+              ? activeServerRelaySlotStatus().role === 'server'
+                ? 'HOST LIVE'
+                : 'RELAY LIVE'
+              : 'HOST OFFLINE'}{' '}
+            · {activeServer().textChannels.length} ch · {onlineServerMembers().length} online
           </div>
           <div class="nt98-chan-leave-row" style={{ 'align-items': 'center' }}>
             <button

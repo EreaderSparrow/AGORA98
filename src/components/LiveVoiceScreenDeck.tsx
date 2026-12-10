@@ -865,7 +865,10 @@ const StageTileView: Component<{
                     height: `${Math.max(layout().heightPx, scaledMinBounds().tileMinH)}px`,
                     flex: '0 0 auto',
                   }
-                : { flex: '1 1 0', 'min-height': props.focused() ? '160px' : '140px' }
+                : {
+                    flex: '1 1 0',
+                    'min-height': props.focused() ? '160px' : isPip() ? '64px' : '140px',
+                  }
             }
           >
             <Show

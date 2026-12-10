@@ -1,7 +1,10 @@
 import {
   type Component,
+  For,
+  type JSX,
   Show,
   createEffect,
+  createMemo,
   createSignal,
   onCleanup,
   onMount,
@@ -10,38 +13,106 @@ import { installOrDownloadUpdate } from '../bridge/autoUpdater';
 import {
   activeChannel,
   activeNavMode,
+  activeServerRelaySlotStatus,
   hasAnyServer,
   hoverStatusHint,
   layoutConfig,
+  normalizeColumnOrder,
   offlineServerMembers,
   onlineServerMembers,
   openSettingsModal,
   poppedOutWindows,
-  relayStatus,
+  relayPoolStatuses,
   runtimeTelemetry,
   setHoverStatusHint,
+  socialRelaySlotStatus,
   uiScale,
   updateCheckState,
   webrtcStats,
 } from '../state/consoleStore';
 import { APP_VERSION } from '../types/nt98';
+import {
+  type ColumnLockedStatusBarInput,
+  type StatusBarLockedSegment,
+  type StatusBarMeasuredBox,
+  type StatusBarZoneId,
+  computeColumnLockedStatusBarGeometry,
+} from './livePreviewAndStatusBarHelper';
+
+export {
+  type ColumnLockedStatusBarInput,
+  type StatusBarLockedSegment,
+  type StatusBarMeasuredBox,
+  type StatusBarZoneId,
+  computeColumnLockedStatusBarGeometry,
+};
+
+function queryVisibleZoneElement(zone: StatusBarZoneId): HTMLElement | null {
+  if (typeof document === 'undefined') return null;
+  if (zone === 'guild') {
+    const guildEl =
+      document.querySelector<HTMLElement>('.nt98-desktop-body [data-workspace-part="guild"]') ??
+      document.querySelector<HTMLElement>('.nt98-guild-rail');
+    return guildEl && guildEl.getBoundingClientRect().width > 0.5 ? guildEl : null;
+  }
+  const candidates = Array.from(
+    document.querySelectorAll<HTMLElement>(`.nt98-workspace [data-workspace-part="${zone}"]`),
+  );
+  for (const el of candidates) {
+    if (el.getBoundingClientRect().width > 0.5) {
+      return el;
+    }
+  }
+  // Secondary anchor fallback inside part2 (`[data-status-align-start="true"]` / `[data-status-align-end="true"]`)
+  if (zone === 'part2') {
+    const startEl = document.querySelector<HTMLElement>(
+      '.nt98-workspace [data-status-align-start="true"]',
+    );
+    const endEl = document.querySelector<HTMLElement>(
+      '.nt98-workspace [data-status-align-end="true"]',
+    );
+    if (startEl && endEl) {
+      return startEl.closest<HTMLElement>('.nt98-dock-center') ?? startEl;
+    }
+  }
+  return null;
+}
 
 export const StatusBar: Component = () => {
   let footerRef: HTMLElement | undefined;
-  let presenceCellRef: HTMLDivElement | undefined;
-  let presenceTextRef: HTMLSpanElement | undefined;
-  let versionCellRef: HTMLDivElement | undefined;
-  let versionTextRef: HTMLElement | undefined;
 
-  const [gridTemplateCols, setGridTemplateCols] = createSignal<string | null>(null);
+  const [lockedSegments, setLockedSegments] = createSignal<StatusBarLockedSegment[] | null>(null);
+
+  const activeViewRelayLive = () =>
+    activeNavMode() === 'server' && hasAnyServer()
+      ? activeServerRelaySlotStatus().mode === 'LIVE'
+      : socialRelaySlotStatus().mode === 'LIVE';
 
   const relayLabel = () => {
-    const st = relayStatus();
-    if (st.mode === 'LIVE') {
-      const p2p = webrtcStats().connectedPeers;
-      return p2p > 0 ? `Cloud Relay Connected · ${p2p} P2P` : 'Cloud Relay Connected';
+    const p2p = webrtcStats().connectedPeers;
+    const p2pSuffix = p2p > 0 ? ` · ${p2p} P2P` : '';
+    if (activeNavMode() === 'server' && hasAnyServer()) {
+      const srvSt = activeServerRelaySlotStatus();
+      const socSt = socialRelaySlotStatus();
+      if (srvSt.role === 'server') {
+        const srvPart = srvSt.mode === 'LIVE' ? 'Host Relay LIVE' : 'Host Offline';
+        const socPart = socSt.mode === 'LIVE' ? 'Social LIVE' : 'Social Standby';
+        return `${srvPart} · ${socPart}${p2pSuffix}`;
+      }
+      return srvSt.mode === 'LIVE' ? `Relay LIVE${p2pSuffix}` : `Offline / Local Mode${p2pSuffix}`;
     }
-    return 'Offline / Local Mode';
+    const soc = socialRelaySlotStatus();
+    return soc.mode === 'LIVE' ? `Social Relay LIVE${p2pSuffix}` : `Offline / Local Mode${p2pSuffix}`;
+  };
+
+  const relayTooltipText = () => {
+    const pool = relayPoolStatuses();
+    const summary = pool
+      .map((s) => `${s.role === 'social' ? 'Social' : 'Server'} (${s.relayUrl}): ${s.mode}`)
+      .join(' | ');
+    return summary
+      ? `${relayLabel()} — Multi-Relay Pool: ${summary}. Click to open Relay & Network settings.`
+      : `${relayLabel()} — Click to open Relay & Network settings.`;
   };
 
   const onlineCount = () => onlineServerMembers().length;
@@ -49,109 +120,65 @@ export const StatusBar: Component = () => {
   const scalePct = () => Math.round(uiScale() * 100);
   const updateCheckResult = updateCheckState;
 
-  const measureSymmetricAlignment = () => {
+  const telemetryText = () =>
+    `RAM ${runtimeTelemetry().rss_memory_mb.toFixed(1)} MB · CPU ${runtimeTelemetry().background_cpu_pct.toFixed(2)}% · ${scalePct()}%`;
+
+  const fallbackZoneOrder = createMemo<StatusBarZoneId[]>(() => [
+    'guild',
+    ...normalizeColumnOrder(layoutConfig().columnOrder),
+  ]);
+
+  const orderedZoneIds = createMemo<StatusBarZoneId[]>(() => {
+    const segs = lockedSegments();
+    if (!segs || segs.length === 0) return fallbackZoneOrder();
+    return segs.map((s) => s.zone);
+  });
+
+  const segmentFor = (zone: StatusBarZoneId): StatusBarLockedSegment | undefined =>
+    lockedSegments()?.find((s) => s.zone === zone);
+
+  const measureColumnAlignment = () => {
     if (typeof window === 'undefined' || typeof document === 'undefined' || !footerRef) {
       return;
     }
     const barRect = footerRef.getBoundingClientRect();
-    if (barRect.width < 480) {
-      if (gridTemplateCols() !== null) setGridTemplateCols(null);
-      return;
-    }
-
     const cs = window.getComputedStyle(footerRef);
     const gap = Number.parseFloat(cs.columnGap || cs.gap || '3') || 3;
 
-    // Primary alignment anchors: `#general >` input box left edge & `Send ↵` button right edge
-    const startCandidates = Array.from(
-      document.querySelectorAll<HTMLElement>('.nt98-workspace [data-status-align-start="true"]'),
-    );
-    const endCandidates = Array.from(
-      document.querySelectorAll<HTMLElement>('.nt98-workspace [data-status-align-end="true"]'),
-    );
+    const boxOf = (el: HTMLElement | null): StatusBarMeasuredBox | null => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return r.width > 0.5 ? { left: r.left, width: r.width } : null;
+    };
 
-    const startEl = startCandidates.find((el) => el.getBoundingClientRect().width > 30);
-    const endEl = endCandidates.find((el) => el.getBoundingClientRect().width > 16);
+    const next = computeColumnLockedStatusBarGeometry({
+      bar: { left: barRect.left, width: barRect.width },
+      guild: boxOf(queryVisibleZoneElement('guild')),
+      part1: boxOf(queryVisibleZoneElement('part1')),
+      part2: boxOf(queryVisibleZoneElement('part2')),
+      part3: boxOf(queryVisibleZoneElement('part3')),
+      fallbackColumnOrder: normalizeColumnOrder(layoutConfig().columnOrder),
+      gapPx: gap,
+    });
 
-    let startX: number | null = null;
-    let endX: number | null = null;
-
-    if (startEl && endEl) {
-      const sr = startEl.getBoundingClientRect();
-      const er = endEl.getBoundingClientRect();
-      if (er.right > sr.left + 120) {
-        startX = sr.left;
-        endX = er.right;
-      }
-    } else {
-      // Fallback when Chat is popped out: align to the middle workspace slot
-      const midSlot = document.querySelector<HTMLElement>(
-        '.nt98-workspace [data-workspace-slot="middle"]',
-      );
-      if (midSlot) {
-        const mr = midSlot.getBoundingClientRect();
-        if (mr.width > 140) {
-          startX = mr.left;
-          endX = mr.right;
-        }
-      }
+    const prev = lockedSegments();
+    const same =
+      prev === null && next === null
+        ? true
+        : prev !== null &&
+          next !== null &&
+          prev.length === next.length &&
+          prev.every(
+            (p, idx) =>
+              p.zone === next[idx].zone &&
+              Math.abs(p.left - next[idx].left) < 0.25 &&
+              Math.abs(p.width - next[idx].width) < 0.25 &&
+              p.compact === next[idx].compact &&
+              p.veryNarrow === next[idx].veryNarrow,
+          );
+    if (!same) {
+      setLockedSegments(next);
     }
-
-    if (startX === null || endX === null) {
-      if (gridTemplateCols() !== null) setGridTemplateCols(null);
-      return;
-    }
-
-    const leftOffset = startX - barRect.left;
-    const midSpan = endX - startX;
-    const rightRemain = barRect.right - endX;
-
-    // Measure intrinsic content width for Cell 3 ("1 online / 4") & Cell 5 (Version / Update pill)
-    const cellPadX = (() => {
-      if (!presenceCellRef) return 18;
-      const pcs = window.getComputedStyle(presenceCellRef);
-      return (
-        (Number.parseFloat(pcs.paddingLeft) || 8) +
-        (Number.parseFloat(pcs.paddingRight) || 8) +
-        4
-      );
-    })();
-
-    const rawPresenceW = Math.ceil((presenceTextRef?.scrollWidth ?? 72) + 7 + 6 + cellPadX);
-    const rawVersionW = Math.ceil((versionTextRef?.scrollWidth ?? 44) + cellPadX + 4);
-
-    // Full 3-zone symmetric lock:
-    // - Cell 2 ("Hover any control...") starts at exact `startX` (`#general >`)
-    // - Cell 3 ("1 online / 4") finishes at exact `endX` (`Send ↵`)
-    // - Cell 4 + Cell 5 fill from `endX + gap` to `barRect.right`
-    if (leftOffset >= 104 + gap && rightRemain >= 128 + gap && midSpan >= 156) {
-      const col1 = Math.max(96, leftOffset - gap);
-      const col3Min = Math.min(84, Math.floor((midSpan - gap) * 0.36));
-      const col3Max = Math.max(col3Min, Math.floor((midSpan - gap) * 0.45));
-      const col3 = Math.max(col3Min, Math.min(col3Max, rawPresenceW));
-      const col2 = Math.max(56, midSpan - gap - col3);
-
-      const rightSpan = Math.max(120, rightRemain - gap);
-      const col5Min = 52;
-      const col5Max = Math.max(col5Min, Math.floor((rightSpan - gap) * 0.46));
-      const col5 = Math.max(col5Min, Math.min(col5Max, rawVersionW));
-      const col4 = Math.max(60, rightSpan - gap - col5);
-
-      const tpl = `${col1.toFixed(2)}px ${col2.toFixed(2)}px ${col3.toFixed(2)}px ${col4.toFixed(2)}px ${col5.toFixed(2)}px`;
-      if (gridTemplateCols() !== tpl) setGridTemplateCols(tpl);
-      return;
-    }
-
-    // Left-anchored fallback (e.g. Right column closed or Home DM view where `Send ↵` is at far right):
-    // Still align Cell 2 ("Hover any control...") to `#general >` (`startX`) while keeping right cells unclipped.
-    if (leftOffset >= 104 + gap && barRect.right - startX >= 320) {
-      const col1 = Math.max(96, leftOffset - gap);
-      const tpl = `${col1.toFixed(2)}px minmax(60px, 1.25fr) minmax(76px, 0.7fr) minmax(108px, 1fr) minmax(56px, max-content)`;
-      if (gridTemplateCols() !== tpl) setGridTemplateCols(tpl);
-      return;
-    }
-
-    if (gridTemplateCols() !== null) setGridTemplateCols(null);
   };
 
   onMount(() => {
@@ -161,7 +188,7 @@ export const StatusBar: Component = () => {
       if (rafId) window.cancelAnimationFrame(rafId);
       rafId = window.requestAnimationFrame(() => {
         rafId = 0;
-        measureSymmetricAlignment();
+        measureColumnAlignment();
       });
     };
 
@@ -171,14 +198,14 @@ export const StatusBar: Component = () => {
       ro.disconnect();
       if (footerRef) ro.observe(footerRef);
       const targets = document.querySelectorAll<HTMLElement>(
-        '.nt98-workspace, .nt98-dock-left, .nt98-dock-center, .nt98-dock-right, [data-status-align-start="true"], [data-status-align-end="true"]',
+        '.nt98-desktop-body, .nt98-guild-rail, .nt98-workspace, [data-workspace-part], .nt98-dock-left, .nt98-dock-center, .nt98-dock-right',
       );
       targets.forEach((el) => ro?.observe(el));
     };
 
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(() => {
-        measureSymmetricAlignment();
+        measureColumnAlignment();
       });
       refreshObservedTargets();
     }
@@ -190,11 +217,16 @@ export const StatusBar: Component = () => {
         refreshObservedTargets();
         scheduleMeasure();
       });
-      mo.observe(workspaceEl, { childList: true, subtree: true });
+      mo.observe(workspaceEl, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-column-order', 'data-workspace-part', 'class'],
+      });
     }
 
     window.addEventListener('resize', scheduleMeasure);
-    measureSymmetricAlignment();
+    measureColumnAlignment();
     scheduleMeasure();
 
     onCleanup(() => {
@@ -206,7 +238,7 @@ export const StatusBar: Component = () => {
   });
 
   createEffect(() => {
-    // Re-measure whenever workspace layout, columns, scale, channel, presence count, or pop-outs change
+    // Re-measure whenever workspace layout, columnOrder, scale, nav mode, channel, presence count, or pop-outs change
     void layoutConfig();
     void uiScale();
     void activeNavMode();
@@ -217,8 +249,8 @@ export const StatusBar: Component = () => {
     void totalCount();
     void updateCheckResult();
     if (typeof window !== 'undefined') {
-      measureSymmetricAlignment();
-      window.requestAnimationFrame(() => measureSymmetricAlignment());
+      measureColumnAlignment();
+      window.requestAnimationFrame(() => measureColumnAlignment());
     }
   });
 
@@ -252,74 +284,162 @@ export const StatusBar: Component = () => {
     }
   };
 
-  return (
-    <footer
-      ref={footerRef}
-      class={`nt98-statusbar ${gridTemplateCols() ? 'is-chat-aligned' : ''}`}
-      style={
-        gridTemplateCols()
-          ? { 'grid-template-columns': gridTemplateCols() ?? undefined }
-          : undefined
-      }
-      aria-label="Status Bar"
-    >
-      {/* 1. Cloud Relay Status */}
-      <div
-        class="nt98-status-cell win98-inset-panel nt98-status-clickable"
-        data-testid="nt98-statusbar-relay"
-        role="button"
-        tabIndex={0}
-        onClick={() => openSettingsModal('network')}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            openSettingsModal('network');
+  const zoneWrapperStyle = (zone: StatusBarZoneId): JSX.CSSProperties | undefined => {
+    const seg = segmentFor(zone);
+    if (!seg) return undefined;
+    return {
+      position: 'absolute',
+      top: '0px',
+      bottom: '0px',
+      left: `${seg.left}px`,
+      width: `${seg.width}px`,
+    };
+  };
+
+  const renderZoneContent = (zone: StatusBarZoneId) => {
+    const seg = () => segmentFor(zone);
+
+    if (zone === 'guild') {
+      return (
+        <Show
+          when={updateCheckResult()?.updateAvailable}
+          fallback={
+            <div
+              class={`nt98-status-cell win98-inset-panel nt98-status-clickable nt98-version-pill is-guild-zone ${
+                seg()?.veryNarrow ? 'is-very-narrow' : ''
+              }`}
+              data-statusbar-zone="guild"
+              data-testid="nt98-statusbar-version"
+              style={zoneWrapperStyle('guild')}
+              role="button"
+              tabIndex={0}
+              onClick={() => openSettingsModal('updates')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  openSettingsModal('updates');
+                }
+              }}
+              data-tip-title={`AGORA98 v${APP_VERSION}`}
+              data-tip="Click to check for updates or view release notes."
+            >
+              <span
+                class="nt98-ellipsis"
+                style={{ color: 'var(--nt98-ui-text)', 'font-weight': '700' }}
+              >
+                v{APP_VERSION}
+              </span>
+            </div>
           }
-        }}
-        data-tip-title="Relay Connection Status"
-        data-tip={
-          relayStatus().mode === 'LIVE'
-            ? `Connected to zero-plaintext relay (${relayStatus().baseUrl ?? 'Cloud Relay'}). Click to open Relay & Network settings.`
-            : 'Not connected to a relay right now. Click to open Relay & Network settings.'
-        }
-      >
-        <span
-          class={`nt98-dot ${relayStatus().mode === 'LIVE' ? 'is-online' : 'is-warn'}`}
-          aria-hidden="true"
-        />
-        <span class="nt98-ellipsis">{relayLabel()}</span>
-      </div>
+        >
+          <div
+            class={`nt98-status-cell win98-inset-panel is-guild-zone ${
+              seg()?.veryNarrow ? 'is-very-narrow' : ''
+            }`}
+            data-statusbar-zone="guild"
+            data-testid="nt98-statusbar-version"
+            style={zoneWrapperStyle('guild')}
+            data-tip-title={`AGORA98 v${APP_VERSION}`}
+            data-tip={`Update v${updateCheckResult()?.latestVersion} Ready — Install! Click to verify SHA-256 and install.`}
+          >
+            <button
+              type="button"
+              class="win98-btn win98-btn-green nt98-tile-btn nt98-update-pill"
+              data-testid="nt98-statusbar-update-install"
+              aria-label={`Update v${updateCheckResult()?.latestVersion} Ready — Install`}
+              style={{ 'min-width': 0, 'max-width': '100%', padding: '1px 3px' }}
+              onClick={(e) => void handleInstallReadyUpdate(e)}
+            >
+              <span class="nt98-ellipsis">
+                {(seg()?.width ?? 56) >= 132
+                  ? `[Update v${updateCheckResult()?.latestVersion} Ready — Install]`
+                  : `↑v${updateCheckResult()?.latestVersion}`}
+              </span>
+            </button>
+          </div>
+        </Show>
+      );
+    }
 
-      {/* 2. Live Hover Hint — starts pixel-exact at `#general >` */}
-      <div
-        class="nt98-status-cell win98-inset-panel"
-        data-testid="nt98-statusbar-hint"
-        style={{ color: 'var(--nt98-ui-muted)' }}
-      >
-        <span class="nt98-ellipsis">{hoverStatusHint()}</span>
-      </div>
+    if (zone === 'part1') {
+      return (
+        <div
+          class={`nt98-status-cell win98-inset-panel nt98-status-clickable ${
+            seg()?.compact ? 'is-compact-zone' : ''
+          } ${seg()?.veryNarrow ? 'is-very-narrow' : ''}`}
+          data-statusbar-zone="part1"
+          data-testid="nt98-statusbar-relay"
+          style={zoneWrapperStyle('part1')}
+          role="button"
+          tabIndex={0}
+          aria-label={relayLabel()}
+          onClick={() => openSettingsModal('network')}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              openSettingsModal('network');
+            }
+          }}
+          data-tip-title="Multi-Relay Pool Status"
+          data-tip={relayTooltipText()}
+        >
+          <span
+            class={`nt98-dot ${activeViewRelayLive() ? 'is-online' : 'is-warn'}`}
+            aria-hidden="true"
+          />
+          <Show when={!seg()?.veryNarrow}>
+            <span class="nt98-ellipsis">{relayLabel()}</span>
+          </Show>
+        </div>
+      );
+    }
 
-      {/* 2b. Live Presence Count — finishes pixel-exact at `Send ↵` */}
-      <div
-        ref={presenceCellRef}
-        class="nt98-status-cell win98-inset-panel"
-        data-testid="nt98-statusbar-presence"
-        data-tip-title="Server Members"
-        data-tip={`${onlineCount()} online · ${offlineServerMembers().length} offline (${totalCount()} known members in this server's persistent directory).`}
-      >
-        <span class={`nt98-dot ${onlineCount() > 0 ? 'is-online' : ''}`} aria-hidden="true" />
-        <span ref={presenceTextRef} class="nt98-ellipsis">
-          {onlineCount()} online
-          {totalCount() > onlineCount() ? ` / ${totalCount()}` : ''}
-        </span>
-      </div>
+    if (zone === 'part2') {
+      return (
+        <div
+          class="nt98-statusbar-part2-group"
+          data-statusbar-zone="part2"
+          data-testid="nt98-statusbar-part2-group"
+          style={zoneWrapperStyle('part2')}
+        >
+          <div
+            class="nt98-status-cell win98-inset-panel nt98-statusbar-hint-cell"
+            data-testid="nt98-statusbar-hint"
+            style={{ color: 'var(--nt98-ui-muted)' }}
+            data-tip-title="Console Status Hint"
+            data-tip={hoverStatusHint()}
+          >
+            <span class="nt98-ellipsis">{hoverStatusHint()}</span>
+          </div>
 
-      {/* 3. Lightweight RAM / CPU & UI Scale Readout */}
+          <div
+            class="nt98-status-cell win98-inset-panel nt98-statusbar-presence-cell"
+            data-testid="nt98-statusbar-presence"
+            data-tip-title="Server Members"
+            data-tip={`${onlineCount()} online · ${offlineServerMembers().length} offline (${totalCount()} known members in this server's persistent directory).`}
+          >
+            <span class={`nt98-dot ${onlineCount() > 0 ? 'is-online' : ''}`} aria-hidden="true" />
+            <span class="nt98-ellipsis">
+              {onlineCount()} online
+              {totalCount() > onlineCount() ? ` / ${totalCount()}` : ''}
+            </span>
+          </div>
+        </div>
+      );
+    }
+
+    // zone === 'part3': RAM / CPU telemetry + UI Scale (%)
+    return (
       <div
-        class="nt98-status-cell win98-inset-panel nt98-status-clickable"
+        class={`nt98-status-cell win98-inset-panel nt98-status-clickable ${
+          seg()?.compact ? 'is-compact-zone' : ''
+        } ${seg()?.veryNarrow ? 'is-very-narrow' : ''}`}
+        data-statusbar-zone="part3"
         data-testid="nt98-statusbar-telemetry"
+        style={zoneWrapperStyle('part3')}
         role="button"
         tabIndex={0}
+        aria-label={telemetryText()}
         onClick={() => openSettingsModal('gaming')}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
@@ -328,64 +448,33 @@ export const StatusBar: Component = () => {
           }
         }}
         data-tip-title="Performance Footprint"
-        data-tip={`AGORA98 stays ultra-lightweight while gaming (UI Scale: ${scalePct()}%). Click to open Gaming & Performance settings.`}
+        data-tip={`${telemetryText()} — AGORA98 stays ultra-lightweight while gaming. Click to open Gaming & Performance settings.`}
       >
-        <span class="nt98-ellipsis">
-          RAM {runtimeTelemetry().rss_memory_mb.toFixed(1)} MB · CPU{' '}
-          {runtimeTelemetry().background_cpu_pct.toFixed(2)}%
-          {scalePct() !== 100 ? ` · ${scalePct()}%` : ''}
-        </span>
-      </div>
-
-      {/* 4. Version Pill / mIRC-style Ready Update Install Prompt */}
-      <Show
-        when={updateCheckResult()?.updateAvailable}
-        fallback={
-          <div
-            ref={versionCellRef}
-            class="nt98-status-cell win98-inset-panel nt98-status-clickable nt98-version-pill"
-            role="button"
-            tabIndex={0}
-            onClick={() => openSettingsModal('updates')}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                openSettingsModal('updates');
-              }
-            }}
-            data-tip-title={`AGORA98 v${APP_VERSION}`}
-            data-tip="Click to check for updates or view release notes."
-          >
+        <Show
+          when={!seg()?.veryNarrow}
+          fallback={
             <span
-              ref={versionTextRef}
               class="nt98-ellipsis"
-              style={{ color: 'var(--nt98-ui-text)', 'font-weight': '700' }}
+              style={{ 'font-size': '0.58rem', color: 'var(--nt98-ui-muted)' }}
             >
-              v{APP_VERSION}
+              %
             </span>
-          </div>
-        }
-      >
-        <div
-          ref={versionCellRef}
-          class="nt98-status-cell win98-inset-panel"
-          data-tip-title={`AGORA98 v${APP_VERSION}`}
-          data-tip={`Update v${updateCheckResult()?.latestVersion} ready! Click to verify SHA-256 and install.`}
+          }
         >
-          <button
-            type="button"
-            class="win98-btn win98-btn-green nt98-tile-btn nt98-update-pill"
-            data-testid="nt98-statusbar-update-install"
-            style={{ 'min-width': 0, 'max-width': '100%' }}
-            onClick={(e) => void handleInstallReadyUpdate(e)}
-            aria-label={`Update v${updateCheckResult()?.latestVersion ?? APP_VERSION} Ready — Install`}
-          >
-            <span ref={versionTextRef} class="nt98-ellipsis">
-              Update v{updateCheckResult()?.latestVersion ?? APP_VERSION} Ready — Install
-            </span>
-          </button>
-        </div>
-      </Show>
+          <span class="nt98-ellipsis">{telemetryText()}</span>
+        </Show>
+      </div>
+    );
+  };
+
+  return (
+    <footer
+      ref={footerRef}
+      class={`nt98-statusbar ${lockedSegments() ? 'is-column-locked is-chat-aligned' : ''}`}
+      data-zone-order={orderedZoneIds().join(',')}
+      aria-label="Status Bar"
+    >
+      <For each={orderedZoneIds()}>{(zone) => renderZoneContent(zone)}</For>
     </footer>
   );
 };

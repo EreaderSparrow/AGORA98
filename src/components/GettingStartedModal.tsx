@@ -10,6 +10,11 @@ import {
   onCleanup,
 } from 'solid-js';
 import {
+  CLOUD_DEFAULT_RELAY_URL,
+  DEFAULT_RELAY_URL,
+} from '../bridge/liveRelayClient';
+import { ipcOneClickSetupLocalRelay } from '../bridge/tauriIpc';
+import {
   closeGettingStartedModal,
   createServerOneClick,
   gettingStartedModalOpen,
@@ -21,6 +26,7 @@ import {
   openSettingsModal,
   profileSetupModalOpen,
   runOneClickAutoVerifyAndConfigure,
+  socialRelaySlotStatus,
   toggleInteractiveDemoBot,
   userPrefs,
   userProfile,
@@ -107,13 +113,23 @@ const GETTING_STARTED_TAB_IDS = ['create', 'join', 'setup'] as const;
 export const GettingStartedModal: Component = () => {
   let dialogRef: HTMLDivElement | undefined;
 
-  // Tab 1: Create a Server
+  // Tab 1: Create a Server (Host-Your-Own Community Server Relay)
+  type ServerHostMode = 'local_relayd' | 'custom_worker_vps' | 'shared_custom';
   const [serverNameInput, setServerNameInput] = createSignal<string>('Friday Night Gaming');
+  const [hostMode, setHostMode] = createSignal<ServerHostMode>(
+    isMobileViewport() ? 'custom_worker_vps' : 'local_relayd',
+  );
+  const [serverRelayInput, setServerRelayInput] = createSignal<string>(
+    isMobileViewport() ? '' : DEFAULT_RELAY_URL,
+  );
+  const [startingLocalRelay, setStartingLocalRelay] = createSignal<boolean>(false);
+  const [localRelayStatusNote, setLocalRelayStatusNote] = createSignal<string | null>(null);
   const [creatingServer, setCreatingServer] = createSignal<boolean>(false);
   const [createdResult, setCreatedResult] = createSignal<{
     name: string;
     serverId: string;
     inviteUri: string;
+    relayUrl: string;
   } | null>(null);
   const [createError, setCreateError] = createSignal<string | null>(null);
   const [inviteCopied, setInviteCopied] = createSignal<boolean>(false);
@@ -211,6 +227,46 @@ export const GettingStartedModal: Component = () => {
     });
   });
 
+  const handleSpinUpLocalRelay = async () => {
+    setStartingLocalRelay(true);
+    setCreateError(null);
+    try {
+      const st = await ipcOneClickSetupLocalRelay();
+      const preferredEndpoint = st.lanEndpoint || st.localEndpoint || DEFAULT_RELAY_URL;
+      setServerRelayInput(preferredEndpoint);
+      setLocalRelayStatusNote(
+        st.running
+          ? `nt98-relayd active (${preferredEndpoint}${st.lanEndpoint ? `, local ${st.localEndpoint}` : ''})`
+          : st.detail,
+      );
+    } catch (err) {
+      setLocalRelayStatusNote(
+        err instanceof Error ? err.message : 'Could not auto-start local nt98-relayd.',
+      );
+    } finally {
+      setStartingLocalRelay(false);
+    }
+  };
+
+  const selectHostMode = (mode: ServerHostMode) => {
+    setHostMode(mode);
+    setCreateError(null);
+    if (mode === 'local_relayd') {
+      if (!serverRelayInput().trim() || serverRelayInput().trim() === CLOUD_DEFAULT_RELAY_URL) {
+        setServerRelayInput(DEFAULT_RELAY_URL);
+      }
+    } else if (mode === 'custom_worker_vps') {
+      if (
+        serverRelayInput().trim() === DEFAULT_RELAY_URL ||
+        serverRelayInput().trim() === CLOUD_DEFAULT_RELAY_URL
+      ) {
+        setServerRelayInput('');
+      }
+    } else if (mode === 'shared_custom' && !serverRelayInput().trim()) {
+      setServerRelayInput(CLOUD_DEFAULT_RELAY_URL);
+    }
+  };
+
   const handleCreateServer = async (e?: Event) => {
     e?.preventDefault();
     const trimmed = serverNameInput().trim();
@@ -218,16 +274,35 @@ export const GettingStartedModal: Component = () => {
       setCreateError('Please enter a name for your server (e.g. "Friday Night Gaming").');
       return;
     }
+    const rawRelay = serverRelayInput().trim().replace(/\/+$/, '');
+    if (!rawRelay) {
+      setCreateError(
+        'Enter your Hosted Server Relay URL (e.g. http://192.168.1.50:4198 from nt98-relayd, or https://your-relay.workers.dev).',
+      );
+      return;
+    }
+    let parsedRelay: URL;
+    try {
+      parsedRelay = new URL(rawRelay);
+    } catch {
+      setCreateError('Hosted Server Relay URL must be a valid http:// or https:// URL.');
+      return;
+    }
+    if (parsedRelay.protocol !== 'http:' && parsedRelay.protocol !== 'https:') {
+      setCreateError('Hosted Server Relay URL must start with http:// or https://.');
+      return;
+    }
     setCreateError(null);
     setCreatingServer(true);
     setInviteCopied(false);
     setRevealInviteKey(false);
     try {
-      const res = await createServerOneClick(trimmed);
+      const res = await createServerOneClick(trimmed, rawRelay);
       setCreatedResult({
         name: trimmed,
         serverId: res.serverId,
         inviteUri: res.inviteUri,
+        relayUrl: res.relayUrl,
       });
     } catch (err) {
       setCreateError(err instanceof Error ? err.message : 'Failed to create server.');
@@ -565,95 +640,286 @@ export const GettingStartedModal: Component = () => {
                   }}
                   onSubmit={(e) => void handleCreateServer(e)}
                 >
-                  <div
-                    class="nt98-fieldset-title"
-                    style={{ color: 'var(--nt98-ui-text)', margin: 0 }}
-                  >
-                    Create a Private Encrypted Server in 1 Click
-                  </div>
-                  <p
-                    style={{
-                      margin: 0,
-                      'font-size': isMobileViewport() ? '12px' : '0.78rem',
-                      color: 'var(--nt98-ui-muted)',
-                    }}
-                  >
-                    AGORA98 generates a fresh 256-bit encryption key on your device, creates a{' '}
-                    <code style={{ color: 'var(--nt98-ui-text)' }}>#general</code> text channel and a{' '}
-                    <code style={{ color: 'var(--nt98-ui-text)' }}>Voice Lounge</code>, and connects
-                    automatically through the free 24/7 Cloud Relay.
-                  </p>
-
-                  <div style={{ display: 'flex', 'flex-direction': 'column', gap: '6px' }}>
-                    <label
-                      for="nt98-new-server-name"
+                    <div
+                      class="nt98-fieldset-title"
+                      style={{ color: 'var(--nt98-ui-text)', margin: 0 }}
+                    >
+                      Create &amp; Host a Private Encrypted Server
+                    </div>
+                    <p
                       style={{
-                        'font-size': isMobileViewport() ? '12px' : '0.78rem',
-                        'font-weight': '700',
-                        color: 'var(--nt98-ui-text)',
+                        margin: 0,
+                        'font-size': isMobileViewport() ? '12px' : '0.76rem',
+                        color: 'var(--nt98-ui-muted)',
+                        'line-height': '1.45',
                       }}
                     >
-                      Server Name
-                    </label>
-                    <div
-                      class="nt98-net-input-row"
-                      style={
-                        isMobileViewport()
-                          ? { 'flex-direction': 'column', 'align-items': 'stretch', gap: '8px' }
-                          : undefined
-                      }
-                    >
-                      <input
-                        id="nt98-new-server-name"
-                        type="text"
-                        class="nt98-text-input win98-inset"
+                      AGORA98 splits networking cleanly into two zero-knowledge layers:{' '}
+                      <strong style={{ color: 'var(--nt98-ui-text)' }}>Social &amp; Friends Relay</strong>{' '}
+                      (<code>relay.agora98.workers.dev</code> —{' '}
+                      <span
                         style={{
+                          color:
+                            socialRelaySlotStatus().mode === 'LIVE'
+                              ? 'var(--nt98-status-accent)'
+                              : 'var(--nt98-status-warn)',
+                        }}
+                      >
+                        {socialRelaySlotStatus().mode === 'LIVE' ? 'LIVE' : 'STANDBY'}
+                      </span>
+                      , handles @handle friends, DMs &amp; TURN) and your{' '}
+                      <strong style={{ color: 'var(--nt98-ui-text)' }}>Hosted Server Relay</strong>{' '}
+                      (embedded as <code>r=</code> in your invite link so joining friends connect directly
+                      to your server&apos;s relay).
+                    </p>
+
+                    {/* Server Relay Hosting Mode Selector */}
+                    <div
+                      class="win98-inset"
+                      style={{
+                        padding: '8px 10px',
+                        'background-color': 'var(--nt98-ui-bg)',
+                        display: 'flex',
+                        'flex-direction': 'column',
+                        gap: '8px',
+                      }}
+                    >
+                      <div
+                        style={{
+                          'font-size': isMobileViewport() ? '12px' : '0.76rem',
+                          'font-weight': '700',
                           color: 'var(--nt98-ui-text)',
-                          padding: isMobileViewport() ? '10px' : '0.4rem 0.55rem',
-                          'font-size': isMobileViewport() ? '16px' : '0.82rem',
-                          'min-height': isMobileViewport() ? '48px' : undefined,
-                          width: isMobileViewport() ? '100%' : undefined,
-                          'min-width': isMobileViewport() ? '0' : undefined,
                         }}
-                        maxLength={36}
-                        value={serverNameInput()}
-                        onInput={(e) => {
-                          setServerNameInput(e.currentTarget.value);
-                          setCreateError(null);
+                      >
+                        Hosted Server Relay (Zero-Knowledge Blind Router)
+                      </div>
+
+                      <div
+                        style={{
+                          display: 'grid',
+                          'grid-template-columns': isMobileViewport()
+                            ? '1fr'
+                            : 'repeat(3, minmax(0, 1fr))',
+                          gap: isMobileViewport() ? '8px' : '6px',
                         }}
-                        placeholder="Friday Night Gaming"
-                        data-tip-title="Server Name"
-                        data-tip="Enter a memorable name for your server (for example: Friday Night Gaming)."
-                      />
-                      <button
-                        type="submit"
-                        class="win98-btn win98-btn-green"
+                      >
+                        <Show when={!isMobileViewport()}>
+                          <button
+                            type="button"
+                            class={`win98-btn ${hostMode() === 'local_relayd' ? 'win98-btn-green is-active' : ''}`}
+                            style={{
+                              padding: '0.4rem 0.5rem',
+                              'font-size': '0.74rem',
+                              'white-space': 'normal',
+                              'text-align': 'left',
+                            }}
+                            onClick={() => selectHostMode('local_relayd')}
+                            data-tip-title="Host on This PC / LAN (nt98-relayd)"
+                            data-tip="Run the lightweight zero-disk nt98-relayd binary on this PC (:4198) for LAN or port-forwarded friends."
+                          >
+                            Host on This PC / LAN (nt98-relayd)
+                          </button>
+                        </Show>
+                        <button
+                          type="button"
+                          class={`win98-btn ${hostMode() === 'custom_worker_vps' ? 'win98-btn-green is-active' : ''}`}
+                          style={
+                            isMobileViewport()
+                              ? {
+                                  'min-height': '48px',
+                                  width: '100%',
+                                  padding: '8px 10px',
+                                  'font-size': '13px',
+                                  'white-space': 'normal',
+                                  'text-align': 'left',
+                                }
+                              : {
+                                  padding: '0.4rem 0.5rem',
+                                  'font-size': '0.74rem',
+                                  'white-space': 'normal',
+                                  'text-align': 'left',
+                                }
+                          }
+                          onClick={() => selectHostMode('custom_worker_vps')}
+                          data-tip-title="My VPS or Own Cloudflare Worker"
+                          data-tip="Point this server to your own nt98-relayd VPS/PC or your own free Cloudflare Worker (deploy/cloudflare-worker)."
+                        >
+                          {isMobileViewport()
+                            ? 'My PC LAN / VPS / Own Cloudflare Worker'
+                            : 'My VPS / Own Cloudflare Worker'}
+                        </button>
+                        <button
+                          type="button"
+                          class={`win98-btn ${hostMode() === 'shared_custom' ? 'win98-btn-amber is-active' : ''}`}
+                          style={
+                            isMobileViewport()
+                              ? {
+                                  'min-height': '48px',
+                                  width: '100%',
+                                  padding: '8px 10px',
+                                  'font-size': '13px',
+                                  'white-space': 'normal',
+                                  'text-align': 'left',
+                                }
+                              : {
+                                  padding: '0.4rem 0.5rem',
+                                  'font-size': '0.74rem',
+                                  'white-space': 'normal',
+                                  'text-align': 'left',
+                                }
+                          }
+                          onClick={() => selectHostMode('shared_custom')}
+                          data-tip-title="Custom or Shared Relay Endpoint"
+                          data-tip="Explicitly choose a custom community relay or the shared social Worker endpoint."
+                        >
+                          Custom / Shared Endpoint
+                        </button>
+                      </div>
+
+                      <Show when={!isMobileViewport() && hostMode() === 'local_relayd'}>
+                        <div
+                          style={{
+                            display: 'flex',
+                            'align-items': 'center',
+                            gap: '8px',
+                            'flex-wrap': 'wrap',
+                          }}
+                        >
+                          <button
+                            type="button"
+                            class="win98-btn win98-btn-green"
+                            style={{ padding: '0.35rem 0.7rem', 'font-size': '0.75rem', 'font-weight': '700' }}
+                            disabled={startingLocalRelay()}
+                            onClick={() => void handleSpinUpLocalRelay()}
+                            data-tip-title="1-Click Start Local nt98-relayd"
+                            data-tip="Launch nt98-relayd on 0.0.0.0:4198 and auto-detect your LAN IPv4 address for friends on your network."
+                          >
+                            {startingLocalRelay()
+                              ? 'Starting nt98-relayd...'
+                              : '1-Click Start Local nt98-relayd (:4198)'}
+                          </button>
+                          <span style={{ 'font-size': '0.72rem', color: 'var(--nt98-ui-muted)' }}>
+                            {localRelayStatusNote() ||
+                              'Binds 0.0.0.0:4198 (0 B disk storage) and fills your LAN IP automatically.'}
+                          </span>
+                        </div>
+                      </Show>
+
+                      <div style={{ display: 'flex', 'flex-direction': 'column', gap: '4px' }}>
+                        <label
+                          for="nt98-new-server-relay"
+                          style={{
+                            'font-size': isMobileViewport() ? '12px' : '0.74rem',
+                            'font-weight': '700',
+                            color: 'var(--nt98-ui-text)',
+                          }}
+                        >
+                          Hosted Server Relay URL (embedded as <code>r=</code> in invite link)
+                        </label>
+                        <input
+                          id="nt98-new-server-relay"
+                          type="text"
+                          spellcheck={false}
+                          class="nt98-text-input win98-inset"
+                          style={{
+                            color: 'var(--nt98-ui-text)',
+                            padding: isMobileViewport() ? '10px' : '0.38rem 0.55rem',
+                            'font-size': isMobileViewport() ? '16px' : '0.8rem',
+                            'min-height': isMobileViewport() ? '48px' : undefined,
+                            width: '100%',
+                            'min-width': '0',
+                          }}
+                          value={serverRelayInput()}
+                          onInput={(e) => {
+                            setServerRelayInput(e.currentTarget.value);
+                            setCreateError(null);
+                          }}
+                          placeholder={
+                            hostMode() === 'local_relayd'
+                              ? 'http://192.168.1.50:4198'
+                              : 'https://my-server-relay.yourname.workers.dev'
+                          }
+                          data-tip-title="Hosted Server Relay URL"
+                          data-tip="Your self-hosted nt98-relayd address (LAN IP or VPS) or your own free Cloudflare Worker URL."
+                        />
+                        <Show when={serverRelayInput().trim().replace(/\/+$/, '') === CLOUD_DEFAULT_RELAY_URL}>
+                          <div style={{ 'font-size': isMobileViewport() ? '11px' : '0.71rem', color: 'var(--nt98-status-warn)' }}>
+                            Note: Using the shared Social Relay for a community server shares its free daily request quota. Prefer your own <code>nt98-relayd</code> or free Cloudflare Worker for dedicated server traffic.
+                          </div>
+                        </Show>
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', 'flex-direction': 'column', gap: '6px' }}>
+                      <label
+                        for="nt98-new-server-name"
+                        style={{
+                          'font-size': isMobileViewport() ? '12px' : '0.78rem',
+                          'font-weight': '700',
+                          color: 'var(--nt98-ui-text)',
+                        }}
+                      >
+                        Server Name
+                      </label>
+                      <div
+                        class="nt98-net-input-row"
                         style={
                           isMobileViewport()
-                            ? {
-                                padding: '10px 14px',
-                                'min-height': '48px',
-                                width: '100%',
-                                'font-weight': '700',
-                                'font-size': '14px',
-                                'white-space': 'normal',
-                              }
-                            : {
-                                padding: '0.45rem 0.9rem',
-                                'font-weight': '700',
-                                'font-size': '0.78rem',
-                              }
+                            ? { 'flex-direction': 'column', 'align-items': 'stretch', gap: '8px' }
+                            : undefined
                         }
-                        disabled={creatingServer()}
-                        data-tip-title="1-Click Create & Setup Server"
-                        data-tip="Generate a 256-bit room key, connect to the Cloud Relay, and create an invite link for friends."
                       >
-                        {creatingServer()
-                          ? 'Setting Up Server...'
-                          : '1-Click Create & Setup Server'}
-                      </button>
+                        <input
+                          id="nt98-new-server-name"
+                          type="text"
+                          class="nt98-text-input win98-inset"
+                          style={{
+                            color: 'var(--nt98-ui-text)',
+                            padding: isMobileViewport() ? '10px' : '0.4rem 0.55rem',
+                            'font-size': isMobileViewport() ? '16px' : '0.82rem',
+                            'min-height': isMobileViewport() ? '48px' : undefined,
+                            width: isMobileViewport() ? '100%' : undefined,
+                            'min-width': isMobileViewport() ? '0' : undefined,
+                          }}
+                          maxLength={36}
+                          value={serverNameInput()}
+                          onInput={(e) => {
+                            setServerNameInput(e.currentTarget.value);
+                            setCreateError(null);
+                          }}
+                          placeholder="Friday Night Gaming"
+                          data-tip-title="Server Name"
+                          data-tip="Enter a memorable name for your server (for example: Friday Night Gaming)."
+                        />
+                        <button
+                          type="submit"
+                          class="win98-btn win98-btn-green"
+                          style={
+                            isMobileViewport()
+                              ? {
+                                  padding: '10px 14px',
+                                  'min-height': '48px',
+                                  width: '100%',
+                                  'font-weight': '700',
+                                  'font-size': '14px',
+                                  'white-space': 'normal',
+                                }
+                              : {
+                                  padding: '0.45rem 0.9rem',
+                                  'font-weight': '700',
+                                  'font-size': '0.78rem',
+                                }
+                          }
+                          disabled={creatingServer()}
+                          data-tip-title="1-Click Create & Host Server"
+                          data-tip="Generate a 256-bit room key, bind this server to your Hosted Server Relay, and create an invite link."
+                        >
+                          {creatingServer()
+                            ? 'Setting Up Server...'
+                            : '1-Click Create & Setup Server'}
+                        </button>
+                      </div>
                     </div>
-                  </div>
 
                   <Show when={createError()}>
                     {(err) => (
@@ -699,7 +965,7 @@ export const GettingStartedModal: Component = () => {
                               color: 'var(--nt98-ui-muted)',
                             }}
                           >
-                            #general + Voice Lounge created
+                            Hosted Relay: <code>{created().relayUrl}</code>
                           </span>
                         </div>
 
@@ -709,8 +975,9 @@ export const GettingStartedModal: Component = () => {
                             color: 'var(--nt98-ui-muted)',
                           }}
                         >
-                          Send this encrypted invite code to your friends (the secret key stays strictly on
-                          your devices):
+                          Send this encrypted invite code to your friends (embeds{' '}
+                          <code>r={created().relayUrl}</code> so their client connects directly to your
+                          server&apos;s relay while keeping Social &amp; Friends DMs separate):
                         </div>
 
                         <div class="nt98-invite-uri-box win98-inset">
@@ -995,13 +1262,15 @@ export const GettingStartedModal: Component = () => {
                               'margin-bottom': '3px',
                             }}
                           >
-                            Do my friends need to install a server?
+                            How do Social Friends vs. Hosted Community Servers work?
                           </div>
                           <div style={{ color: 'var(--nt98-ui-muted)' }}>
-                            <strong style={{ color: 'var(--nt98-status-accent)' }}>NO</strong> — our free
-                            24/7 Cloud Relay (<code>https://relay.agora98.workers.dev</code>) is already built in!
-                            It only forwards encrypted ciphertext and stores zero messages. Your friends just
-                            download AGORA98 and paste your invite link.
+                            <strong style={{ color: 'var(--nt98-status-accent)' }}>Social &amp; Friends Relay</strong>{' '}
+                            (<code>https://relay.agora98.workers.dev</code>) is built in for @handle friend
+                            requests, 1-on-1 DMs, and STUN/TURN signaling.{' '}
+                            <strong style={{ color: 'var(--nt98-ui-text)' }}>Community Servers</strong> run on the
+                            server owner&apos;s own <code>nt98-relayd</code> or free Cloudflare Worker, embedded
+                            in the <code>agora98://join?r=...</code> invite link so joining friends connect in 1 click!
                           </div>
                         </>
                       }
@@ -1013,13 +1282,13 @@ export const GettingStartedModal: Component = () => {
                           'margin-bottom': '3px',
                         }}
                       >
-                        ✓ AGORA98 v{APP_VERSION} for Android Active — Zero Server Needed
+                        ✓ AGORA98 v{APP_VERSION} for Android Active — Multi-Relay Pool Ready
                       </div>
                       <div style={{ color: 'var(--nt98-ui-muted)', 'word-break': 'break-word' }}>
-                        Your Android device generates its own 256-bit E2EE keys locally and connects via our
-                        built-in 24/7 Cloud Relay (<code>relay.agora98.workers.dev</code>) with Cloudflare
-                        TURN voice/video support. Cross-platform friends on Android, Windows, macOS, or Linux
-                        can join immediately using your <code>agora98://</code> invite link.
+                        Your Android device stays connected to the Social &amp; Friends Relay (
+                        <code>relay.agora98.workers.dev</code>) for @handle DMs and Cloudflare TURN calls,
+                        while simultaneously connecting directly to each joined community server&apos;s own{' '}
+                        <code>r=</code> hosted relay.
                       </div>
                     </Show>
                   </div>

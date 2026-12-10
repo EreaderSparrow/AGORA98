@@ -44,6 +44,7 @@ import type {
   ServerMemberRecord,
   UserPresenceStatus,
 } from '../types/nt98';
+import { LivePreviewDeck } from './LivePreviewDeck';
 import { MediaStreamVideo } from './MediaStreamVideo';
 import { Nt98Icon } from './Nt98Icons';
 import { POPOUT_BUS_CHANNEL_NAME } from './stageLayoutHelper';
@@ -146,7 +147,6 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
   const [fileDropHover, setFileDropHover] = createSignal(false);
 
   let logScrollRef: HTMLDivElement | undefined;
-  let liveStreamsScrollRef: HTMLDivElement | undefined;
   let chatFileInputRef: HTMLInputElement | undefined;
   let filesPickerRef: HTMLInputElement | undefined;
   let intersectionObserver: IntersectionObserver | null = null;
@@ -438,20 +438,6 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     if (hasChatFeed() && msgCount >= 0 && logScrollRef) {
       queueMicrotask(() => {
         if (logScrollRef) logScrollRef.scrollTop = logScrollRef.scrollHeight;
-      });
-    }
-  });
-
-  createEffect(() => {
-    const streamSig = chatLiveTypers()
-      .map((s) => `${s.senderHandle}:${s.liveText.length}:${s.cursorPos}:${s.isBackspace ? 1 : 0}`)
-      .join('|');
-    if (hasChatFeed() && streamSig.length >= 0 && liveStreamsScrollRef) {
-      liveStreamsScrollRef.scrollTop = liveStreamsScrollRef.scrollHeight;
-      queueMicrotask(() => {
-        if (liveStreamsScrollRef) {
-          liveStreamsScrollRef.scrollTop = liveStreamsScrollRef.scrollHeight;
-        }
       });
     }
   });
@@ -856,41 +842,8 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
       </div>
 
       {/* Live Preview Deck in Pop-Out */}
-      <div class="nt98-live-deck win98-inset" style={{ 'min-height': '58px', 'max-height': '116px' }}>
-        <div ref={liveStreamsScrollRef} class="nt98-live-deck-streams">
-          <Show
-            when={chatLiveTypers().length > 0}
-            fallback={
-              <div class="nt98-live-idle-placeholder">
-                Live typing preview active
-                <span class="nt98-retro-dots" aria-hidden="true">
-                  <span class="nt98-retro-dot">.</span>
-                  <span class="nt98-retro-dot">.</span>
-                  <span class="nt98-retro-dot">.</span>
-                </span>
-              </div>
-            }
-          >
-            <div class="nt98-live-streams-stack">
-              <For each={chatLiveTypers()}>
-                {(stream) => (
-                  <div class={`nt98-live-stream-line ${stream.isSelf ? 'is-self-stream' : ''}`}>
-                    <span class="nt98-live-stream-user">@{stream.senderHandle}:</span>
-                    <span>{stream.liveText}</span>
-                    <span class="nt98-retro-dots" aria-hidden="true">
-                      <span class="nt98-retro-dot">.</span>
-                      <span class="nt98-retro-dot">.</span>
-                      <span class="nt98-retro-dot">.</span>
-                    </span>
-                    <Show when={stream.isBackspace}>
-                      <span class="nt98-live-backspace-tag">BACKSPACE</span>
-                    </Show>
-                  </div>
-                )}
-              </For>
-            </div>
-          </Show>
-        </div>
+      <div class="nt98-live-deck win98-inset" style={{ height: '72px', 'min-height': '58px', 'max-height': '116px' }}>
+        <LivePreviewDeck streams={chatLiveTypers()} compact />
       </div>
 
       <form class="nt98-input-bar win98-outset-thin" onSubmit={submitChat}>

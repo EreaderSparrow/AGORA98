@@ -376,8 +376,8 @@ describe('Fix #2 — Android <-> Desktop Ed25519 RFC 8032 Receipt Interop & Rela
         c.setWorkspaceSecret('srv-fix2', wsSecret, { name: 'Fix2 Room', relayUrl });
         c.registerGroup(roomId, 1, 'srv-fix2');
         c.setFocus({ active: roomId });
-        c.start();
         await c.setRelayUrl(relayUrl);
+        c.start();
         await c.flushSubscription();
       }
       const liveDeadline = Date.now() + 2500;

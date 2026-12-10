@@ -29,6 +29,7 @@ import {
   onCleanup,
   onMount,
 } from 'solid-js';
+import { Dynamic } from 'solid-js/web';
 import { deviceManager } from '../bridge/deviceManager';
 import {
   getPeerAudioGainSpec,
@@ -144,6 +145,7 @@ function resolveRenderableVideoStream(
 
 export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
   const [videoEl, setVideoEl] = createSignal<HTMLVideoElement | undefined>(undefined);
+  const [domConnected, setDomConnected] = createSignal(false);
   const [autoplayForcedMute, setAutoplayForcedMute] = createSignal(false);
   const [audioTrackCount, setAudioTrackCount] = createSignal(0);
   let pureVideoCache: { raw: MediaStream; videoKey: string; pureVideo: MediaStream } | null = null;
@@ -165,6 +167,23 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
     }
   };
 
+  const armFirstFrameCallback = (el: HTMLVideoElement) => {
+    const rvfc = (
+      el as unknown as {
+        requestVideoFrameCallback?: (cb: () => void) => number;
+      }
+    ).requestVideoFrameCallback;
+    if (typeof rvfc === 'function') {
+      try {
+        rvfc.call(el, () => {
+          reportIntrinsicSize();
+        });
+      } catch {
+        /* ignore if detached */
+      }
+    }
+  };
+
   const tryPlay = () => {
     const el = videoEl();
     if (!el || !el.srcObject) return;
@@ -175,21 +194,39 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
       if (typeof requestAnimationFrame === 'function') {
         requestAnimationFrame(() => {
           const cur = videoEl();
-          if (cur && cur.srcObject) {
-            reportIntrinsicSize();
-            void cur.play().catch(() => {
-              cur.muted = true;
-              void cur.play().catch(() => undefined);
-            });
+          if (cur && cur.isConnected) {
+            setDomConnected(true);
+            if (cur.srcObject) {
+              reportIntrinsicSize();
+              if (!(typeof cur.readyState === 'number' && cur.readyState === 0 && cur.autoplay) && cur.paused !== false) {
+                void cur.play().catch(() => {
+                  cur.defaultMuted = true;
+                  cur.muted = true;
+                  void cur.play().catch(() => undefined);
+                });
+              }
+            }
           }
         });
       }
+      return;
+    }
+    // On macOS WKWebView, calling `el.play()` while `el.readyState === 0` (`HAVE_NOTHING`)
+    // prematurely exits `MediaElementSession`'s `Autoplaying` state before `AVCaptureSession`
+    // delivers `HaveMetadata`, causing `setReadyState(HaveEnoughData)` to trigger
+    // `Autoplay blocked: PageConsentRequired: !autoplaying` -> `shouldForceControlsDisplay = true`
+    // (which renders WebKit's centered circular `||` overlay). Let native `autoplay` complete metadata first!
+    if (typeof el.readyState === 'number' && el.readyState === 0 && el.autoplay) {
+      return;
+    }
+    if (el.paused === false) {
       return;
     }
     void el.play().catch(() => {
       // Autoplay with sound can be blocked until a user gesture: fall back to muted playback
       // so the picture ALWAYS renders immediately, and arm reactive gesture unmute recovery.
       if (el.muted) return;
+      el.defaultMuted = true;
       el.muted = true;
       if (!effectiveMuted()) {
         setAutoplayForcedMute(true);
@@ -199,17 +236,75 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
   };
 
   // 1. Dedicated srcObject binding effect — isolated from `deviceState()` so volume/mic updates never re-bind!
+  //    Crucially on macOS WKWebView: `<Dynamic component="video">` creates the node directly on the live
+  //    `window.document` (never inside an inert `<template>` `templateDocument` where `document.page() == nullptr`),
+  //    and we NEVER assign `el.srcObject` while `!el.isConnected`, waiting until SolidJS connects `el` to the DOM
+  //    so `AVFoundation MediaStream Engine` (`MediaPlayerPrivateMediaStreamAVFObjC`) binds to the live WebPage layer tree.
   createEffect(() => {
     const el = videoEl();
     const raw = props.stream ?? null;
     const stripAudio = propMuted();
+    const connectedTick = domConnected();
+    void connectedTick;
     setAudioTrackCount(raw?.getAudioTracks?.().length ?? 0);
     if (!el) return;
 
+    if (
+      typeof document !== 'undefined' &&
+      el.ownerDocument &&
+      el.ownerDocument !== document &&
+      typeof document.adoptNode === 'function'
+    ) {
+      try {
+        document.adoptNode(el);
+      } catch {
+        /* ignore */
+      }
+    }
+
     el.autoplay = true;
     el.playsInline = true;
+    el.controls = false;
+    el.removeAttribute('controls');
+    el.setAttribute('autoplay', '');
     el.setAttribute('playsinline', '');
     el.setAttribute('webkit-playsinline', '');
+    el.setAttribute('disablepictureinpicture', '');
+    el.setAttribute('disableremoteplayback', '');
+    el.setAttribute('x-webkit-airplay', 'deny');
+    if (stripAudio) {
+      el.defaultMuted = true;
+      el.muted = true;
+      el.setAttribute('muted', '');
+    }
+
+    if (typeof el.isConnected === 'boolean' && !el.isConnected) {
+      let cancelled = false;
+      let rafId = 0;
+      let timerId: ReturnType<typeof setTimeout> | undefined;
+      let attempts = 0;
+      const pollConnect = () => {
+        if (cancelled) return;
+        if (el.isConnected) {
+          setDomConnected(true);
+          return;
+        }
+        attempts += 1;
+        if (attempts > 40) return;
+        if (typeof requestAnimationFrame === 'function') {
+          rafId = requestAnimationFrame(pollConnect);
+        } else {
+          timerId = globalThis.setTimeout(pollConnect, 16);
+        }
+      };
+      queueMicrotask(pollConnect);
+      onCleanup(() => {
+        cancelled = true;
+        if (rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+        if (timerId !== undefined) globalThis.clearTimeout(timerId);
+      });
+      return;
+    }
 
     const applyBoundStream = () => {
       const resolved = resolveRenderableVideoStream(raw, stripAudio, pureVideoCache);
@@ -224,6 +319,7 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
         setAutoplayForcedMute(false);
       }
       if (target) {
+        armFirstFrameCallback(el);
         tryPlay();
       }
     };
@@ -234,10 +330,11 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
 
     const cleanups: Array<() => void> = [];
 
-    // Track-unmute listeners: WebRTC receiver video tracks fire `unmute` when the first RTP keyframe decodes
+    // Track-unmute listeners: WebRTC & macOS AVCaptureSession video tracks fire `unmute` when the first frame arrives
     const wireVideoTrackUnmute = () => {
       for (const vt of raw.getVideoTracks?.() ?? []) {
         const onUnmute = () => {
+          armFirstFrameCallback(el);
           tryPlay();
           reportIntrinsicSize();
         };
@@ -264,8 +361,8 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
       raw.removeEventListener?.('removetrack', onTrackChange);
     });
 
-    // Non-destructive play() nudges during MacBook FaceTime HD 1.2s–1.5s AVCaptureSession spin-up,
-    // plus a 4.0s async two-frame watchdog ONLY if videoWidth is still 0 after hardware warm-up.
+    // Non-destructive play() nudges at 650ms & 1500ms during MacBook FaceTime HD 1.2s–1.5s AVCaptureSession spin-up,
+    // plus a 4000ms async two-frame watchdog ONLY if videoWidth is still 0 after hardware warm-up.
     const nudgeTimer1 = globalThis.setTimeout(() => {
       const curEl = videoEl();
       if (curEl && curEl === el && curEl.srcObject && (curEl.paused || curEl.videoWidth === 0)) {
@@ -277,7 +374,7 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
       if (curEl && curEl === el && curEl.srcObject && (curEl.paused || curEl.videoWidth === 0)) {
         tryPlay();
       }
-    }, 1750);
+    }, 1500);
     const watchdogTimer = globalThis.setTimeout(() => {
       const curEl = videoEl();
       if (!curEl || curEl !== el || !curEl.srcObject) return;
@@ -286,8 +383,9 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
         const activeBound = curEl.srcObject;
         curEl.srcObject = null;
         const rebind = () => {
-          if (videoEl() === curEl) {
+          if (videoEl() === curEl && curEl.isConnected !== false) {
             curEl.srcObject = activeBound;
+            armFirstFrameCallback(curEl);
             tryPlay();
           }
         };
@@ -424,6 +522,7 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
   });
 
   onMount(() => {
+    setDomConnected(true);
     const onGesture = () => {
       const el = videoEl();
       if (el) {
@@ -447,7 +546,8 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
   const fitMode = () => props.fit ?? 'contain';
 
   return (
-    <video
+    <Dynamic
+      component="video"
       ref={setVideoEl}
       class={`nt98-stream-video ${fitMode() === 'cover' ? 'is-cover' : 'is-contain'} ${props.class ?? ''}`}
       style={{
@@ -461,6 +561,8 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
       }}
       autoplay
       playsinline
+      disablepictureinpicture
+      disableremoteplayback
       muted={effectiveMuted() || autoplayForcedMute()}
       onLoadedMetadata={tryPlay}
       onLoadedData={reportIntrinsicSize}

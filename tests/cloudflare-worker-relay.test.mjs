@@ -437,4 +437,165 @@ describe('Cloudflare Worker + Durable Object Blind Relay (deploy/cloudflare-work
       await sub.close();
     }
   });
+
+  test('Durable Object WebSocket Hibernation (/v1/blind/ws): 101 upgrade, hibernation wake attachment recovery, WS<->SSE fanout, zero-plaintext guard & 0 storage calls', async () => {
+    class MockHibernatableWebSocket {
+      constructor() {
+        this.peer = null;
+        this.readyState = 1;
+        this.sent = [];
+        this._attachment = null;
+      }
+      send(data) {
+        if (this.readyState !== 1) throw new Error('WebSocket closed');
+        this.peer?.sent.push(typeof data === 'string' ? JSON.parse(data) : data);
+      }
+      close() {
+        this.readyState = 3;
+        if (this.peer) this.peer.readyState = 3;
+      }
+      serializeAttachment(val) {
+        this._attachment = JSON.parse(JSON.stringify(val));
+      }
+      deserializeAttachment() {
+        return this._attachment ? JSON.parse(JSON.stringify(this._attachment)) : null;
+      }
+    }
+    class MockWebSocketPair {
+      constructor() {
+        const client = new MockHibernatableWebSocket();
+        const server = new MockHibernatableWebSocket();
+        client.peer = server;
+        server.peer = client;
+        this[0] = client;
+        this[1] = server;
+      }
+    }
+
+    const hibernatedSockets = new Set();
+    let autoResponsePair = null;
+    const h = createMockWorkerEnv({
+      WebSocketPair: MockWebSocketPair,
+      WebSocketRequestResponsePair: class {
+        constructor(req, res) {
+          this.req = req;
+          this.res = res;
+        }
+      },
+    });
+
+    // Attach hibernation methods onto the DO ctx while keeping poisonStorage active
+    const tag1 = randomBytes(16).toString('hex');
+    const tag2 = randomBytes(16).toString('hex');
+    await h.request('GET', '/health');
+    h.hub.ctx.acceptWebSocket = (ws) => {
+      hibernatedSockets.add(ws);
+    };
+    h.hub.ctx.getWebSockets = () => [...hibernatedSockets];
+    h.hub.ctx.setWebSocketAutoResponse = (pair) => {
+      autoResponsePair = pair;
+    };
+
+    // Missing Upgrade header -> 426 UPGRADE_REQUIRED
+    const noUpg = await h.request('GET', `/v1/blind/ws?tags=${tag1}&client=ws-alice`);
+    assert.equal(noUpg.status, 426);
+
+    // Upgrade WebSocket subscriber `ws-alice` on tag1
+    const upgReq = new Request(
+      `https://relay.agora98.workers.dev/v1/blind/ws?tags=${tag1}&client=ws-alice&replay=1`,
+      {
+        method: 'GET',
+        headers: { upgrade: 'websocket', 'cf-connecting-ip': '198.51.100.88' },
+      },
+    );
+    const upgRes = await workerDefault.fetch(upgReq, h.env, {});
+    assert.equal(upgRes.status, 101);
+    const clientWs = upgRes.webSocket;
+    assert.ok(clientWs, '101 upgrade must attach client webSocket');
+    const serverWs = clientWs.peer;
+    assert.equal(clientWs.sent[0]?.event, 'ready');
+    assert.equal(clientWs.sent[0]?.data?.hibernation, true);
+
+    // Also open an SSE subscriber `sse-bob` on tag1 + tag2 to verify cross-transport WS <-> SSE fanout
+    const sseBob = await openWorkerSse(h.env, `/v1/blind/stream?tags=${tag1},${tag2}&client=sse-bob`);
+    await sseBob.ready;
+
+    try {
+      // Simulate Durable Object hibernation eviction in RAM: clear `wsSubscribers` map
+      // and verify `getWsEntries()` seamlessly rehydrates from `ctx.getWebSockets()` + `deserializeAttachment()` with 0 storage calls!
+      h.hub.wsSubscribers.clear();
+
+      // HTTP POST publish from sse-bob -> must wake & deliver to hibernated `ws-alice`
+      const cipherFromBob = randomBytes(64).toString('base64');
+      const httpPub = await h.request('POST', '/v1/blind/publish', {
+        body: {
+          routing_tag_hex: tag1,
+          sender_nonce: 'sse-bob',
+          kind: 'mls_app_msg',
+          epoch: 1,
+          payload_b64: cipherFromBob,
+        },
+      });
+      assert.equal(httpPub.status, 200);
+      assert.equal(httpPub.json.delivered_to, 1);
+      const wsEnv = clientWs.sent.find((m) => m.event === 'envelope');
+      assert.ok(wsEnv, 'hibernated WebSocket peer must receive HTTP-published envelope');
+      assert.equal(wsEnv.data.payload_b64, cipherFromBob);
+
+      // Dynamic `subscribe` over WebSocket to add `tag2`
+      await h.hub.webSocketMessage(
+        serverWs,
+        JSON.stringify({ op: 'subscribe', tags: [tag1, tag2], client: 'ws-alice' }),
+      );
+      assert.ok(clientWs.sent.some((m) => m.event === 'subscribed' && m.count === 2));
+
+      // Zero-plaintext guard over WebSocket frame -> 400 PLAINTEXT_FIELD_REJECTED
+      await h.hub.webSocketMessage(
+        serverWs,
+        JSON.stringify({
+          op: 'publish',
+          req_id: 'bad-1',
+          routing_tag_hex: tag2,
+          sender_nonce: 'ws-alice',
+          kind: 'mls_app_msg',
+          epoch: 1,
+          payload_b64: 'AAAA',
+          username: 'leaked-alice',
+        }),
+      );
+      const errFrame = clientWs.sent.find((m) => m.event === 'error');
+      assert.equal(errFrame?.status, 400);
+      assert.equal(errFrame?.error, 'PLAINTEXT_FIELD_REJECTED');
+
+      // Valid blind publish over WebSocket -> delivers directly to `sse-bob` without sender echo!
+      const cipherFromAlice = randomBytes(72).toString('base64');
+      await h.hub.webSocketMessage(
+        serverWs,
+        JSON.stringify({
+          op: 'publish',
+          req_id: 'pub-1',
+          routing_tag_hex: tag2,
+          sender_nonce: 'ws-alice',
+          kind: 'webrtc_signal',
+          epoch: 1,
+          payload_b64: cipherFromAlice,
+        }),
+      );
+      const ackFrame = clientWs.sent.find((m) => m.event === 'published' && m.req_id === 'pub-1');
+      assert.equal(ackFrame?.ok, true);
+      assert.equal(ackFrame?.delivered_to, 1);
+
+      await sleep(20);
+      assert.equal(sseBob.events.length, 1);
+      assert.equal(sseBob.events[0].kind, 'webrtc_signal');
+      assert.equal(sseBob.events[0].payload_b64, cipherFromAlice);
+
+      await h.hub.webSocketClose(serverWs);
+      hibernatedSockets.delete(serverWs);
+      assert.equal(h.storageCalls, 0, 'WebSocket Hibernation must NEVER touch Durable Object disk storage');
+      void autoResponsePair;
+    } finally {
+      await sseBob.close();
+    }
+  });
 });

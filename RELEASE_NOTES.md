@@ -1,33 +1,31 @@
-# AGORA98 (`NT98`) v0.5.3 — Modular 3-Column & Pop-Out Layout, macOS Live Video Fix & Status Bar Symmetry
+# AGORA98 (`NT98`) v0.5.4 — macOS Live Video Fix, Column-Locked Dynamic StatusBar, Live Preview Deck & Multi-Relay WebSocket Pool
 
-**Repository:** [https://github.com/EreaderSparrow/AGORA98](https://github.com/EreaderSparrow/AGORA98) · **Release:** [`v0.5.3`](https://github.com/EreaderSparrow/AGORA98/releases/tag/v0.5.3) · **Live Global Blind Relay + Anycast TURN:** [`https://relay.agora98.workers.dev`](https://relay.agora98.workers.dev/health)
+**Repository:** [https://github.com/EreaderSparrow/AGORA98](https://github.com/EreaderSparrow/AGORA98) · **Release:** [`v0.5.4`](https://github.com/EreaderSparrow/AGORA98/releases/tag/v0.5.4) · **Live Global Blind Relay + Anycast TURN:** [`https://relay.agora98.workers.dev`](https://relay.agora98.workers.dev/health)
 
 **AGORA98 (`NT98` / `nt98-console`)** is a zero-trust, end-to-end encrypted (E2EE) voice, high-FPS screen-share, and real-time console chat platform engineered in **Tauri v2 (Rust) + SolidJS** with a strict `0px` right-angle **Windows 98 Pitch-Black** aesthetic across **Windows, macOS, Linux, and Android** (iOS/iPadOS excluded).
 
 ---
 
-## What's New in `v0.5.3`
+## What's New in `v0.5.4`
 
-1. **Modular 3-Column (`Part 1 | Part 2 | Part 3`) & Split-2 (`2A / 2B`) Moveable + Pop-Out Workspace:**
-   - Replaced magnetic drag-and-drop tiles with clean, deterministic column swapping across **Part 1** (Channels, Voice Rooms & Hardware Dock), **Part 2** (`2A` Voice/Video Console + `2B` Chat Console), and **Part 3** (`Members` | `Files` switcher).
-   - **Part 2 (`2A` & `2B`)** swaps vertically (`Top` ↔ `Bottom`) and pops out **individually** (`Stage` or `Chat`) or **combined together** (`All` / `Part 2`).
-   - All OS pop-out windows (`Part 1`, `Part 2`, `Part 3`, `Stage`, `Chat`, `Files`, `Tile`) share free desktop window dragging, corner resize grips, **Pin On Top**, **Ghost Bar** (`0.04` opacity fade), **Ghost Click-Through**, and **Dock Back**.
-2. **MacBook Camera / Live Video Preview Fix & TCC Entitlements:**
-   - Eliminated synchronous `srcObject = null` resets during macOS `AVCaptureSession` camera warm-up and deferred disconnected `WKWebView` `<video>` `play()` calls via `requestAnimationFrame` (`SettingsModal`, `Quick Mirror Check`, in-call Stage, and Pop-Out windows).
-   - Embedded `CFBundleIdentifier` (`io.nt98.console`) in `src-tauri/Info.plist` and automatic `Entitlements.plist` signing in `.cargo/config.toml` so macOS camera/mic/screen TCC permissions attach reliably.
-3. **Symmetric Bottom Status Bar & Strict `Members` / `Files` Toggle:**
-   - Pixel-locked the bottom Status Bar so Cell 2 (`Hover hint`) starts flush with the `#general >` input box and Cell 3 (`online / total`) ends flush with the `Send ↵` button across resizes, UI scaling (`80%–150%`), and column swaps.
-   - Removed the `Split` mode in `RightDockPanel` and `PopoutShell` so the right dock strictly toggles between **Members** and **Files**.
-4. **Call-Gated Camera / Screen Share & Reconnect Rate-Limit Hardening:**
-   - Bottom-left **Camera** and **Screen Share** controls strictly require an active voice call (`callActive()`) before activating, and leaving a voice call tears down active camera/screen streams cleanly.
-   - Bounded 60+-server reconnect presence/epoch bursts and prioritized active workspace & accepted DM tags ahead of cold servers in the relay/store pipeline.
+1. **macOS `WKWebView` Live Camera Preview Fix (Pixel & Motion Verified):**
+   - Replaced template-cloned `<video>` creation (`Document::templateDocument()`) with live-document `<Dynamic component="video">` creation, gating `srcObject` assignment strictly until `el.isConnected === true` and guarding `readyState === 0` `autoplay` transitions so `MediaPlayerPrivateMediaStreamAVFObjC` renders real camera frames immediately on macOS.
+   - Bounded `AudioContext.resume()` waits in `VoiceEngine` & `deviceManager` so macOS `WKWebView` never stalls `startVideoCall()` before enabling the camera, auto-healed stale persisted `cameraDeviceId` constraints, and fixed compact PiP tile `min-height` clipping.
+2. **Column-Locked Dynamic 4-Zone `StatusBar`:**
+   - Strictly tracks the exact `left` (`x`) position, `width`, and dynamic column order of **`GuildRail`** (`v0.5.4`), **`part1`** (Relay / Social Standby status), **`part2`** (Hover control hint + Online member count), and **`part3`** (`RAM · CPU · UI Scale%`) via `ResizeObserver` + `getBoundingClientRect()` across all 6 column permutations, splitter drags, collapsed expander rails, and Home/Friends view.
+3. **Live Preview Deck Redesign (`0`, `1`, `2`, `3–4`, `5+` Simultaneous Chatters):**
+   - Removed default placeholder text: displays **3 centered static dots (`...`)** when idle, animates 3 dots only during active typing and freezes to static 3 dots after `>1.2s` mid-sentence pause.
+   - Disabled vertical scrolling (`no scroll-down`) and added per-slot **dynamic invisible offscreen measurement containers** that keep `@username : ` pinned cleanly on the left while **head-truncating characters from the start of the message** using Unicode grapheme segmentation.
+   - Splits dynamically across multiple chatters: **2** -> Top/Bottom horizontal halves (`1px solid #2b2b2b`), **3–4** -> vertical side-by-side columns with automatic font scaling, and **5+** -> Win98/CRT `IRQ_09 // KEYBOARD_STAMPEDE.EXE` retro meme overlay that clears immediately below 5 chatters.
+4. **Multi-Relay Connection Pool, Cloudflare Durable Object WebSocket Hibernation (`v1.3.0`) & DataChannel Offload:**
+   - Supports simultaneous Social + per-server Hosted Relay slots, WebSocket Hibernation (`/v1/blind/ws` in `deploy/cloudflare-worker`), LAN IPv4 local relay advertising in `commands.rs`, DataChannel-first keystroke & `nt98-ctrl` presence offload, and cancelled stale background probe loops cleanly.
 
 ---
 
-## Downloads (`v0.5.3`)
+## Downloads (`v0.5.4`)
 
-- **Android 10+ (Universal APK — `arm64-v8a` & `x86_64`, `versionCode 5003`):** [`NT98_0.5.3_android_universal.apk`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.3/NT98_0.5.3_android_universal.apk)
-- **Windows (`x64`):** [`NT98_0.5.3_windows_x64-setup.exe`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.3/NT98_0.5.3_windows_x64-setup.exe) · [`NT98_0.5.3_windows_x64.msi`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.3/NT98_0.5.3_windows_x64.msi)
-- **macOS (`Apple Silicon` & `Intel`):** [`NT98_0.5.3_macos_aarch64.dmg`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.3/NT98_0.5.3_macos_aarch64.dmg) · [`NT98_0.5.3_macos_x64.dmg`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.3/NT98_0.5.3_macos_x64.dmg) · [`NT98_0.5.3_macos_aarch64.app.tar.gz`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.3/NT98_0.5.3_macos_aarch64.app.tar.gz) *(Run `xattr -cr /Applications/NT98.app` once after dragging to Applications on ad-hoc signed builds.)*
-- **Linux (`x86_64`):** [`NT98_0.5.3_linux_amd64.AppImage`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.3/NT98_0.5.3_linux_amd64.AppImage) · [`NT98_0.5.3_linux_amd64.deb`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.3/NT98_0.5.3_linux_amd64.deb) · [`NT98_0.5.3_linux_x86_64.rpm`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.3/NT98_0.5.3_linux_x86_64.rpm)
-- **SHA-256 Checksums:** [`SHA256SUMS.txt`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.3/SHA256SUMS.txt)
+- **Android 10+ (Universal APK — `arm64-v8a` & `x86_64`, `versionCode 5004`):** [`NT98_0.5.4_android_universal.apk`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.4/NT98_0.5.4_android_universal.apk)
+- **Windows (`x64`):** [`NT98_0.5.4_windows_x64-setup.exe`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.4/NT98_0.5.4_windows_x64-setup.exe) · [`NT98_0.5.4_windows_x64.msi`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.4/NT98_0.5.4_windows_x64.msi)
+- **macOS (`Apple Silicon` & `Intel`):** [`NT98_0.5.4_macos_aarch64.dmg`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.4/NT98_0.5.4_macos_aarch64.dmg) · [`NT98_0.5.4_macos_x64.dmg`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.4/NT98_0.5.4_macos_x64.dmg) · [`NT98_0.5.4_macos_aarch64.app.tar.gz`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.4/NT98_0.5.4_macos_aarch64.app.tar.gz) *(Run `xattr -cr /Applications/NT98.app` once after dragging to Applications on ad-hoc signed builds.)*
+- **Linux (`x86_64`):** [`NT98_0.5.4_linux_amd64.AppImage`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.4/NT98_0.5.4_linux_amd64.AppImage) · [`NT98_0.5.4_linux_amd64.deb`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.4/NT98_0.5.4_linux_amd64.deb) · [`NT98_0.5.4_linux_x86_64.rpm`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.4/NT98_0.5.4_linux_x86_64.rpm)
+- **SHA-256 Checksums:** [`SHA256SUMS.txt`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.4/SHA256SUMS.txt)

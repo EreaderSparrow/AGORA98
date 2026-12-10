@@ -33,7 +33,7 @@ fun computeMonotonicVersionCode(verName: String, propRaw: String?): Int {
 
 val resolvedVersionName: String =
     System.getenv("NT98_ANDROID_VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() }
-        ?: tauriProperties.getProperty("tauri.android.versionName", "0.5.3")
+        ?: tauriProperties.getProperty("tauri.android.versionName", "0.5.4")
 
 val explicitEnvVersionCode: Int? =
     System.getenv("NT98_ANDROID_VERSION_CODE")?.trim()?.toIntOrNull()?.takeIf { it >= 8 }
@@ -79,8 +79,8 @@ android {
         applicationId = "io.nt98.console"
         minSdk = 29
         targetSdk = 35
-        versionCode = explicitEnvVersionCode ?: computeMonotonicVersionCode(resolvedVersionName, tauriProperties.getProperty("tauri.android.versionCode", "5003"))
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "0.5.3").let { resolvedVersionName }
+        versionCode = explicitEnvVersionCode ?: computeMonotonicVersionCode(resolvedVersionName, tauriProperties.getProperty("tauri.android.versionCode", "5004"))
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "0.5.4").let { resolvedVersionName }
     }
     signingConfigs {
         if (hasDeterministicReleaseKey) {

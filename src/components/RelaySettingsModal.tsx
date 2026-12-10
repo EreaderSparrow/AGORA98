@@ -1,6 +1,7 @@
 import { type Component, Show, createEffect, createSignal, onCleanup } from 'solid-js';
 import {
   activeServer,
+  activeServerRelaySlotStatus,
   activeWorkspaceFingerprint,
   getActiveWorkspaceInviteUri,
   hasCompletedProfileSetup,
@@ -13,6 +14,7 @@ import {
   rotateActiveWorkspace256BitKey,
   setInviteStatusBanner,
   setRelayModalOpen,
+  updateActiveServerRelayEndpoint,
 } from '../state/consoleStore';
 import { Nt98Icon } from './Nt98Icons';
 
@@ -50,6 +52,9 @@ export const RelaySettingsModal: Component = () => {
   const [revealSecretKey, setRevealSecretKey] = createSignal<boolean>(false);
   const [copiedNotice, setCopiedNotice] = createSignal<boolean>(false);
   const [confirmRekey, setConfirmRekey] = createSignal<boolean>(false);
+  const [editingServerRelay, setEditingServerRelay] = createSignal<boolean>(false);
+  const [serverRelayDraft, setServerRelayDraft] = createSignal<string>('');
+  const [savingServerRelay, setSavingServerRelay] = createSignal<boolean>(false);
 
   // Sync state whenever modal opens, manage focus trap & Escape close
   createEffect(() => {
@@ -63,6 +68,8 @@ export const RelaySettingsModal: Component = () => {
     setCopiedNotice(false);
     setConfirmRekey(false);
     setRevealSecretKey(false);
+    setEditingServerRelay(false);
+    setServerRelayDraft(activeServerRelaySlotStatus().relayUrl || '');
 
     const scheduleFocus =
       typeof requestAnimationFrame === 'function' ? requestAnimationFrame : queueMicrotask;
@@ -315,8 +322,131 @@ export const RelaySettingsModal: Component = () => {
               >
                 Share this link with friends so they can join{' '}
                 <strong style={{ color: 'var(--nt98-ui-text)' }}>{activeServer().name}</strong> in 1
-                click. The 256-bit <code>#k=</code> encryption key stays strictly in the client URI
-                fragment and never touches HTTP or any relay server.
+                click. It embeds this server&apos;s{' '}
+                <strong style={{ color: 'var(--nt98-ui-text)' }}>Hosted Server Relay</strong> (
+                <code>r=</code>) while keeping the 256-bit <code>#k=</code> encryption key strictly in
+                the client URI fragment (never sent over HTTP).
+              </div>
+
+              {/* Per-Server Hosted Relay Status & Inline Editor */}
+              <div
+                class="win98-inset"
+                style={{
+                  padding: '8px 10px',
+                  'margin-bottom': '8px',
+                  'background-color': 'var(--nt98-ui-bg)',
+                  display: 'flex',
+                  'flex-direction': 'column',
+                  gap: '6px',
+                  'font-size': isMobileViewport() ? '11px' : '0.73rem',
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    'justify-content': 'space-between',
+                    'align-items': 'center',
+                    gap: '6px',
+                    'flex-wrap': 'wrap',
+                  }}
+                >
+                  <div style={{ 'word-break': 'break-all' }}>
+                    <span style={{ color: 'var(--nt98-ui-muted)' }}>Hosted Server Relay (r=): </span>
+                    <code style={{ color: 'var(--nt98-ui-text)' }}>
+                      {activeServerRelaySlotStatus().relayUrl || 'unconfigured'}
+                    </code>
+                  </div>
+                  <div style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px', 'flex-wrap': 'wrap' }}>
+                    <span
+                      class={`nt98-badge ${
+                        activeServerRelaySlotStatus().mode === 'LIVE'
+                          ? 'nt98-badge-green'
+                          : 'nt98-badge-amber'
+                      }`}
+                    >
+                      {activeServerRelaySlotStatus().mode === 'LIVE'
+                        ? activeServerRelaySlotStatus().role === 'server'
+                          ? 'SERVER RELAY LIVE'
+                          : 'SHARED RELAY LIVE'
+                        : activeServerRelaySlotStatus().connecting
+                          ? 'CONNECTING...'
+                          : 'HOST OFFLINE · RECONNECTING'}
+                    </span>
+                    <button
+                      type="button"
+                      class="win98-btn"
+                      style={
+                        isMobileViewport()
+                          ? { 'min-height': '48px', padding: '6px 10px', 'font-size': '12px' }
+                          : { padding: '2px 7px', 'font-size': '0.7rem' }
+                      }
+                      onClick={() => {
+                        setServerRelayDraft(activeServerRelaySlotStatus().relayUrl || '');
+                        setEditingServerRelay((v) => !v);
+                      }}
+                    >
+                      {editingServerRelay() ? 'Close' : 'Change Server Relay'}
+                    </button>
+                  </div>
+                </div>
+
+                <Show when={editingServerRelay()}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      'flex-direction': isMobileViewport() ? 'column' : 'row',
+                      gap: '6px',
+                    }}
+                  >
+                    <input
+                      type="text"
+                      spellcheck={false}
+                      class="nt98-text-input win98-inset"
+                      style={{
+                        flex: '1 1 auto',
+                        'min-width': '0',
+                        'min-height': isMobileViewport() ? '48px' : undefined,
+                        'font-size': isMobileViewport() ? '16px' : '0.76rem',
+                        padding: isMobileViewport() ? '8px 10px' : '0.32rem 0.5rem',
+                        color: 'var(--nt98-ui-text)',
+                      }}
+                      value={serverRelayDraft()}
+                      onInput={(e) => setServerRelayDraft(e.currentTarget.value)}
+                      placeholder="http://192.168.1.50:4198 or https://my-relay.workers.dev"
+                      aria-label="Hosted Server Relay URL"
+                    />
+                    <button
+                      type="button"
+                      class="win98-btn win98-btn-green"
+                      style={mobileActionBtnStyle(true)}
+                      disabled={savingServerRelay()}
+                      onClick={() => {
+                        const url = serverRelayDraft().trim().replace(/\/+$/, '');
+                        if (!url || !/^https?:\/\//i.test(url)) {
+                          setInviteStatusBanner({
+                            kind: 'err',
+                            text: 'Enter a valid http:// or https:// Hosted Server Relay URL.',
+                          });
+                          return;
+                        }
+                        setSavingServerRelay(true);
+                        void updateActiveServerRelayEndpoint(url)
+                          .then((probe) => {
+                            setEditingServerRelay(false);
+                            setInviteStatusBanner({
+                              kind: probe.ok ? 'ok' : 'err',
+                              text: probe.ok
+                                ? `Server relay updated to ${url} (${probe.rttMs} ms) — Social & Friends Relay unchanged.`
+                                : `Saved server relay ${url} (currently offline: ${probe.error ?? 'reconnecting'}).`,
+                            });
+                          })
+                          .finally(() => setSavingServerRelay(false));
+                      }}
+                    >
+                      {savingServerRelay() ? 'Applying...' : 'Apply Server Relay'}
+                    </button>
+                  </div>
+                </Show>
               </div>
 
               {/* Masked / Revealable Invite URI Box */}

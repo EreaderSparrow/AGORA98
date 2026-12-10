@@ -140,6 +140,7 @@ import {
   type RbacMemberRow,
   type RelayInspectSnapshot,
   type RelayProbeResult,
+  type RelaySlotStatus,
   type RemoteMediaTrackEntry,
   type RemoteScreenPeer,
   type RemoteVoicePeer,
@@ -499,7 +500,13 @@ function ensureRelayWorkspaceSecret(
   meta?: { name?: string; relayUrl?: string },
 ): void {
   if (!wsId || !secretB64Url || secretB64Url.length < 22) return;
-  if (installedWorkspaceSecrets.get(wsId) === secretB64Url) return;
+  const cleanRelay = meta?.relayUrl ? meta.relayUrl.trim().replace(/\/+$/, '') : '';
+  if (
+    installedWorkspaceSecrets.get(wsId) === secretB64Url &&
+    (!cleanRelay || relayClient.getWorkspaceRelayUrl(wsId) === cleanRelay)
+  ) {
+    return;
+  }
   const canonical = relayClient.setWorkspaceSecret(wsId, secretB64Url, meta);
   installedWorkspaceSecrets.set(wsId, canonical);
 }
@@ -708,7 +715,15 @@ function buildInitialServers(
     if (!ws || !ws.id || isInternalNonServerWorkspaceId(ws.id)) continue;
     const saved = byId.get(ws.id);
     if (!saved && FAKE_DEFAULT_WORKSPACE_IDS.has(ws.id)) continue;
-    list.push(saved ?? buildCustomWorkspaceServer(ws.id, ws.name, ws.relayUrl));
+    if (saved) {
+      list.push(
+        ws.relayUrl
+          ? { ...saved, relayEndpoint: `${ws.relayUrl} [E2EE]` }
+          : saved,
+      );
+    } else {
+      list.push(buildCustomWorkspaceServer(ws.id, ws.name, ws.relayUrl));
+    }
   }
   for (const saved of persisted) {
     if (!isInternalNonServerWorkspaceId(saved.id) && !list.some((s) => s.id === saved.id)) {
@@ -3722,7 +3737,10 @@ export function setSidetoneEnabled(on: boolean): void {
    ========================================================================== */
 
 const PRESENCE_HEARTBEAT_MS = 8_000;
-const PRESENCE_STALE_MS = 25_000;
+const REMOTE_HTTP_PRESENCE_MIN_INTERVAL_MS = 45_000;
+const IDLE_DM_HTTP_PRESENCE_MIN_INTERVAL_MS = 90_000;
+const PRESENCE_STALE_MS = 110_000;
+const lastPeriodicPresenceByWorkspace = new Map<string, { ts: number; sig: string }>();
 
 function serverIdOfCtrlGroup(groupId: string): string {
   return groupId.startsWith('ws-ctrl:') ? groupId.slice('ws-ctrl:'.length) : groupId;
@@ -3811,15 +3829,36 @@ function selfPresenceFor(workspaceId: string, forWire = false): PresenceMemberSt
   };
 }
 
-function broadcastPresence(workspaceId?: string, alsoRequest = false): void {
+function broadcastPresence(workspaceId?: string, alsoRequest = false, periodicOnly = false): void {
   if (!relayClient.isLive()) return;
   const ids = workspaceId ? [workspaceId] : allActivePresenceWorkspaceIds();
+  const now = Date.now();
+  const hasDirectCtrlPeers = (webrtcStats().ctrlDataChannelsOpen ?? 0) > 0;
   for (const id of ids) {
     if (!id || id.startsWith(FRIEND_INBOX_PREFIX)) continue;
+    if (!relayClient.isLive(id) && !hasDirectCtrlPeers) continue;
+    const member = selfPresenceFor(id, true);
+    const { lastSeenMs: _ignoreTs, ...sigShape } = member;
+    const sig = JSON.stringify(sigShape);
+    if (periodicOnly && !alsoRequest && !hasDirectCtrlPeers) {
+      const targetRelay = relayClient.getWorkspaceRelayUrl(id);
+      if (targetRelay.startsWith('https://')) {
+        const prev = lastPeriodicPresenceByWorkspace.get(id);
+        const isIdleDm =
+          id.startsWith('dm:') && id !== activeDmId() && id !== connectedVoiceRoomId();
+        const minInterval = isIdleDm
+          ? IDLE_DM_HTTP_PRESENCE_MIN_INTERVAL_MS
+          : REMOTE_HTTP_PRESENCE_MIN_INTERVAL_MS;
+        if (prev && prev.sig === sig && now - prev.ts < minInterval) {
+          continue;
+        }
+      }
+    }
+    lastPeriodicPresenceByWorkspace.set(id, { ts: now, sig });
     void relayClient.sendControlMessage(ctrlGroupOf(id), {
       _ctrl: 'presence_announce',
       workspaceId: id,
-      member: selfPresenceFor(id, true),
+      member,
     });
     if (alsoRequest) {
       void relayClient.sendControlMessage(ctrlGroupOf(id), {
@@ -6051,10 +6090,19 @@ export async function toggleCameraActive(): Promise<void> {
       st.cameraResolution,
       st.cameraFps,
     );
-    setLocalCameraStream(stream);
-    updateDeviceState({ cameraActive: true });
-    void refreshHardwareDevices(false);
     const [videoTrack] = stream.getVideoTracks();
+    const acquiredDeviceId =
+      typeof videoTrack?.getSettings === 'function' ? videoTrack.getSettings().deviceId : undefined;
+    const healedCameraId =
+      st.cameraDeviceId &&
+      st.cameraDeviceId !== 'default' &&
+      acquiredDeviceId &&
+      acquiredDeviceId !== st.cameraDeviceId
+        ? acquiredDeviceId
+        : st.cameraDeviceId;
+    setLocalCameraStream(stream);
+    updateDeviceState({ cameraActive: true, cameraDeviceId: healedCameraId });
+    void refreshHardwareDevices(false);
     if (videoTrack) {
       videoTrack.onended = () => {
         setLocalCameraStream(null);
@@ -6241,6 +6289,68 @@ export function getConfiguredRelayEndpoint(): string {
   return relayClient.getConfiguredRelayUrl();
 }
 
+export const socialRelaySlotStatus = createMemo<RelaySlotStatus>(() => {
+  relayStatus();
+  return relayClient.getSocialRelayStatus();
+});
+
+export const activeServerRelaySlotStatus = createMemo<RelaySlotStatus>(() => {
+  relayStatus();
+  const srv = activeServer();
+  return relayClient.getWorkspaceRelayStatus(srv.id);
+});
+
+export const relayPoolStatuses = createMemo<RelaySlotStatus[]>(() => {
+  relayStatus();
+  return relayClient.getRelayPoolStatuses();
+});
+
+export function getServerRelaySlotStatus(serverId: string): RelaySlotStatus {
+  relayStatus();
+  return relayClient.getWorkspaceRelayStatus(serverId);
+}
+
+export function getServerRelayEndpoint(serverId: string): string {
+  relayStatus();
+  return relayClient.getWorkspaceRelayUrl(serverId);
+}
+
+export async function updateServerRelayEndpoint(
+  serverId: string,
+  relayUrl: string,
+): Promise<RelayProbeResult> {
+  const cleanSrv = String(serverId ?? '').trim();
+  const cleanUrl = String(relayUrl ?? '').trim().replace(/\/+$/, '');
+  const res = await relayClient.setWorkspaceRelayUrl(cleanSrv, cleanUrl);
+  setLastRelayProbe(res);
+  if (cleanSrv) {
+    const resolvedUrl = relayClient.getWorkspaceRelayUrl(cleanSrv);
+    setServers((prev) => {
+      const next = prev.map((s) =>
+        s.id === cleanSrv
+          ? {
+              ...s,
+              relayEndpoint: `${resolvedUrl} [E2EE]`,
+            }
+          : s,
+      );
+      persistServersNow(next);
+      return next;
+    });
+    if (relayClient.isLive(cleanSrv)) {
+      await relayClient.flushSubscription().catch(() => false);
+      broadcastPresence(cleanSrv, true);
+      requestAllHistories(cleanSrv, true);
+    }
+  }
+  return res;
+}
+
+export async function updateActiveServerRelayEndpoint(relayUrl: string): Promise<RelayProbeResult> {
+  const srv = activeServer();
+  return updateServerRelayEndpoint(srv.id, relayUrl);
+}
+
 export function isQuerySecretOverrideActive(): boolean {
   return relayClient.isUsingQuerySecretOverride();
 }
@@ -6264,20 +6374,28 @@ export async function connectToRelayEndpoint(url: string): Promise<RelayProbeRes
 
 export function getActiveWorkspaceInviteUri(): string {
   const srv = activeServer();
+  const srvUrl = relayClient.getWorkspaceRelayUrl(srv.id);
   const cfgUrl = relayClient.getConfiguredRelayUrl();
   const relayUrl =
-    relayStatus().baseUrl ??
-    (cfgUrl && cfgUrl !== 'offline' ? cfgUrl : DEFAULT_PUBLIC_RELAY_URL || CLOUD_DEFAULT_RELAY_URL);
+    srvUrl && srvUrl !== 'offline'
+      ? srvUrl
+      : relayStatus().baseUrl ??
+        (cfgUrl && cfgUrl !== 'offline' ? cfgUrl : DEFAULT_PUBLIC_RELAY_URL || CLOUD_DEFAULT_RELAY_URL);
   const secretB64Url = relayClient.getWorkspaceSecretB64Url(srv.id);
   return encodeAgoraInviteUri({
     relayUrl,
     workspaceId: srv.id,
     workspaceName: srv.name,
     secretB64Url,
+    ownerHandle: localHandle(),
+    ownerPublicKeyHex: userProfile().publicKeyHex,
   });
 }
 
-export function generateNew256BitRoom(customRoomName?: string): {
+export function generateNew256BitRoom(
+  customRoomName?: string,
+  customServerRelayUrl?: string,
+): {
   inviteUri: string;
   serverId: string;
 } {
@@ -6285,10 +6403,12 @@ export function generateNew256BitRoom(customRoomName?: string): {
   const serverId = `srv-room-${tagHex.toLowerCase()}-${Date.now().toString(36).slice(-4)}`;
   const cleanName = (customRoomName ?? '').trim() || `My Server #${tagHex}`;
   const secretB64Url = generateWorkspaceSecretB64Url();
+  const explicitRelay = String(customServerRelayUrl ?? '').trim().replace(/\/+$/, '');
   const cfgUrl = relayClient.getConfiguredRelayUrl();
   const relayUrl =
-    relayStatus().baseUrl ??
-    (cfgUrl && cfgUrl !== 'offline' ? cfgUrl : DEFAULT_PUBLIC_RELAY_URL || CLOUD_DEFAULT_RELAY_URL);
+    explicitRelay ||
+    relayStatus().baseUrl ||
+    (cfgUrl && cfgUrl !== 'offline' ? cfgUrl : DEFAULT_RELAY_URL);
 
   const newSrv = buildCustomWorkspaceServer(serverId, cleanName, relayUrl);
   const rcOwner = relayClient as unknown as {
@@ -6317,17 +6437,20 @@ export function generateNew256BitRoom(customRoomName?: string): {
     workspaceId: newSrv.id,
     workspaceName: cleanName,
     secretB64Url,
+    ownerHandle: localHandle(),
+    ownerPublicKeyHex: userProfile().publicKeyHex,
   });
   setInviteStatusBanner({
     kind: 'ok',
-    text: `Created encrypted server "${cleanName}" — copy the invite link to share with friends!`,
+    text: `Created encrypted server "${cleanName}" on ${relayUrl} — copy the invite link to share with friends!`,
   });
   return { inviteUri, serverId: newSrv.id };
 }
 
 export async function createServerOneClick(
   serverName: string,
-): Promise<{ serverId: string; inviteUri: string }> {
+  serverRelayUrl?: string,
+): Promise<{ serverId: string; inviteUri: string; relayUrl: string }> {
   const cleanName = serverName.trim() || `${userProfile().displayName}'s Server`;
   const tagHex = toHex(randomBytes(2)).toUpperCase();
   const serverId = `srv-${cleanName
@@ -6337,8 +6460,14 @@ export async function createServerOneClick(
     .slice(0, 14) || 'room'}-${tagHex.toLowerCase()}`;
 
   const secretB64Url = generateWorkspaceSecretB64Url();
-  const cloudRelayUrl = CLOUD_DEFAULT_RELAY_URL;
-  const newSrv = buildCustomWorkspaceServer(serverId, cleanName, cloudRelayUrl);
+  const explicitRelay = String(serverRelayUrl ?? '').trim().replace(/\/+$/, '');
+  const cfgUrl = relayClient.getConfiguredRelayUrl();
+  const targetRelayUrl =
+    explicitRelay ||
+    relayStatus().baseUrl ||
+    (cfgUrl && cfgUrl !== 'offline' ? cfgUrl : DEFAULT_RELAY_URL);
+
+  const newSrv = buildCustomWorkspaceServer(serverId, cleanName, targetRelayUrl);
   const rcOwner = relayClient as unknown as {
     registerWorkspace?: (wsId: string, ownerHandle?: string, ownerPubKeyHex?: string) => void;
   };
@@ -6350,7 +6479,7 @@ export async function createServerOneClick(
   }
   ensureRelayWorkspaceSecret(newSrv.id, secretB64Url, {
     name: cleanName,
-    relayUrl: cloudRelayUrl,
+    relayUrl: targetRelayUrl,
   });
   upsertServerMember(newSrv.id, {
     handle: localHandle(),
@@ -6364,24 +6493,25 @@ export async function createServerOneClick(
   selectServer(newSrv.id);
   await refreshActiveWorkspaceFingerprint(newSrv.id);
 
-  // Connect to the built-in 24/7 Cloud Relay so friends can join immediately
-  if (relayStatus().mode !== 'LIVE') {
-    await connectToRelayEndpoint(cloudRelayUrl).catch(() => undefined);
-  }
+  // Connect the server's dedicated multi-relay pool slot WITHOUT hijacking the Social & Friends Relay
+  await relayClient.setWorkspaceRelayUrl(newSrv.id, targetRelayUrl).catch(() => undefined);
+  await relayClient.flushSubscription().catch(() => false);
 
   const inviteUri = encodeAgoraInviteUri({
-    relayUrl: relayStatus().baseUrl || cloudRelayUrl,
+    relayUrl: targetRelayUrl,
     workspaceId: newSrv.id,
     workspaceName: cleanName,
     secretB64Url,
+    ownerHandle: localHandle(),
+    ownerPublicKeyHex: userProfile().publicKeyHex,
   });
 
   setInviteStatusBanner({
     kind: 'ok',
-    text: `Server "${cleanName}" is ready with #general and Voice Lounge.`,
+    text: `Server "${cleanName}" is ready on ${targetRelayUrl} with #general and Voice Lounge.`,
   });
 
-  return { serverId: newSrv.id, inviteUri };
+  return { serverId: newSrv.id, inviteUri, relayUrl: targetRelayUrl };
 }
 
 export async function joinServerOneClick(
@@ -6526,10 +6656,13 @@ export async function joinWorkspaceFromInviteUri(
     relayClient.setWorkspaceSecret(parsed.workspaceId, parsed.secretBytes, {
       name: parsed.workspaceName,
       relayUrl: parsed.relayUrl,
+      ownerHandle: parsed.ownerHandle,
+      ownerPubKeyHex: parsed.ownerPublicKeyHex,
     });
 
-    if (parsed.relayUrl && parsed.relayUrl !== relayStatus().baseUrl) {
-      await connectToRelayEndpoint(parsed.relayUrl);
+    // Multi-relay pool connects `parsed.relayUrl` in its own dedicated slot while preserving the Social & Friends Relay!
+    if (parsed.relayUrl) {
+      await relayClient.setWorkspaceRelayUrl(parsed.workspaceId, parsed.relayUrl).catch(() => undefined);
     }
 
     selectServer(parsed.workspaceId);
@@ -6539,8 +6672,8 @@ export async function joinWorkspaceFromInviteUri(
 
     // Ensure SSE stream has subscribed to the newly joined server's tags (and received any relay RAM replay)
     // BEFORE issuing forced presence + full multi-channel history & member roster requests.
-    if (relayClient.isLive()) {
-      await relayClient.flushSubscription().catch(() => false);
+    await relayClient.flushSubscription().catch(() => false);
+    if (relayClient.isLive(parsed.workspaceId)) {
       broadcastPresence(parsed.workspaceId, true);
       requestAllHistories(parsed.workspaceId, true);
     }
@@ -6665,7 +6798,9 @@ export function testUnauthorizedKick(): void {
 }
 
 export async function refreshRelayInspect(): Promise<void> {
-  const snap = await relayClient.inspect();
+  const wsId = activeNavMode() === 'server' && activeServer().id ? activeServer().id : undefined;
+  void relayClient.refreshRelayMetricsNow(wsId);
+  const snap = await relayClient.inspect(wsId);
   setRelayInspect(snap);
 }
 
@@ -7193,13 +7328,14 @@ export async function handleLocalInputUpdate(
       return;
     }
   }
+  const isCleared = nextValue.length === 0;
   if (relayClient.isLive()) {
     const sent = await relayClient.sendKeystroke(
       channel.id,
       nextValue,
       cursorPos,
       isBackspace,
-      false,
+      isCleared,
     );
     if (sent) {
       setKeystrokeStats((prev) => ({
@@ -7207,7 +7343,7 @@ export async function handleLocalInputUpdate(
         sent_datagrams: prev.sent_datagrams + 1,
       }));
       setLastWireDissection(sent.dissection);
-      if (nextValue.length === 0) {
+      if (isCleared) {
         setLocalLiveStream(null);
       } else {
         setLocalLiveStream({
@@ -7232,12 +7368,12 @@ export async function handleLocalInputUpdate(
     nextValue,
     cursorPos,
     isBackspace,
-    false,
+    isCleared,
   );
   setKeystrokeStats({ ...stats });
   setLastWireDissection(protocolSim.lastWireDissection);
 
-  if (nextValue.length === 0) {
+  if (isCleared) {
     setLocalLiveStream(null);
     return;
   }
@@ -8756,7 +8892,7 @@ export function initConsoleRuntime(): () => void {
 
   // Phase 9–11: bidirectional presence heartbeat (servers + standalone friend DMs), stale sweep & `presence_bye` on unload
   const presenceHeartbeat = globalThis.setInterval(() => {
-    broadcastPresence();
+    broadcastPresence(undefined, false, true);
     const activeCall = callSession();
     const roster = presenceByServer();
     const meshPeers = new Set(webrtcStats().peerHandles.map((h) => sanitizeHandle(h)));
@@ -9421,7 +9557,7 @@ export function initConsoleRuntime(): () => void {
       let changed = false;
       const copy = { ...prev };
       for (const [k, v] of Object.entries(copy)) {
-        if (now - v.updatedAtMs > 12_000) {
+        if (now - v.updatedAtMs > 45_000) {
           delete copy[Number(k)];
           changed = true;
         }

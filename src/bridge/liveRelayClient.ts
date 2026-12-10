@@ -39,6 +39,7 @@ import {
   type PresenceMemberState,
   type RelayInspectSnapshot,
   type RelayProbeResult,
+  type RelaySlotStatus,
   type ServerRoleLabel,
   type StoredWorkspaceConfig,
 } from '../types/nt98';
@@ -1965,9 +1966,8 @@ export function consumeStartupInviteFromLocation(): AgoraInviteParsed | null {
       secretB64Url: parsed.secretB64Url,
       relayUrl: parsed.relayUrl || undefined,
     };
-    if (parsed.relayUrl) {
-      cfg.relayUrl = parsed.relayUrl;
-    }
+    // Keep `cfg.relayUrl` pinned to the operator's Social & Friends Relay;
+    // the joined server connects to its own `workspaces[workspaceId].relayUrl` slot in the multi-relay pool.
     savePersistedNetworkConfig(cfg);
 
     if (typeof window.history?.replaceState === 'function') {
@@ -2421,6 +2421,7 @@ export interface PeerDirectTransport {
   readonly supported: boolean;
   connectedPeerCount(): number;
   allKnownPeersConnected(): boolean;
+  allKnownPeersConnectedForGroup?(groupId: string, channel?: 'ks' | 'swarm' | 'ctrl'): boolean;
   setRelayBaseUrl?(url: string | null): void;
   sendKeystrokeDirect(groupId: string, wire: Uint8Array): number;
   sendSframeDirect(groupId: string, epoch: number, packets: Uint8Array[]): number;
@@ -2428,6 +2429,7 @@ export interface PeerDirectTransport {
     groupId: string,
     p: { transferId: string; index: number; total: number; baoHex: string; sealed: Uint8Array },
   ): number;
+  sendControlDirect?(groupId: string, epoch: number, sealedPayload: Uint8Array): number;
   onRelayConnected(groupId: string): void;
   onRelayDisconnected(): void;
   onPresenceHint(handle: string, wireLeaf: number, groupId: string): void;
@@ -2462,6 +2464,34 @@ interface GroupState {
   workspaceId: string;
 }
 
+interface ExtraRelaySlot {
+  relayUrl: string;
+  mode: 'LIVE' | 'SIM';
+  connecting: boolean;
+  lastError: string | null;
+  es: EventSource | null;
+  subSig: string;
+  tagMap: Map<string, string>;
+  initializedTags: Set<string>;
+  lastMaxSeq: number;
+  refreshing: boolean;
+  refreshQueued: boolean;
+  reconnectTimer: ReturnType<typeof setTimeout> | null;
+  errorGraceTimer: ReturnType<typeof setTimeout> | null;
+  backoffIdx: number;
+  connectEpoch: number;
+  consecutivePublishFailures: number;
+  subscribedTagCount: number;
+  tls: boolean;
+  rttMs: number;
+  relayVersion: string | null;
+  activeSubscribers: number;
+}
+
+function normalizeRelayUrlValue(raw?: string | null): string {
+  return String(raw ?? '').trim().replace(/\/+$/, '');
+}
+
 /* --------------------------------------------------------------------------
    The live client
    -------------------------------------------------------------------------- */
@@ -2479,11 +2509,16 @@ export class LiveRelayClient {
   private offlineForced = false;
   private workspaceSecrets = new Map<string, Uint8Array>();
   private workspaceSecretB64 = new Map<string, string>();
+  private workspaceRelayUrls = new Map<string, string>();
+  private extraSlots = new Map<string, ExtraRelaySlot>();
+  private transferRelayUrls = new Map<string, string>();
   private handlers: Partial<LiveHandlers> = {};
   private directTransport: PeerDirectTransport | null = null;
   private directChunkInbox = new Map<string, { sealed: Uint8Array; baoHex: string }>();
   private base: string | null = null;
   private es: EventSource | null = null;
+  private primaryErrorGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  private primaryConsecutivePublishFailures = 0;
   private subSig = '';
   private readonly createdAtMs = Date.now();
   private lastMaxSeq = 0;
@@ -2495,10 +2530,11 @@ export class LiveRelayClient {
   private connectEpoch = 0;
   private disconnectedBackoffIdx = 0;
   private static readonly DISCONNECTED_BACKOFF_MS = [4000, 8000, 16000, 30000] as const;
+  private static readonly REMOTE_KS_COALESCE_MS = 180;
   private groups = new Map<string, GroupState>();
   private roots = new Map<string, Uint8Array>();
   private keyCache = new Map<string, EpochKeys>();
-  private tagMap = new Map<string, string>(); // tag -> groupId (current subscription)
+  private tagMap = new Map<string, string>(); // tag -> groupId (primary subscription)
   private focus: { active?: string; general?: string; voice?: string } = {};
   private seqCounter = 0;
   private readonly receiver = new DatagramReceiver();
@@ -2508,6 +2544,15 @@ export class LiveRelayClient {
   private started = false;
   private sframeRelayInFlight = 0;
   private sframeRelayDropped = 0;
+  private recentControlIds = new Set<string>();
+  private ksCoalesceMap = new Map<
+    string,
+    {
+      lastPublishMs: number;
+      timer: ReturnType<typeof setTimeout> | null;
+      pending: { epoch: number; wire: Uint8Array } | null;
+    }
+  >();
   status: LiveRelayStatus;
 
   constructor(handle: string) {
@@ -2531,6 +2576,10 @@ export class LiveRelayClient {
         if (bytes.length >= 16) {
           this.workspaceSecrets.set(wsId, bytes);
           this.workspaceSecretB64.set(wsId, b64urlEncode(bytes));
+        }
+        const wsRelay = normalizeRelayUrlValue(ws.relayUrl);
+        if (wsRelay && wsRelay !== 'offline' && wsRelay !== 'sim') {
+          this.workspaceRelayUrls.set(wsId, wsRelay);
         }
       } catch {
         /* ignore malformed entry */
@@ -2561,6 +2610,9 @@ export class LiveRelayClient {
       rttMs: 0,
       relayVersion: null,
       webrtcPeers: 0,
+      socialMode: 'SIM',
+      socialBaseUrl: null,
+      relayPool: {},
     };
   }
 
@@ -2580,8 +2632,73 @@ export class LiveRelayClient {
     }
   }
 
-  isLive(): boolean {
+  private isPrimaryLive(): boolean {
     return this.status.mode === 'LIVE' && this.base !== null;
+  }
+
+  isSocialLive(): boolean {
+    return this.isPrimaryLive();
+  }
+
+  private slotTargetForWorkspace(wsId: string): { kind: 'primary' } | { kind: 'extra'; relayUrl: string } {
+    const cleanWs = wsId.trim();
+    const wsRelay = cleanWs ? this.workspaceRelayUrls.get(cleanWs) : undefined;
+    if (wsRelay && wsRelay !== 'offline' && wsRelay !== 'sim') {
+      const primaryExpected =
+        this.base ??
+        (this.status.connecting
+          ? normalizeRelayUrlValue(this.preferredRelayUrl) || DEFAULT_PUBLIC_RELAY_URL
+          : null);
+      if (primaryExpected && wsRelay === primaryExpected) {
+        return { kind: 'primary' };
+      }
+      return { kind: 'extra', relayUrl: wsRelay };
+    }
+    return { kind: 'primary' };
+  }
+
+  private slotTargetForGroup(groupId: string): { kind: 'primary' } | { kind: 'extra'; relayUrl: string } {
+    if (isFriendInboxGroup(groupId)) {
+      const ownInbox = `friend-inbox:${this.handle}`;
+      if (groupId === ownInbox) return { kind: 'primary' };
+      const customInboxRelay = this.workspaceRelayUrls.get(groupId);
+      if (customInboxRelay && customInboxRelay !== 'offline' && customInboxRelay !== 'sim') {
+        if (this.base && customInboxRelay === this.base) return { kind: 'primary' };
+        return { kind: 'extra', relayUrl: customInboxRelay };
+      }
+      return { kind: 'primary' };
+    }
+    const wsId = this.resolveWorkspaceIdForGroup(groupId);
+    return this.slotTargetForWorkspace(wsId);
+  }
+
+  private effectiveRelayUrlForGroup(groupId: string): string | null {
+    const target = this.slotTargetForGroup(groupId);
+    if (target.kind === 'primary') {
+      return this.isPrimaryLive() ? this.base : null;
+    }
+    const slot = this.extraSlots.get(target.relayUrl);
+    return slot && slot.mode === 'LIVE' ? slot.relayUrl : null;
+  }
+
+  isLive(groupIdOrWorkspaceId?: string): boolean {
+    if (this.offlineForced) return false;
+    const key = typeof groupIdOrWorkspaceId === 'string' ? groupIdOrWorkspaceId.trim() : '';
+    if (key) {
+      if (this.workspaceRelayUrls.has(key) || (this.workspaceSecrets.has(key) && !this.groups.has(key))) {
+        const wsTarget = this.slotTargetForWorkspace(key);
+        if (wsTarget.kind === 'primary') return this.isPrimaryLive();
+        return this.extraSlots.get(wsTarget.relayUrl)?.mode === 'LIVE';
+      }
+      const target = this.slotTargetForGroup(key);
+      if (target.kind === 'primary') return this.isPrimaryLive();
+      return this.extraSlots.get(target.relayUrl)?.mode === 'LIVE';
+    }
+    if (this.isPrimaryLive()) return true;
+    for (const slot of this.extraSlots.values()) {
+      if (slot.mode === 'LIVE') return true;
+    }
+    return false;
   }
 
   isUsingQuerySecretOverride(): boolean {
@@ -2591,6 +2708,155 @@ export class LiveRelayClient {
   getConfiguredRelayUrl(): string {
     if (this.offlineForced) return 'offline';
     return this.base ?? (this.preferredRelayUrl || DEFAULT_PUBLIC_RELAY_URL || DEFAULT_RELAY_URL);
+  }
+
+  getWorkspaceRelayUrl(workspaceId: string): string {
+    const wsId = String(workspaceId ?? '').trim();
+    if (!wsId) return this.getConfiguredRelayUrl();
+    const custom = this.workspaceRelayUrls.get(wsId);
+    if (custom) return custom;
+    return this.getConfiguredRelayUrl();
+  }
+
+  async setWorkspaceRelayUrl(workspaceId: string, relayUrl: string): Promise<RelayProbeResult> {
+    const wsId = String(workspaceId ?? '').trim();
+    const cleanUrl = normalizeRelayUrlValue(relayUrl);
+    if (!wsId) {
+      return this.probeRelayHealth(cleanUrl);
+    }
+    if (!cleanUrl || cleanUrl === 'default') {
+      this.workspaceRelayUrls.delete(wsId);
+    } else {
+      this.workspaceRelayUrls.set(wsId, cleanUrl);
+    }
+    if (!isFriendInboxGroup(wsId)) {
+      const cfg = loadPersistedNetworkConfig();
+      if (cfg.workspaces[wsId]) {
+        cfg.workspaces[wsId] = {
+          ...cfg.workspaces[wsId],
+          relayUrl: cleanUrl && cleanUrl !== 'default' ? cleanUrl : undefined,
+        };
+        savePersistedNetworkConfig(cfg);
+      }
+    }
+    const probeTarget = cleanUrl && cleanUrl !== 'default' ? cleanUrl : this.getConfiguredRelayUrl();
+    const probeRes = await this.probeRelayHealth(probeTarget);
+    if (this.started && !this.offlineForced && webCryptoAvailable()) {
+      await this.syncExtraSlots();
+      await this.refreshSubscription(true);
+    } else {
+      this.emitStatus({});
+    }
+    return probeRes;
+  }
+
+  getSocialRelayStatus(): RelaySlotStatus {
+    const url =
+      this.base ??
+      (this.offlineForced
+        ? 'offline'
+        : normalizeRelayUrlValue(this.preferredRelayUrl) || DEFAULT_PUBLIC_RELAY_URL || DEFAULT_RELAY_URL);
+    return {
+      relayUrl: url,
+      mode: this.isPrimaryLive() ? 'LIVE' : 'SIM',
+      connecting: this.status.connecting,
+      lastError: this.status.lastError,
+      subscribedTagCount: this.status.subscribedTagCount,
+      tls: Boolean(this.status.tls),
+      rttMs: this.status.rttMs ?? 0,
+      relayVersion: this.status.relayVersion ?? null,
+      activeSubscribers: this.status.activeSubscribers,
+      transport: this.isPrimaryLive() ? 'sse' : 'none',
+      role: 'social',
+    };
+  }
+
+  getWorkspaceRelayStatus(workspaceId: string): RelaySlotStatus {
+    const wsId = String(workspaceId ?? '').trim();
+    if (!wsId) return this.getSocialRelayStatus();
+    const customUrl = this.workspaceRelayUrls.get(wsId);
+    if (!customUrl) {
+      const social = this.getSocialRelayStatus();
+      return { ...social, role: wsId.startsWith('dm:') || isFriendInboxGroup(wsId) ? 'social' : 'shared' };
+    }
+    if (this.base && customUrl === this.base) {
+      const social = this.getSocialRelayStatus();
+      return { ...social, role: 'shared' };
+    }
+    const slot = this.extraSlots.get(customUrl);
+    if (slot) {
+      return {
+        relayUrl: slot.relayUrl,
+        mode: slot.mode,
+        connecting: slot.connecting,
+        lastError: slot.lastError,
+        subscribedTagCount: slot.subscribedTagCount,
+        tls: slot.tls,
+        rttMs: slot.rttMs,
+        relayVersion: slot.relayVersion,
+        activeSubscribers: slot.activeSubscribers,
+        transport: slot.mode === 'LIVE' ? 'sse' : 'none',
+        role: 'server',
+      };
+    }
+    const isTls = customUrl.startsWith('https://');
+    return {
+      relayUrl: customUrl,
+      mode: 'SIM',
+      connecting: this.started && !this.offlineForced,
+      lastError: this.offlineForced ? 'Offline Simulator selected by operator' : null,
+      subscribedTagCount: 0,
+      tls: isTls,
+      rttMs: 0,
+      relayVersion: null,
+      activeSubscribers: 0,
+      transport: 'none',
+      role: 'server',
+    };
+  }
+
+  getRelayPoolStatuses(): RelaySlotStatus[] {
+    const out: RelaySlotStatus[] = [this.getSocialRelayStatus()];
+    for (const slot of this.extraSlots.values()) {
+      out.push({
+        relayUrl: slot.relayUrl,
+        mode: slot.mode,
+        connecting: slot.connecting,
+        lastError: slot.lastError,
+        subscribedTagCount: slot.subscribedTagCount,
+        tls: slot.tls,
+        rttMs: slot.rttMs,
+        relayVersion: slot.relayVersion,
+        activeSubscribers: slot.activeSubscribers,
+        transport: slot.mode === 'LIVE' ? 'sse' : 'none',
+        role: 'server',
+      });
+    }
+    return out;
+  }
+
+  private buildRelayPoolSnapshot(): Record<string, RelaySlotStatus> {
+    const map: Record<string, RelaySlotStatus> = {};
+    const social = this.getSocialRelayStatus();
+    if (social.relayUrl) {
+      map[social.relayUrl] = social;
+    }
+    for (const slot of this.extraSlots.values()) {
+      map[slot.relayUrl] = {
+        relayUrl: slot.relayUrl,
+        mode: slot.mode,
+        connecting: slot.connecting,
+        lastError: slot.lastError,
+        subscribedTagCount: slot.subscribedTagCount,
+        tls: slot.tls,
+        rttMs: slot.rttMs,
+        relayVersion: slot.relayVersion,
+        activeSubscribers: slot.activeSubscribers,
+        transport: slot.mode === 'LIVE' ? 'sse' : 'none',
+        role: 'server',
+      };
+    }
+    return map;
   }
 
   get stats() {
@@ -2637,6 +2903,7 @@ export class LiveRelayClient {
       id: workspaceId,
       name: cfg.workspaces[workspaceId]?.name ?? workspaceId,
       secretB64Url: generated,
+      relayUrl: this.workspaceRelayUrls.get(workspaceId) ?? cfg.workspaces[workspaceId]?.relayUrl,
     };
     savePersistedNetworkConfig(cfg);
     return generated;
@@ -2659,8 +2926,17 @@ export class LiveRelayClient {
       throw new Error(`Workspace secret too short (${bytes.length} bytes; minimum 16 bytes, canonical 32 bytes)`);
     }
     const canonicalB64 = b64urlEncode(bytes);
+    const prevSecretB64 = this.workspaceSecretB64.get(wsId);
     this.workspaceSecrets.set(wsId, bytes);
     this.workspaceSecretB64.set(wsId, canonicalB64);
+    if (meta?.relayUrl !== undefined) {
+      const cleanMetaRelay = normalizeRelayUrlValue(meta.relayUrl);
+      if (cleanMetaRelay && cleanMetaRelay !== 'offline' && cleanMetaRelay !== 'sim') {
+        this.workspaceRelayUrls.set(wsId, cleanMetaRelay);
+      } else if (!cleanMetaRelay) {
+        this.workspaceRelayUrls.delete(wsId);
+      }
+    }
     // Explicit runtime room key change overrides any initial `?secret=` lab param
     this.querySecretOverride = null;
     if (wsId === 'srv-nt98-core') {
@@ -2688,22 +2964,46 @@ export class LiveRelayClient {
 
     if (!isFriendInboxGroup(wsId)) {
       const cfg = loadPersistedNetworkConfig();
+      const resolvedRelay =
+        meta?.relayUrl !== undefined
+          ? normalizeRelayUrlValue(meta.relayUrl) || undefined
+          : this.workspaceRelayUrls.get(wsId) || cfg.workspaces[wsId]?.relayUrl;
       cfg.workspaces[wsId] = {
         id: wsId,
         name: meta?.name?.trim() || cfg.workspaces[wsId]?.name || wsId,
         secretB64Url: canonicalB64,
-        relayUrl: meta?.relayUrl?.trim().replace(/\/+$/, '') || cfg.workspaces[wsId]?.relayUrl,
+        relayUrl: resolvedRelay,
       };
       savePersistedNetworkConfig(cfg);
     }
 
-    this.directTransport?.resetPeers();
-    if (this.isLive()) {
+    // Only reset existing WebRTC sessions when rotating an already-active workspace's key
+    if (prevSecretB64 !== undefined && prevSecretB64 !== canonicalB64 && !isFriendInboxGroup(wsId)) {
+      this.directTransport?.resetPeers();
+    }
+    if (this.started && !this.offlineForced && webCryptoAvailable()) {
       void (async () => {
-        await this.discoverEpochs();
-        await this.refreshSubscription(true);
-        await this.sendHello();
-        this.directTransport?.onRelayConnected(this.focus.active ?? this.focus.general ?? 'general-console');
+        await this.syncExtraSlots();
+        if (this.isLive(wsId)) {
+          const target = this.slotTargetForWorkspace(wsId);
+          if (target.kind === 'primary') {
+            await this.discoverEpochs();
+            await this.refreshSubscription(true);
+          } else {
+            const slot = this.extraSlots.get(target.relayUrl);
+            if (slot && slot.mode === 'LIVE') {
+              await this.discoverEpochs(slot.relayUrl, (g) => {
+                const t = this.slotTargetForGroup(g);
+                return t.kind === 'extra' && t.relayUrl === slot.relayUrl;
+              });
+              await this.refreshExtraSlotSubscription(slot, true);
+            }
+          }
+          await this.sendHello();
+          this.directTransport?.onRelayConnected(this.focus.active ?? this.focus.general ?? 'general-console');
+        } else if (this.isPrimaryLive()) {
+          await this.refreshSubscription(false);
+        }
       })();
     }
     return canonicalB64;
@@ -2838,10 +3138,8 @@ export class LiveRelayClient {
       this.preferredRelayUrl = 'offline';
       cfg.relayUrl = 'offline';
       savePersistedNetworkConfig(cfg);
-      if (this.healthTimer !== null) {
-        globalThis.clearTimeout(this.healthTimer);
-        this.healthTimer = null;
-      }
+      this.clearPrimaryTimers();
+      this.closeAllExtraSlots();
       this.es?.close();
       this.es = null;
       this.subSig = '';
@@ -2881,10 +3179,7 @@ export class LiveRelayClient {
     const explicitFallbackUrl = trimmed || DEFAULT_PUBLIC_RELAY_URL || (isAndroidNative ? '' : DEFAULT_RELAY_URL);
     const targetProbeUrl = explicitFallbackUrl;
     this.disconnectedBackoffIdx = 0;
-    if (this.healthTimer !== null) {
-      globalThis.clearTimeout(this.healthTimer);
-      this.healthTimer = null;
-    }
+    this.clearPrimaryTimers();
     this.es?.close();
     this.es = null;
     this.subSig = '';
@@ -2910,6 +3205,7 @@ export class LiveRelayClient {
     }
     if (this.started && webCryptoAvailable()) {
       await this.connectCycle(trimmed ? [trimmed] : undefined, probeRes, myEpoch);
+      await this.syncExtraSlots();
       if (this.started && !this.offlineForced && myEpoch === this.connectEpoch) {
         this.scheduleNextHealthPoll();
       }
@@ -2928,7 +3224,7 @@ export class LiveRelayClient {
       this.roots.delete(groupId);
     }
     if (!isControlPlaneGroup(groupId)) this.ensureControlGroup(workspaceId);
-    if (this.isLive()) void this.refreshSubscription();
+    this.scheduleGroupSlotRefresh(groupId);
   }
 
   /** Phase 9: join (idempotently) the workspace-wide encrypted control group `ws-ctrl:<workspaceId>`. */
@@ -2937,9 +3233,24 @@ export class LiveRelayClient {
     const ctrl = workspaceControlGroupId(wsId);
     if (!this.groups.has(ctrl)) {
       this.groups.set(ctrl, { epoch: WS_CTRL_EPOCH, workspaceId: wsId });
-      if (this.isLive()) void this.refreshSubscription();
+      this.scheduleGroupSlotRefresh(ctrl);
     }
     return ctrl;
+  }
+
+  private scheduleGroupSlotRefresh(groupId: string): void {
+    if (!this.started || this.offlineForced || !webCryptoAvailable()) return;
+    const target = this.slotTargetForGroup(groupId);
+    if (target.kind === 'primary') {
+      if (this.isPrimaryLive()) void this.refreshSubscription();
+    } else {
+      const existing = this.extraSlots.get(target.relayUrl);
+      if (existing && existing.mode === 'LIVE') {
+        void this.refreshExtraSlotSubscription(existing);
+      } else {
+        void this.syncExtraSlots();
+      }
+    }
   }
 
   controlGroupFor(workspaceId: string): string {
@@ -2969,7 +3280,11 @@ export class LiveRelayClient {
     }
     this.workspaceSecrets.delete(workspaceId);
     this.workspaceSecretB64.delete(workspaceId);
-    if (changed && this.isLive()) void this.refreshSubscription();
+    this.workspaceRelayUrls.delete(workspaceId);
+    if (this.started && !this.offlineForced) {
+      void this.syncExtraSlots();
+      if (changed && this.isPrimaryLive()) void this.refreshSubscription();
+    }
   }
 
   getEpoch(groupId: string): number {
@@ -2982,7 +3297,10 @@ export class LiveRelayClient {
     if (activeWs && !isFriendInboxGroup(activeWs) && !activeWs.startsWith('dm:')) {
       setActiveRbacWorkspace(activeWs);
     }
-    void this.refreshSubscription();
+    if (this.isPrimaryLive()) void this.refreshSubscription();
+    for (const slot of this.extraSlots.values()) {
+      if (slot.mode === 'LIVE') void this.refreshExtraSlotSubscription(slot);
+    }
   }
 
   private resolveWorkspaceIdForGroup(groupId: string): string {
@@ -3074,7 +3392,7 @@ export class LiveRelayClient {
     if (!g || epoch <= g.epoch) return;
     g.epoch = epoch;
     this.handlers.onEpoch?.(groupId, epoch);
-    void this.refreshSubscription();
+    this.scheduleGroupSlotRefresh(groupId);
   }
 
   /** Window check: accept [E-2, E+8] (3-epoch ring + bounded look-ahead). */
@@ -3086,8 +3404,33 @@ export class LiveRelayClient {
   /* ----- lifecycle ----- */
 
   private emitStatus(patch: Partial<LiveRelayStatus>): void {
-    this.status = { ...this.status, ...patch };
+    const merged: LiveRelayStatus = { ...this.status, ...patch };
+    merged.socialMode = merged.mode === 'LIVE' && this.base !== null ? 'LIVE' : 'SIM';
+    merged.socialBaseUrl = this.base;
+    this.status = merged;
+    this.status = {
+      ...this.status,
+      relayPool: this.buildRelayPoolSnapshot(),
+    };
     this.handlers.onStatus?.(this.status);
+  }
+
+  private clearPrimaryTimers(): void {
+    if (this.healthTimer !== null) {
+      globalThis.clearTimeout(this.healthTimer);
+      this.healthTimer = null;
+    }
+    if (this.primaryErrorGraceTimer !== null) {
+      globalThis.clearTimeout(this.primaryErrorGraceTimer);
+      this.primaryErrorGraceTimer = null;
+    }
+  }
+
+  private clearKeystrokeCoalesceTimers(): void {
+    for (const st of this.ksCoalesceMap.values()) {
+      if (st.timer !== null) globalThis.clearTimeout(st.timer);
+    }
+    this.ksCoalesceMap.clear();
   }
 
   start(): void {
@@ -3104,18 +3447,15 @@ export class LiveRelayClient {
     this.disconnectedBackoffIdx = 0;
     const myEpoch = ++this.connectEpoch;
     if (!this.offlineForced) {
+      void this.syncExtraSlots();
       void this.connectCycle(undefined, undefined, myEpoch).finally(() => {
-        if (
-          this.started &&
-          !this.offlineForced &&
-          myEpoch === this.connectEpoch &&
-          this.healthTimer === null
-        ) {
-          this.scheduleNextHealthPoll();
+        if (this.started && !this.offlineForced && myEpoch === this.connectEpoch) {
+          void this.syncExtraSlots();
+          if (this.healthTimer === null) {
+            this.scheduleNextHealthPoll();
+          }
         }
       });
-    } else {
-      this.scheduleNextHealthPoll();
     }
   }
 
@@ -3123,8 +3463,9 @@ export class LiveRelayClient {
     this.connectEpoch++;
     this.started = false;
     this.disconnectedBackoffIdx = 0;
-    if (this.healthTimer !== null) globalThis.clearTimeout(this.healthTimer);
-    this.healthTimer = null;
+    this.clearPrimaryTimers();
+    this.clearKeystrokeCoalesceTimers();
+    this.closeAllExtraSlots();
     this.es?.close();
     this.es = null;
     this.subSig = '';
@@ -3138,24 +3479,46 @@ export class LiveRelayClient {
       globalThis.clearTimeout(this.healthTimer);
       this.healthTimer = null;
     }
-    if (!this.started) return;
-    let delayMs = 4000;
-    if (!this.base && !this.offlineForced) {
-      const idx = Math.min(
-        this.disconnectedBackoffIdx,
-        LiveRelayClient.DISCONNECTED_BACKOFF_MS.length - 1,
-      );
-      delayMs = LiveRelayClient.DISCONNECTED_BACKOFF_MS[idx];
-      this.disconnectedBackoffIdx = Math.min(
-        this.disconnectedBackoffIdx + 1,
-        LiveRelayClient.DISCONNECTED_BACKOFF_MS.length - 1,
-      );
-    } else {
+    if (!this.started || this.offlineForced) return;
+    // Zero `/health` HTTP polling while the live SSE stream is open & healthy
+    // (eliminates ~21,600 req/day/client on Cloudflare Workers Free!).
+    if (this.base !== null && this.es !== null) {
       this.disconnectedBackoffIdx = 0;
+      return;
     }
+    const idx = Math.min(
+      this.disconnectedBackoffIdx,
+      LiveRelayClient.DISCONNECTED_BACKOFF_MS.length - 1,
+    );
+    const delayMs = LiveRelayClient.DISCONNECTED_BACKOFF_MS[idx];
+    this.disconnectedBackoffIdx = Math.min(
+      this.disconnectedBackoffIdx + 1,
+      LiveRelayClient.DISCONNECTED_BACKOFF_MS.length - 1,
+    );
     const timer = globalThis.setTimeout(() => void this.healthTick(), delayMs);
     (timer as unknown as { unref?: () => void })?.unref?.();
     this.healthTimer = timer;
+  }
+
+  private handlePrimaryStreamDrop(reason = 'Relay stream interrupted — reconnecting'): void {
+    if (!this.started || this.offlineForced || !this.base) return;
+    this.clearPrimaryTimers();
+    this.es?.close();
+    this.es = null;
+    this.subSig = '';
+    this.base = null;
+    this.primaryConsecutivePublishFailures = 0;
+    this.disconnectedBackoffIdx = 0;
+    this.directTransport?.onRelayDisconnected();
+    this.emitStatus({
+      mode: 'SIM',
+      baseUrl: null,
+      portLabel: 'SIM',
+      connecting: true,
+      tls: false,
+      lastError: reason,
+    });
+    this.scheduleNextHealthPoll();
   }
 
   private candidateBases(): string[] {
@@ -3200,9 +3563,14 @@ export class LiveRelayClient {
     return [...new Set(out.filter(Boolean))];
   }
 
-  private async probe(candidates = this.candidateBases()): Promise<{ url: string; probe: RelayProbeResult } | null> {
+  private async probe(
+    candidates = this.candidateBases(),
+    isCancelled?: () => boolean,
+  ): Promise<{ url: string; probe: RelayProbeResult } | null> {
     for (const cand of candidates) {
+      if (isCancelled?.()) return null;
       const p = await this.probeRelayHealth(cand);
+      if (isCancelled?.()) return null;
       if (p.ok) return { url: cand, probe: p };
     }
     return null;
@@ -3225,7 +3593,7 @@ export class LiveRelayClient {
       foundUrl = explicitCandidates[0];
       probeMeta = preProbed;
     } else {
-      const discovered = await this.probe(explicitCandidates);
+      const discovered = await this.probe(explicitCandidates, isStale);
       if (isStale()) return;
       if (discovered) {
         foundUrl = discovered.url;
@@ -3254,8 +3622,13 @@ export class LiveRelayClient {
       this.initializedTags.clear();
     }
     this.base = foundUrl;
+    this.primaryConsecutivePublishFailures = 0;
     this.directTransport?.setRelayBaseUrl?.(foundUrl);
-    await this.discoverEpochs();
+    // Close any extra slot that matches `foundUrl` so primary owns it cleanly without duplicate streams
+    if (this.extraSlots.has(foundUrl)) {
+      this.disposeExtraSlot(foundUrl);
+    }
+    await this.discoverEpochs(foundUrl, (g) => this.slotTargetForGroup(g).kind === 'primary');
     if (isStale()) return;
     this.subSig = '';
     const ok = await this.refreshSubscription(true);
@@ -3269,6 +3642,10 @@ export class LiveRelayClient {
     const url = new URL(foundUrl);
     const isTls = url.protocol === 'https:';
     this.disconnectedBackoffIdx = 0;
+    if (this.healthTimer !== null) {
+      globalThis.clearTimeout(this.healthTimer);
+      this.healthTimer = null;
+    }
     this.emitStatus({
       mode: 'LIVE',
       baseUrl: foundUrl,
@@ -3282,7 +3659,28 @@ export class LiveRelayClient {
     });
     void this.sendHello();
     this.directTransport?.onRelayConnected(this.focus.active ?? this.focus.general ?? 'general-console');
-    void this.pollConnectedHealth(myEpoch);
+  }
+
+  /** On-demand `/health` telemetry refresh for operator diagnostics (never called on a 4s background loop). */
+  async refreshRelayMetricsNow(workspaceId?: string): Promise<void> {
+    if (!this.started || this.offlineForced) return;
+    if (workspaceId) {
+      const target = this.slotTargetForWorkspace(workspaceId);
+      if (target.kind === 'extra') {
+        const slot = this.extraSlots.get(target.relayUrl);
+        if (slot) {
+          const p = await this.probeRelayHealth(slot.relayUrl);
+          if (p.ok) {
+            slot.rttMs = p.rttMs;
+            slot.relayVersion = p.version;
+            slot.activeSubscribers = p.activeSubscribers;
+            this.emitStatus({});
+          }
+        }
+        return;
+      }
+    }
+    await this.pollConnectedHealth(this.connectEpoch);
   }
 
   private async pollConnectedHealth(expectedEpoch = this.connectEpoch): Promise<void> {
@@ -3319,19 +3717,7 @@ export class LiveRelayClient {
       this.healthFails++;
       if (this.healthFails >= 2) {
         this.healthFails = 0;
-        this.disconnectedBackoffIdx = 0;
-        this.es?.close();
-        this.es = null;
-        this.subSig = '';
-        this.base = null;
-        this.directTransport?.onRelayDisconnected();
-        this.emitStatus({
-          mode: 'SIM',
-          baseUrl: null,
-          portLabel: 'SIM',
-          tls: false,
-          lastError: 'Relay lost — LOCAL SIM MODE (auto-reconnecting)',
-        });
+        this.handlePrimaryStreamDrop('Relay lost — LOCAL SIM MODE (auto-reconnecting)');
       }
       return;
     }
@@ -3360,7 +3746,6 @@ export class LiveRelayClient {
     }
     const myEpoch = this.connectEpoch;
     if (!this.started || this.offlineForced) {
-      if (this.started && myEpoch === this.connectEpoch) this.scheduleNextHealthPoll();
       return;
     }
     try {
@@ -3370,16 +3755,339 @@ export class LiveRelayClient {
         await this.pollConnectedHealth(myEpoch);
       }
     } finally {
-      if (this.started && myEpoch === this.connectEpoch) {
+      if (this.started && !this.offlineForced && myEpoch === this.connectEpoch) {
         this.scheduleNextHealthPoll();
       }
     }
   }
 
+  /* ----- Multi-Relay Pool: Dedicated Hosted Community Server Slots ----- */
+
+  private closeAllExtraSlots(): void {
+    for (const relayUrl of [...this.extraSlots.keys()]) {
+      this.disposeExtraSlot(relayUrl);
+    }
+    this.extraSlots.clear();
+  }
+
+  private disposeExtraSlot(relayUrl: string): void {
+    const slot = this.extraSlots.get(relayUrl);
+    if (!slot) return;
+    slot.connectEpoch++;
+    if (slot.reconnectTimer !== null) {
+      globalThis.clearTimeout(slot.reconnectTimer);
+      slot.reconnectTimer = null;
+    }
+    if (slot.errorGraceTimer !== null) {
+      globalThis.clearTimeout(slot.errorGraceTimer);
+      slot.errorGraceTimer = null;
+    }
+    slot.es?.close();
+    slot.es = null;
+    this.extraSlots.delete(relayUrl);
+  }
+
+  private neededExtraRelayUrls(): Set<string> {
+    const needed = new Set<string>();
+    if (!this.started || this.offlineForced || !webCryptoAvailable()) return needed;
+    const primaryExpected =
+      this.base ??
+      (this.status.connecting
+        ? normalizeRelayUrlValue(this.preferredRelayUrl) || DEFAULT_PUBLIC_RELAY_URL
+        : null);
+    for (const [wsId, rawUrl] of this.workspaceRelayUrls.entries()) {
+      const cleanUrl = normalizeRelayUrlValue(rawUrl);
+      if (!cleanUrl || cleanUrl === 'offline' || cleanUrl === 'sim') continue;
+      if (primaryExpected && cleanUrl === primaryExpected) continue;
+      if (!/^https?:\/\//i.test(cleanUrl)) continue;
+      let hasGroupsOrSecret = this.workspaceSecrets.has(wsId);
+      if (!hasGroupsOrSecret) {
+        for (const [gId, gs] of this.groups.entries()) {
+          if (gs.workspaceId === wsId || gId === wsId) {
+            hasGroupsOrSecret = true;
+            break;
+          }
+        }
+      }
+      if (hasGroupsOrSecret) {
+        needed.add(cleanUrl);
+      }
+    }
+    return needed;
+  }
+
+  private async syncExtraSlots(): Promise<void> {
+    const needed = this.neededExtraRelayUrls();
+    let changed = false;
+    for (const existingUrl of [...this.extraSlots.keys()]) {
+      if (!needed.has(existingUrl)) {
+        this.disposeExtraSlot(existingUrl);
+        changed = true;
+      }
+    }
+    const connectPromises: Promise<void>[] = [];
+    for (const relayUrl of needed) {
+      let slot = this.extraSlots.get(relayUrl);
+      if (!slot) {
+        slot = {
+          relayUrl,
+          mode: 'SIM',
+          connecting: true,
+          lastError: null,
+          es: null,
+          subSig: '',
+          tagMap: new Map(),
+          initializedTags: new Set(),
+          lastMaxSeq: 0,
+          refreshing: false,
+          refreshQueued: false,
+          reconnectTimer: null,
+          errorGraceTimer: null,
+          backoffIdx: 0,
+          connectEpoch: 0,
+          consecutivePublishFailures: 0,
+          subscribedTagCount: 0,
+          tls: relayUrl.startsWith('https://'),
+          rttMs: 0,
+          relayVersion: null,
+          activeSubscribers: 0,
+        };
+        this.extraSlots.set(relayUrl, slot);
+        changed = true;
+        connectPromises.push(this.connectExtraSlot(slot));
+      } else if (slot.mode === 'LIVE' && slot.es) {
+        connectPromises.push(this.refreshExtraSlotSubscription(slot, false).then(() => undefined));
+      } else if (!slot.connecting && slot.reconnectTimer === null) {
+        connectPromises.push(this.connectExtraSlot(slot));
+      }
+    }
+    if (changed) this.emitStatus({});
+    if (connectPromises.length > 0) {
+      await Promise.all(connectPromises);
+    }
+  }
+
+  private scheduleExtraSlotReconnect(slot: ExtraRelaySlot): void {
+    if (slot.reconnectTimer !== null) {
+      globalThis.clearTimeout(slot.reconnectTimer);
+      slot.reconnectTimer = null;
+    }
+    if (!this.started || this.offlineForced || this.extraSlots.get(slot.relayUrl) !== slot) return;
+    if (slot.mode === 'LIVE' && slot.es !== null) {
+      slot.backoffIdx = 0;
+      return;
+    }
+    const idx = Math.min(slot.backoffIdx, LiveRelayClient.DISCONNECTED_BACKOFF_MS.length - 1);
+    const delayMs = LiveRelayClient.DISCONNECTED_BACKOFF_MS[idx];
+    slot.backoffIdx = Math.min(slot.backoffIdx + 1, LiveRelayClient.DISCONNECTED_BACKOFF_MS.length - 1);
+    const timer = globalThis.setTimeout(() => {
+      slot.reconnectTimer = null;
+      void this.connectExtraSlot(slot);
+    }, delayMs);
+    (timer as unknown as { unref?: () => void })?.unref?.();
+    slot.reconnectTimer = timer;
+  }
+
+  private handleExtraSlotStreamDrop(slot: ExtraRelaySlot, reason: string): void {
+    if (this.extraSlots.get(slot.relayUrl) !== slot) return;
+    if (slot.errorGraceTimer !== null) {
+      globalThis.clearTimeout(slot.errorGraceTimer);
+      slot.errorGraceTimer = null;
+    }
+    slot.es?.close();
+    slot.es = null;
+    slot.subSig = '';
+    slot.mode = 'SIM';
+    slot.connecting = false;
+    slot.consecutivePublishFailures = 0;
+    slot.lastError = reason;
+    slot.backoffIdx = 0;
+    this.emitStatus({});
+    this.scheduleExtraSlotReconnect(slot);
+  }
+
+  private async connectExtraSlot(slot: ExtraRelaySlot): Promise<void> {
+    if (!this.started || this.offlineForced || this.extraSlots.get(slot.relayUrl) !== slot) return;
+    const myEpoch = ++slot.connectEpoch;
+    const isStale = () =>
+      !this.started ||
+      this.offlineForced ||
+      this.extraSlots.get(slot.relayUrl) !== slot ||
+      slot.connectEpoch !== myEpoch;
+
+    slot.connecting = true;
+    this.emitStatus({});
+
+    const probe = await this.probeRelayHealth(slot.relayUrl);
+    if (isStale()) return;
+
+    if (!probe.ok || typeof EventSource === 'undefined') {
+      slot.mode = 'SIM';
+      slot.connecting = false;
+      slot.lastError = probe.error ?? `Hosted Server Relay unreachable (${slot.relayUrl})`;
+      this.emitStatus({});
+      this.scheduleExtraSlotReconnect(slot);
+      return;
+    }
+
+    await this.discoverEpochs(slot.relayUrl, (g) => {
+      const t = this.slotTargetForGroup(g);
+      return t.kind === 'extra' && t.relayUrl === slot.relayUrl;
+    });
+    if (isStale()) return;
+
+    slot.subSig = '';
+    const ok = await this.refreshExtraSlotSubscription(slot, true, myEpoch);
+    if (isStale()) return;
+
+    if (!ok) {
+      slot.mode = 'SIM';
+      slot.connecting = false;
+      slot.lastError = `SSE subscribe failed on ${slot.relayUrl}`;
+      this.emitStatus({});
+      this.scheduleExtraSlotReconnect(slot);
+      return;
+    }
+
+    slot.mode = 'LIVE';
+    slot.connecting = false;
+    slot.lastError = null;
+    slot.backoffIdx = 0;
+    slot.consecutivePublishFailures = 0;
+    slot.tls = probe.tls;
+    slot.rttMs = probe.rttMs;
+    slot.relayVersion = probe.version;
+    slot.activeSubscribers = probe.activeSubscribers;
+    this.emitStatus({});
+
+    // Announce presence/WebRTC readiness on a group belonging to this server slot
+    for (const [gId] of this.groups) {
+      const t = this.slotTargetForGroup(gId);
+      if (t.kind === 'extra' && t.relayUrl === slot.relayUrl && !isControlPlaneGroup(gId)) {
+        void this.sendHello(gId);
+        this.directTransport?.onRelayConnected(gId);
+        break;
+      }
+    }
+  }
+
+  private async refreshExtraSlotSubscription(
+    slot: ExtraRelaySlot,
+    force = false,
+    expectedSlotEpoch?: number,
+  ): Promise<boolean> {
+    if (typeof EventSource === 'undefined' || this.extraSlots.get(slot.relayUrl) !== slot) return false;
+    if (slot.refreshing) {
+      slot.refreshQueued = true;
+      return true;
+    }
+    slot.refreshing = true;
+    const myEpoch = expectedSlotEpoch ?? slot.connectEpoch;
+    try {
+      const { tags, map } = await this.desiredTags((g) => {
+        const t = this.slotTargetForGroup(g);
+        return t.kind === 'extra' && t.relayUrl === slot.relayUrl;
+      });
+      if (
+        !this.started ||
+        this.offlineForced ||
+        this.extraSlots.get(slot.relayUrl) !== slot ||
+        slot.connectEpoch !== myEpoch
+      ) {
+        return false;
+      }
+      const sig = tags.slice().sort().join(',');
+      if (!force && sig === slot.subSig && slot.es) return true;
+      const allInitialized = tags.length > 0 && tags.every((t) => slot.initializedTags.has(t));
+      const sinceSuffix = allInitialized && slot.lastMaxSeq > 0 ? `&since=${slot.lastMaxSeq}` : '';
+      const prevMap = slot.tagMap;
+      const preReadyMap = new Map(prevMap);
+      for (const [tag, gId] of map) preReadyMap.set(tag, gId);
+      slot.tagMap = preReadyMap;
+      const url = `${slot.relayUrl}/v1/blind/stream?tags=${tags.join(',')}&client=${this.nonce}&replay=1${sinceSuffix}`;
+      const next = new EventSource(url);
+      next.addEventListener('envelope', (ev) => {
+        if (slot.errorGraceTimer !== null) {
+          globalThis.clearTimeout(slot.errorGraceTimer);
+          slot.errorGraceTimer = null;
+        }
+        void this.onEnvelopeRaw((ev as MessageEvent<string>).data, slot);
+      });
+      let readyDone = false;
+      const ready = await new Promise<boolean>((resolve) => {
+        const t = globalThis.setTimeout(() => resolve(false), 3000);
+        next.addEventListener('ready', () => {
+          globalThis.clearTimeout(t);
+          if (slot.errorGraceTimer !== null) {
+            globalThis.clearTimeout(slot.errorGraceTimer);
+            slot.errorGraceTimer = null;
+          }
+          if (!readyDone) {
+            readyDone = true;
+            resolve(true);
+          }
+        });
+        next.onerror = () => {
+          if (!readyDone) return;
+          if (slot.es !== next || this.extraSlots.get(slot.relayUrl) !== slot) return;
+          if (next.readyState === 2) {
+            this.handleExtraSlotStreamDrop(slot, `Hosted Server Relay disconnected (${slot.relayUrl})`);
+            return;
+          }
+          if (slot.errorGraceTimer === null) {
+            const grace = globalThis.setTimeout(() => {
+              slot.errorGraceTimer = null;
+              if (slot.es !== next || next.readyState === 1) return;
+              void this.probeRelayHealth(slot.relayUrl).then((p) => {
+                if (!p.ok && slot.es === next) {
+                  this.handleExtraSlotStreamDrop(
+                    slot,
+                    p.error ?? `Hosted Server Relay offline (${slot.relayUrl})`,
+                  );
+                }
+              });
+            }, 5000);
+            (grace as unknown as { unref?: () => void })?.unref?.();
+            slot.errorGraceTimer = grace;
+          }
+        };
+      });
+      if (
+        !ready ||
+        !this.started ||
+        this.offlineForced ||
+        this.extraSlots.get(slot.relayUrl) !== slot ||
+        slot.connectEpoch !== myEpoch
+      ) {
+        slot.tagMap = prevMap;
+        next.close();
+        return false;
+      }
+      for (const t of tags) slot.initializedTags.add(t);
+      const old = slot.es;
+      slot.es = next;
+      slot.tagMap = map;
+      slot.subSig = sig;
+      slot.subscribedTagCount = tags.length;
+      this.emitStatus({});
+      if (old) old.close();
+      return true;
+    } finally {
+      slot.refreshing = false;
+      if (slot.refreshQueued) {
+        slot.refreshQueued = false;
+        void this.refreshExtraSlotSubscription(slot, false);
+      }
+    }
+  }
+
   /** Late-join epoch discovery: match relay `active_routing_tags` / `recent_opaque_envelopes` against E0..E0+48 without mistaking E+1 lookahead for a committed epoch. */
-  private async discoverEpochs(): Promise<void> {
-    if (!this.base) return;
-    const insp = await fetchJson<RelayInspectSnapshot>(`${this.base}/v1/blind/inspect`, 2000);
+  private async discoverEpochs(
+    baseUrl: string | null = this.base,
+    filterGroup?: (groupId: string) => boolean,
+  ): Promise<void> {
+    if (!baseUrl) return;
+    const insp = await fetchJson<RelayInspectSnapshot>(`${baseUrl}/v1/blind/inspect`, 2000);
     if (!insp || insp.active_routing_tags.length === 0) return;
     const live = new Set(insp.active_routing_tags);
     const publishedTags = new Set(
@@ -3390,6 +4098,7 @@ export class LiveRelayClient {
     const manyWorkspaces = this.groups.size > 24;
     for (const [groupId, g] of this.groups) {
       if (isControlPlaneGroup(groupId)) continue;
+      if (filterGroup && !filterGroup(groupId)) continue;
       const isHotGroup =
         !manyWorkspaces ||
         focusSet.has(groupId) ||
@@ -3418,14 +4127,17 @@ export class LiveRelayClient {
     }
   }
 
-  /* ----- SSE subscription (<= 64 tags; new stream opens before old one closes) ----- */
+  /* ----- SSE subscription (<= 64 tags per relay slot; new stream opens before old one closes) ----- */
 
-  private async desiredTags(): Promise<{ tags: string[]; map: Map<string, string> }> {
+  private async desiredTags(
+    filterGroup?: (groupId: string) => boolean,
+  ): Promise<{ tags: string[]; map: Map<string, string> }> {
+    const accept = (g: string): boolean => (filterGroup ? filterGroup(g) : this.slotTargetForGroup(g).kind === 'primary');
     const want: Array<{ g: string; e: number }> = [];
     const f = this.focus;
     // Focus groups + active workspace control group first so they always take top priority: E (+E+1, +E-1 for voice)
     for (const g of [f.active, f.general, f.voice]) {
-      if (!g || !this.groups.has(g)) continue;
+      if (!g || !this.groups.has(g) || !accept(g)) continue;
       const e = this.getEpoch(g);
       want.push({ g, e }, { g, e: e + 1 });
       if (g === f.voice && e > 1) want.push({ g, e: e - 1 });
@@ -3445,43 +4157,44 @@ export class LiveRelayClient {
     };
     if (activeWs) {
       const activeCtrl = workspaceControlGroupId(activeWs);
-      if (this.groups.has(activeCtrl) && !isForeignFriendInbox(activeCtrl)) {
+      if (this.groups.has(activeCtrl) && !isForeignFriendInbox(activeCtrl) && accept(activeCtrl)) {
         want.push({ g: activeCtrl, e: this.getEpoch(activeCtrl) });
       }
     }
     // Own friend-inbox + active server channels + accepted 1-on-1 DM ctrl/chat ahead of cold background servers
-    // so 60+ joined servers never starve incoming friend requests, 1-on-1 calls (`call_ring`), or active DMs.
     for (const g of [ownInboxId, ownInboxCtrl]) {
-      if (this.groups.has(g)) want.push({ g, e: this.getEpoch(g) });
+      if (this.groups.has(g) && accept(g)) want.push({ g, e: this.getEpoch(g) });
     }
-    const inboxGroups = [...this.groups.keys()].filter((g) => isFriendInboxGroup(g) && !isForeignFriendInbox(g));
+    const inboxGroups = [...this.groups.keys()].filter(
+      (g) => isFriendInboxGroup(g) && !isForeignFriendInbox(g) && accept(g),
+    );
     for (const g of inboxGroups) want.push({ g, e: this.getEpoch(g) });
     if (activeWs) {
       for (const [g, gs] of this.groups.entries()) {
-        if (gs.workspaceId === activeWs && !isForeignFriendInbox(g)) {
+        if (gs.workspaceId === activeWs && !isForeignFriendInbox(g) && accept(g)) {
           want.push({ g, e: gs.epoch });
         }
       }
     }
     const allCtrlGroups = [...this.groups.keys()].filter(
-      (g) => isWorkspaceControlGroup(g) && !isForeignFriendInbox(g),
+      (g) => isWorkspaceControlGroup(g) && !isForeignFriendInbox(g) && accept(g),
     );
     const serverCtrlGroups = allCtrlGroups.filter((g) => !g.slice(WS_CTRL_PREFIX.length).startsWith('dm:'));
     const dmCtrlGroups = allCtrlGroups.filter((g) => g.slice(WS_CTRL_PREFIX.length).startsWith('dm:'));
     dmCtrlGroups.sort((a, b) => Number(this.groups.get(b)?.workspaceId === activeWs) - Number(this.groups.get(a)?.workspaceId === activeWs));
     for (const g of dmCtrlGroups) want.push({ g, e: this.getEpoch(g) });
     for (const g of this.groups.keys()) {
-      if (g.startsWith('dm:')) want.push({ g, e: this.getEpoch(g) });
+      if (g.startsWith('dm:') && accept(g)) want.push({ g, e: this.getEpoch(g) });
     }
     serverCtrlGroups.sort((a, b) => Number(this.groups.get(b)?.workspaceId === activeWs) - Number(this.groups.get(a)?.workspaceId === activeWs));
     for (const g of serverCtrlGroups) want.push({ g, e: this.getEpoch(g) });
     for (const g of this.groups.keys()) {
-      if (!isControlPlaneGroup(g) && !g.startsWith('dm:')) {
+      if (!isControlPlaneGroup(g) && !g.startsWith('dm:') && accept(g)) {
         want.push({ g, e: this.getEpoch(g) });
       }
     }
     for (const g of this.groups.keys()) {
-      if (!isForeignFriendInbox(g)) want.push({ g, e: this.getEpoch(g) });
+      if (!isForeignFriendInbox(g) && accept(g)) want.push({ g, e: this.getEpoch(g) });
     }
     const tags: string[] = [];
     const map = new Map<string, string>();
@@ -3493,12 +4206,25 @@ export class LiveRelayClient {
       }
       if (tags.length >= MAX_SSE_TAGS) break;
     }
+    if (tags.length === 0) {
+      const idleDigest = await sha256(utf8(`nt98-idle-slot-tag-v1|${this.nonce}`));
+      tags.push(toHex(idleDigest.subarray(0, 16)));
+    }
     return { tags, map };
   }
 
-  /** Ensures the live SSE stream is subscribed to all registered workspace/channel routing tags right now. */
+  /** Ensures every live SSE stream in the multi-relay pool is subscribed to all registered routing tags right now. */
   async flushSubscription(): Promise<boolean> {
-    return this.refreshSubscription(false);
+    if (this.started && !this.offlineForced && webCryptoAvailable()) {
+      await this.syncExtraSlots();
+    }
+    const results = await Promise.all([
+      this.refreshSubscription(false),
+      ...[...this.extraSlots.values()]
+        .filter((s) => s.mode === 'LIVE')
+        .map((s) => this.refreshExtraSlotSubscription(s, false)),
+    ]);
+    return results.some(Boolean);
   }
 
   private async refreshSubscription(force = false): Promise<boolean> {
@@ -3511,7 +4237,7 @@ export class LiveRelayClient {
     const myEpoch = this.connectEpoch;
     const baseUrl = this.base;
     try {
-      const { tags, map } = await this.desiredTags();
+      const { tags, map } = await this.desiredTags((g) => this.slotTargetForGroup(g).kind === 'primary');
       if (!this.started || this.offlineForced || myEpoch !== this.connectEpoch || this.base !== baseUrl) {
         return false;
       }
@@ -3526,16 +4252,46 @@ export class LiveRelayClient {
       const url = `${baseUrl}/v1/blind/stream?tags=${tags.join(',')}&client=${this.nonce}&replay=1${sinceSuffix}`;
       const next = new EventSource(url);
       next.addEventListener('envelope', (ev) => {
+        if (this.primaryErrorGraceTimer !== null) {
+          globalThis.clearTimeout(this.primaryErrorGraceTimer);
+          this.primaryErrorGraceTimer = null;
+        }
         void this.onEnvelopeRaw((ev as MessageEvent<string>).data);
       });
+      let readyDone = false;
       const ready = await new Promise<boolean>((resolve) => {
         const t = globalThis.setTimeout(() => resolve(false), 3000);
         next.addEventListener('ready', () => {
           globalThis.clearTimeout(t);
-          resolve(true);
+          if (this.primaryErrorGraceTimer !== null) {
+            globalThis.clearTimeout(this.primaryErrorGraceTimer);
+            this.primaryErrorGraceTimer = null;
+          }
+          if (!readyDone) {
+            readyDone = true;
+            resolve(true);
+          }
         });
         next.onerror = () => {
-          /* EventSource auto-reconnects; readiness timeout covers the first connect */
+          if (!readyDone) return;
+          if (this.es !== next || this.base !== baseUrl) return;
+          if (next.readyState === 2) {
+            this.handlePrimaryStreamDrop('Social Relay stream closed — reconnecting');
+            return;
+          }
+          if (this.primaryErrorGraceTimer === null) {
+            const grace = globalThis.setTimeout(() => {
+              this.primaryErrorGraceTimer = null;
+              if (this.es !== next || next.readyState === 1 || this.base !== baseUrl) return;
+              void this.probeRelayHealth(baseUrl).then((p) => {
+                if (!p.ok && this.es === next && this.base === baseUrl) {
+                  this.handlePrimaryStreamDrop(p.error ?? 'Social Relay unreachable — reconnecting');
+                }
+              });
+            }, 5000);
+            (grace as unknown as { unref?: () => void })?.unref?.();
+            this.primaryErrorGraceTimer = grace;
+          }
         };
       });
       if (!ready || !this.started || this.offlineForced || myEpoch !== this.connectEpoch || this.base !== baseUrl) {
@@ -3560,7 +4316,7 @@ export class LiveRelayClient {
     }
   }
 
-  /* ----- publish helpers ----- */
+  /* ----- publish helpers (strictly routed to the group's own relay slot) ----- */
 
   private async publishRaw(
     groupId: string,
@@ -3571,7 +4327,16 @@ export class LiveRelayClient {
     extra: Record<string, unknown> = {},
     opts?: { keepalive?: boolean },
   ): Promise<{ status: number; json: Record<string, unknown> | null }> {
-    if (!this.base) return { status: 0, json: null };
+    const target = this.slotTargetForGroup(groupId);
+    const targetBase =
+      target.kind === 'primary'
+        ? this.isPrimaryLive()
+          ? this.base
+          : null
+        : this.extraSlots.get(target.relayUrl)?.mode === 'LIVE'
+          ? target.relayUrl
+          : null;
+    if (!targetBase) return { status: 0, json: null };
     const keys = await this.keysFor(groupId, tagEpoch);
     try {
       const init: RequestInit = {
@@ -3589,7 +4354,13 @@ export class LiveRelayClient {
       if (opts?.keepalive) {
         init.keepalive = true;
       }
-      const res = await fetch(`${this.base}/v1/blind/publish`, init);
+      const res = await fetch(`${targetBase}/v1/blind/publish`, init);
+      if (target.kind === 'primary') {
+        this.primaryConsecutivePublishFailures = 0;
+      } else {
+        const slot = this.extraSlots.get(target.relayUrl);
+        if (slot) slot.consecutivePublishFailures = 0;
+      }
       let json: Record<string, unknown> | null = null;
       try {
         json = (await res.json()) as Record<string, unknown>;
@@ -3599,6 +4370,31 @@ export class LiveRelayClient {
       this.handlers.onPublished?.({ kind, bytes: payload.length, ok: res.ok });
       return { status: res.status, json };
     } catch {
+      if (target.kind === 'primary') {
+        this.primaryConsecutivePublishFailures++;
+        if (this.primaryConsecutivePublishFailures >= 2 && this.base === targetBase) {
+          void this.probeRelayHealth(targetBase).then((p) => {
+            if (!p.ok && this.base === targetBase) {
+              this.handlePrimaryStreamDrop(p.error ?? 'Social Relay unreachable — reconnecting');
+            }
+          });
+        }
+      } else {
+        const slot = this.extraSlots.get(target.relayUrl);
+        if (slot) {
+          slot.consecutivePublishFailures++;
+          if (slot.consecutivePublishFailures >= 2 && slot.mode === 'LIVE') {
+            void this.probeRelayHealth(slot.relayUrl).then((p) => {
+              if (!p.ok && slot.mode === 'LIVE') {
+                this.handleExtraSlotStreamDrop(
+                  slot,
+                  p.error ?? `Hosted Server Relay offline (${slot.relayUrl})`,
+                );
+              }
+            });
+          }
+        }
+      }
       this.handlers.onPublished?.({ kind, bytes: payload.length, ok: false });
       return { status: 0, json: null };
     }
@@ -3618,9 +4414,28 @@ export class LiveRelayClient {
   }
 
   async publishWebRtcSignal(groupId: string, epoch: number, sealedPayload: Uint8Array): Promise<boolean> {
-    if (!this.isLive()) return false;
+    if (!this.isLive(groupId)) return false;
     const r = await this.publishRaw(groupId, 'webrtc_signal', epoch, epoch, sealedPayload);
     return r.status === 200;
+  }
+
+  private peersOpenForGroup(groupId: string, channel: 'ks' | 'swarm' | 'ctrl'): boolean {
+    if (!this.directTransport) return false;
+    if (typeof this.directTransport.allKnownPeersConnectedForGroup === 'function') {
+      return this.directTransport.allKnownPeersConnectedForGroup(groupId, channel);
+    }
+    return this.directTransport.allKnownPeersConnected();
+  }
+
+  private rememberControlId(id: string): boolean {
+    if (!id) return false;
+    if (this.recentControlIds.has(id)) return true;
+    this.recentControlIds.add(id);
+    if (this.recentControlIds.size > 256) {
+      const oldest = this.recentControlIds.values().next().value;
+      if (oldest) this.recentControlIds.delete(oldest);
+    }
+    return false;
   }
 
   /* ----- Direct WebRTC P2P Mesh Inbound Ingestion ----- */
@@ -3667,11 +4482,82 @@ export class LiveRelayClient {
     });
   }
 
+  ingestDirectControl(groupId: string, epoch: number, senderNonce: string, sealedPayload: Uint8Array): void {
+    if (senderNonce === this.nonce || !this.epochAcceptable(groupId, epoch)) return;
+    void (async () => {
+      try {
+        const keys = this.keysSync(groupId, epoch) ?? (await this.keysFor(groupId, epoch));
+        const m = await openJson<{
+          id: string;
+          from: string;
+          leaf: number;
+          _ctrl?: unknown;
+        }>(keys.appKey, epoch, 'app', sealedPayload);
+        if (typeof m.id === 'string' && this.rememberControlId(m.id)) return;
+        this.noteAuthenticatedEpoch(groupId, epoch);
+        if (typeof m.leaf === 'number' && typeof m.from === 'string') {
+          this.leafHandles.set(m.leaf, sanitizeHandle(m.from));
+        }
+        if (isWorkspaceControlPayload(m._ctrl)) {
+          this.handlers.onControlMessage?.(groupId, m._ctrl);
+        }
+      } catch {
+        /* unauthenticated or foreign workspace control frame — drop silently */
+      }
+    })();
+  }
+
   /* ----- outbound API ----- */
 
   nextSeq(): number {
     this.seqCounter += 1;
     return this.seqCounter;
+  }
+
+  private scheduleKeystrokeRelayFallback(groupId: string, epoch: number, wire: Uint8Array, committed: boolean): void {
+    const targetUrl = this.effectiveRelayUrlForGroup(groupId);
+    if (!targetUrl) return;
+    const existing = this.ksCoalesceMap.get(groupId);
+    if (committed || !targetUrl.startsWith('https://')) {
+      if (existing) {
+        if (existing.timer !== null) globalThis.clearTimeout(existing.timer);
+        existing.timer = null;
+        existing.pending = null;
+        existing.lastPublishMs = Date.now();
+      }
+      void this.publishRaw(groupId, 'keystroke_dg', epoch, epoch, wire);
+      return;
+    }
+
+    const now = Date.now();
+    if (!existing) {
+      this.ksCoalesceMap.set(groupId, { lastPublishMs: now, timer: null, pending: null });
+      void this.publishRaw(groupId, 'keystroke_dg', epoch, epoch, wire);
+      return;
+    }
+
+    const elapsed = now - existing.lastPublishMs;
+    if (elapsed >= LiveRelayClient.REMOTE_KS_COALESCE_MS && existing.timer === null) {
+      existing.lastPublishMs = now;
+      existing.pending = null;
+      void this.publishRaw(groupId, 'keystroke_dg', epoch, epoch, wire);
+      return;
+    }
+
+    existing.pending = { epoch, wire };
+    if (existing.timer === null) {
+      const waitMs = Math.max(20, LiveRelayClient.REMOTE_KS_COALESCE_MS - Math.max(0, elapsed));
+      const t = globalThis.setTimeout(() => {
+        existing.timer = null;
+        const next = existing.pending;
+        existing.pending = null;
+        if (!next || !this.isLive(groupId)) return;
+        existing.lastPublishMs = Date.now();
+        void this.publishRaw(groupId, 'keystroke_dg', next.epoch, next.epoch, next.wire);
+      }, waitMs);
+      (t as unknown as { unref?: () => void })?.unref?.();
+      existing.timer = t;
+    }
   }
 
   async sendKeystroke(
@@ -3682,7 +4568,8 @@ export class LiveRelayClient {
     committed: boolean,
   ): Promise<{ dissection: KeystrokeWireDissection; seq: number } | null> {
     const p2pOpen = (this.directTransport?.connectedPeerCount() ?? 0) > 0;
-    if (!this.isLive() && !p2pOpen) return null;
+    const slotLive = this.isLive(groupId);
+    if (!slotLive && !p2pOpen) return null;
     const epoch = this.getEpoch(groupId);
     const keys = await this.keysFor(groupId, epoch);
     let flags = committed ? KS_FLAGS.COMMIT_CLEAR : KS_FLAGS.ACTIVE;
@@ -3697,15 +4584,15 @@ export class LiveRelayClient {
       text: committed ? '' : text,
     });
     const sentDirect = this.directTransport ? this.directTransport.sendKeystrokeDirect(groupId, wire) : 0;
-    // Automatic zero-drop fallback to Blind Relay SSE when WebRTC is unavailable or connecting to any peer
-    if (this.isLive() && (sentDirect === 0 || !this.directTransport?.allKnownPeersConnected())) {
-      void this.publishRaw(groupId, 'keystroke_dg', epoch, epoch, wire);
+    // DataChannel-first: skip HTTP relay publish whenever all known peers for this group have open `nt98-ks-unreliable`
+    if (slotLive && (sentDirect === 0 || !this.peersOpenForGroup(groupId, 'ks'))) {
+      this.scheduleKeystrokeRelayFallback(groupId, epoch, wire, committed);
     }
     return { dissection: dissectKeystrokeWire(wire), seq };
   }
 
   async sendAppMessage(groupId: string, id: string, text: string, ts: number): Promise<boolean> {
-    if (!this.isLive()) return false;
+    if (!this.isLive(groupId)) return false;
     const epoch = this.getEpoch(groupId);
     const keys = await this.keysFor(groupId, epoch);
     const sealed = await sealJson(keys.appKey, epoch, 'app', {
@@ -3720,9 +4607,9 @@ export class LiveRelayClient {
     return r.status === 200;
   }
 
-  async sendHello(): Promise<void> {
-    const g = this.focus.active ?? this.focus.general ?? 'general-console';
-    if (!this.isLive() || !this.groups.has(g)) return;
+  async sendHello(explicitGroupId?: string): Promise<void> {
+    const g = explicitGroupId ?? this.focus.active ?? this.focus.general ?? 'general-console';
+    if (!this.isLive(g) || !this.groups.has(g)) return;
     const epoch = this.getEpoch(g);
     const keys = await this.keysFor(g, epoch);
     const sealed = await sealJson(keys.appKey, epoch, 'app', {
@@ -3761,7 +4648,7 @@ export class LiveRelayClient {
 
   /** `ViewportRenderReceiptV1` — caller guarantees the 3 predicates already hold. */
   async sendReceipt(groupId: string, messageId: string, renderedAtMs: number): Promise<boolean> {
-    if (!this.isLive()) return false;
+    if (!this.isLive(groupId)) return false;
     const epoch = this.getEpoch(groupId);
     const keys = await this.keysFor(groupId, epoch);
     const body = {
@@ -3790,7 +4677,7 @@ export class LiveRelayClient {
     leafCount: number,
   ): Promise<{ ok: boolean; epoch: number; conflict: boolean }> {
     const cur = this.getEpoch(groupId);
-    if (!this.isLive()) return { ok: false, epoch: cur, conflict: false };
+    if (!this.isLive(groupId)) return { ok: false, epoch: cur, conflict: false };
     const keys = await this.keysFor(groupId, cur);
     const next = cur + 1;
     const sealed = await sealJson(keys.appKey, cur, 'commit', {
@@ -3818,10 +4705,10 @@ export class LiveRelayClient {
     if (packets.length === 0) return false;
     const epoch = this.getEpoch(groupId);
     const sentDirect = this.directTransport ? this.directTransport.sendSframeDirect(groupId, epoch, packets) : 0;
-    if (sentDirect > 0 && this.directTransport?.allKnownPeersConnected()) {
+    if (sentDirect > 0 && this.peersOpenForGroup(groupId, 'swarm')) {
       return true;
     }
-    if (!this.isLive()) return sentDirect > 0;
+    if (!this.isLive(groupId)) return sentDirect > 0;
     // Real-time media over HTTP: at most ONE publish in flight. On a slow link we DROP the
     // stale batch instead of queueing it, so relay-fallback latency can never snowball.
     if (this.sframeRelayInFlight >= 1) {
@@ -3850,19 +4737,23 @@ export class LiveRelayClient {
 
   /**
    * Phase 9/10: publish an encrypted workspace/friend-inbox/call control payload. Carried inside a normal
-   * `mls_app_msg` AES-256-GCM ciphertext (`_ctrl` field) so the blind relay routes it natively.
+   * `mls_app_msg` AES-256-GCM ciphertext (`_ctrl` field) so the blind relay routes it natively, AND
+   * delivered DataChannel-first over `nt98-ctrl` whenever WebRTC peers are connected!
    */
   async sendControlMessage(
     groupId: string,
     payload: WorkspaceControlPayload,
-    opts?: { keepalive?: boolean },
+    opts?: { keepalive?: boolean; forceRelay?: boolean },
   ): Promise<boolean> {
-    if (!this.isLive() || !isWorkspaceControlPayload(payload)) return false;
+    if (!isWorkspaceControlPayload(payload)) return false;
+    const slotLive = this.isLive(groupId);
+    const p2pOpen = (this.directTransport?.connectedPeerCount() ?? 0) > 0;
+    if (!slotLive && !p2pOpen) return false;
     if (isWorkspaceControlGroup(groupId) && !this.groups.has(groupId)) {
       this.ensureControlGroup(groupId.slice(WS_CTRL_PREFIX.length));
     } else if (isFriendInboxGroup(groupId) && !this.groups.has(groupId)) {
       this.groups.set(groupId, { epoch: WS_CTRL_EPOCH, workspaceId: groupId });
-      if (this.isLive()) void this.refreshSubscription();
+      this.scheduleGroupSlotRefresh(groupId);
     }
     if (!this.groups.has(groupId)) return false;
     let body: WorkspaceControlPayload = payload;
@@ -3879,8 +4770,10 @@ export class LiveRelayClient {
     try {
       const epoch = this.getEpoch(groupId);
       const keys = await this.keysFor(groupId, epoch);
+      const ctrlId = `ctrl-${toHex(randomBytes(6))}`;
+      this.rememberControlId(ctrlId);
       const sealed = await sealJson(keys.appKey, epoch, 'app', {
-        id: `ctrl-${toHex(randomBytes(6))}`,
+        id: ctrlId,
         ch: groupId,
         from: this.handle,
         leaf: this.wireLeaf,
@@ -3889,15 +4782,37 @@ export class LiveRelayClient {
         hello: true, // legacy clients: harmless presence ping, never a rendered message
         _ctrl: body,
       });
+
+      const canOffloadDirect = !isFriendInboxGroup(groupId) && !opts?.keepalive;
+      const sentDirect =
+        canOffloadDirect && this.directTransport?.sendControlDirect
+          ? this.directTransport.sendControlDirect(groupId, epoch, sealed)
+          : 0;
+
+      // DataChannel-first presence heartbeat offload: zero HTTP `POST /v1/blind/publish` burned while P2P `nt98-ctrl` is open
+      if (
+        payload._ctrl === 'presence_announce' &&
+        !opts?.forceRelay &&
+        !opts?.keepalive &&
+        sentDirect > 0 &&
+        this.peersOpenForGroup(groupId, 'ctrl')
+      ) {
+        return true;
+      }
+
+      if (!slotLive) {
+        return sentDirect > 0;
+      }
+
       const r = await this.publishRaw(groupId, 'mls_app_msg', epoch, epoch, sealed, { no_replay: true }, opts);
-      return r.status === 200;
+      return r.status === 200 || sentDirect > 0;
     } catch {
       return false;
     }
   }
 
   async sendP2pControl(groupId: string, msg: P2pControlMsg): Promise<boolean> {
-    if (!this.isLive()) return false;
+    if (!this.isLive(groupId)) return false;
     const epoch = this.getEpoch(groupId);
     const keys = await this.keysFor(groupId, epoch);
     const sealed = await sealJson(keys.appKey, epoch, 'p2p', msg);
@@ -3909,7 +4824,8 @@ export class LiveRelayClient {
     for (const k of [...this.directChunkInbox.keys()]) {
       if (k.startsWith(`${transferId}:`)) this.directChunkInbox.delete(k);
     }
-    if (!this.isLive()) return false;
+    this.transferRelayUrls.delete(transferId);
+    if (!this.isLive(groupId)) return false;
     const epoch = this.getEpoch(groupId);
     const keys = await this.keysFor(groupId, epoch);
     const sealed = await sealJson(keys.appKey, epoch, 'p2p', {
@@ -3926,16 +4842,18 @@ export class LiveRelayClient {
     groupId: string,
     p: { transferId: string; index: number; total: number; baoHex: string; sealed: Uint8Array },
   ): Promise<boolean> {
-    // Prefer direct P2P encrypted DataChannel ("nt98-p2p-swarm") when all peers are connected
-    if (this.directTransport && this.directTransport.allKnownPeersConnected()) {
+    // Prefer direct P2P encrypted DataChannel ("nt98-p2p-swarm") when all known peers for this group are connected
+    if (this.directTransport && this.peersOpenForGroup(groupId, 'swarm')) {
       const directDelivered = this.directTransport.sendP2pChunkDirect(groupId, p);
       if (directDelivered > 0) return true;
     }
-    if (!this.isLive() || !this.base) return false;
+    const targetBase = this.effectiveRelayUrlForGroup(groupId);
+    if (!targetBase) return false;
+    this.transferRelayUrls.set(p.transferId, targetBase);
     const epoch = this.getEpoch(groupId);
     const keys = await this.keysFor(groupId, epoch);
     try {
-      const res = await fetch(`${this.base}/v1/blind/p2p-chunk`, {
+      const res = await fetch(`${targetBase}/v1/blind/p2p-chunk`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -3957,6 +4875,7 @@ export class LiveRelayClient {
   async fetchP2pChunk(
     transferId: string,
     index: number,
+    groupId?: string,
   ): Promise<{ sealed: Uint8Array; baoHex: string } | null> {
     const directKey = `${transferId}:${index}`;
     const fromDirect = this.directChunkInbox.get(directKey);
@@ -3964,22 +4883,42 @@ export class LiveRelayClient {
       this.directChunkInbox.delete(directKey);
       return fromDirect;
     }
-    if (!this.base) return null;
-    const j = await fetchJson<{ ciphertext_b64: string; bao_hash_hex: string }>(
-      `${this.base}/v1/blind/p2p-chunk/${encodeURIComponent(transferId)}/${index}`,
-      8000,
-    );
-    if (!j?.ciphertext_b64) return null;
-    return { sealed: b64decode(j.ciphertext_b64), baoHex: j.bao_hash_hex };
+    const candidateBases: string[] = [];
+    const recorded = this.transferRelayUrls.get(transferId);
+    if (recorded) candidateBases.push(recorded);
+    if (groupId) {
+      const gUrl = this.effectiveRelayUrlForGroup(groupId);
+      if (gUrl && !candidateBases.includes(gUrl)) candidateBases.push(gUrl);
+    }
+    if (this.base && !candidateBases.includes(this.base)) candidateBases.push(this.base);
+    for (const slot of this.extraSlots.values()) {
+      if (slot.mode === 'LIVE' && !candidateBases.includes(slot.relayUrl)) {
+        candidateBases.push(slot.relayUrl);
+      }
+    }
+    for (const baseUrl of candidateBases) {
+      const j = await fetchJson<{ ciphertext_b64: string; bao_hash_hex: string }>(
+        `${baseUrl}/v1/blind/p2p-chunk/${encodeURIComponent(transferId)}/${index}`,
+        8000,
+      );
+      if (j?.ciphertext_b64) {
+        this.transferRelayUrls.set(transferId, baseUrl);
+        return { sealed: b64decode(j.ciphertext_b64), baoHex: j.bao_hash_hex };
+      }
+    }
+    return null;
   }
 
-  async deleteP2pTransfer(transferId: string): Promise<void> {
+  async deleteP2pTransfer(transferId: string, groupId?: string): Promise<void> {
     for (const k of [...this.directChunkInbox.keys()]) {
       if (k.startsWith(`${transferId}:`)) this.directChunkInbox.delete(k);
     }
-    if (!this.base) return;
+    const recorded = this.transferRelayUrls.get(transferId);
+    this.transferRelayUrls.delete(transferId);
+    const targetUrl = recorded ?? (groupId ? this.effectiveRelayUrlForGroup(groupId) : this.base);
+    if (!targetUrl) return;
     try {
-      await fetch(`${this.base}/v1/blind/p2p-transfer/${encodeURIComponent(transferId)}`, { method: 'DELETE' });
+      await fetch(`${targetUrl}/v1/blind/p2p-transfer/${encodeURIComponent(transferId)}`, { method: 'DELETE' });
     } catch {
       /* already purged */
     }
@@ -3991,7 +4930,7 @@ export class LiveRelayClient {
   }
 
   async sendRbacProposal(groupId: string, actor: string, action: AclAction): Promise<boolean> {
-    if (!this.isLive()) return false;
+    if (!this.isLive(groupId)) return false;
     const epoch = this.getEpoch(groupId);
     const keys = await this.keysFor(groupId, epoch);
     const sealed = await sealJson(keys.appKey, epoch, 'rbac', { actor, action, from: this.handle, ts: Date.now() });
@@ -3999,9 +4938,17 @@ export class LiveRelayClient {
     return r.status === 200;
   }
 
-  async inspect(): Promise<RelayInspectSnapshot | null> {
-    if (!this.base) return null;
-    return fetchJson<RelayInspectSnapshot>(`${this.base}/v1/blind/inspect`, 2000);
+  async inspect(workspaceId?: string): Promise<RelayInspectSnapshot | null> {
+    let targetBase: string | null = this.base;
+    if (workspaceId) {
+      const target = this.slotTargetForWorkspace(workspaceId);
+      if (target.kind === 'extra') {
+        const slot = this.extraSlots.get(target.relayUrl);
+        targetBase = slot && slot.mode === 'LIVE' ? slot.relayUrl : null;
+      }
+    }
+    if (!targetBase) return null;
+    return fetchJson<RelayInspectSnapshot>(`${targetBase}/v1/blind/inspect`, 2000);
   }
 
   /** Expose handle lookup for media decrypt layer (leaf -> handle learned from presence). */
@@ -4048,29 +4995,36 @@ export class LiveRelayClient {
 
   /* ----- inbound dispatch ----- */
 
-  private async onEnvelopeRaw(data: string): Promise<void> {
+  private async onEnvelopeRaw(data: string, extraSlot?: ExtraRelaySlot): Promise<void> {
     let env: BlindWireEnvelope;
     try {
       env = JSON.parse(data) as BlindWireEnvelope;
     } catch {
       return;
     }
-    const groupId = this.tagMap.get(env.routing_tag_hex);
+    const map = extraSlot ? extraSlot.tagMap : this.tagMap;
+    const groupId = map.get(env.routing_tag_hex);
     if (!groupId) return;
     try {
-      await this.dispatch(groupId, env);
+      await this.dispatch(groupId, env, extraSlot);
     } catch {
       /* corrupt/unauthenticated envelopes are dropped silently (blind relay may be hostile) */
     }
   }
 
-  private async dispatch(groupId: string, env: BlindWireEnvelope): Promise<void> {
-    if (typeof env.seq === 'number' && Number.isFinite(env.seq) && env.seq > this.lastMaxSeq) {
-      this.lastMaxSeq = env.seq;
+  private async dispatch(groupId: string, env: BlindWireEnvelope, extraSlot?: ExtraRelaySlot): Promise<void> {
+    if (typeof env.seq === 'number' && Number.isFinite(env.seq)) {
+      if (extraSlot) {
+        if (env.seq > extraSlot.lastMaxSeq) extraSlot.lastMaxSeq = env.seq;
+      } else if (env.seq > this.lastMaxSeq) {
+        this.lastMaxSeq = env.seq;
+      }
     }
     const h = this.handlers;
     if (env.kind === 'p2p_chunk_ready') {
       if (env.transfer_id !== undefined && env.chunk_index !== undefined) {
+        const srcUrl = extraSlot ? extraSlot.relayUrl : this.base;
+        if (srcUrl) this.transferRelayUrls.set(env.transfer_id, srcUrl);
         h.onP2pChunkReady?.({
           groupId,
           transferId: env.transfer_id,
@@ -4082,7 +5036,10 @@ export class LiveRelayClient {
       return;
     }
     if (env.kind === 'p2p_vanish' && !env.payload_b64) {
-      if (env.transfer_id) h.onP2pVanish?.({ groupId, transferId: env.transfer_id, reason: 'relay-purge' });
+      if (env.transfer_id) {
+        this.transferRelayUrls.delete(env.transfer_id);
+        h.onP2pVanish?.({ groupId, transferId: env.transfer_id, reason: 'relay-purge' });
+      }
       return;
     }
     if (!this.epochAcceptable(groupId, env.epoch)) return;
@@ -4118,6 +5075,7 @@ export class LiveRelayClient {
         }
         if (m._ctrl !== undefined || isControlPlaneGroup(groupId)) {
           if (env.sender_nonce === this.nonce || env.replayed === true) return; // own echo or stale backlog ctrl
+          if (typeof m.id === 'string' && this.rememberControlId(m.id)) return;
           if (isWorkspaceControlPayload(m._ctrl)) h.onControlMessage?.(groupId, m._ctrl);
           return;
         }

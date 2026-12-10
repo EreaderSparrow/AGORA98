@@ -7,7 +7,7 @@
 //   * NEVER calls `ctx.storage` (`persistent_db_bytes: 0`, `disk_bytes_written: 0`)
 //   * NEVER stores raw client IP strings; rate-limiter buckets use SHA-256(boot_salt || ip)
 
-export const RELAY_VERSION = '1.2.0';
+export const RELAY_VERSION = '1.3.0';
 export const FORBIDDEN_KEYS = Object.freeze(['plaintext', 'message', 'username', 'handle', 'live_text']);
 export const ENVELOPE_KINDS = Object.freeze([
   'keystroke_dg',
@@ -138,9 +138,16 @@ function extractClientIp(request) {
   );
 }
 
-const edgeBootSalt = crypto.getRandomValues(new Uint8Array(32));
+let edgeBootSalt = null;
 const edgeRateBuckets = new Map();
 const turnCredentialsCache = new Map();
+
+function getEdgeBootSalt() {
+  if (edgeBootSalt === null) {
+    edgeBootSalt = crypto.getRandomValues(new Uint8Array(32));
+  }
+  return edgeBootSalt;
+}
 
 export function clearTurnCredentialsCache() {
   turnCredentialsCache.clear();
@@ -149,10 +156,11 @@ export function clearTurnCredentialsCache() {
 export async function allowRequest(ip, scope = 'relay', env = {}) {
   const rateBurst = parsePositiveNumber(env?.RATE_LIMIT_BURST, DEFAULT_RATE_BURST);
   const rateRefillPerSec = parsePositiveNumber(env?.RATE_LIMIT_REFILL_PER_SEC, DEFAULT_RATE_REFILL_PER_SEC);
+  const salt = getEdgeBootSalt();
   const keyBytes = textEncoder.encode(`${scope}:${ip || 'anonymous'}|b=${rateBurst}|r=${rateRefillPerSec}`);
-  const combined = new Uint8Array(edgeBootSalt.length + keyBytes.length);
-  combined.set(edgeBootSalt, 0);
-  combined.set(keyBytes, edgeBootSalt.length);
+  const combined = new Uint8Array(salt.length + keyBytes.length);
+  combined.set(salt, 0);
+  combined.set(keyBytes, salt.length);
   const bucketKey = await sha256Hex(combined);
 
   const now = Date.now();
@@ -237,7 +245,8 @@ export class Agora98BlindRelayDO {
     this.keepaliveMs = parsePositiveNumber(opts.keepaliveMs ?? this.env.KEEPALIVE_MS, DEFAULT_KEEPALIVE_MS);
 
     this.seq = 0;
-    this.subscribers = new Set(); // { tags:Set<string>, client:string, write, close, timer, closed }
+    this.subscribers = new Set(); // SSE: { tags:Set<string>, client:string, write, close, timer, closed }
+    this.wsSubscribers = new Map(); // WS: ws -> { tags:Set<string>, client:string, rateId:string }
     this.highestCommitted = new Map(); // routing_tag_hex -> epoch
     this.ring = []; // opaque audit entries
     this.seenTags = new Map(); // routing_tag_hex -> last seq
@@ -254,6 +263,47 @@ export class Agora98BlindRelayDO {
       plaintext_rejections: 0,
       p2p_purges: 0,
     };
+
+    // Configure zero-wake Hibernation auto-response for client keepalive pings when available.
+    const AutoPairCtor = this.env?.WebSocketRequestResponsePair ?? globalThis.WebSocketRequestResponsePair;
+    if (typeof this.ctx?.setWebSocketAutoResponse === 'function' && typeof AutoPairCtor === 'function') {
+      try {
+        this.ctx.setWebSocketAutoResponse(new AutoPairCtor('{"op":"ping"}', '{"event":"pong","ok":true}'));
+      } catch {
+        /* optional runtime optimization */
+      }
+    }
+  }
+
+  getWsEntries() {
+    const entries = new Map();
+    for (const [ws, meta] of this.wsSubscribers.entries()) {
+      if (ws?.readyState === 2 || ws?.readyState === 3) {
+        this.wsSubscribers.delete(ws);
+        continue;
+      }
+      entries.set(ws, meta);
+    }
+    if (typeof this.ctx?.getWebSockets === 'function') {
+      try {
+        for (const ws of this.ctx.getWebSockets()) {
+          if (entries.has(ws) || ws?.readyState === 2 || ws?.readyState === 3) continue;
+          const att = typeof ws.deserializeAttachment === 'function' ? ws.deserializeAttachment() : null;
+          const rawTags = Array.isArray(att?.tags) ? att.tags : [];
+          const cleanTags = rawTags.filter((t) => typeof t === 'string' && TAG_RE.test(t));
+          const meta = {
+            tags: new Set(cleanTags),
+            client: typeof att?.client === 'string' ? att.client.slice(0, 128) : '',
+            rateId: typeof att?.rateId === 'string' ? att.rateId : 'ws-hibernated',
+          };
+          this.wsSubscribers.set(ws, meta);
+          entries.set(ws, meta);
+        }
+      } catch {
+        /* ignore if mock ctx does not implement getWebSockets */
+      }
+    }
+    return entries;
   }
 
   async allowRequest(requestOrIp, scope = 'relay') {
@@ -315,13 +365,32 @@ export class Agora98BlindRelayDO {
   }
 
   fanout(env) {
-    const frame = `id: ${env.seq}\nevent: envelope\ndata: ${JSON.stringify(env)}\n\n`;
+    const sseFrame = `id: ${env.seq}\nevent: envelope\ndata: ${JSON.stringify(env)}\n\n`;
+    let wsFrame = null;
     let delivered = 0;
     for (const sub of this.subscribers) {
       if (sub.closed) continue;
       if (sub.tags.has(env.routing_tag_hex) && sub.client !== env.sender_nonce) {
-        sub.write(frame);
+        sub.write(sseFrame);
         delivered++;
+      }
+    }
+    for (const [ws, meta] of this.getWsEntries().entries()) {
+      if (meta.tags.has(env.routing_tag_hex) && meta.client !== env.sender_nonce) {
+        if (wsFrame === null) {
+          wsFrame = JSON.stringify({ event: 'envelope', id: env.seq, data: env });
+        }
+        try {
+          ws.send(wsFrame);
+          delivered++;
+        } catch {
+          this.wsSubscribers.delete(ws);
+          try {
+            ws.close(1011, 'send failed');
+          } catch {
+            /* ignore */
+          }
+        }
       }
     }
     return delivered;
@@ -371,14 +440,17 @@ export class Agora98BlindRelayDO {
 
   healthPayload() {
     const c = this.counters;
+    const wsCount = this.getWsEntries().size;
     return {
       ok: true,
       service: 'nt98-blind-relay',
       runtime: 'cloudflare-workers-do',
       version: RELAY_VERSION,
+      websocket_hibernation: true,
       zero_plaintext_storage: true,
       zero_disk_cache_bytes: 0,
-      active_subscribers: this.subscribers.size,
+      active_subscribers: this.subscribers.size + wsCount,
+      active_ws_subscribers: wsCount,
       routed_envelopes: c.routed_envelopes,
       routed_datagrams: c.routed_datagrams,
       routed_sframe_packets: c.routed_sframe_packets,
@@ -395,6 +467,9 @@ export class Agora98BlindRelayDO {
       if (!sub.closed) {
         for (const t of sub.tags) active.add(t);
       }
+    }
+    for (const meta of this.getWsEntries().values()) {
+      for (const t of meta.tags) active.add(t);
     }
     let ramBytes = 0;
     let ramChunks = 0;
@@ -421,36 +496,33 @@ export class Agora98BlindRelayDO {
     };
   }
 
-  async handlePublish(request) {
-    const { body: b, error } = await this.readValidatedJson(request);
-    if (error) return error;
-
+  async processPublishObject(b) {
     if (typeof b.routing_tag_hex !== 'string' || !TAG_RE.test(b.routing_tag_hex)) {
-      return errorResponse(400, 'INVALID_ROUTING_TAG');
+      return { ok: false, status: 400, error: 'INVALID_ROUTING_TAG' };
     }
     if (typeof b.sender_nonce !== 'string' || b.sender_nonce.length < 1 || b.sender_nonce.length > 128) {
-      return errorResponse(400, 'INVALID_SENDER_NONCE');
+      return { ok: false, status: 400, error: 'INVALID_SENDER_NONCE' };
     }
     if (!ENVELOPE_KINDS.includes(b.kind)) {
-      return errorResponse(400, 'UNKNOWN_KIND');
+      return { ok: false, status: 400, error: 'UNKNOWN_KIND' };
     }
     if (!Number.isSafeInteger(b.epoch) || b.epoch < 0) {
-      return errorResponse(400, 'INVALID_EPOCH');
+      return { ok: false, status: 400, error: 'INVALID_EPOCH' };
     }
 
     const payloadBytes = decodeBase64(b.payload_b64);
     if (!payloadBytes) {
-      return errorResponse(400, 'INVALID_PAYLOAD_B64');
+      return { ok: false, status: 400, error: 'INVALID_PAYLOAD_B64' };
     }
     if (payloadBytes.byteLength > MAX_PAYLOAD_BYTES) {
-      return errorResponse(413, 'PAYLOAD_TOO_LARGE');
+      return { ok: false, status: 413, error: 'PAYLOAD_TOO_LARGE' };
     }
 
     if (b.kind === 'mls_commit') {
       const cur = this.highestCommitted.get(b.routing_tag_hex);
       if (cur !== undefined && b.epoch <= cur) {
         this.counters.cas_epoch_conflicts_rejected++;
-        return errorResponse(409, 'CAS_EPOCH_CONFLICT', { current_epoch: cur });
+        return { ok: false, status: 409, error: 'CAS_EPOCH_CONFLICT', extra: { current_epoch: cur } };
       }
       this.highestCommitted.delete(b.routing_tag_hex);
       this.highestCommitted.set(b.routing_tag_hex, b.epoch);
@@ -498,7 +570,17 @@ export class Agora98BlindRelayDO {
 
     await this.recordAudit(env, payloadBytes.byteLength, payloadBytes);
     const deliveredTo = this.fanout(env);
-    return jsonResponse(200, { ok: true, seq: env.seq, delivered_to: deliveredTo });
+    return { ok: true, seq: env.seq, delivered_to: deliveredTo };
+  }
+
+  async handlePublish(request) {
+    const { body: b, error } = await this.readValidatedJson(request);
+    if (error) return error;
+    const res = await this.processPublishObject(b);
+    if (!res.ok) {
+      return errorResponse(res.status, res.error, res.extra ?? {});
+    }
+    return jsonResponse(200, { ok: true, seq: res.seq, delivered_to: res.delivered_to });
   }
 
   async handleP2pChunk(request) {
@@ -650,6 +732,237 @@ export class Agora98BlindRelayDO {
     });
   }
 
+  /**
+   * Durable Object WebSocket Hibernation upgrade (`GET /v1/blind/ws?tags=...&client=...&replay=1`).
+   * Uses `ctx.acceptWebSocket` + `serializeAttachment` (0 `ctx.storage` calls -> `persistent_db_bytes: 0`),
+   * earning Cloudflare's 20:1 WebSocket message billing discount and 0 idle request burn.
+   */
+  async handleWebSocketUpgrade(request, url) {
+    const upgradeHeader = (request?.headers?.get?.('upgrade') ?? '').toLowerCase();
+    if (upgradeHeader !== 'websocket') {
+      return errorResponse(426, 'UPGRADE_REQUIRED');
+    }
+    const tagsParam = url.searchParams.get('tags') ?? '';
+    const tags = tagsParam
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (!tags.length || tags.length > MAX_SSE_TAGS || !tags.every((t) => TAG_RE.test(t))) {
+      return errorResponse(400, 'INVALID_TAGS');
+    }
+
+    const PairCtor = this.env?.WebSocketPair ?? globalThis.WebSocketPair;
+    if (typeof PairCtor !== 'function') {
+      return errorResponse(426, 'WEBSOCKET_UPGRADE_UNAVAILABLE');
+    }
+
+    const client = (url.searchParams.get('client') ?? '').slice(0, 128);
+    const excludeClient = client || (url.searchParams.get('exclude') ?? '').slice(0, 128);
+    const sinceQuery = Number(url.searchParams.get('since') ?? 0);
+    const sinceSeq = Number.isFinite(sinceQuery) && sinceQuery > 0 ? Math.floor(sinceQuery) : 0;
+    const ipBytes = textEncoder.encode(extractClientIp(request));
+    const saltedRateInput = new Uint8Array(this.bootSalt.length + ipBytes.length);
+    saltedRateInput.set(this.bootSalt, 0);
+    saltedRateInput.set(ipBytes, this.bootSalt.length);
+    const rateId = await sha256Hex(saltedRateInput);
+
+    const pair = new PairCtor();
+    const clientWs = pair[0];
+    const serverWs = pair[1];
+
+    if (typeof this.ctx?.acceptWebSocket === 'function') {
+      this.ctx.acceptWebSocket(serverWs, tags.slice(0, 16));
+    } else if (typeof serverWs.accept === 'function') {
+      serverWs.accept();
+      serverWs.addEventListener?.('message', (ev) => {
+        void this.webSocketMessage(serverWs, ev.data);
+      });
+      serverWs.addEventListener?.('close', () => {
+        void this.webSocketClose(serverWs);
+      });
+      serverWs.addEventListener?.('error', () => {
+        void this.webSocketError(serverWs);
+      });
+    }
+
+    const attachment = { client, tags, rateId };
+    if (typeof serverWs.serializeAttachment === 'function') {
+      serverWs.serializeAttachment(attachment);
+    }
+    this.wsSubscribers.set(serverWs, {
+      tags: new Set(tags),
+      client,
+      rateId,
+    });
+
+    try {
+      serverWs.send(JSON.stringify({ event: 'ready', data: { ok: true, hibernation: true } }));
+      if (url.searchParams.get('replay') === '1') {
+        const backlog = [];
+        for (const tag of tags) {
+          const list = this.tagReplay.get(tag);
+          if (!list) continue;
+          for (const env of list) {
+            if (env.sender_nonce !== excludeClient && env.seq > sinceSeq) backlog.push(env);
+          }
+        }
+        backlog.sort((a, b) => a.seq - b.seq);
+        for (const env of backlog) {
+          serverWs.send(
+            JSON.stringify({ event: 'envelope', id: env.seq, data: { ...env, replayed: true } }),
+          );
+        }
+      }
+    } catch {
+      /* client closed during handshake */
+    }
+
+    try {
+      return new Response(null, { status: 101, webSocket: clientWs, headers: SECURITY_HEADERS });
+    } catch {
+      const res = new Response(null, { status: 200, headers: SECURITY_HEADERS });
+      Object.defineProperty(res, 'status', { value: 101 });
+      Object.defineProperty(res, 'webSocket', { value: clientWs });
+      return res;
+    }
+  }
+
+  async webSocketMessage(ws, rawMessage) {
+    const entries = this.getWsEntries();
+    let meta = entries.get(ws);
+    if (!meta) {
+      meta = { tags: new Set(), client: '', rateId: 'ws-anon' };
+      this.wsSubscribers.set(ws, meta);
+    }
+
+    const allowed = await this.allowRequest(meta.rateId, 'ws');
+    if (!allowed) {
+      try {
+        ws.send(JSON.stringify({ event: 'error', status: 429, error: 'RATE_LIMITED' }));
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+
+    let rawText;
+    if (typeof rawMessage === 'string') {
+      if (textEncoder.encode(rawMessage).byteLength > MAX_BODY_BYTES) {
+        ws.send(JSON.stringify({ event: 'error', status: 413, error: 'PAYLOAD_TOO_LARGE' }));
+        return;
+      }
+      rawText = rawMessage;
+    } else if (rawMessage instanceof ArrayBuffer || ArrayBuffer.isView(rawMessage)) {
+      const view =
+        rawMessage instanceof ArrayBuffer
+          ? new Uint8Array(rawMessage)
+          : new Uint8Array(rawMessage.buffer, rawMessage.byteOffset, rawMessage.byteLength);
+      if (view.byteLength > MAX_BODY_BYTES) {
+        ws.send(JSON.stringify({ event: 'error', status: 413, error: 'PAYLOAD_TOO_LARGE' }));
+        return;
+      }
+      rawText = textDecoder.decode(view);
+    } else {
+      ws.send(JSON.stringify({ event: 'error', status: 400, error: 'INVALID_BODY' }));
+      return;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      ws.send(JSON.stringify({ event: 'error', status: 400, error: 'INVALID_JSON' }));
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      ws.send(JSON.stringify({ event: 'error', status: 400, error: 'INVALID_BODY' }));
+      return;
+    }
+
+    const forbidden = findForbiddenKey(parsed);
+    if (forbidden) {
+      this.counters.plaintext_rejections++;
+      ws.send(
+        JSON.stringify({
+          event: 'error',
+          status: 400,
+          error: 'PLAINTEXT_FIELD_REJECTED',
+          field: forbidden.toLowerCase(),
+        }),
+      );
+      return;
+    }
+
+    const op = typeof parsed.op === 'string' ? parsed.op : 'publish';
+    if (op === 'ping') {
+      ws.send(JSON.stringify({ event: 'pong', ok: true }));
+      return;
+    }
+    if (op === 'subscribe') {
+      const nextTags = Array.isArray(parsed.tags)
+        ? parsed.tags.map((s) => String(s ?? '').trim().toLowerCase()).filter(Boolean)
+        : [];
+      if (!nextTags.length || nextTags.length > MAX_SSE_TAGS || !nextTags.every((t) => TAG_RE.test(t))) {
+        ws.send(JSON.stringify({ event: 'error', status: 400, error: 'INVALID_TAGS' }));
+        return;
+      }
+      meta.tags = new Set(nextTags);
+      if (typeof parsed.client === 'string' && parsed.client) {
+        meta.client = parsed.client.slice(0, 128);
+      }
+      if (typeof ws.serializeAttachment === 'function') {
+        ws.serializeAttachment({ client: meta.client, tags: nextTags, rateId: meta.rateId });
+      }
+      ws.send(JSON.stringify({ event: 'subscribed', ok: true, count: nextTags.length }));
+      return;
+    }
+    if (op === 'publish') {
+      const reqId = typeof parsed.req_id === 'string' ? parsed.req_id.slice(0, 64) : undefined;
+      const res = await this.processPublishObject(parsed);
+      if (!res.ok) {
+        ws.send(
+          JSON.stringify({
+            event: 'error',
+            ...(reqId ? { req_id: reqId } : {}),
+            status: res.status,
+            error: res.error,
+            ...(res.extra ?? {}),
+          }),
+        );
+        return;
+      }
+      ws.send(
+        JSON.stringify({
+          event: 'published',
+          ...(reqId ? { req_id: reqId } : {}),
+          ok: true,
+          seq: res.seq,
+          delivered_to: res.delivered_to,
+        }),
+      );
+      return;
+    }
+    ws.send(JSON.stringify({ event: 'error', status: 400, error: 'UNKNOWN_WS_OP' }));
+  }
+
+  async webSocketClose(ws) {
+    this.wsSubscribers.delete(ws);
+    try {
+      ws.close(1000, 'closed');
+    } catch {
+      /* already closed */
+    }
+  }
+
+  async webSocketError(ws) {
+    this.wsSubscribers.delete(ws);
+    try {
+      ws.close(1011, 'error');
+    } catch {
+      /* already closed */
+    }
+  }
+
   async handleDeleteTransfer(transferId) {
     this.sweepExpiredTransfers();
     if (!ID_RE.test(transferId)) return errorResponse(404, 'TRANSFER_NOT_FOUND');
@@ -712,7 +1025,13 @@ export class Agora98BlindRelayDO {
     if (method === 'GET' && pathname === '/v1/blind/inspect') {
       return jsonResponse(200, this.inspectPayload());
     }
+    if (method === 'GET' && pathname === '/v1/blind/ws') {
+      return this.handleWebSocketUpgrade(request, url);
+    }
     if (method === 'GET' && pathname === '/v1/blind/stream') {
+      if ((request?.headers?.get?.('upgrade') ?? '').toLowerCase() === 'websocket') {
+        return this.handleWebSocketUpgrade(request, url);
+      }
       return this.handleStream(request, url);
     }
     if (method === 'POST' && pathname === '/v1/blind/publish') {

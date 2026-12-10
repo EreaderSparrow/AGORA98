@@ -12,9 +12,9 @@ cd "${ROOT_DIR}"
 DRY_RUN=false
 VISIBILITY="public"
 REPO=""
-TAG="v0.5.3"
+TAG="v0.5.4"
 SKIP_WAIT=false
-RELEASE_TITLE="AGORA98 (NT98) v0.5.3 — Modular 3-Column & Pop-Out Layout, macOS Live Video Fix & Status Bar Symmetry"
+RELEASE_TITLE="AGORA98 (NT98) v0.5.4 — macOS Live Video Fix, Column-Locked StatusBar, Dynamic Live Preview Deck & Multi-Relay WebSocket Pool"
 
 usage() {
   cat <<'EOF'

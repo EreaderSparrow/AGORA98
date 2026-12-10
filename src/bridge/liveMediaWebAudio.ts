@@ -269,6 +269,14 @@ function clampPct(val: number): number {
   return Math.max(0, Math.min(200, val));
 }
 
+async function resumeAudioContextNonBlocking(ctx: AudioContext, maxWaitMs = 220): Promise<void> {
+  if (ctx.state === 'running') return;
+  await Promise.race([
+    ctx.resume().catch(() => undefined),
+    new Promise<void>((resolve) => globalThis.setTimeout(resolve, maxWaitMs)),
+  ]);
+}
+
 function createAudioContext48kOrDefault(): AudioContext {
   if (typeof globalThis === 'undefined') throw new Error('WebAudio unavailable');
   const g = globalThis as unknown as {
@@ -750,7 +758,7 @@ export async function playRetroSoundCue(
       return false;
     }
   }
-  await ctx.resume().catch(() => undefined);
+  await resumeAudioContextNonBlocking(ctx);
 
   const steps = RETRO_CUE_PATTERNS[cue];
   const master = ctx.createGain();
@@ -1621,7 +1629,7 @@ export class VoiceEngine {
     if (typeof window === 'undefined') throw new Error('WebAudio unavailable');
     const ctx = createAudioContext48kOrDefault();
     this.ctx = ctx;
-    await ctx.resume().catch(() => undefined);
+    await resumeAudioContextNonBlocking(ctx);
     if (this.speakerDeviceId && this.speakerDeviceId !== 'default') {
       await this.setSpeakerDevice(this.speakerDeviceId);
     }
@@ -1644,6 +1652,10 @@ export class VoiceEngine {
       }
       src = ctx.createMediaStreamSource(this.stream);
       this.source = 'MIC';
+      // WebKit/WKWebView permits AudioContext.resume() once active getUserMedia capture is granted
+      if (ctx.state !== 'running') {
+        void ctx.resume().catch(() => undefined);
+      }
     } catch (e) {
       if (!this.allowSyntheticFallback) {
         this.ctx = null;

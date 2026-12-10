@@ -41,6 +41,8 @@ import {
   aesGcmOpenBytes,
   aesGcmSealBytes,
   appAad,
+  b64decode,
+  b64encode,
   be32,
   be64,
   bs,
@@ -906,6 +908,8 @@ interface PeerSession {
   remoteHandle: string;
   remoteWireLeaf: number;
   groupId: string;
+  seenGroups: Set<string>;
+  seenWorkspaces: Set<string>;
   pc: RTCPeerConnection;
   ksChannel: RTCDataChannel | null;
   swarmChannel: RTCDataChannel | null;
@@ -1051,6 +1055,8 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     rxKsP2p: 0,
     txSwarmP2p: 0,
     rxSwarmP2p: 0,
+    txCtrlP2p: 0,
+    rxCtrlP2p: 0,
     signalsSent: 0,
     signalsReceived: 0,
   };
@@ -1108,7 +1114,10 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
   }
 
   private effectiveRelayBaseUrl(): string | null {
-    return this.relayBaseUrl ?? normalizeRelayUrlForIce(this.client.status?.baseUrl ?? null);
+    return (
+      this.relayBaseUrl ??
+      normalizeRelayUrlForIce(this.client.status?.socialBaseUrl ?? this.client.status?.baseUrl ?? null)
+    );
   }
 
   turnEnabled(): boolean {
@@ -1185,7 +1194,9 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
         if (session.groupId) targetGroups.add(session.groupId);
       }
       for (const grp of targetGroups) {
-        void this.sendSignal(grp, this.buildAnnouncePayload());
+        if (this.client.isLive(grp)) {
+          void this.sendSignal(grp, this.buildAnnouncePayload());
+        }
       }
     }
   }
@@ -1350,14 +1361,17 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     let connectedPeers = 0;
     let ksOpen = 0;
     let swarmOpen = 0;
+    let ctrlOpen = 0;
     const handles = new Set<string>();
 
     for (const p of this.peers.values()) {
       const ksReady = p.ksChannel?.readyState === 'open';
       const swReady = p.swarmChannel?.readyState === 'open';
+      const ctrlReady = p.ctrlChannel?.readyState === 'open';
       if (ksReady) ksOpen++;
       if (swReady) swarmOpen++;
-      if (ksReady || swReady || p.pc.connectionState === 'connected') {
+      if (ctrlReady) ctrlOpen++;
+      if (ksReady || swReady || ctrlReady || p.pc.connectionState === 'connected') {
         connectedPeers++;
         if (p.remoteHandle) handles.add(p.remoteHandle);
       }
@@ -1369,10 +1383,13 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
       peerHandles: [...handles],
       ksDataChannelsOpen: ksOpen,
       swarmDataChannelsOpen: swarmOpen,
+      ctrlDataChannelsOpen: ctrlOpen,
       txKsP2p: this.counters.txKsP2p,
       rxKsP2p: this.counters.rxKsP2p,
       txSwarmP2p: this.counters.txSwarmP2p,
       rxSwarmP2p: this.counters.rxSwarmP2p,
+      txCtrlP2p: this.counters.txCtrlP2p,
+      rxCtrlP2p: this.counters.rxCtrlP2p,
       signalsSent: this.counters.signalsSent,
       signalsReceived: this.counters.signalsReceived,
     };
@@ -2535,7 +2552,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
   }
 
   private async negotiate(session: PeerSession): Promise<void> {
-    if (!this.supported || !this.client.isLive() || session.disposed) return;
+    if (!this.supported || !this.client.isLive(session.groupId) || session.disposed) return;
     if (session.pc.signalingState === 'closed') return;
     if (session.makingOffer || session.isSettingRemoteAnswerPending || session.pc.signalingState !== 'stable') {
       session.pendingNegotiation = true;
@@ -3041,7 +3058,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
   /* ----- Auto-ICE Recovery (`pc.restartIce()` + Renegotiation Offer) ----- */
 
   private triggerIceRestart(session: PeerSession): void {
-    if (session.disposed || !this.supported || !this.client.isLive()) return;
+    if (session.disposed || !this.supported || !this.client.isLive(session.groupId)) return;
     if (session.pc.signalingState === 'closed') return;
 
     const now = Date.now();
@@ -3050,6 +3067,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     session.iceRestartCount += 1;
 
     if (session.iceRestartCount > 5) {
+      this.knownPeerNonces.delete(session.remoteNonce);
       this.disposeSession(session);
       this.peers.delete(session.remoteNonce);
       this.emitStats();
@@ -3076,11 +3094,45 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
       .finally(() => this.emitStats());
   }
 
+  private static channelOpenForKind(p: PeerSession, channel: 'ks' | 'swarm' | 'ctrl'): boolean {
+    if (channel === 'ks') return p.ksChannel?.readyState === 'open';
+    if (channel === 'swarm') return p.swarmChannel?.readyState === 'open';
+    return p.ctrlChannel?.readyState === 'open';
+  }
+
   allKnownPeersConnected(): boolean {
     if (!this.supported || this.knownPeerNonces.size === 0) return false;
+    if (this.pendingSessions.size > 0) return false;
     for (const nonce of this.knownPeerNonces) {
       const p = this.peers.get(nonce);
-      if (!p || p.ksChannel?.readyState !== 'open' || p.swarmChannel?.readyState !== 'open') {
+      if (!p || p.disposed || p.ksChannel?.readyState !== 'open' || p.swarmChannel?.readyState !== 'open') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  allKnownPeersConnectedForGroup(
+    groupId: string,
+    channel: 'ks' | 'swarm' | 'ctrl' = 'ks',
+  ): boolean {
+    if (!this.supported || this.peers.size === 0) return false;
+    if (this.pendingSessions.size > 0) return false;
+    const wsId = this.client.workspaceIdOfGroup(groupId) ?? groupId;
+    const scoped: PeerSession[] = [];
+    for (const p of this.peers.values()) {
+      if (p.disposed) continue;
+      if (p.seenGroups.has(groupId) || p.seenWorkspaces.has(wsId)) {
+        scoped.push(p);
+      }
+    }
+    if (scoped.length > 0) {
+      return scoped.every((p) => WebRtcPeerMesh.channelOpenForKind(p, channel));
+    }
+    if (this.knownPeerNonces.size === 0) return false;
+    for (const nonce of this.knownPeerNonces) {
+      const p = this.peers.get(nonce);
+      if (!p || p.disposed || !WebRtcPeerMesh.channelOpenForKind(p, channel)) {
         return false;
       }
     }
@@ -3088,21 +3140,41 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
   }
 
   onRelayConnected(groupId: string): void {
-    if (this.client.status?.baseUrl) {
-      this.setRelayBaseUrl(this.client.status.baseUrl);
+    const socialOrBase = this.client.status?.socialBaseUrl ?? this.client.status?.baseUrl;
+    if (socialOrBase) {
+      this.setRelayBaseUrl(socialOrBase);
     }
-    if (!this.supported || !this.client.isLive()) return;
     if (groupId) this.signalGroupId = groupId;
+    if (!this.supported || !this.client.isLive(this.signalGroupId)) return;
     void this.refreshIceServers();
     void this.sendSignal(this.signalGroupId, this.buildAnnouncePayload());
   }
 
   onRelayDisconnected(): void {
-    this.resetPeers();
+    // Keep already-connected P2P DataChannel / RTP sessions alive if a signaling relay restarts;
+    // only prune unconnected or failed sessions.
+    let changed = false;
+    for (const [nonce, p] of [...this.peers.entries()]) {
+      if (!WebRtcPeerMesh.sessionConnected(p)) {
+        this.knownPeerNonces.delete(nonce);
+        this.disposeSession(p);
+        this.peers.delete(nonce);
+        changed = true;
+      }
+    }
+    if (changed) this.emitStats();
   }
 
-  onPresenceHint(_handle: string, _wireLeaf: number, groupId: string): void {
-    if (!this.supported || !this.client.isLive()) return;
+  onPresenceHint(handle: string, wireLeaf: number, groupId: string): void {
+    const clean = sanitizeHandle(handle);
+    const wsId = this.client.workspaceIdOfGroup(groupId) ?? groupId;
+    for (const p of this.peers.values()) {
+      if (!p.disposed && ((clean && p.remoteHandle === clean) || (wireLeaf >= 0 && p.remoteWireLeaf === wireLeaf))) {
+        p.seenGroups.add(groupId);
+        p.seenWorkspaces.add(wsId);
+      }
+    }
+    if (!this.supported || !this.client.isLive(groupId)) return;
     const now = Date.now();
     const last = this.announceCooldown.get(groupId) ?? 0;
     if (now - last < 1500) return;
@@ -3126,7 +3198,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
 
   dispose(): void {
     liveMeshes.delete(this);
-    if (this.supported && this.client.isLive() && this.peers.size > 0) {
+    if (this.supported && this.client.isLive(this.signalGroupId) && this.peers.size > 0) {
       void this.sendSignal(this.signalGroupId, {
         v: 1,
         type: 'peer-bye',
@@ -3210,6 +3282,38 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     return sent;
   }
 
+  sendControlDirect(groupId: string, epoch: number, sealedPayload: Uint8Array): number {
+    if (!this.supported || this.peers.size === 0) return 0;
+    let jsonFrame: string | null = null;
+    let sent = 0;
+    for (const peer of this.peers.values()) {
+      const dc = peer.ctrlChannel;
+      if (!dc || dc.readyState !== 'open') continue;
+      if (dc.bufferedAmount > 65_536) continue;
+      if (!jsonFrame) {
+        jsonFrame = JSON.stringify({
+          v: 1,
+          signalKind: 'blind_ctrl',
+          type: 'blind_ctrl',
+          groupId,
+          epoch,
+          senderNonce: this.client.nonce,
+          payloadB64: b64encode(sealedPayload),
+          ts: Date.now(),
+        });
+      }
+      try {
+        dc.send(jsonFrame);
+        sent++;
+        this.counters.txCtrlP2p++;
+      } catch {
+        /* fallback to relay if channel congested/closed */
+      }
+    }
+    if (sent > 0) this.emitStats();
+    return sent;
+  }
+
   /* ----- Encrypted Signaling Over Blind Relay (`kind: 'webrtc_signal'`) ----- */
 
   onSignalEnvelope(groupId: string, epoch: number, senderNonce: string, sealedPayload: Uint8Array): void {
@@ -3222,7 +3326,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
   }
 
   private async sendSignal(groupId: string, payload: WebRtcSignalPayload): Promise<boolean> {
-    if (!this.client.isLive()) return false;
+    if (!this.client.isLive(groupId)) return false;
     try {
       const epoch = this.client.getEpoch(groupId);
       const keys = await this.client.keysFor(groupId, epoch);
@@ -3462,11 +3566,14 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     remoteWireLeaf: number,
     groupId: string,
   ): Promise<PeerSession> {
+    const wsId = this.client.workspaceIdOfGroup(groupId) ?? groupId;
     const existing = this.peers.get(remoteNonce);
     if (existing && !existing.disposed && existing.pc.connectionState !== 'closed') {
       existing.remoteHandle = remoteHandle;
       existing.remoteWireLeaf = remoteWireLeaf;
       existing.groupId = groupId;
+      existing.seenGroups.add(groupId);
+      existing.seenWorkspaces.add(wsId);
       return existing;
     }
     if (existing) {
@@ -3486,6 +3593,8 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
         remoteHandle,
         remoteWireLeaf,
         groupId,
+        seenGroups: new Set([groupId]),
+        seenWorkspaces: new Set([wsId]),
         pc,
         ksChannel: null,
         swarmChannel: null,
@@ -3617,6 +3726,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
         }
 
         if (st === 'closed') {
+          this.knownPeerNonces.delete(remoteNonce);
           this.disposeSession(session);
           this.peers.delete(remoteNonce);
           this.emitStats();
@@ -3773,14 +3883,28 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
         }
         if (!rawText) return;
         try {
-          const parsed = JSON.parse(rawText) as Partial<WebRtcSignalPayload> & {
+          const parsed = JSON.parse(rawText) as Omit<Partial<WebRtcSignalPayload>, 'signalKind' | 'type'> & {
             signalKind?: string;
             type?: string;
             tracks?: unknown;
             metaTracks?: unknown;
+            groupId?: string;
+            epoch?: number;
+            senderNonce?: string;
+            payloadB64?: string;
           };
-          this.updateRemotePeerRoomScope(session, parsed);
           const kind = parsed?.signalKind ?? parsed?.type;
+          if (kind === 'blind_ctrl') {
+            if (typeof parsed.groupId === 'string' && typeof parsed.payloadB64 === 'string') {
+              this.counters.rxCtrlP2p++;
+              const ep = typeof parsed.epoch === 'number' && parsed.epoch > 0 ? parsed.epoch : 1;
+              const sender = typeof parsed.senderNonce === 'string' && parsed.senderNonce ? parsed.senderNonce : session.remoteNonce;
+              this.client.ingestDirectControl(parsed.groupId, ep, sender, b64decode(parsed.payloadB64));
+              this.emitStats();
+            }
+            return;
+          }
+          this.updateRemotePeerRoomScope(session, parsed as Partial<WebRtcSignalPayload>);
           if (kind === 'track_meta' || kind === 'track-meta' || kind === 'room_state') {
             this.applyRemoteTrackMeta(session, parsed.tracks, parsed.metaTracks);
           } else if (kind === 'track_meta_request') {
@@ -3814,6 +3938,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
   private disposeSession(session: PeerSession): void {
     if (session.disposed) return;
     session.disposed = true;
+    this.knownPeerNonces.delete(session.remoteNonce);
     this.clearHaveLocalOfferWatchdog(session);
     this.clearZeroFrameWatchdog(session);
     if (session.disconnectTimer !== null) {

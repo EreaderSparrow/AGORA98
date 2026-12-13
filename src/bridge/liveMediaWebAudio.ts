@@ -29,12 +29,10 @@
 
 import { deviceManager } from './deviceManager';
 import {
-  be32,
   be64,
   bs,
   concatBytes,
   fromUtf8,
-  hkdfBytes,
   utf8,
 } from './liveRelayClient';
 import { isAnyWebRtcPeerMeshActive, type WebRtcPeerMesh } from './webrtcPeerMesh';
@@ -42,7 +40,16 @@ import { isAnyWebRtcPeerMeshActive, type WebRtcPeerMesh } from './webrtcPeerMesh
 export type WebRtcRelayMeshHandle = Pick<
   WebRtcPeerMesh,
   'setRelayBaseUrl' | 'turnEnabled' | 'isPeerMeshActive'
->;
+> & {
+  getLastTelemetrySnapshot?: () => {
+    totalTxKbps?: number;
+    peers?: Record<string, { txVideoBitrateKbps?: number }>;
+  } | null;
+  collectMediaStats?: () => Promise<{
+    totalTxKbps?: number;
+    peers?: Record<string, { txVideoBitrateKbps?: number }>;
+  }>;
+};
 
 /**
  * Synchronizes `relayBaseUrl` into `webrtcMesh.setRelayBaseUrl(...)` and informs
@@ -56,11 +63,15 @@ export function syncWebRtcMediaRelayUrl(
 }
 
 /* --------------------------------------------------------------------------
-   SFrame 3-epoch key ring
+   Canonical RFC 9605 §4.2 / §5.2 SFrame (AES_128_GCM_SHA256_128 = 0x0003)
+   Byte-exact with `src-tauri/src/crypto/sframe_transform.rs` & `nt98-sfud`.
    -------------------------------------------------------------------------- */
 
 export const SFRAME_RING_SIZE = 3;
-export const SFRAME_HEADER_BYTES = 20;
+export const SFRAME_EPOCH_GRACE_MS = 2500;
+export const SFRAME_CIPHER_AES_128_GCM = 0x0003;
+export const SFRAME_TAG_BYTES = 16;
+export const SFRAME_HEADER_BYTES = 20; // Legacy fixed max reference; RFC 9605 headers are 1..17B
 
 export class SFrameEpochEvicted extends Error {
   readonly epoch: number;
@@ -71,28 +82,240 @@ export class SFrameEpochEvicted extends Error {
   }
 }
 
+export function composeMlsKid(senderLeafIndex: number, mlsEpoch: number): bigint {
+  return ((BigInt(senderLeafIndex >>> 0) << 8n) | (BigInt(mlsEpoch) & 0xffn));
+}
+
+export function decomposeMlsKid(kid: bigint): { senderLeaf: number; epochLow8: number } {
+  return {
+    senderLeaf: Number((kid >> 8n) & 0xffffffffn),
+    epochLow8: Number(kid & 0xffn),
+  };
+}
+
+function minimalUint64BeLen(val: bigint): number {
+  if (val <= 0xffn) return 1;
+  if (val <= 0xffffn) return 2;
+  if (val <= 0xffffffn) return 3;
+  if (val <= 0xffffffffn) return 4;
+  if (val <= 0xffffffffffn) return 5;
+  if (val <= 0xffffffffffffn) return 6;
+  if (val <= 0xffffffffffffffn) return 7;
+  return 8;
+}
+
+export function encodeRfc9605Header(kid: bigint, ctr: bigint): Uint8Array {
+  const xBit = kid <= 7n ? 0 : 0x80;
+  const kidLen = kid <= 7n ? 0 : minimalUint64BeLen(kid);
+  const kBits = kid <= 7n ? Number(kid) : kidLen - 1;
+
+  const yBit = ctr <= 7n ? 0 : 0x08;
+  const ctrLen = ctr <= 7n ? 0 : minimalUint64BeLen(ctr);
+  const cBits = ctr <= 7n ? Number(ctr) : ctrLen - 1;
+
+  const out = new Uint8Array(1 + kidLen + ctrLen);
+  out[0] = xBit | (kBits << 4) | yBit | cBits;
+  let off = 1;
+  if (kidLen > 0) {
+    const k8 = be64(kid);
+    out.set(k8.subarray(8 - kidLen), off);
+    off += kidLen;
+  }
+  if (ctrLen > 0) {
+    const c8 = be64(ctr);
+    out.set(c8.subarray(8 - ctrLen), off);
+  }
+  return out;
+}
+
+export function decodeRfc9605Header(packet: Uint8Array): { kid: bigint; ctr: bigint; headerLen: number } {
+  if (!packet || packet.length < 1) {
+    throw new Error('Empty SFrame packet');
+  }
+  const cfg = packet[0];
+  const xExt = (cfg & 0x80) !== 0;
+  const kField = (cfg >> 4) & 0x07;
+  const yExt = (cfg & 0x08) !== 0;
+  const cField = cfg & 0x07;
+
+  let cursor = 1;
+  let kid: bigint;
+  if (!xExt) {
+    kid = BigInt(kField);
+  } else {
+    const kidLen = kField + 1;
+    if (packet.length < cursor + kidLen) {
+      throw new Error('Truncated SFrame extended KID');
+    }
+    if (packet[cursor] === 0) {
+      throw new Error('Non-canonical leading zero in SFrame KID');
+    }
+    let v = 0n;
+    for (let i = 0; i < kidLen; i++) v = (v << 8n) | BigInt(packet[cursor + i]);
+    if (v <= 7n) {
+      throw new Error('Non-canonical extended KID <= 7');
+    }
+    cursor += kidLen;
+    kid = v;
+  }
+
+  let ctr: bigint;
+  if (!yExt) {
+    ctr = BigInt(cField);
+  } else {
+    const ctrLen = cField + 1;
+    if (packet.length < cursor + ctrLen) {
+      throw new Error('Truncated SFrame extended CTR');
+    }
+    if (packet[cursor] === 0) {
+      throw new Error('Non-canonical leading zero in SFrame CTR');
+    }
+    let v = 0n;
+    for (let i = 0; i < ctrLen; i++) v = (v << 8n) | BigInt(packet[cursor + i]);
+    if (v <= 7n) {
+      throw new Error('Non-canonical extended CTR <= 7');
+    }
+    cursor += ctrLen;
+    ctr = v;
+  }
+
+  return { kid, ctr, headerLen: cursor };
+}
+
+export function computeRfc9605Nonce(baseSalt: Uint8Array, ctr: bigint | number): Uint8Array {
+  const n = new Uint8Array(baseSalt);
+  const c8 = be64(ctr);
+  for (let idx = 0; idx < 8; idx++) {
+    n[4 + idx] = n[4 + idx] ^ c8[idx];
+  }
+  return n;
+}
+
+const SFRAME_INFO_KEY = utf8('SFrame 1.0 Secret key');
+const SFRAME_INFO_SALT = utf8('SFrame 1.0 Secret salt');
+const SFRAME_SALT_PREFIX = utf8('SFrame 1.0');
+
+export async function deriveRfc9605SframeKeyAndSalt(
+  sframeBaseSecret: Uint8Array,
+  kid: bigint,
+): Promise<{ key: CryptoKey; salt: Uint8Array }> {
+  const saltInput = new Uint8Array(20);
+  saltInput.set(SFRAME_SALT_PREFIX, 0);
+  const dv = new DataView(saltInput.buffer);
+  dv.setUint16(10, SFRAME_CIPHER_AES_128_GCM, false);
+  dv.setBigUint64(12, kid, false);
+
+  const prkKey = await crypto.subtle.importKey('raw', bs(sframeBaseSecret), 'HKDF', false, ['deriveBits']);
+  const [keyBits, saltBits] = await Promise.all([
+    crypto.subtle.deriveBits(
+      { name: 'HKDF', hash: 'SHA-256', salt: bs(saltInput), info: bs(SFRAME_INFO_KEY) },
+      prkKey,
+      128,
+    ),
+    crypto.subtle.deriveBits(
+      { name: 'HKDF', hash: 'SHA-256', salt: bs(saltInput), info: bs(SFRAME_INFO_SALT) },
+      prkKey,
+      96,
+    ),
+  ]);
+  const key = await crypto.subtle.importKey('raw', keyBits, 'AES-GCM', false, ['encrypt', 'decrypt']);
+  return { key, salt: new Uint8Array(saltBits) };
+}
+
+export class SFrameReplayWindow {
+  private highestCtr: bigint | null = null;
+  private windowBits = 0n;
+
+  check(ctr: bigint): void {
+    if (this.highestCtr === null) return;
+    if (ctr <= this.highestCtr) {
+      const delta = this.highestCtr - ctr;
+      if (delta >= 64n) {
+        throw new Error(`SFrame ctr ${ctr} outside 64-frame replay window`);
+      }
+      if ((this.windowBits & (1n << delta)) !== 0n) {
+        throw new Error(`Duplicate replayed SFrame ctr ${ctr}`);
+      }
+    }
+  }
+
+  recordAuthenticated(ctr: bigint): void {
+    if (this.highestCtr === null) {
+      this.highestCtr = ctr;
+      this.windowBits = 1n;
+      return;
+    }
+    if (ctr > this.highestCtr) {
+      const shift = ctr - this.highestCtr;
+      this.windowBits = shift >= 64n ? 1n : ((this.windowBits << shift) | 1n) & ((1n << 64n) - 1n);
+      this.highestCtr = ctr;
+      return;
+    }
+    const delta = this.highestCtr - ctr;
+    if (delta < 64n) {
+      this.windowBits |= 1n << delta;
+    }
+  }
+}
+
 interface LeafKey {
   key: CryptoKey;
   salt: Uint8Array;
 }
 
+interface SFrameEpochEntry {
+  base: Uint8Array;
+  installedAtMs: number;
+  supersededAtMs: number | null;
+}
+
 export class SFrameKeyRing {
-  private bases = new Map<number, Uint8Array>();
+  private bases = new Map<number, SFrameEpochEntry>();
   private newest = -1;
   private leafKeys = new Map<string, Promise<LeafKey>>();
+  private replayWindows = new Map<string, SFrameReplayWindow>();
+  private outboundCounters = new Map<string, bigint>();
 
   install(epoch: number, base: Uint8Array): void {
-    this.bases.set(epoch, base);
-    this.newest = Math.max(this.newest, epoch);
-    for (const e of [...this.bases.keys()]) {
-      if (e <= this.newest - SFRAME_RING_SIZE) this.bases.delete(e);
+    const now = Date.now();
+    if (epoch > this.newest) {
+      for (const [e, entry] of this.bases.entries()) {
+        if (e < epoch && entry.supersededAtMs === null) {
+          entry.supersededAtMs = now;
+        }
+      }
+      this.newest = epoch;
+    }
+    this.bases.set(epoch, {
+      base,
+      installedAtMs: now,
+      supersededAtMs: epoch < this.newest ? now : null,
+    });
+    this.pruneExpired(now);
+  }
+
+  private pruneExpired(now = Date.now()): void {
+    for (const [e, entry] of [...this.bases.entries()]) {
+      const tooOldByRing = e <= this.newest - SFRAME_RING_SIZE;
+      const tooOldByGrace =
+        entry.supersededAtMs !== null && now - entry.supersededAtMs > SFRAME_EPOCH_GRACE_MS;
+      if (tooOldByRing || tooOldByGrace) {
+        this.bases.delete(e);
+      }
     }
     for (const id of [...this.leafKeys.keys()]) {
       if (!this.bases.has(Number(id.split(':')[0]))) this.leafKeys.delete(id);
     }
+    for (const id of [...this.replayWindows.keys()]) {
+      if (!this.bases.has(Number(id.split(':')[0]))) this.replayWindows.delete(id);
+    }
+    for (const id of [...this.outboundCounters.keys()]) {
+      if (!this.bases.has(Number(id.split(':')[0]))) this.outboundCounters.delete(id);
+    }
   }
 
   epochs(): number[] {
+    this.pruneExpired();
     return [...this.bases.keys()].sort((a, b) => b - a);
   }
 
@@ -101,37 +324,44 @@ export class SFrameKeyRing {
   }
 
   private keysFor(epoch: number, leaf: number): Promise<LeafKey> {
+    this.pruneExpired();
     const id = `${epoch}:${leaf}`;
     let p = this.leafKeys.get(id);
     if (!p) {
-      const base = this.bases.get(epoch);
-      if (!base) return Promise.reject(new SFrameEpochEvicted(epoch));
-      p = (async () => {
-        const m = await hkdfBytes(base, new Uint8Array(0), concatBytes(utf8('nt98-sframe-leaf'), be32(leaf)), 28);
-        const key = await crypto.subtle.importKey('raw', bs(m.subarray(0, 16)), 'AES-GCM', false, [
-          'encrypt',
-          'decrypt',
-        ]);
-        return { key, salt: m.slice(16, 28) };
-      })();
+      const entry = this.bases.get(epoch);
+      if (!entry) return Promise.reject(new SFrameEpochEvicted(epoch));
+      const kid = composeMlsKid(leaf, epoch);
+      p = deriveRfc9605SframeKeyAndSalt(entry.base, kid).catch((err) => {
+        this.leafKeys.delete(id);
+        throw err;
+      });
       this.leafKeys.set(id, p);
     }
     return p;
   }
 
-  private static nonce(salt: Uint8Array, ctr: number): Uint8Array {
-    const n = new Uint8Array(salt);
-    const c8 = be64(ctr);
-    for (let i = 0; i < 8; i++) n[4 + i] ^= c8[i];
-    return n;
+  private static nonce(salt: Uint8Array, ctr: number | bigint): Uint8Array {
+    return computeRfc9605Nonce(salt, ctr);
   }
 
-  async encrypt(epoch: number, leaf: number, ctr: number, payload: Uint8Array): Promise<Uint8Array> {
+  async encrypt(epoch: number, leaf: number, ctr: number | undefined, payload: Uint8Array): Promise<Uint8Array> {
+    const outKey = `${epoch}:${leaf}`;
+    const prevCtr = this.outboundCounters.get(outKey);
+    const useCtr =
+      typeof ctr === 'number' && Number.isFinite(ctr) && ctr >= 0
+        ? BigInt(Math.floor(ctr))
+        : prevCtr !== undefined
+          ? prevCtr + 1n
+          : 0n;
+    if (prevCtr === undefined || useCtr > prevCtr) {
+      this.outboundCounters.set(outKey, useCtr);
+    }
     const { key, salt } = await this.keysFor(epoch, leaf);
-    const hdr = concatBytes(be64(epoch), be32(leaf), be64(ctr));
+    const kid = composeMlsKid(leaf, epoch);
+    const hdr = encodeRfc9605Header(kid, useCtr);
     const ct = new Uint8Array(
       await crypto.subtle.encrypt(
-        { name: 'AES-GCM', iv: bs(SFrameKeyRing.nonce(salt, ctr)), additionalData: bs(hdr) },
+        { name: 'AES-GCM', iv: bs(SFrameKeyRing.nonce(salt, useCtr)), additionalData: bs(hdr) },
         key,
         bs(payload),
       ),
@@ -139,23 +369,44 @@ export class SFrameKeyRing {
     return concatBytes(hdr, ct);
   }
 
+  private resolveEpochForLow8(epochLow8: number): number | null {
+    this.pruneExpired();
+    for (const e of [...this.bases.keys()].sort((a, b) => b - a)) {
+      if ((e & 0xff) === epochLow8) return e;
+    }
+    return null;
+  }
+
   async decrypt(frame: Uint8Array): Promise<{ epoch: number; leaf: number; ctr: number; payload: Uint8Array }> {
-    if (frame.length < SFRAME_HEADER_BYTES + 16) throw new Error('SFrame too short');
-    const dv = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
-    const epoch = Number(dv.getBigUint64(0, false));
-    const leaf = dv.getUint32(8, false);
-    const ctr = Number(dv.getBigUint64(12, false));
+    const { kid, ctr, headerLen } = decodeRfc9605Header(frame);
+    if (frame.length < headerLen + SFRAME_TAG_BYTES) {
+      throw new Error('SFrame too short');
+    }
+    const { senderLeaf: leaf, epochLow8 } = decomposeMlsKid(kid);
+    const epoch = this.resolveEpochForLow8(epochLow8);
+    if (epoch === null) {
+      throw new SFrameEpochEvicted(epochLow8);
+    }
+    const winKey = `${epoch}:${leaf}`;
+    let win = this.replayWindows.get(winKey);
+    if (!win) {
+      win = new SFrameReplayWindow();
+      this.replayWindows.set(winKey, win);
+    }
+    win.check(ctr);
     const { key, salt } = await this.keysFor(epoch, leaf);
+    const hdr = frame.subarray(0, headerLen);
     const pt = await crypto.subtle.decrypt(
       {
         name: 'AES-GCM',
         iv: bs(SFrameKeyRing.nonce(salt, ctr)),
-        additionalData: bs(frame.subarray(0, SFRAME_HEADER_BYTES)),
+        additionalData: bs(hdr),
       },
       key,
-      bs(frame.subarray(SFRAME_HEADER_BYTES)),
+      bs(frame.subarray(headerLen)),
     );
-    return { epoch, leaf, ctr, payload: new Uint8Array(pt) };
+    win.recordAuthenticated(ctr);
+    return { epoch, leaf, ctr: Number(ctr), payload: new Uint8Array(pt) };
   }
 }
 
@@ -1210,7 +1461,8 @@ export class VoiceEngine {
   private sourceNode: AudioNode | null = null;
   private inputGainNode: GainNode | null = null;
   private nodes: AudioNode[] = [];
-  private oscs: OscillatorNode[] = [];
+  private oscs: AudioScheduledSourceNode[] = [];
+  private startPromise: Promise<void> | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private proc: ScriptProcessorNode | null = null;
   private sidetoneEnabled = false;
@@ -1603,6 +1855,21 @@ export class VoiceEngine {
 
   /** Must run inside a user gesture (JOIN click). */
   async start(opts?: VoiceStartOptions): Promise<void> {
+    if (this.startPromise) {
+      await this.startPromise.catch(() => undefined);
+    }
+    const run = this.startInternal(opts);
+    this.startPromise = run;
+    try {
+      await run;
+    } finally {
+      if (this.startPromise === run) {
+        this.startPromise = null;
+      }
+    }
+  }
+
+  private async startInternal(opts?: VoiceStartOptions): Promise<void> {
     if (opts) {
       if (typeof opts.deviceId === 'string') this.deviceId = opts.deviceId || 'default';
       if (typeof opts.inputGainPct === 'number') this.inputGainPct = clampPct(opts.inputGainPct);
@@ -1863,7 +2130,7 @@ export class VoiceEngine {
     lfoDepth.connect(env.gain);
     bias.start();
     lfo.start();
-    this.oscs.push(lfo);
+    this.oscs.push(bias, lfo);
     const vib = ctx.createOscillator();
     vib.frequency.value = 5.2;
     const vibDepth = ctx.createGain();
@@ -2151,8 +2418,9 @@ export class RemoteVoicePlayer {
   }
 
   getPeerLevel(handle: string): { rms: number; peak: number } {
-    const entry = this.remoteStreams.get(handle) ?? this.remoteStreams.get(normalizePeerHandleKey(handle));
-    const peerSpec = getPeerAudioGainSpec(handle);
+    const key = normalizePeerHandleKey(handle) || handle;
+    const entry = this.remoteStreams.get(key) ?? this.remoteStreams.get(handle);
+    const peerSpec = getPeerAudioGainSpec(key);
     if (!entry || this.muted || peerSpec.muted || peerSpec.volumePct === 0) return { rms: 0, peak: 0 };
     return { rms: entry.rms, peak: entry.peak };
   }
@@ -2165,6 +2433,11 @@ export class RemoteVoicePlayer {
     if (typeof sinkCtx.setSinkId === 'function') {
       try {
         await sinkCtx.setSinkId(targetId);
+        if (!this.routedToDirectDest) {
+          this.teardownSinkElement();
+          this.out.connect(this.ctx.destination);
+          this.routedToDirectDest = true;
+        }
         return true;
       } catch {
         // Fall through to HTMLAudioElement sink routing
@@ -2182,20 +2455,42 @@ export class RemoteVoicePlayer {
 
     if (typeof Audio !== 'undefined' && typeof this.ctx.createMediaStreamDestination === 'function') {
       try {
-        if (!this.sinkDest || !this.sinkAudioEl) {
-          this.out.disconnect();
+        const dest = this.sinkDest ?? this.ctx.createMediaStreamDestination();
+        const audioEl = this.sinkAudioEl ?? new Audio();
+        audioEl.autoplay = true;
+        (audioEl as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+        audioEl.srcObject = dest.stream;
+
+        const mediaEl = audioEl as MediaElementWithSinkId;
+        if (typeof mediaEl.setSinkId !== 'function') {
+          if (!this.sinkAudioEl) {
+            audioEl.pause();
+            audioEl.srcObject = null;
+          }
+          if (!this.routedToDirectDest) {
+            this.teardownSinkElement();
+            this.out.connect(this.ctx.destination);
+            this.routedToDirectDest = true;
+          }
+          return false;
+        }
+
+        await mediaEl.setSinkId(targetId);
+        if (this.routedToDirectDest) {
+          try {
+            this.out.disconnect(this.ctx.destination);
+          } catch {
+            this.out.disconnect();
+          }
           this.routedToDirectDest = false;
-          this.sinkDest = this.ctx.createMediaStreamDestination();
-          this.out.connect(this.sinkDest);
-          this.sinkAudioEl = new Audio();
-          this.sinkAudioEl.srcObject = this.sinkDest.stream;
         }
-        const mediaEl = this.sinkAudioEl as MediaElementWithSinkId;
-        if (typeof mediaEl.setSinkId === 'function') {
-          await mediaEl.setSinkId(targetId);
-          await this.sinkAudioEl.play().catch(() => undefined);
-          return true;
+        if (this.sinkDest !== dest) {
+          this.sinkDest = dest;
+          this.out.connect(dest);
         }
+        this.sinkAudioEl = audioEl;
+        await audioEl.play().catch(() => undefined);
+        return true;
       } catch {
         // Restore direct destination on failure
         this.teardownSinkElement();
@@ -2212,6 +2507,7 @@ export class RemoteVoicePlayer {
     if (this.sinkAudioEl) {
       this.sinkAudioEl.pause();
       this.sinkAudioEl.srcObject = null;
+      this.sinkAudioEl.remove?.();
       this.sinkAudioEl = null;
     }
     if (this.sinkDest) {
@@ -2226,6 +2522,7 @@ export class RemoteVoicePlayer {
 
   play(handle: string, mulaw: Uint8Array): void {
     if (this.ctx.state === 'closed') return;
+    const key = normalizePeerHandleKey(handle) || handle;
     const rawState = String(this.ctx.state ?? '');
     if (rawState === 'suspended' || rawState === 'interrupted') {
       void this.ctx
@@ -2238,20 +2535,20 @@ export class RemoteVoicePlayer {
     for (let i = 0; i < mulaw.length; i++) ch[i] = muLawToLinear(mulaw[i]) / 32768;
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
-    const peerGain = this.ensurePeerGainNode(handle);
+    const peerGain = this.ensurePeerGainNode(key);
     src.connect(peerGain);
     const now = this.ctx.currentTime;
-    let nextPlayTime = this.nextAt.get(handle) ?? 0;
+    let nextPlayTime = this.nextAt.get(key) ?? 0;
     if (nextPlayTime < now + 0.02) nextPlayTime = now + REMOTE_VOICE_PRIME_LEAD_S;
     if (nextPlayTime - now > REMOTE_VOICE_MAX_LEAD_S) {
-      this.stopScheduled(handle);
+      this.stopScheduled(key);
       nextPlayTime = now + REMOTE_VOICE_RESYNC_LEAD_S;
       this.resyncs++;
     }
-    let set = this.scheduled.get(handle);
+    let set = this.scheduled.get(key);
     if (!set) {
       set = new Set();
-      this.scheduled.set(handle, set);
+      this.scheduled.set(key, set);
     }
     const live = set;
     live.add(src);
@@ -2259,7 +2556,7 @@ export class RemoteVoicePlayer {
       live.delete(src);
     };
     src.start(nextPlayTime);
-    this.nextAt.set(handle, nextPlayTime + buf.duration);
+    this.nextAt.set(key, nextPlayTime + buf.duration);
   }
 
   /** Number of latency-cap resyncs performed (diagnostics). */
@@ -2268,7 +2565,8 @@ export class RemoteVoicePlayer {
   }
 
   private stopScheduled(handle: string): void {
-    const set = this.scheduled.get(handle);
+    const key = normalizePeerHandleKey(handle) || handle;
+    const set = this.scheduled.get(key);
     if (!set) return;
     for (const s of set) {
       try {
@@ -2332,7 +2630,8 @@ export class RemoteVoicePlayer {
     stream: MediaStream,
     onLevel?: (rms: number, peak: number) => void,
   ): void {
-    this.detachRemoteStream(handle);
+    const key = normalizePeerHandleKey(handle) || handle;
+    this.detachRemoteStream(key);
     if (this.ctx.state === 'closed' || typeof this.ctx.createMediaStreamSource !== 'function') return;
     if (stream.getAudioTracks().length === 0) return;
 
@@ -2348,14 +2647,26 @@ export class RemoteVoicePlayer {
 
     let el: HTMLAudioElement | null = null;
     if (typeof Audio !== 'undefined') {
-      // Chromium only pulls remote WebRTC audio into WebAudio while a media element consumes it.
+      // Chromium/Android WebView only pulls remote WebRTC audio into WebAudio while an attached media element plays it.
       el = new Audio();
+      el.autoplay = true;
+      (el as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
       el.muted = true;
+      if (el.style) {
+        el.style.display = 'none';
+      }
       el.srcObject = stream;
+      if (typeof document !== 'undefined' && document.body && typeof document.body.appendChild === 'function') {
+        try {
+          document.body.appendChild(el);
+        } catch {
+          /* ignore mock DOM restriction */
+        }
+      }
       void el.play().catch(() => undefined);
     }
 
-    const peerGain = this.ensurePeerGainNode(handle);
+    const peerGain = this.ensurePeerGainNode(key);
     const node = this.ctx.createMediaStreamSource(stream);
     node.connect(peerGain);
 
@@ -2369,7 +2680,7 @@ export class RemoteVoicePlayer {
       peerGain.connect(analyser);
     }
 
-    this.remoteStreams.set(handle, {
+    this.remoteStreams.set(key, {
       stream,
       node,
       peerGain,
@@ -2384,7 +2695,8 @@ export class RemoteVoicePlayer {
   }
 
   detachRemoteStream(handle: string): void {
-    const cur = this.remoteStreams.get(handle);
+    const key = normalizePeerHandleKey(handle) || handle;
+    const cur = this.remoteStreams.get(key) ?? this.remoteStreams.get(handle);
     if (!cur) return;
     setStreamWebAudioPumpRunning(cur.stream, false);
     try {
@@ -2403,8 +2715,10 @@ export class RemoteVoicePlayer {
     if (cur.el) {
       cur.el.pause();
       cur.el.srcObject = null;
+      cur.el.remove?.();
     }
-    this.remoteStreams.delete(handle);
+    this.remoteStreams.delete(key);
+    if (key !== handle) this.remoteStreams.delete(handle);
     if (this.remoteStreams.size === 0) {
       this.stopMeterLoop();
     }
@@ -2851,6 +3165,9 @@ export class ScreenShareEngine {
     return stream;
   }
 
+  private lastMeasuredBitrateKbps = 0;
+  private statsCollectInFlight = false;
+
   private tickStats(fallbackWidth: number, fallbackHeight: number): void {
     const now = performance.now();
     const dt = (now - this.lastStatAt) / 1000;
@@ -2861,7 +3178,53 @@ export class ScreenShareEngine {
     const width = (this.video && this.video.videoWidth > 0 ? this.video.videoWidth : this.canvas?.width) ?? fallbackWidth;
     const height =
       (this.video && this.video.videoHeight > 0 ? this.video.videoHeight : this.canvas?.height) ?? fallbackHeight;
-    this.ev.onStats({ measuredFps: frames / dt, bitrateKbps: 0, width, height });
+
+    const readCachedKbps = (): number => {
+      const snap = this.webrtcMesh?.getLastTelemetrySnapshot?.();
+      if (!snap) return this.lastMeasuredBitrateKbps;
+      let videoTx = 0;
+      if (snap.peers) {
+        for (const p of Object.values(snap.peers)) {
+          if (typeof p?.txVideoBitrateKbps === 'number' && Number.isFinite(p.txVideoBitrateKbps)) {
+            videoTx += p.txVideoBitrateKbps;
+          }
+        }
+      }
+      if (videoTx > 0) return Number(videoTx.toFixed(1));
+      if (typeof snap.totalTxKbps === 'number' && Number.isFinite(snap.totalTxKbps)) {
+        return Number(snap.totalTxKbps.toFixed(1));
+      }
+      return this.lastMeasuredBitrateKbps;
+    };
+
+    this.lastMeasuredBitrateKbps = readCachedKbps();
+    if (!this.statsCollectInFlight && typeof this.webrtcMesh?.collectMediaStats === 'function') {
+      this.statsCollectInFlight = true;
+      void this.webrtcMesh
+        .collectMediaStats()
+        .then((snap) => {
+          let videoTx = 0;
+          if (snap?.peers) {
+            for (const p of Object.values(snap.peers)) {
+              if (typeof p?.txVideoBitrateKbps === 'number' && Number.isFinite(p.txVideoBitrateKbps)) {
+                videoTx += p.txVideoBitrateKbps;
+              }
+            }
+          }
+          this.lastMeasuredBitrateKbps =
+            videoTx > 0
+              ? Number(videoTx.toFixed(1))
+              : typeof snap?.totalTxKbps === 'number' && Number.isFinite(snap.totalTxKbps)
+                ? Number(snap.totalTxKbps.toFixed(1))
+                : this.lastMeasuredBitrateKbps;
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          this.statsCollectInFlight = false;
+        });
+    }
+
+    this.ev.onStats({ measuredFps: frames / dt, bitrateKbps: this.lastMeasuredBitrateKbps, width, height });
   }
 
   private captureThumb(): void {
@@ -2906,6 +3269,8 @@ export class ScreenShareEngine {
     this.teardownCounterVideo();
     this.stream = null;
     this.canvas = null;
+    this.lastMeasuredBitrateKbps = 0;
+    this.statsCollectInFlight = false;
     this.source = 'IDLE';
   }
 }

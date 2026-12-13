@@ -90,19 +90,26 @@ function isTauriHost(): boolean {
   );
 }
 
+async function invokeTauriCommandStrict<T>(
+  cmd: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  const internals = (window as unknown as { __TAURI_INTERNALS__?: TauriInternalsLike })
+    .__TAURI_INTERNALS__;
+  if (typeof internals?.invoke === 'function') {
+    return await internals.invoke<T>(cmd, args);
+  }
+  const core = await import('@tauri-apps/api/core');
+  return await core.invoke<T>(cmd, args);
+}
+
 async function invokeTauriCommand<T>(
   cmd: string,
   args?: Record<string, unknown>,
 ): Promise<T | null> {
   if (!isTauriHost()) return null;
   try {
-    const internals = (window as unknown as { __TAURI_INTERNALS__?: TauriInternalsLike })
-      .__TAURI_INTERNALS__;
-    if (typeof internals?.invoke === 'function') {
-      return await internals.invoke<T>(cmd, args);
-    }
-    const core = await import('@tauri-apps/api/core');
-    return await core.invoke<T>(cmd, args);
+    return await invokeTauriCommandStrict<T>(cmd, args);
   } catch {
     return null;
   }
@@ -637,12 +644,6 @@ async function runAndroidNativeOtaInstall(
   });
 }
 
-function isSecurityRejectionMessage(msg: string): boolean {
-  return /sha-256|mismatch|verification failed|untrusted|rejected|invalid installer filename|tamper/i.test(
-    msg,
-  );
-}
-
 export async function installOrDownloadUpdate(
   checkResult: AppUpdateCheckResult,
   options?: { allowUnverified?: boolean; otaTimeoutMs?: number },
@@ -669,9 +670,8 @@ export async function installOrDownloadUpdate(
     };
   }
 
-  // FAIL-CLOSED INTEGRITY GATE: Never download or execute an unverified installer binary
-  // when SHA256SUMS.txt is missing or lacks an entry for `assetName`.
-  if (!isValidSha256Hex(checkResult.sha256Expected) && !allowUnverified) {
+  // FAIL-CLOSED INTEGRITY GATE: Always require a valid 64-hex SHA-256 digest before downloading or executing any installer.
+  if (!isValidSha256Hex(checkResult.sha256Expected)) {
     return {
       ok: false,
       verifiedSha256: false,
@@ -679,9 +679,7 @@ export async function installOrDownloadUpdate(
     };
   }
 
-  const expectedSha256 = isValidSha256Hex(checkResult.sha256Expected)
-    ? checkResult.sha256Expected.trim().toLowerCase()
-    : '';
+  const expectedSha256 = checkResult.sha256Expected.trim().toLowerCase();
 
   // 1. Native Android In-App Streaming OTA + SHA-256 Verifier + FileProvider PackageInstaller
   const androidBridge = getAndroidOtaBridge();
@@ -695,98 +693,90 @@ export async function installOrDownloadUpdate(
     );
   }
 
-  // 2. Native Desktop Tauri download + SHA-256 verification + OS installer launch
+  // 2. Native Desktop Tauri download + SHA-256 verification + OS installer launch (fail closed on Rust error)
   if (isTauriHost()) {
     await flushIdentityVaultBeforeUpgrade();
-    const nativeRes = await invokeTauriCommand<{ ok: boolean; pathOrAction: string }>(
-      'download_and_install_update',
-      {
-        assetUrl,
-        asset_url: assetUrl,
-        assetName,
-        asset_name: assetName,
-        expectedSha256: expectedSha256 || null,
-        expected_sha256: expectedSha256 || null,
-      },
-    );
-    if (nativeRes) {
-      if (nativeRes.ok) {
+    try {
+      const nativeRes = await invokeTauriCommandStrict<{ ok: boolean; pathOrAction: string }>(
+        'download_and_install_update',
+        {
+          assetUrl,
+          assetName,
+          expectedSha256,
+        },
+      );
+      if (nativeRes && nativeRes.ok) {
         return {
           ok: true,
-          verifiedSha256: Boolean(expectedSha256),
+          verifiedSha256: true,
           actionTaken: nativeRes.pathOrAction,
         };
       }
-      if (isSecurityRejectionMessage(nativeRes.pathOrAction)) {
-        return {
-          ok: false,
-          verifiedSha256: false,
-          actionTaken: nativeRes.pathOrAction,
-        };
-      }
-    }
-  }
-
-  // 3. Browser / Fallback mode: WebCrypto SHA-256 verified download (fail-closed on fetch/CORS/hash error!)
-  if (expectedSha256) {
-    if (typeof fetch === 'undefined' || typeof crypto === 'undefined' || !crypto.subtle) {
       return {
         ok: false,
         verifiedSha256: false,
-        actionTaken: `Aborted download for ${assetName}: WebCrypto SHA-256 verifier unavailable`,
-      };
-    }
-
-    try {
-      const res = await fetch(assetUrl);
-      if (!res.ok) {
-        return {
-          ok: false,
-          verifiedSha256: false,
-          actionTaken: `Installer download failed for ${assetName} (HTTP ${res.status})`,
-        };
-      }
-      const data = await res.arrayBuffer();
-      const digestHex = bufferToHex(await crypto.subtle.digest('SHA-256', data));
-      if (digestHex.toLowerCase() !== expectedSha256) {
-        return {
-          ok: false,
-          verifiedSha256: false,
-          actionTaken: `SHA-256 mismatch for ${assetName} (aborted download)`,
-        };
-      }
-      if (
-        typeof document !== 'undefined' &&
-        typeof Blob !== 'undefined' &&
-        typeof URL !== 'undefined' &&
-        typeof URL.createObjectURL === 'function'
-      ) {
-        const blobUrl = URL.createObjectURL(new Blob([data]));
-        triggerBrowserUrlOpen(blobUrl, assetName);
-        if (typeof window !== 'undefined') {
-          window.setTimeout(() => URL.revokeObjectURL(blobUrl), 15_000);
-        }
-      }
-      return {
-        ok: true,
-        verifiedSha256: true,
-        actionTaken: `Verified SHA-256 and downloaded ${assetName}`,
+        actionTaken: nativeRes?.pathOrAction || `Native updater rejected ${assetName}`,
       };
     } catch (err) {
       return {
         ok: false,
         verifiedSha256: false,
-        actionTaken: `Aborted unverified download for ${assetName}: ${err instanceof Error ? err.message : 'fetch failed'}`,
+        actionTaken: `Native updater failed for ${assetName}: ${err instanceof Error ? err.message : String(err)}`,
       };
     }
   }
 
-  triggerBrowserUrlOpen(assetUrl);
-  return {
-    ok: true,
-    verifiedSha256: false,
-    actionTaken: `Started unverified direct browser download for ${assetName}`,
-  };
+  // 3. Browser / Non-Tauri mode: WebCrypto SHA-256 verified download (fail-closed on fetch/CORS/hash error!)
+  if (typeof fetch === 'undefined' || typeof crypto === 'undefined' || !crypto.subtle) {
+    return {
+      ok: false,
+      verifiedSha256: false,
+      actionTaken: `Aborted download for ${assetName}: WebCrypto SHA-256 verifier unavailable`,
+    };
+  }
+
+  try {
+    const res = await fetch(assetUrl);
+    if (!res.ok) {
+      return {
+        ok: false,
+        verifiedSha256: false,
+        actionTaken: `Installer download failed for ${assetName} (HTTP ${res.status})`,
+      };
+    }
+    const data = await res.arrayBuffer();
+    const digestHex = bufferToHex(await crypto.subtle.digest('SHA-256', data));
+    if (digestHex.toLowerCase() !== expectedSha256) {
+      return {
+        ok: false,
+        verifiedSha256: false,
+        actionTaken: `SHA-256 mismatch for ${assetName} (aborted download)`,
+      };
+    }
+    if (
+      typeof document !== 'undefined' &&
+      typeof Blob !== 'undefined' &&
+      typeof URL !== 'undefined' &&
+      typeof URL.createObjectURL === 'function'
+    ) {
+      const blobUrl = URL.createObjectURL(new Blob([data]));
+      triggerBrowserUrlOpen(blobUrl, assetName);
+      if (typeof globalThis !== 'undefined') {
+        globalThis.setTimeout(() => URL.revokeObjectURL(blobUrl), 15_000);
+      }
+    }
+    return {
+      ok: true,
+      verifiedSha256: true,
+      actionTaken: `Verified SHA-256 and downloaded ${assetName}`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      verifiedSha256: false,
+      actionTaken: `Aborted unverified download for ${assetName}: ${err instanceof Error ? err.message : 'fetch failed'}`,
+    };
+  }
 }
 
 export async function setupLocalPrivateRelay(): Promise<LocalRelaySetupStatus> {

@@ -1707,19 +1707,30 @@ export function treePathNodes(leafCount: number): number {
 export interface SwarmKeys {
   transferId: string;
   chunkKey: CryptoKey;
+  legacyChunkKey: CryptoKey;
   hmacKey: CryptoKey;
 }
 
 export const P2P_CHUNK_BYTES = 128 * 1024;
 export const P2P_SLIDING_WINDOW = 16;
 
+function le64(n: number | bigint): Uint8Array {
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, BigInt(n), true);
+  return b;
+}
+
 export async function deriveSwarmKeys(keys: EpochKeys, transferId: string): Promise<SwarmKeys> {
   const swarmSecret = await exporter(keys.es, MLS_EXPORTER_LABELS.P2P_SWARM_V1, utf8(transferId), 32);
-  const chunkRaw = await hkdfBytes(swarmSecret, utf8(transferId), utf8('nt98-p2p-chunk'), 32);
-  const macRaw = await hkdfBytes(swarmSecret, EMPTY, utf8('nt98-p2p-bao-hmac'), 32);
+  const [chunkRawV2, chunkRawLegacy, macRaw] = await Promise.all([
+    hkdfBytes(swarmSecret, utf8(transferId), utf8('nt98-p2p-chunk-v2'), 32),
+    hkdfBytes(swarmSecret, utf8(transferId), utf8('nt98-p2p-chunk'), 32),
+    hkdfBytes(swarmSecret, EMPTY, utf8('nt98-p2p-bao-hmac'), 32),
+  ]);
   return {
     transferId,
-    chunkKey: await importAesKey(chunkRaw),
+    chunkKey: await importAesKey(chunkRawV2),
+    legacyChunkKey: await importAesKey(chunkRawLegacy),
     hmacKey: await crypto.subtle.importKey('raw', bs(macRaw), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']),
   };
 }
@@ -1730,33 +1741,70 @@ function chunkNonce(index: number): Uint8Array {
   return n;
 }
 
-export async function sealSwarmChunk(sk: SwarmKeys, index: number, plain: Uint8Array): Promise<Uint8Array> {
-  const aad = utf8(`nt98-p2p-swarm-v1|${sk.transferId}|${index}`);
-  return new Uint8Array(
+function p2pSwarmV2Aad(transferId: string, index: number, leafHash: Uint8Array): Uint8Array {
+  return concatBytes(utf8('nt98-p2p-swarm-v2|'), utf8(transferId), le64(index), leafHash);
+}
+
+/** Keyed Bao-style leaf hash bytes (32B): HMAC-SHA256(index || SHA-256(chunk)). */
+export async function swarmLeafHashBytes(sk: SwarmKeys, index: number, plain: Uint8Array): Promise<Uint8Array> {
+  const inner = await sha256(plain);
+  const mac = await crypto.subtle.sign('HMAC', sk.hmacKey, bs(concatBytes(be64(index), inner)));
+  return new Uint8Array(mac);
+}
+
+/** Canonical AES-256-GCM P2P chunk seal: `[32B leaf_bao_hash] || AES-256-GCM(AAD="nt98-p2p-swarm-v2|"||id||le64(idx)||leaf_hash)`. */
+export async function sealSwarmChunk(
+  sk: SwarmKeys,
+  index: number,
+  plain: Uint8Array,
+  explicitLeafHash?: Uint8Array,
+): Promise<Uint8Array> {
+  const leafHash =
+    explicitLeafHash && explicitLeafHash.length === 32
+      ? explicitLeafHash
+      : await swarmLeafHashBytes(sk, index, plain);
+  const aad = p2pSwarmV2Aad(sk.transferId, index, leafHash);
+  const ct = new Uint8Array(
     await crypto.subtle.encrypt(
       { name: 'AES-GCM', iv: bs(chunkNonce(index)), additionalData: bs(aad) },
       sk.chunkKey,
       bs(plain),
     ),
   );
+  return concatBytes(leafHash, ct);
 }
 
+/** Opens canonical v2 P2P chunk (`[32B leafHash][ct+tag]`) with legacy v1 fallback for interop. */
 export async function openSwarmChunk(sk: SwarmKeys, index: number, sealed: Uint8Array): Promise<Uint8Array> {
-  const aad = utf8(`nt98-p2p-swarm-v1|${sk.transferId}|${index}`);
+  if (sealed.length >= 32 + 16) {
+    const leafHash = sealed.subarray(0, 32);
+    const ct = sealed.subarray(32);
+    const aadV2 = p2pSwarmV2Aad(sk.transferId, index, leafHash);
+    try {
+      return new Uint8Array(
+        await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: bs(chunkNonce(index)), additionalData: bs(aadV2) },
+          sk.chunkKey,
+          bs(ct),
+        ),
+      );
+    } catch {
+      /* fall through to legacy v1 check */
+    }
+  }
+  const aadLegacy = utf8(`nt98-p2p-swarm-v1|${sk.transferId}|${index}`);
   return new Uint8Array(
     await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: bs(chunkNonce(index)), additionalData: bs(aad) },
-      sk.chunkKey,
+      { name: 'AES-GCM', iv: bs(chunkNonce(index)), additionalData: bs(aadLegacy) },
+      sk.legacyChunkKey,
       bs(sealed),
     ),
   );
 }
 
-/** Keyed Bao-style leaf hash: HMAC-SHA256(index || SHA-256(chunk)) — index-bound, plaintext-hash never exposed. */
+/** Keyed Bao-style leaf hash hex: HMAC-SHA256(index || SHA-256(chunk)) — index-bound, plaintext-hash never exposed. */
 export async function swarmLeafHashHex(sk: SwarmKeys, index: number, plain: Uint8Array): Promise<string> {
-  const inner = await sha256(plain);
-  const mac = await crypto.subtle.sign('HMAC', sk.hmacKey, bs(concatBytes(be64(index), inner)));
-  return toHex(new Uint8Array(mac));
+  return toHex(await swarmLeafHashBytes(sk, index, plain));
 }
 
 /* --------------------------------------------------------------------------
@@ -2473,6 +2521,7 @@ interface ExtraRelaySlot {
   subSig: string;
   tagMap: Map<string, string>;
   initializedTags: Set<string>;
+  tagLastSeq: Map<string, number>;
   lastMaxSeq: number;
   refreshing: boolean;
   refreshQueued: boolean;
@@ -2516,6 +2565,7 @@ export class LiveRelayClient {
   private directTransport: PeerDirectTransport | null = null;
   private directChunkInbox = new Map<string, { sealed: Uint8Array; baoHex: string }>();
   private base: string | null = null;
+  private lastConnectedPrimaryUrl: string | null = null;
   private es: EventSource | null = null;
   private primaryErrorGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private primaryConsecutivePublishFailures = 0;
@@ -2523,6 +2573,10 @@ export class LiveRelayClient {
   private readonly createdAtMs = Date.now();
   private lastMaxSeq = 0;
   private initializedTags = new Set<string>();
+  private tagLastSeq = new Map<string, number>();
+  private discoveredLookaheadEpochs = new Map<string, number>();
+  private bgTagRotationOffset = 0;
+  private pinnedPeerPubKeys = new Map<string, string>();
   private refreshing = false;
   private refreshQueued = false;
   private healthTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2536,7 +2590,7 @@ export class LiveRelayClient {
   private keyCache = new Map<string, EpochKeys>();
   private tagMap = new Map<string, string>(); // tag -> groupId (primary subscription)
   private focus: { active?: string; general?: string; voice?: string } = {};
-  private seqCounter = 0;
+  private seqCounter: number;
   private readonly receiver = new DatagramReceiver();
   private leafHandles = new Map<number, string>();
   private identityBundle: IdentityKeyBundle | null = null;
@@ -2560,9 +2614,12 @@ export class LiveRelayClient {
     this.handle = cleanHandle;
     this.rosterLeaf = rosterLeafOf(cleanHandle);
     const sessionBuf = new Uint16Array(1);
+    const seqRand = new Uint32Array(1);
     crypto.getRandomValues(sessionBuf);
+    crypto.getRandomValues(seqRand);
     this.session16 = sessionBuf[0];
-    // Wire leaf = roster leaf (hi 16) | per-tab session (lo 16) => unique stateless nonces per tab
+    // 48-bit CSPRNG entropy across (wireLeaf lo-16, 64-bit seq hi-32) eliminates 16-bit birthday nonce collisions
+    this.seqCounter = seqRand[0] * 0x10000;
     this.wireLeaf = ((this.rosterLeaf << 16) | this.session16) >>> 0;
     this.nonce = toHex(randomBytes(12));
     this.fallbackSeedHex = toHex(randomBytes(32));
@@ -3011,11 +3068,14 @@ export class LiveRelayClient {
 
   setIdentityBundle(bundle: IdentityKeyBundle): void {
     this.identityBundle = bundle;
+    if (/^[0-9a-fA-F]{64}$/.test(bundle.publicKeyHex)) {
+      this.pinPeerPublicKey(this.handle, bundle.publicKeyHex);
+    }
   }
 
   async setIdentitySeed(secretSeedHex: string): Promise<IdentityKeyBundle> {
     const bundle = await deriveIdentityKeyBundle(secretSeedHex);
-    this.identityBundle = bundle;
+    this.setIdentityBundle(bundle);
     return bundle;
   }
 
@@ -3023,8 +3083,18 @@ export class LiveRelayClient {
     return this.identityBundle;
   }
 
+  pinPeerPublicKey(handle: string, publicKeyHex: string): void {
+    const clean = sanitizeHandle(handle);
+    const hex = String(publicKeyHex ?? '').trim().toLowerCase();
+    if (!clean || !/^[0-9a-f]{64}$/.test(hex)) return;
+    this.pinnedPeerPubKeys.set(clean, hex);
+  }
+
   setWorkspaceOwner(workspaceId: string, ownerHandle: string, ownerPubKeyHex?: string): void {
     setWorkspaceOwner(workspaceId, ownerHandle, ownerPubKeyHex);
+    if (ownerPubKeyHex) {
+      this.pinPeerPublicKey(ownerHandle, ownerPubKeyHex);
+    }
   }
 
   registerWorkspace(workspaceId: string, ownerHandle?: string, ownerPubKeyHex?: string): void {
@@ -3145,6 +3215,9 @@ export class LiveRelayClient {
       this.subSig = '';
       this.lastMaxSeq = 0;
       this.initializedTags.clear();
+      this.tagLastSeq.clear();
+      this.transferRelayUrls.clear();
+      this.lastConnectedPrimaryUrl = null;
       this.base = null;
       this.directTransport?.setRelayBaseUrl?.(null);
       this.directTransport?.onRelayDisconnected();
@@ -3178,13 +3251,21 @@ export class LiveRelayClient {
     const isAndroidNative = typeof window !== 'undefined' && '__NT98_ANDROID__' in window;
     const explicitFallbackUrl = trimmed || DEFAULT_PUBLIC_RELAY_URL || (isAndroidNative ? '' : DEFAULT_RELAY_URL);
     const targetProbeUrl = explicitFallbackUrl;
+    const switchingPrimaryRelay = Boolean(
+      this.lastConnectedPrimaryUrl && explicitFallbackUrl !== this.lastConnectedPrimaryUrl,
+    );
     this.disconnectedBackoffIdx = 0;
     this.clearPrimaryTimers();
     this.es?.close();
     this.es = null;
     this.subSig = '';
-    this.lastMaxSeq = 0;
-    this.initializedTags.clear();
+    if (switchingPrimaryRelay) {
+      this.lastMaxSeq = 0;
+      this.initializedTags.clear();
+      this.tagLastSeq.clear();
+      this.transferRelayUrls.clear();
+      this.lastConnectedPrimaryUrl = null;
+    }
     this.base = null;
     this.directTransport?.setRelayBaseUrl?.(explicitFallbackUrl || null);
     this.directTransport?.onRelayDisconnected();
@@ -3469,8 +3550,7 @@ export class LiveRelayClient {
     this.es?.close();
     this.es = null;
     this.subSig = '';
-    this.lastMaxSeq = 0;
-    this.initializedTags.clear();
+    this.transferRelayUrls.clear();
     this.directTransport?.onRelayDisconnected();
   }
 
@@ -3617,10 +3697,13 @@ export class LiveRelayClient {
       return;
     }
     if (isStale()) return;
-    if (this.base !== foundUrl) {
+    if (this.lastConnectedPrimaryUrl !== foundUrl) {
       this.lastMaxSeq = 0;
       this.initializedTags.clear();
+      this.tagLastSeq.clear();
+      this.discoveredLookaheadEpochs.clear();
     }
+    this.lastConnectedPrimaryUrl = foundUrl;
     this.base = foundUrl;
     this.primaryConsecutivePublishFailures = 0;
     this.directTransport?.setRelayBaseUrl?.(foundUrl);
@@ -3785,6 +3868,9 @@ export class LiveRelayClient {
     slot.es?.close();
     slot.es = null;
     this.extraSlots.delete(relayUrl);
+    for (const [tid, url] of [...this.transferRelayUrls.entries()]) {
+      if (url === relayUrl) this.transferRelayUrls.delete(tid);
+    }
   }
 
   private neededExtraRelayUrls(): Set<string> {
@@ -3838,6 +3924,7 @@ export class LiveRelayClient {
           subSig: '',
           tagMap: new Map(),
           initializedTags: new Set(),
+          tagLastSeq: new Map(),
           lastMaxSeq: 0,
           refreshing: false,
           refreshQueued: false,
@@ -3998,8 +4085,8 @@ export class LiveRelayClient {
       }
       const sig = tags.slice().sort().join(',');
       if (!force && sig === slot.subSig && slot.es) return true;
-      const allInitialized = tags.length > 0 && tags.every((t) => slot.initializedTags.has(t));
-      const sinceSuffix = allInitialized && slot.lastMaxSeq > 0 ? `&since=${slot.lastMaxSeq}` : '';
+      const sinceSeq = this.computeSinceCursor(tags, slot.initializedTags, slot.tagLastSeq, slot.lastMaxSeq);
+      const sinceSuffix = sinceSeq > 0 ? `&since=${sinceSeq}` : '';
       const prevMap = slot.tagMap;
       const preReadyMap = new Map(prevMap);
       for (const [tag, gId] of map) preReadyMap.set(tag, gId);
@@ -4081,7 +4168,36 @@ export class LiveRelayClient {
     }
   }
 
-  /** Late-join epoch discovery: match relay `active_routing_tags` / `recent_opaque_envelopes` against E0..E0+48 without mistaking E+1 lookahead for a committed epoch. */
+  private computeSinceCursor(
+    tags: string[],
+    initializedTags: Set<string>,
+    tagLastSeq: Map<string, number>,
+    fallbackMaxSeq: number,
+  ): number {
+    if (tags.length === 0) return 0;
+    const allInitialized = tags.every((t) => initializedTags.has(t));
+    if (!allInitialized) {
+      // Only omit `since` when adding uninitialized tags; if all existing tags have per-tag cursors,
+      // replay from the minimum initialized cursor so existing tags don't flood duplicates.
+      const knownSeqs = tags
+        .filter((t) => initializedTags.has(t))
+        .map((t) => tagLastSeq.get(t) ?? 0)
+        .filter((s) => s > 0);
+      if (knownSeqs.length === 0) return 0;
+      return 0;
+    }
+    let minSeq = Infinity;
+    for (const t of tags) {
+      const s = tagLastSeq.get(t);
+      if (typeof s === 'number' && s > 0 && s < minSeq) {
+        minSeq = s;
+      }
+    }
+    if (Number.isFinite(minSeq) && minSeq > 0) return minSeq;
+    return fallbackMaxSeq > 0 ? fallbackMaxSeq : 0;
+  }
+
+  /** Late-join epoch discovery: record candidate epochs from relay snapshot for SSE replay without blind adoption. */
   private async discoverEpochs(
     baseUrl: string | null = this.base,
     filterGroup?: (groupId: string) => boolean,
@@ -4104,7 +4220,7 @@ export class LiveRelayClient {
         focusSet.has(groupId) ||
         (activeWs !== undefined && g.workspaceId === activeWs) ||
         groupId.startsWith('dm:');
-      let maxLookahead = isHotGroup ? 48 : 3;
+      let maxLookahead = isHotGroup ? 48 : 8;
       let best = g.epoch;
       for (let e = g.epoch; e <= g.epoch + maxLookahead; e++) {
         const k = await this.keysFor(groupId, e);
@@ -4114,33 +4230,37 @@ export class LiveRelayClient {
           best = e;
           continue;
         }
-        // Only adopt e > g.epoch if an envelope was actually published at `e` OR a peer is subscribing to `e + 1` lookahead
+        // Subscribe to `e` via lookahead ONLY; actual `g.epoch` adoption requires verified Ed25519 commit/message
         const nextK = await this.keysFor(groupId, e + 1);
         if (publishedTags.has(k.routeTagHex) || live.has(nextK.routeTagHex)) {
           best = e;
         }
       }
       if (best > g.epoch) {
-        g.epoch = best;
-        this.handlers.onEpoch?.(groupId, best);
+        this.discoveredLookaheadEpochs.set(groupId, best);
+      } else {
+        this.discoveredLookaheadEpochs.delete(groupId);
       }
     }
   }
 
-  /* ----- SSE subscription (<= 64 tags per relay slot; new stream opens before old one closes) ----- */
+  /* ----- SSE subscription (<= 64 tags per relay slot; prioritized head + rotating background tail) ----- */
 
   private async desiredTags(
     filterGroup?: (groupId: string) => boolean,
   ): Promise<{ tags: string[]; map: Map<string, string> }> {
     const accept = (g: string): boolean => (filterGroup ? filterGroup(g) : this.slotTargetForGroup(g).kind === 'primary');
-    const want: Array<{ g: string; e: number }> = [];
+    const priorityWant: Array<{ g: string; e: number }> = [];
+    const bgWant: Array<{ g: string; e: number }> = [];
     const f = this.focus;
-    // Focus groups + active workspace control group first so they always take top priority: E (+E+1, +E-1 for voice)
+    // Focus groups + active workspace control group first: E (+E+1, +E-1 for voice)
     for (const g of [f.active, f.general, f.voice]) {
       if (!g || !this.groups.has(g) || !accept(g)) continue;
       const e = this.getEpoch(g);
-      want.push({ g, e }, { g, e: e + 1 });
-      if (g === f.voice && e > 1) want.push({ g, e: e - 1 });
+      priorityWant.push({ g, e }, { g, e: e + 1 });
+      if (g === f.voice && e > 1) priorityWant.push({ g, e: e - 1 });
+      const disc = this.discoveredLookaheadEpochs.get(g);
+      if (disc && disc > e) priorityWant.push({ g, e: disc }, { g, e: disc + 1 });
     }
     const activeWs = f.active ? this.groups.get(f.active)?.workspaceId : undefined;
     const ownInboxId = `friend-inbox:${this.handle}`;
@@ -4158,21 +4278,22 @@ export class LiveRelayClient {
     if (activeWs) {
       const activeCtrl = workspaceControlGroupId(activeWs);
       if (this.groups.has(activeCtrl) && !isForeignFriendInbox(activeCtrl) && accept(activeCtrl)) {
-        want.push({ g: activeCtrl, e: this.getEpoch(activeCtrl) });
+        priorityWant.push({ g: activeCtrl, e: this.getEpoch(activeCtrl) });
       }
     }
     // Own friend-inbox + active server channels + accepted 1-on-1 DM ctrl/chat ahead of cold background servers
     for (const g of [ownInboxId, ownInboxCtrl]) {
-      if (this.groups.has(g) && accept(g)) want.push({ g, e: this.getEpoch(g) });
+      if (this.groups.has(g) && accept(g)) priorityWant.push({ g, e: this.getEpoch(g) });
     }
     const inboxGroups = [...this.groups.keys()].filter(
       (g) => isFriendInboxGroup(g) && !isForeignFriendInbox(g) && accept(g),
     );
-    for (const g of inboxGroups) want.push({ g, e: this.getEpoch(g) });
+    for (const g of inboxGroups) priorityWant.push({ g, e: this.getEpoch(g) });
     if (activeWs) {
       for (const [g, gs] of this.groups.entries()) {
         if (gs.workspaceId === activeWs && !isForeignFriendInbox(g) && accept(g)) {
-          want.push({ g, e: gs.epoch });
+          priorityWant.push({ g, e: gs.epoch });
+          if (!isControlPlaneGroup(g)) priorityWant.push({ g, e: gs.epoch + 1 });
         }
       }
     }
@@ -4182,29 +4303,80 @@ export class LiveRelayClient {
     const serverCtrlGroups = allCtrlGroups.filter((g) => !g.slice(WS_CTRL_PREFIX.length).startsWith('dm:'));
     const dmCtrlGroups = allCtrlGroups.filter((g) => g.slice(WS_CTRL_PREFIX.length).startsWith('dm:'));
     dmCtrlGroups.sort((a, b) => Number(this.groups.get(b)?.workspaceId === activeWs) - Number(this.groups.get(a)?.workspaceId === activeWs));
-    for (const g of dmCtrlGroups) want.push({ g, e: this.getEpoch(g) });
+    for (const g of dmCtrlGroups) priorityWant.push({ g, e: this.getEpoch(g) });
     for (const g of this.groups.keys()) {
-      if (g.startsWith('dm:') && accept(g)) want.push({ g, e: this.getEpoch(g) });
+      if (g.startsWith('dm:') && accept(g)) {
+        const e = this.getEpoch(g);
+        priorityWant.push({ g, e }, { g, e: e + 1 });
+        const disc = this.discoveredLookaheadEpochs.get(g);
+        if (disc && disc > e) priorityWant.push({ g, e: disc }, { g, e: disc + 1 });
+      }
     }
     serverCtrlGroups.sort((a, b) => Number(this.groups.get(b)?.workspaceId === activeWs) - Number(this.groups.get(a)?.workspaceId === activeWs));
-    for (const g of serverCtrlGroups) want.push({ g, e: this.getEpoch(g) });
+    for (const g of serverCtrlGroups) bgWant.push({ g, e: this.getEpoch(g) });
+    // Background non-control channels: current E first, then E+1 lookahead + discovered epochs
     for (const g of this.groups.keys()) {
       if (!isControlPlaneGroup(g) && !g.startsWith('dm:') && accept(g)) {
-        want.push({ g, e: this.getEpoch(g) });
+        const e = this.getEpoch(g);
+        bgWant.push({ g, e });
+        const disc = this.discoveredLookaheadEpochs.get(g);
+        if (disc && disc > e) bgWant.push({ g, e: disc });
       }
     }
     for (const g of this.groups.keys()) {
-      if (!isForeignFriendInbox(g) && accept(g)) want.push({ g, e: this.getEpoch(g) });
+      if (!isControlPlaneGroup(g) && !g.startsWith('dm:') && accept(g)) {
+        const e = this.getEpoch(g);
+        bgWant.push({ g, e: e + 1 });
+      }
     }
+    for (const g of this.groups.keys()) {
+      if (!isForeignFriendInbox(g) && accept(g)) bgWant.push({ g, e: this.getEpoch(g) });
+    }
+
+    const dedupPush = async (
+      list: Array<{ g: string; e: number }>,
+      tags: string[],
+      map: Map<string, string>,
+      limit: number,
+    ) => {
+      for (const w of list) {
+        if (tags.length >= limit) break;
+        const k = await this.keysFor(w.g, w.e);
+        if (!map.has(k.routeTagHex)) {
+          map.set(k.routeTagHex, w.g);
+          tags.push(k.routeTagHex);
+        }
+      }
+    };
+
     const tags: string[] = [];
     const map = new Map<string, string>();
-    for (const w of want) {
-      const k = await this.keysFor(w.g, w.e);
-      if (!map.has(k.routeTagHex)) {
-        map.set(k.routeTagHex, w.g);
-        tags.push(k.routeTagHex);
+    await dedupPush(priorityWant, tags, map, MAX_SSE_TAGS);
+    if (tags.length < MAX_SSE_TAGS && bgWant.length > 0) {
+      const remainingSlots = MAX_SSE_TAGS - tags.length;
+      const bgUnique: Array<{ tag: string; g: string }> = [];
+      const seenBg = new Set<string>(map.keys());
+      for (const w of bgWant) {
+        const k = await this.keysFor(w.g, w.e);
+        if (!seenBg.has(k.routeTagHex)) {
+          seenBg.add(k.routeTagHex);
+          bgUnique.push({ tag: k.routeTagHex, g: w.g });
+        }
       }
-      if (tags.length >= MAX_SSE_TAGS) break;
+      if (bgUnique.length <= remainingSlots) {
+        for (const item of bgUnique) {
+          map.set(item.tag, item.g);
+          tags.push(item.tag);
+        }
+      } else {
+        const start = this.bgTagRotationOffset % bgUnique.length;
+        for (let i = 0; i < remainingSlots; i++) {
+          const item = bgUnique[(start + i) % bgUnique.length];
+          map.set(item.tag, item.g);
+          tags.push(item.tag);
+        }
+        this.bgTagRotationOffset = (start + remainingSlots) % bgUnique.length;
+      }
     }
     if (tags.length === 0) {
       const idleDigest = await sha256(utf8(`nt98-idle-slot-tag-v1|${this.nonce}`));
@@ -4243,8 +4415,8 @@ export class LiveRelayClient {
       }
       const sig = tags.slice().sort().join(',');
       if (!force && sig === this.subSig && this.es) return true;
-      const allInitialized = tags.length > 0 && tags.every((t) => this.initializedTags.has(t));
-      const sinceSuffix = allInitialized && this.lastMaxSeq > 0 ? `&since=${this.lastMaxSeq}` : '';
+      const sinceSeq = this.computeSinceCursor(tags, this.initializedTags, this.tagLastSeq, this.lastMaxSeq);
+      const sinceSuffix = sinceSeq > 0 ? `&since=${sinceSeq}` : '';
       const prevMap = this.tagMap;
       const preReadyMap = new Map(prevMap);
       for (const [tag, gId] of map) preReadyMap.set(tag, gId);
@@ -4482,6 +4654,53 @@ export class LiveRelayClient {
     });
   }
 
+  private async verifySignedBody(
+    senderHandle: string,
+    rawPub: unknown,
+    rawSig: unknown,
+    canonicalBody: Record<string, unknown>,
+  ): Promise<{ ok: true; pubHex: string; handle: string } | { ok: false; reason: string }> {
+    const cleanHandle = sanitizeHandle(senderHandle);
+    if (!cleanHandle) return { ok: false, reason: 'missing sender handle' };
+    const pubStr = typeof rawPub === 'string' ? rawPub.trim() : '';
+    const sigStr = typeof rawSig === 'string' ? rawSig.trim() : '';
+    if (!pubStr || !sigStr) return { ok: false, reason: 'missing Ed25519 signature or public key' };
+
+    let pubHex: string;
+    if (/^[0-9a-fA-F]{64}$/.test(pubStr)) {
+      pubHex = pubStr.toLowerCase();
+    } else {
+      try {
+        const decodedPub = pubStr.includes('-') || pubStr.includes('_') ? b64urlDecode(pubStr) : b64decode(pubStr);
+        if (decodedPub.length !== 32) return { ok: false, reason: 'invalid Ed25519 public key length' };
+        pubHex = toHex(decodedPub);
+      } catch {
+        return { ok: false, reason: 'malformed Ed25519 public key' };
+      }
+    }
+
+    let sigBytes: Uint8Array;
+    try {
+      sigBytes = /^[0-9a-fA-F]{128}$/.test(sigStr) ? fromHex(sigStr) : b64decode(sigStr);
+    } catch {
+      return { ok: false, reason: 'malformed Ed25519 signature' };
+    }
+    if (sigBytes.length !== 64) return { ok: false, reason: 'invalid Ed25519 signature length' };
+
+    const pinned = this.pinnedPeerPubKeys.get(cleanHandle);
+    if (pinned && pinned !== pubHex) {
+      return { ok: false, reason: `Ed25519 public key mismatch for ${cleanHandle}` };
+    }
+
+    const valid = await verifyEd25519Signature(pubHex, utf8(JSON.stringify(canonicalBody)), sigBytes);
+    if (!valid) return { ok: false, reason: 'invalid Ed25519 signature' };
+
+    if (!pinned) {
+      this.pinnedPeerPubKeys.set(cleanHandle, pubHex);
+    }
+    return { ok: true, pubHex, handle: cleanHandle };
+  }
+
   ingestDirectControl(groupId: string, epoch: number, senderNonce: string, sealedPayload: Uint8Array): void {
     if (senderNonce === this.nonce || !this.epochAcceptable(groupId, epoch)) return;
     void (async () => {
@@ -4489,18 +4708,32 @@ export class LiveRelayClient {
         const keys = this.keysSync(groupId, epoch) ?? (await this.keysFor(groupId, epoch));
         const m = await openJson<{
           id: string;
+          ch?: string;
           from: string;
           leaf: number;
           _ctrl?: unknown;
+          sig?: string;
+          pub?: string;
         }>(keys.appKey, epoch, 'app', sealedPayload);
         if (typeof m.id === 'string' && this.rememberControlId(m.id)) return;
+        if (!isWorkspaceControlPayload(m._ctrl)) return;
+        if (m._ctrl._ctrl === 'member_roster_sync' || m._ctrl._ctrl === 'friend_handshake') {
+          const auth = await this.verifySignedBody(m.from, m.pub, m.sig, {
+            ch: m.ch ?? groupId,
+            from: m.from,
+            _ctrl: m._ctrl,
+          });
+          if (!auth.ok) return;
+          if (m._ctrl._ctrl === 'friend_handshake') {
+            if (sanitizeHandle(m._ctrl.from) !== auth.handle) return;
+            if (m._ctrl.publicKeyHex && m._ctrl.publicKeyHex.trim().toLowerCase() !== auth.pubHex) return;
+          }
+        }
         this.noteAuthenticatedEpoch(groupId, epoch);
         if (typeof m.leaf === 'number' && typeof m.from === 'string') {
           this.leafHandles.set(m.leaf, sanitizeHandle(m.from));
         }
-        if (isWorkspaceControlPayload(m._ctrl)) {
-          this.handlers.onControlMessage?.(groupId, m._ctrl);
-        }
+        this.handlers.onControlMessage?.(groupId, m._ctrl);
       } catch {
         /* unauthenticated or foreign workspace control frame — drop silently */
       }
@@ -4661,12 +4894,13 @@ export class LiveRelayClient {
       display_badge: `✓ ${formatHmsLocal(renderedAtMs)}`,
     };
     const auth = await this.signReceiptBody(body);
-    const sealed = await sealJson(
-      keys.appKey,
-      epoch,
-      'receipt',
-      auth ? { ...body, signature: auth.sig, sig: auth.sig, pub: auth.pub } : body,
-    );
+    if (!auth) return false;
+    const sealed = await sealJson(keys.appKey, epoch, 'receipt', {
+      ...body,
+      signature: auth.sig,
+      sig: auth.sig,
+      pub: auth.pub,
+    });
     const r = await this.publishRaw(groupId, 'viewport_receipt', epoch, epoch, sealed);
     return r.status === 200;
   }
@@ -4680,13 +4914,20 @@ export class LiveRelayClient {
     if (!this.isLive(groupId)) return { ok: false, epoch: cur, conflict: false };
     const keys = await this.keysFor(groupId, cur);
     const next = cur + 1;
-    const sealed = await sealJson(keys.appKey, cur, 'commit', {
+    const commitBody = {
       type: 'commit',
       from: this.handle,
       leaf: this.wireLeaf,
       new_epoch: next,
       path_nodes: treePathNodes(leafCount),
       ts: Date.now(),
+    };
+    const auth = await this.signReceiptBody(commitBody);
+    if (!auth) return { ok: false, epoch: cur, conflict: false };
+    const sealed = await sealJson(keys.appKey, cur, 'commit', {
+      ...commitBody,
+      sig: auth.sig,
+      pub: auth.pub,
     });
     const r = await this.publishRaw(groupId, 'mls_commit', next, cur, sealed);
     if (r.status === 200) {
@@ -4772,6 +5013,11 @@ export class LiveRelayClient {
       const keys = await this.keysFor(groupId, epoch);
       const ctrlId = `ctrl-${toHex(randomBytes(6))}`;
       this.rememberControlId(ctrlId);
+      const needsSig = body._ctrl === 'member_roster_sync' || body._ctrl === 'friend_handshake';
+      const auth = needsSig
+        ? await this.signReceiptBody({ ch: groupId, from: this.handle, _ctrl: body })
+        : null;
+      if (needsSig && !auth) return false;
       const sealed = await sealJson(keys.appKey, epoch, 'app', {
         id: ctrlId,
         ch: groupId,
@@ -4781,6 +5027,7 @@ export class LiveRelayClient {
         ts: Date.now(),
         hello: true, // legacy clients: harmless presence ping, never a rendered message
         _ctrl: body,
+        ...(auth ? { sig: auth.sig, pub: auth.pub } : {}),
       });
 
       const canOffloadDirect = !isFriendInboxGroup(groupId) && !opts?.keepalive;
@@ -4933,7 +5180,14 @@ export class LiveRelayClient {
     if (!this.isLive(groupId)) return false;
     const epoch = this.getEpoch(groupId);
     const keys = await this.keysFor(groupId, epoch);
-    const sealed = await sealJson(keys.appKey, epoch, 'rbac', { actor, action, from: this.handle, ts: Date.now() });
+    const rbacBody = { actor, action, from: this.handle, ts: Date.now() };
+    const auth = await this.signReceiptBody(rbacBody);
+    if (!auth) return false;
+    const sealed = await sealJson(keys.appKey, epoch, 'rbac', {
+      ...rbacBody,
+      sig: auth.sig,
+      pub: auth.pub,
+    });
     const r = await this.publishRaw(groupId, 'rbac_proposal', epoch, epoch, sealed);
     return r.status === 200;
   }
@@ -5014,6 +5268,14 @@ export class LiveRelayClient {
 
   private async dispatch(groupId: string, env: BlindWireEnvelope, extraSlot?: ExtraRelaySlot): Promise<void> {
     if (typeof env.seq === 'number' && Number.isFinite(env.seq)) {
+      const tagSeqMap = extraSlot ? extraSlot.tagLastSeq : this.tagLastSeq;
+      const prevTagSeq = env.routing_tag_hex ? tagSeqMap.get(env.routing_tag_hex) : undefined;
+      if (env.replayed === true && prevTagSeq !== undefined && env.seq <= prevTagSeq) {
+        return;
+      }
+      if (env.routing_tag_hex && (prevTagSeq === undefined || env.seq > prevTagSeq)) {
+        tagSeqMap.set(env.routing_tag_hex, env.seq);
+      }
       if (extraSlot) {
         if (env.seq > extraSlot.lastMaxSeq) extraSlot.lastMaxSeq = env.seq;
       } else if (env.seq > this.lastMaxSeq) {
@@ -5062,22 +5324,42 @@ export class LiveRelayClient {
       case 'mls_app_msg': {
         const m = await openJson<{
           id: string;
+          ch?: string;
           from: string;
           leaf: number;
           text: string;
           ts: number;
           hello?: boolean;
           _ctrl?: unknown;
+          sig?: string;
+          pub?: string;
         }>(keys.appKey, env.epoch, 'app', payload);
-        this.noteAuthenticatedEpoch(groupId, env.epoch);
-        if (typeof m.leaf === 'number' && typeof m.from === 'string') {
-          this.leafHandles.set(m.leaf, sanitizeHandle(m.from));
-        }
         if (m._ctrl !== undefined || isControlPlaneGroup(groupId)) {
           if (env.sender_nonce === this.nonce || env.replayed === true) return; // own echo or stale backlog ctrl
           if (typeof m.id === 'string' && this.rememberControlId(m.id)) return;
-          if (isWorkspaceControlPayload(m._ctrl)) h.onControlMessage?.(groupId, m._ctrl);
+          if (!isWorkspaceControlPayload(m._ctrl)) return;
+          if (m._ctrl._ctrl === 'member_roster_sync' || m._ctrl._ctrl === 'friend_handshake') {
+            const auth = await this.verifySignedBody(m.from, m.pub, m.sig, {
+              ch: m.ch ?? groupId,
+              from: m.from,
+              _ctrl: m._ctrl,
+            });
+            if (!auth.ok) return;
+            if (m._ctrl._ctrl === 'friend_handshake') {
+              if (sanitizeHandle(m._ctrl.from) !== auth.handle) return;
+              if (m._ctrl.publicKeyHex && m._ctrl.publicKeyHex.trim().toLowerCase() !== auth.pubHex) return;
+            }
+          }
+          this.noteAuthenticatedEpoch(groupId, env.epoch);
+          if (typeof m.leaf === 'number' && typeof m.from === 'string') {
+            this.leafHandles.set(m.leaf, sanitizeHandle(m.from));
+          }
+          h.onControlMessage?.(groupId, m._ctrl);
           return;
+        }
+        this.noteAuthenticatedEpoch(groupId, env.epoch);
+        if (typeof m.leaf === 'number' && typeof m.from === 'string') {
+          this.leafHandles.set(m.leaf, sanitizeHandle(m.from));
         }
         if (m.hello) {
           if (env.replayed === true) return;
@@ -5118,60 +5400,27 @@ export class LiveRelayClient {
         }>(keys.appKey, env.epoch, 'receipt', payload);
         if (!/^✓ \d{2}:\d{2}:\d{2}$/.test(r.display_badge)) return; // single-✓ format only
 
-        let verifiedPub: string | undefined;
-        let signed = false;
-        if (r.pub !== undefined && r.pub !== null && String(r.pub).trim().length > 0) {
-          const rawPub = String(r.pub).trim();
-          let pubHex: string;
-          if (/^[0-9a-fA-F]{64}$/.test(rawPub)) {
-            pubHex = rawPub.toLowerCase();
-          } else {
-            try {
-              const decodedPub = rawPub.includes('-') || rawPub.includes('_') ? b64urlDecode(rawPub) : b64decode(rawPub);
-              if (decodedPub.length !== 32) return;
-              pubHex = toHex(decodedPub);
-            } catch {
-              return;
-            }
-          }
-
-          const rawSig = typeof r.sig === 'string' && r.sig ? r.sig : typeof r.signature === 'string' ? r.signature : '';
-          if (!rawSig) return;
-          let sigBytes: Uint8Array;
-          try {
-            sigBytes = /^[0-9a-fA-F]{128}$/.test(rawSig) ? fromHex(rawSig) : b64decode(rawSig);
-          } catch {
-            return;
-          }
-          if (sigBytes.length !== 64) return;
-
-          // Reconstruct canonical signed body (without signature/sig/pub) and verify via WebCrypto Ed25519
-          const { signature: _legacySig, sig: _sig, pub: _pub, ...canonicalBody } = r;
-          const valid = await verifyEd25519Signature(pubHex, utf8(JSON.stringify(canonicalBody)), sigBytes);
-          if (!valid) return; // Reject forged/tampered Ed25519 receipt signature
-          signed = true;
-          verifiedPub = pubHex;
-        } else {
-          // Backward-compatible path for `server/nt98-wire-ref.mjs` test peers that omit `pub`
-          signed = typeof (r.sig ?? r.signature) === 'string';
-        }
+        const rawSig = typeof r.sig === 'string' && r.sig ? r.sig : typeof r.signature === 'string' ? r.signature : '';
+        const { signature: _legacySig, sig: _sig, pub: _pub, ...canonicalBody } = r;
+        const auth = await this.verifySignedBody(r.reader_handle, r.pub, rawSig, canonicalBody);
+        if (!auth.ok) return; // Fail closed: require valid Ed25519 signature + pinned public key
 
         this.noteAuthenticatedEpoch(groupId, env.epoch);
         h.onReceipt?.({
           groupId,
           messageId: r.message_id,
-          readerHandle: sanitizeHandle(r.reader_handle),
+          readerHandle: auth.handle,
           readerLeaf: r.reader_leaf_index,
           renderedAtMs: r.rendered_at_ms,
           badge: r.display_badge,
-          signed,
-          ...(verifiedPub ? { pub: verifiedPub } : {}),
+          signed: true,
+          pub: auth.pubHex,
         });
         return;
       }
       case 'mls_commit': {
         // Commit is sealed under the CURRENT-epoch key (E) and published with epoch E+1 on tag(E).
-        // Fail-closed: NEVER advance authenticated epoch if AEAD decryption fails (`opaque === true`)!
+        // Fail-closed: NEVER advance authenticated epoch if AEAD decryption, Ed25519 sig, or ACL fails!
         let from: string | null = null;
         let authorized = false;
         let opaque = false;
@@ -5179,12 +5428,17 @@ export class LiveRelayClient {
         try {
           const prevEpoch = Math.max(0, env.epoch - 1);
           const prev = await this.keysFor(groupId, prevEpoch);
-          const c = await openJson<{ from: string; new_epoch?: number; path_nodes?: number }>(
-            prev.appKey,
-            prevEpoch,
-            'commit',
-            payload,
-          );
+          const c = await openJson<{
+            type?: string;
+            from: string;
+            leaf?: number;
+            new_epoch?: number;
+            path_nodes?: number;
+            ts?: number;
+            sig?: string;
+            signature?: string;
+            pub?: string;
+          }>(prev.appKey, prevEpoch, 'commit', payload);
           if (typeof c.from !== 'string' || !c.from.trim()) {
             throw new Error('Missing commit sender');
           }
@@ -5192,11 +5446,25 @@ export class LiveRelayClient {
             authorized = false;
             detail = `Epoch mismatch in commit body (expected ${env.epoch}, got ${c.new_epoch})`;
           } else {
+            const rawSig = typeof c.sig === 'string' && c.sig ? c.sig : typeof c.signature === 'string' ? c.signature : '';
+            const auth = await this.verifySignedBody(c.from, c.pub, rawSig, {
+              type: c.type ?? 'commit',
+              from: c.from,
+              leaf: c.leaf,
+              new_epoch: c.new_epoch,
+              path_nodes: c.path_nodes,
+              ts: c.ts,
+            });
             from = sanitizeHandle(c.from);
-            const wsId = this.workspaceIdOfGroup(groupId) ?? undefined;
-            const v = verifyCommitAuthorization(from, { type: 'RotateEpoch' }, wsId);
-            authorized = v.ok;
-            detail = v.ok ? `${v.summary} (${c.path_nodes ?? '?'} path nodes)` : v.error;
+            if (!auth.ok) {
+              authorized = false;
+              detail = `Commit Ed25519 verification failed: ${auth.reason}`;
+            } else {
+              const wsId = this.workspaceIdOfGroup(groupId) ?? undefined;
+              const v = verifyCommitAuthorization(from, { type: 'RotateEpoch' }, wsId);
+              authorized = v.ok;
+              detail = v.ok ? `${v.summary} (${c.path_nodes ?? '?'} path nodes)` : v.error;
+            }
           }
         } catch {
           opaque = true;
@@ -5234,13 +5502,25 @@ export class LiveRelayClient {
         return;
       }
       case 'rbac_proposal': {
-        const m = await openJson<{ actor: string; action: AclAction; from: string }>(
-          keys.appKey,
-          env.epoch,
-          'rbac',
-          payload,
-        );
-        h.onRbac?.({ groupId, actor: sanitizeHandle(m.actor), action: m.action, from: sanitizeHandle(m.from) });
+        const m = await openJson<{
+          actor: string;
+          action: AclAction;
+          from: string;
+          ts?: number;
+          sig?: string;
+          signature?: string;
+          pub?: string;
+        }>(keys.appKey, env.epoch, 'rbac', payload);
+        const rawSig = typeof m.sig === 'string' && m.sig ? m.sig : typeof m.signature === 'string' ? m.signature : '';
+        const auth = await this.verifySignedBody(m.from, m.pub, rawSig, {
+          actor: m.actor,
+          action: m.action,
+          from: m.from,
+          ts: m.ts,
+        });
+        if (!auth.ok) return;
+        this.noteAuthenticatedEpoch(groupId, env.epoch);
+        h.onRbac?.({ groupId, actor: sanitizeHandle(m.actor), action: m.action, from: auth.handle });
         return;
       }
       default:

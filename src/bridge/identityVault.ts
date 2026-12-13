@@ -21,6 +21,14 @@
    ========================================================================== */
 
 import { APP_VERSION } from '../types/nt98';
+import {
+  b64urlDecode,
+  b64urlEncode,
+  fromHex,
+  toHex,
+  x25519ScalarMult,
+} from './liveRelayClient';
+import { deriveIdentityPublicKeysSync } from '../state/callAndSocialDomain';
 
 export const NATIVE_VAULT_FORMAT = 'agora98-native-vault-v1' as const;
 export const RECOVERY_KIT_FORMAT = 'agora98-recovery-kit-v1' as const;
@@ -176,6 +184,152 @@ function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
+const X25519_BASEPOINT_9 = (() => {
+  const b = new Uint8Array(32);
+  b[0] = 9;
+  return b;
+})();
+
+const inMemoryVaultSeeds = new Map<string, string>();
+const ANDROID_SEED_GLOBAL_KEY = '__NT98_ANDROID_VAULT_SEED_JSON__';
+
+function readAndroidVaultSeedGlobal(): string | null {
+  try {
+    if (typeof window !== 'undefined') {
+      const val = (window as unknown as Record<string, unknown>)[ANDROID_SEED_GLOBAL_KEY];
+      if (typeof val === 'string' && val.trim().length > 1) return val;
+    }
+    const gVal = (globalThis as unknown as Record<string, unknown>)[ANDROID_SEED_GLOBAL_KEY];
+    if (typeof gVal === 'string' && gVal.trim().length > 1) return gVal;
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+function writeAndroidVaultSeedGlobal(jsonStr: string): void {
+  try {
+    if (typeof window !== 'undefined') {
+      (window as unknown as Record<string, unknown>)[ANDROID_SEED_GLOBAL_KEY] = jsonStr;
+    }
+    (globalThis as unknown as Record<string, unknown>)[ANDROID_SEED_GLOBAL_KEY] = jsonStr;
+  } catch {
+    /* ignore */
+  }
+}
+
+export function isAndroidInMemorySeedMode(): boolean {
+  const bridge = getAndroidBridge();
+  if (bridge && typeof bridge.writeIdentityVaultJson === 'function') return true;
+  return readAndroidVaultSeedGlobal() !== null;
+}
+
+export function setInMemoryVaultSeedHex(
+  seedHex: string,
+  meta?: { userId?: string | null; handle?: string | null },
+): void {
+  const clean = String(seedHex ?? '').trim().toLowerCase();
+  if (!/^[0-9a-f]{32,128}$/.test(clean)) return;
+  inMemoryVaultSeeds.set('__latest__', clean);
+  if (meta?.userId) inMemoryVaultSeeds.set(`uid:${meta.userId}`, clean);
+  if (meta?.handle) inMemoryVaultSeeds.set(`h:${meta.handle.trim().toLowerCase()}`, clean);
+}
+
+export function getInMemoryVaultSeedHex(
+  userId?: string | null,
+  handle?: string | null,
+): string | null {
+  if (userId) {
+    const byUid = inMemoryVaultSeeds.get(`uid:${userId}`);
+    if (byUid) return byUid;
+  }
+  if (handle) {
+    const byHandle = inMemoryVaultSeeds.get(`h:${handle.trim().toLowerCase()}`);
+    if (byHandle) return byHandle;
+  }
+  const latest = inMemoryVaultSeeds.get('__latest__');
+  if (latest) return latest;
+
+  const rawGlobal = readAndroidVaultSeedGlobal();
+  if (rawGlobal) {
+    try {
+      const parsed = JSON.parse(rawGlobal) as Record<string, unknown>;
+      if (typeof parsed.secretSeedHex === 'string' && parsed.secretSeedHex.trim()) {
+        setInMemoryVaultSeedHex(parsed.secretSeedHex, {
+          userId: typeof parsed.userId === 'string' ? parsed.userId : null,
+          handle: typeof parsed.handle === 'string' ? parsed.handle : null,
+        });
+        return parsed.secretSeedHex.trim().toLowerCase();
+      }
+      const entries = parsed.entries as Record<string, unknown> | undefined;
+      const rawProf = typeof entries?.['nt98.profile.v3'] === 'string' ? entries['nt98.profile.v3'] : '';
+      if (rawProf) {
+        const prof = JSON.parse(rawProf) as {
+          secretSeedHex?: unknown;
+          userId?: unknown;
+          handle?: unknown;
+        };
+        if (typeof prof.secretSeedHex === 'string' && prof.secretSeedHex.trim()) {
+          setInMemoryVaultSeedHex(prof.secretSeedHex, {
+            userId: typeof prof.userId === 'string' ? prof.userId : null,
+            handle: typeof prof.handle === 'string' ? prof.handle : null,
+          });
+          return prof.secretSeedHex.trim().toLowerCase();
+        }
+      }
+    } catch {
+      /* ignore malformed global */
+    }
+  }
+  return null;
+}
+
+export function stripSecretSeedForStorage(profileJson: string): string {
+  try {
+    const parsed = JSON.parse(profileJson) as Record<string, unknown>;
+    if (typeof parsed.secretSeedHex === 'string' && parsed.secretSeedHex.trim()) {
+      setInMemoryVaultSeedHex(parsed.secretSeedHex, {
+        userId: typeof parsed.userId === 'string' ? parsed.userId : null,
+        handle: typeof parsed.handle === 'string' ? parsed.handle : null,
+      });
+    }
+    if (!isAndroidInMemorySeedMode()) return profileJson;
+    if ('secretSeedHex' in parsed) {
+      const copy: Record<string, unknown> = { ...parsed, secretSeedRedacted: true };
+      delete copy.secretSeedHex;
+      return JSON.stringify(copy);
+    }
+  } catch {
+    /* ignore */
+  }
+  return profileJson;
+}
+
+function hydrateProfileJsonWithSeed(profileJson: string): string {
+  try {
+    const parsed = JSON.parse(profileJson) as Record<string, unknown>;
+    if (typeof parsed.secretSeedHex === 'string' && parsed.secretSeedHex.trim()) {
+      setInMemoryVaultSeedHex(parsed.secretSeedHex, {
+        userId: typeof parsed.userId === 'string' ? parsed.userId : null,
+        handle: typeof parsed.handle === 'string' ? parsed.handle : null,
+      });
+      return profileJson;
+    }
+    const seed = getInMemoryVaultSeedHex(
+      typeof parsed.userId === 'string' ? parsed.userId : null,
+      typeof parsed.handle === 'string' ? parsed.handle : null,
+    );
+    if (seed) {
+      const hydrated = { ...parsed, secretSeedHex: seed };
+      delete (hydrated as Record<string, unknown>).secretSeedRedacted;
+      return JSON.stringify(hydrated);
+    }
+  } catch {
+    /* ignore */
+  }
+  return profileJson;
+}
+
 function getAndroidBridge(): Nt98AndroidVaultBridge | null {
   if (typeof window !== 'undefined') {
     const w = window as unknown as { __NT98_ANDROID__?: Nt98AndroidVaultBridge };
@@ -323,6 +477,10 @@ export function collectVaultSnapshot(explicitStorage?: Storage | null): Nt98Iden
         }
       }
     }
+  }
+
+  if (entries['nt98.profile.v3']) {
+    entries['nt98.profile.v3'] = hydrateProfileJsonWithSeed(entries['nt98.profile.v3']);
   }
 
   const savedAtMs = nextMonotonicSavedAtMs();
@@ -486,12 +644,20 @@ export function applyVaultSnapshotToStorage(
     }
   }
 
+  if (snapshot.entries['nt98.profile.v3']) {
+    hydrateProfileJsonWithSeed(snapshot.entries['nt98.profile.v3']);
+    if (isAndroidInMemorySeedMode()) {
+      writeAndroidVaultSeedGlobal(JSON.stringify(snapshot));
+    }
+  }
+
   const restored: string[] = [];
   for (const [k, v] of Object.entries(snapshot.entries)) {
     if (!isVaultManagedStorageKey(k) || typeof v !== 'string') continue;
+    const valueToStore = k === 'nt98.profile.v3' ? stripSecretSeedForStorage(v) : v;
     try {
       if (overwrite || storage.getItem(k) === null) {
-        storage.setItem(k, v);
+        storage.setItem(k, valueToStore);
         restored.push(k);
       }
     } catch {
@@ -577,6 +743,7 @@ export async function syncToNativeVaultNow(opts?: {
     try {
       const ok = Boolean(androidBridge.writeIdentityVaultJson!(payloadJson));
       if (ok) {
+        writeAndroidVaultSeedGlobal(payloadJson);
         lastMirroredEntriesJson = entriesJson;
         lastMirroredBridgeRef = activeBridgeRef;
         try {
@@ -652,12 +819,16 @@ export function restoreFromNativeVaultSync(opts?: {
   }
 
   const androidBridge = getAndroidBridge();
-  if (typeof androidBridge?.readIdentityVaultJson !== 'function') {
+  const inMemoryAndroidRaw = readAndroidVaultSeedGlobal();
+  if (!inMemoryAndroidRaw && typeof androidBridge?.readIdentityVaultJson !== 'function') {
     return { restored: false, restoredKeys: 0, handle: null };
   }
 
   try {
-    const raw = androidBridge.readIdentityVaultJson();
+    const raw =
+      inMemoryAndroidRaw && inMemoryAndroidRaw.length > 2
+        ? inMemoryAndroidRaw
+        : androidBridge?.readIdentityVaultJson?.() ?? '';
     if (!raw || raw.length < 2) return { restored: false, restoredKeys: 0, handle: null };
     const snap = validateVaultSnapshot(JSON.parse(raw));
     if (!snap || Object.keys(snap.entries).length === 0) {
@@ -713,11 +884,15 @@ export async function selfHealStorageFromNativeVault(opts?: {
   }
   const localSavedAt = readLocalVaultSavedAtMs(storage);
 
-  // 1. Synchronous Android filesDir/vault mirror
+  // 1. Synchronous Android filesDir/vault (or DOCUMENT_START in-memory seed global) mirror
   const androidBridge = getAndroidBridge();
-  if (typeof androidBridge?.readIdentityVaultJson === 'function') {
+  const inMemoryAndroidRaw = readAndroidVaultSeedGlobal();
+  if (inMemoryAndroidRaw || typeof androidBridge?.readIdentityVaultJson === 'function') {
     try {
-      const raw = androidBridge.readIdentityVaultJson();
+      const raw =
+        inMemoryAndroidRaw && inMemoryAndroidRaw.length > 2
+          ? inMemoryAndroidRaw
+          : androidBridge?.readIdentityVaultJson?.() ?? '';
       if (raw && raw.length > 2) {
         const snap = validateVaultSnapshot(JSON.parse(raw));
         if (snap && Object.keys(snap.entries).length > 0) {
@@ -1270,6 +1445,550 @@ export function saveRecoveryKitFile(
   return { ok: Boolean(content), method: 'headless', pathOrName: safeName };
 }
 
+/* --------------------------------------------------------------------------
+   DeltaChat-Inspired Serverless "Add Second Device" Transfer ($0 Server Cost)
+   - Device B generates ephemeral X25519 keypair + 16B pairId -> `nt98-pair://v1?...`
+   - Device A parses URI, derives X25519 ECDH + HKDF-SHA256 ("nt98-device-pair-v1"),
+     seals full vault snapshot with AES-256-GCM + transcript AAD -> `nt98-xfer://v1?...#d=...`
+   - Device B decrypts, verifies Ed25519 identity consistency, persists into vault.
+   -------------------------------------------------------------------------- */
+
+export const SECOND_DEVICE_PAIR_GROUP_PREFIX = 'nt98-pair:' as const;
+export const SECOND_DEVICE_AAD_DOMAIN = 'nt98-device-pair-v1' as const;
+
+export interface SecondDevicePairOffer {
+  version: 1;
+  pairId: string;
+  ephemeralPubHex: string;
+  ephemeralPrivB64Url: string;
+  relayUrl: string;
+  relayGroupId: string;
+  deviceLabel?: string;
+  createdAtMs: number;
+}
+
+export interface ParsedSecondDevicePairUri {
+  version: 1;
+  pairId: string;
+  ephemeralPubHex: string;
+  relayUrl: string;
+  relayGroupId: string;
+  deviceLabel?: string;
+  createdAtMs: number;
+}
+
+export interface SecondDeviceSealedEnvelopeV1 {
+  v: 1;
+  format: 'nt98-sealed-welcome-v1';
+  pairId: string;
+  spk: string;
+  iv: string;
+  aad: string;
+  ct: string;
+}
+
+export interface SecondDeviceTransferBundleResult {
+  pairId: string;
+  relayGroupId: string;
+  relayUrl: string;
+  sealedEnvelopeB64: string;
+  xferUri: string;
+  handle: string | null;
+}
+
+function generateEphemeralX25519Pair(): { privBytes: Uint8Array; pubHex: string } {
+  const privBytes = new Uint8Array(32);
+  crypto.getRandomValues(privBytes);
+  privBytes[0] &= 248;
+  privBytes[31] &= 127;
+  privBytes[31] |= 64;
+  const pubBytes = x25519ScalarMult(privBytes, X25519_BASEPOINT_9);
+  return { privBytes, pubHex: toHex(pubBytes) };
+}
+
+function assertNonZeroSharedSecret(shared: Uint8Array): void {
+  let nonZero = 0;
+  for (let i = 0; i < shared.length; i++) nonZero |= shared[i];
+  if (nonZero === 0) {
+    throw new Error('Rejected non-contributory low-order X25519 key in device pairing');
+  }
+}
+
+async function deriveSecondDeviceTransferAesKey(
+  sharedSecret: Uint8Array,
+  aad: string,
+  usages: KeyUsage[],
+): Promise<CryptoKey> {
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    toBufferSource(sharedSecret),
+    'HKDF',
+    false,
+    ['deriveKey'],
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: toBufferSource(utf8Enc.encode(SECOND_DEVICE_AAD_DOMAIN)),
+      info: toBufferSource(utf8Enc.encode(aad)),
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    usages,
+  );
+}
+
+function buildSecondDeviceAad(pairId: string, senderPubHex: string, receiverPubHex: string): string {
+  return `${SECOND_DEVICE_AAD_DOMAIN}|${pairId}|${senderPubHex}|${receiverPubHex}`;
+}
+
+export async function createSecondDevicePairOffer(opts?: {
+  relayUrl?: string;
+  deviceLabel?: string;
+}): Promise<{ pairUri: string; offer: SecondDevicePairOffer }> {
+  const idBytes = new Uint8Array(16);
+  crypto.getRandomValues(idBytes);
+  const pairId = toHex(idBytes);
+  const { privBytes, pubHex } = generateEphemeralX25519Pair();
+  const relayUrl = String(opts?.relayUrl ?? '').trim().replace(/\/+$/, '');
+  const deviceLabel = String(opts?.deviceLabel ?? '').trim().slice(0, 48) || undefined;
+  const createdAtMs = Date.now();
+  const relayGroupId = `${SECOND_DEVICE_PAIR_GROUP_PREFIX}${pairId}`;
+
+  let query = `id=${encodeURIComponent(pairId)}&pk=${encodeURIComponent(pubHex)}`;
+  if (relayUrl) query += `&r=${encodeURIComponent(relayUrl)}`;
+  if (deviceLabel) query += `&d=${encodeURIComponent(deviceLabel)}`;
+  query += `&ts=${createdAtMs}`;
+
+  const pairUri = `nt98-pair://v1?${query}`;
+  const offer: SecondDevicePairOffer = {
+    version: 1,
+    pairId,
+    ephemeralPubHex: pubHex,
+    ephemeralPrivB64Url: b64urlEncode(privBytes),
+    relayUrl,
+    relayGroupId,
+    ...(deviceLabel ? { deviceLabel } : {}),
+    createdAtMs,
+  };
+  privBytes.fill(0);
+  return { pairUri, offer };
+}
+
+export function parseSecondDevicePairUri(pairUri: string): ParsedSecondDevicePairUri {
+  const raw = String(pairUri ?? '').trim();
+  if (!raw) throw new Error('Device pairing URI cannot be empty.');
+
+  let u: URL;
+  try {
+    u = raw.startsWith('?') ? new URL(`nt98-pair://v1${raw}`) : new URL(raw);
+  } catch {
+    throw new Error('Malformed nt98-pair://v1 pairing URI.');
+  }
+
+  if (u.protocol === 'nt98-pair:') {
+    const host = (u.hostname || u.pathname.replace(/^\/+/, '')).toLowerCase();
+    if (host !== 'v1') {
+      throw new Error(`Unsupported nt98-pair version "${host}" (expected "v1").`);
+    }
+  } else if (u.protocol === 'https:' || u.protocol === 'http:') {
+    const hash = u.hash.replace(/^#/, '');
+    if (hash.startsWith('nt98-pair=')) {
+      return parseSecondDevicePairUri(decodeURIComponent(hash.slice('nt98-pair='.length)));
+    }
+  } else {
+    throw new Error(`Unsupported pairing URI protocol: ${u.protocol}`);
+  }
+
+  const q = u.searchParams;
+  const pairId = (q.get('id') ?? '').trim().toLowerCase();
+  if (!/^[0-9a-f]{16,64}$/.test(pairId)) {
+    throw new Error('Invalid or missing pairing id in nt98-pair URI.');
+  }
+  const ephemeralPubHex = (q.get('pk') ?? '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(ephemeralPubHex)) {
+    throw new Error('Invalid or missing ephemeral X25519 public key (pk=) in nt98-pair URI.');
+  }
+  const relayUrl = (q.get('r') ?? q.get('relay') ?? '').trim().replace(/\/+$/, '');
+  if (relayUrl && relayUrl !== 'offline' && relayUrl !== 'sim') {
+    let ru: URL;
+    try {
+      ru = new URL(relayUrl);
+    } catch {
+      throw new Error('Invalid relay URL in nt98-pair URI.');
+    }
+    if (ru.protocol !== 'https:' && ru.protocol !== 'http:') {
+      throw new Error('Pairing relay URL must use https:// or http://.');
+    }
+  }
+  const deviceLabel = (q.get('d') ?? '').trim().slice(0, 48) || undefined;
+  const tsRaw = Number(q.get('ts') ?? '0');
+  return {
+    version: 1,
+    pairId,
+    ephemeralPubHex,
+    relayUrl,
+    relayGroupId: `${SECOND_DEVICE_PAIR_GROUP_PREFIX}${pairId}`,
+    ...(deviceLabel ? { deviceLabel } : {}),
+    createdAtMs: Number.isFinite(tsRaw) && tsRaw > 0 ? tsRaw : Date.now(),
+  };
+}
+
+export async function fulfillSecondDevicePairOffer(
+  pairUri: string,
+  opts?: { storage?: Storage | null; appVersion?: string },
+): Promise<SecondDeviceTransferBundleResult> {
+  const parsed = parseSecondDevicePairUri(pairUri);
+  const snapshot = collectVaultSnapshot(opts?.storage);
+  const rawProf = snapshot.entries['nt98.profile.v3'];
+  if (!rawProf) {
+    throw new Error('No initialized AGORA98 profile found on this device to transfer.');
+  }
+  let profObj: { secretSeedHex?: unknown; publicKeyHex?: unknown };
+  try {
+    profObj = JSON.parse(rawProf) as { secretSeedHex?: unknown; publicKeyHex?: unknown };
+  } catch {
+    throw new Error('Local profile JSON is corrupted.');
+  }
+  const seedHex = typeof profObj.secretSeedHex === 'string' ? profObj.secretSeedHex.trim().toLowerCase() : '';
+  if (!seedHex) {
+    throw new Error('Local profile is missing its cryptographic secret seed.');
+  }
+  const derivedKeys = deriveIdentityPublicKeysSync(seedHex);
+
+  const { privBytes: senderPriv, pubHex: senderPubHex } = generateEphemeralX25519Pair();
+  let shared: Uint8Array;
+  try {
+    shared = x25519ScalarMult(senderPriv, fromHex(parsed.ephemeralPubHex));
+    assertNonZeroSharedSecret(shared);
+  } finally {
+    senderPriv.fill(0);
+  }
+
+  const aad = buildSecondDeviceAad(parsed.pairId, senderPubHex, parsed.ephemeralPubHex);
+  const aesKey = await deriveSecondDeviceTransferAesKey(shared, aad, ['encrypt']);
+  shared.fill(0);
+
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const innerPayload = {
+    format: 'agora98-device-transfer-v1',
+    exportedAtMs: Date.now(),
+    appVersion: opts?.appVersion ?? APP_VERSION,
+    expectedPublicKeyHex: derivedKeys.publicKeyHex,
+    snapshot,
+  };
+
+  const ctBuf = await crypto.subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv: toBufferSource(iv),
+      additionalData: toBufferSource(utf8Enc.encode(aad)),
+    },
+    aesKey,
+    toBufferSource(utf8Enc.encode(JSON.stringify(innerPayload))),
+  );
+
+  const envelope: SecondDeviceSealedEnvelopeV1 = {
+    v: 1,
+    format: 'nt98-sealed-welcome-v1',
+    pairId: parsed.pairId,
+    spk: senderPubHex,
+    iv: bytesToBase64(iv),
+    aad,
+    ct: bytesToBase64(new Uint8Array(ctBuf)),
+  };
+  const sealedEnvelopeB64 = b64urlEncode(utf8Enc.encode(JSON.stringify(envelope)));
+  const xferUri = `nt98-xfer://v1?id=${encodeURIComponent(parsed.pairId)}#d=${sealedEnvelopeB64}`;
+
+  return {
+    pairId: parsed.pairId,
+    relayGroupId: parsed.relayGroupId,
+    relayUrl: parsed.relayUrl,
+    sealedEnvelopeB64,
+    xferUri,
+    handle: snapshot.handle,
+  };
+}
+
+function unwrapSecondDeviceEnvelope(input: string): SecondDeviceSealedEnvelopeV1 {
+  const trimmed = String(input ?? '').trim();
+  if (!trimmed) {
+    throw new Error('Empty device transfer payload.');
+  }
+
+  let candidateJson = '';
+  if (trimmed.startsWith('nt98-xfer://')) {
+    const u = new URL(trimmed);
+    const frag = new URLSearchParams(u.hash.replace(/^#/, ''));
+    const d = frag.get('d') ?? u.searchParams.get('d') ?? '';
+    if (!d) throw new Error('nt98-xfer:// URI is missing encrypted #d= payload.');
+    candidateJson = utf8Dec.decode(b64urlDecode(d));
+  } else if (trimmed.startsWith('{')) {
+    candidateJson = trimmed;
+  } else {
+    candidateJson = utf8Dec.decode(b64urlDecode(trimmed));
+  }
+
+  const parsed = JSON.parse(candidateJson) as Partial<SecondDeviceSealedEnvelopeV1>;
+  if (
+    !parsed ||
+    parsed.v !== 1 ||
+    parsed.format !== 'nt98-sealed-welcome-v1' ||
+    typeof parsed.pairId !== 'string' ||
+    typeof parsed.spk !== 'string' ||
+    typeof parsed.iv !== 'string' ||
+    typeof parsed.aad !== 'string' ||
+    typeof parsed.ct !== 'string'
+  ) {
+    throw new Error('Malformed nt98-sealed-welcome-v1 device transfer envelope.');
+  }
+  return parsed as SecondDeviceSealedEnvelopeV1;
+}
+
+export async function completeSecondDevicePairReceive(
+  offer: SecondDevicePairOffer,
+  input: string,
+  opts?: {
+    applyToStorage?: boolean;
+    syncNativeVault?: boolean;
+    storage?: Storage | null;
+  },
+): Promise<RecoveryKitImportResult> {
+  try {
+    const envelope = unwrapSecondDeviceEnvelope(input);
+    if (envelope.pairId !== offer.pairId) {
+      return {
+        ok: false,
+        encrypted: true,
+        restoredKeys: 0,
+        handle: null,
+        legacyBackupJson: null,
+        snapshot: null,
+        error: 'Device transfer pairId mismatch — this bundle belongs to a different pairing session.',
+      };
+    }
+    const cleanSpk = envelope.spk.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(cleanSpk)) {
+      return {
+        ok: false,
+        encrypted: true,
+        restoredKeys: 0,
+        handle: null,
+        legacyBackupJson: null,
+        snapshot: null,
+        error: 'Invalid sender ephemeral X25519 key in device transfer envelope.',
+      };
+    }
+    const expectedAad = buildSecondDeviceAad(offer.pairId, cleanSpk, offer.ephemeralPubHex);
+    if (envelope.aad !== expectedAad) {
+      return {
+        ok: false,
+        encrypted: true,
+        restoredKeys: 0,
+        handle: null,
+        legacyBackupJson: null,
+        snapshot: null,
+        error: 'Device transfer transcript AAD verification failed.',
+      };
+    }
+
+    const receiverPriv = b64urlDecode(offer.ephemeralPrivB64Url);
+    let shared: Uint8Array;
+    try {
+      shared = x25519ScalarMult(receiverPriv, fromHex(cleanSpk));
+      assertNonZeroSharedSecret(shared);
+    } finally {
+      receiverPriv.fill(0);
+    }
+
+    const aesKey = await deriveSecondDeviceTransferAesKey(shared, expectedAad, ['decrypt']);
+    shared.fill(0);
+
+    const iv = base64ToBytes(envelope.iv);
+    const ct = base64ToBytes(envelope.ct);
+    if (iv.length !== 12 || ct.length < 17) {
+      throw new Error('Corrupt device transfer IV or ciphertext.');
+    }
+
+    const plainBuf = await crypto.subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: toBufferSource(iv),
+        additionalData: toBufferSource(utf8Enc.encode(expectedAad)),
+      },
+      aesKey,
+      toBufferSource(ct),
+    );
+    const inner = JSON.parse(utf8Dec.decode(new Uint8Array(plainBuf))) as {
+      format?: unknown;
+      expectedPublicKeyHex?: unknown;
+      snapshot?: unknown;
+    };
+    if (inner.format !== 'agora98-device-transfer-v1') {
+      throw new Error('Unexpected inner device transfer format.');
+    }
+
+    let snapshot = validateVaultSnapshot(inner.snapshot);
+    if (!snapshot || !snapshot.entries['nt98.profile.v3']) {
+      throw new Error('Decrypted device transfer did not contain a valid AGORA98 profile.');
+    }
+
+    // Verify Ed25519 identity consistency against secretSeedHex
+    const profParsed = JSON.parse(snapshot.entries['nt98.profile.v3']) as {
+      secretSeedHex?: unknown;
+      publicKeyHex?: unknown;
+      dhPublicKeyHex?: unknown;
+    };
+    const seedHex =
+      typeof profParsed.secretSeedHex === 'string' ? profParsed.secretSeedHex.trim().toLowerCase() : '';
+    if (!seedHex) {
+      throw new Error('Transferred profile is missing secretSeedHex.');
+    }
+    const verifiedKeys = deriveIdentityPublicKeysSync(seedHex);
+    const expectedPub =
+      typeof inner.expectedPublicKeyHex === 'string'
+        ? inner.expectedPublicKeyHex.trim().toLowerCase()
+        : '';
+    if (expectedPub && expectedPub !== verifiedKeys.publicKeyHex) {
+      throw new Error('Ed25519 identity consistency check failed (expectedPublicKeyHex mismatch).');
+    }
+    if (
+      typeof profParsed.publicKeyHex === 'string' &&
+      /^[0-9a-f]{64}$/i.test(profParsed.publicKeyHex) &&
+      profParsed.publicKeyHex.toLowerCase() !== verifiedKeys.publicKeyHex
+    ) {
+      throw new Error('Ed25519 identity consistency check failed (profile publicKeyHex mismatch).');
+    }
+
+    const normalizedProfile = {
+      ...profParsed,
+      secretSeedHex: verifiedKeys.secretSeedHex,
+      publicKeyHex: verifiedKeys.publicKeyHex,
+      dhPublicKeyHex: verifiedKeys.dhPublicKeyHex,
+    };
+    const freshSavedAtMs = nextMonotonicSavedAtMs();
+    snapshot = {
+      ...snapshot,
+      savedAtMs: freshSavedAtMs,
+      entries: {
+        ...snapshot.entries,
+        'nt98.profile.v3': JSON.stringify(normalizedProfile),
+        [VAULT_SAVED_AT_STORAGE_KEY]: String(freshSavedAtMs),
+      },
+    };
+
+    let restoredKeys = Object.keys(snapshot.entries).length;
+    if (opts?.applyToStorage !== false) {
+      const applied = applyVaultSnapshotToStorage(snapshot, {
+        storage: opts?.storage,
+        overwriteExisting: true,
+        clearRemovedNt98Keys: true,
+      });
+      restoredKeys = applied.restoredKeys;
+      triggerStoreRehydrateHook();
+      if (opts?.syncNativeVault !== false) {
+        await syncToNativeVaultNow({ storage: opts?.storage, force: true });
+      }
+    }
+
+    return {
+      ok: true,
+      encrypted: true,
+      restoredKeys,
+      handle: snapshot.handle,
+      legacyBackupJson: null,
+      snapshot,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      encrypted: true,
+      restoredKeys: 0,
+      handle: null,
+      legacyBackupJson: null,
+      snapshot: null,
+      error: err instanceof Error ? err.message : 'Failed to decrypt or verify device transfer bundle.',
+    };
+  }
+}
+
+function fnv1a64Hex(text: string): string {
+  const bytes = utf8Enc.encode(text);
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < bytes.length; i++) {
+    h1 ^= bytes[i];
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= bytes[i] ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+}
+
+export function createQrChunkedTransferPayload(data: string, maxChunkBytes = 900): string[] {
+  const payload = String(data ?? '');
+  if (!payload) return [];
+  const step = Math.max(64, Math.min(2048, Math.trunc(maxChunkBytes)));
+  const total = Math.max(1, Math.ceil(payload.length / step));
+  const fullChecksum = fnv1a64Hex(payload);
+  const frames: string[] = [];
+  for (let i = 0; i < total; i++) {
+    const part = payload.slice(i * step, (i + 1) * step);
+    frames.push(`nt98-qrx://1/${i + 1}/${total}/${fullChecksum}/${part}`);
+  }
+  return frames;
+}
+
+export function parseQrChunkedTransferPayload(chunks: string[]): string {
+  if (!Array.isArray(chunks) || chunks.length === 0) {
+    throw new Error('No QR transfer chunks provided.');
+  }
+  let expectedTotal = 0;
+  let expectedChecksum = '';
+  const parts = new Map<number, string>();
+  for (const raw of chunks) {
+    const trimmed = String(raw ?? '').trim();
+    if (!trimmed.startsWith('nt98-qrx://1/')) {
+      throw new Error('Invalid nt98-qrx://1/ chunk prefix.');
+    }
+    const rest = trimmed.slice('nt98-qrx://1/'.length);
+    const s1 = rest.indexOf('/');
+    const s2 = rest.indexOf('/', s1 + 1);
+    const s3 = rest.indexOf('/', s2 + 1);
+    if (s1 <= 0 || s2 <= s1 || s3 <= s2) {
+      throw new Error('Malformed nt98-qrx chunk header.');
+    }
+    const idx = Number(rest.slice(0, s1));
+    const total = Number(rest.slice(s1 + 1, s2));
+    const checksum = rest.slice(s2 + 1, s3).toLowerCase();
+    const body = rest.slice(s3 + 1);
+    if (!Number.isInteger(idx) || !Number.isInteger(total) || idx < 1 || idx > total) {
+      throw new Error('Out-of-range nt98-qrx chunk index.');
+    }
+    if (expectedTotal === 0) {
+      expectedTotal = total;
+      expectedChecksum = checksum;
+    } else if (expectedTotal !== total || expectedChecksum !== checksum) {
+      throw new Error('Mismatched nt98-qrx session metadata across chunks.');
+    }
+    parts.set(idx, body);
+  }
+  if (parts.size !== expectedTotal) {
+    throw new Error(`Incomplete QR transfer: received ${parts.size}/${expectedTotal} chunks.`);
+  }
+  let reassembled = '';
+  for (let i = 1; i <= expectedTotal; i++) {
+    reassembled += parts.get(i) ?? '';
+  }
+  if (fnv1a64Hex(reassembled) !== expectedChecksum) {
+    throw new Error('QR transfer checksum verification failed.');
+  }
+  return reassembled;
+}
+
 export interface Nt98IdentityVaultGlobalApi {
   collectVaultSnapshot: typeof collectVaultSnapshot;
   applyVaultSnapshotToStorage: typeof applyVaultSnapshotToStorage;
@@ -1287,6 +2006,12 @@ export interface Nt98IdentityVaultGlobalApi {
   importRecoveryKit: typeof importRecoveryKit;
   importEncrypted: typeof importEncrypted;
   saveRecoveryKitFile: typeof saveRecoveryKitFile;
+  createSecondDevicePairOffer: typeof createSecondDevicePairOffer;
+  parseSecondDevicePairUri: typeof parseSecondDevicePairUri;
+  fulfillSecondDevicePairOffer: typeof fulfillSecondDevicePairOffer;
+  completeSecondDevicePairReceive: typeof completeSecondDevicePairReceive;
+  createQrChunkedTransferPayload: typeof createQrChunkedTransferPayload;
+  parseQrChunkedTransferPayload: typeof parseQrChunkedTransferPayload;
 }
 
 export const identityVaultApi: Nt98IdentityVaultGlobalApi = {
@@ -1306,6 +2031,12 @@ export const identityVaultApi: Nt98IdentityVaultGlobalApi = {
   importRecoveryKit,
   importEncrypted,
   saveRecoveryKitFile,
+  createSecondDevicePairOffer,
+  parseSecondDevicePairUri,
+  fulfillSecondDevicePairOffer,
+  completeSecondDevicePairReceive,
+  createQrChunkedTransferPayload,
+  parseQrChunkedTransferPayload,
 };
 
 // Install zero-coupling global bridge (`window.__NT98_IDENTITY_VAULT__`) and lifecycle flush hooks

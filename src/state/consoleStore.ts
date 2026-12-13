@@ -63,9 +63,11 @@ import {
   savePersistedNetworkConfig,
   sealSwarmChunk,
   setActiveRbacWorkspace,
+  sha256,
   swarmLeafHashHex,
   toHex,
   treePathNodes,
+  utf8,
   verifyCommitAuthorization,
   workspaceSecretFingerprintHex,
 } from '../bridge/liveRelayClient';
@@ -162,6 +164,16 @@ import {
   type WorkspaceLayoutPresetId,
 } from '../types/nt98';
 import {
+  type SecondDevicePairOffer,
+  completeSecondDevicePairReceive,
+  createSecondDevicePairOffer,
+  fulfillSecondDevicePairOffer,
+  getInMemoryVaultSeedHex,
+  parseSecondDevicePairUri,
+  setInMemoryVaultSeedHex,
+  stripSecretSeedForStorage,
+} from '../bridge/identityVault';
+import {
   CALL_RING_RETRY_MS,
   CALL_RING_TIMEOUT_MS,
   EMPTY_WEBRTC_CALL_TELEMETRY,
@@ -174,17 +186,24 @@ import {
   type FriendHandshakeControlPayload,
   type SocialOrCallControlPayload,
   applyAndroidAudioOutputRoute,
+  b64encode,
+  buildFriendHandshakeBindingBytes,
+  buildMemberDhBindingBytes,
   canonicalDmChannelId,
+  consumePendingAndroidCallAction,
+  deriveIdentityPublicKeysSync,
   deriveLocalIdentityBundle,
   filterRoomScopedRemoteStreams,
   friendInboxGroupId,
   isInternalNonServerWorkspaceId,
   isSocialOrCallControlPayload,
   notifyAndroidNativeCallActive,
+  notifyAndroidNativeCallRinging,
   packAppFallbackControlText,
   queryAvailableAndroidAudioRoutes,
   resolveCanonicalPairwiseDmSecret,
   unpackAppFallbackControlText,
+  verifyEd25519HexSignature,
 } from './callAndSocialDomain';
 import {
   computeMuteExpiryMs,
@@ -199,6 +218,7 @@ import {
   playFriendRequestChime,
   playMessageNotificationChime,
   pruneExpiredMutes,
+  requestAndroidRuntimePermission,
   resolveDmOrChannelMuteKey,
   savePersistedNotificationsState,
   serverNotificationMuteKey,
@@ -282,14 +302,11 @@ function hasQueryHandleParam(): boolean {
 function generateFreshProfile(initialHandle: string): UserProfile {
   const seedBytes = randomBytes(32);
   const seedHex = toHex(seedBytes);
-  // Synchronous deterministic placeholder derived from seedBytes until WebCrypto subtle resolves Ed25519/X25519
-  const deterministicPlaceholderHex = toHex(seedBytes)
-    .split('')
-    .reverse()
-    .join('');
-  const userId = `u_${seedHex.slice(0, 16)}`;
+  const derived = deriveIdentityPublicKeysSync(seedHex);
+  const userId = `u_${derived.secretSeedHex.slice(0, 16)}`;
   const cleanHandle = sanitizeHandle(initialHandle) || 'member';
   const displayName = cleanHandle.charAt(0).toUpperCase() + cleanHandle.slice(1);
+  setInMemoryVaultSeedHex(derived.secretSeedHex, { userId, handle: cleanHandle });
   return {
     displayName,
     handle: cleanHandle,
@@ -298,9 +315,9 @@ function generateFreshProfile(initialHandle: string): UserProfile {
     presenceStatus: 'online',
     avatarColor: '#2bd968',
     userId,
-    publicKeyHex: deterministicPlaceholderHex,
-    dhPublicKeyHex: deterministicPlaceholderHex,
-    secretSeedHex: seedHex,
+    publicKeyHex: derived.publicKeyHex,
+    dhPublicKeyHex: derived.dhPublicKeyHex,
+    secretSeedHex: derived.secretSeedHex,
     createdAtMs: Date.now(),
   };
 }
@@ -317,7 +334,26 @@ function loadInitialProfileState(fallbackHandle: string): {
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<UserProfile> & { friendSecretB64Url?: string };
         if (parsed && typeof parsed.handle === 'string' && parsed.handle.trim().length > 0) {
-          const fresh = generateFreshProfile(parsed.handle);
+          const cleanHandle = sanitizeHandle(parsed.handle) || sanitizeHandle(fallbackHandle) || 'member';
+          const resolvedUid = typeof parsed.userId === 'string' ? parsed.userId : undefined;
+          const storedSeed =
+            typeof parsed.secretSeedHex === 'string' && parsed.secretSeedHex.trim()
+              ? parsed.secretSeedHex.trim().toLowerCase()
+              : getInMemoryVaultSeedHex(resolvedUid, cleanHandle);
+          const fresh = generateFreshProfile(cleanHandle);
+          const effectiveSeed = storedSeed || fresh.secretSeedHex;
+          const derived = deriveIdentityPublicKeysSync(effectiveSeed);
+          const legacyReversed = effectiveSeed.split('').reverse().join('');
+          const hasValidPublicKey =
+            typeof parsed.publicKeyHex === 'string' &&
+            /^[0-9a-f]{64}$/i.test(parsed.publicKeyHex) &&
+            parsed.publicKeyHex.toLowerCase() !== legacyReversed;
+          const hasValidDhKey =
+            typeof parsed.dhPublicKeyHex === 'string' &&
+            /^[0-9a-f]{64}$/i.test(parsed.dhPublicKeyHex) &&
+            parsed.dhPublicKeyHex.toLowerCase() !== legacyReversed;
+          const finalUid = resolvedUid ?? `u_${derived.secretSeedHex.slice(0, 16)}`;
+          setInMemoryVaultSeedHex(derived.secretSeedHex, { userId: finalUid, handle: cleanHandle });
           const friendSec =
             typeof parsed.friendSecretB64Url === 'string' && parsed.friendSecretB64Url.length >= 22
               ? parsed.friendSecretB64Url
@@ -330,22 +366,19 @@ function loadInitialProfileState(fallbackHandle: string): {
                 typeof parsed.displayName === 'string' && parsed.displayName.trim()
                   ? parsed.displayName.trim()
                   : fresh.displayName,
-              handle: sanitizeHandle(parsed.handle) || fresh.handle,
+              handle: cleanHandle,
               statusText: typeof parsed.statusText === 'string' ? parsed.statusText : 'Online',
               bio: typeof parsed.bio === 'string' ? parsed.bio : '',
               presenceStatus: normalizePresenceStatus(parsed.presenceStatus),
               avatarColor: typeof parsed.avatarColor === 'string' ? parsed.avatarColor : '#2bd968',
-              userId: typeof parsed.userId === 'string' ? parsed.userId : fresh.userId,
-              publicKeyHex:
-                typeof parsed.publicKeyHex === 'string' ? parsed.publicKeyHex : fresh.publicKeyHex,
-              dhPublicKeyHex:
-                typeof parsed.dhPublicKeyHex === 'string'
-                  ? parsed.dhPublicKeyHex
-                  : undefined,
-              secretSeedHex:
-                typeof parsed.secretSeedHex === 'string'
-                  ? parsed.secretSeedHex
-                  : fresh.secretSeedHex,
+              userId: finalUid,
+              publicKeyHex: hasValidPublicKey
+                ? parsed.publicKeyHex!.toLowerCase()
+                : derived.publicKeyHex,
+              dhPublicKeyHex: hasValidDhKey
+                ? parsed.dhPublicKeyHex!.toLowerCase()
+                : derived.dhPublicKeyHex,
+              secretSeedHex: derived.secretSeedHex,
               createdAtMs:
                 typeof parsed.createdAtMs === 'number' ? parsed.createdAtMs : fresh.createdAtMs,
             },
@@ -394,19 +427,23 @@ function scheduleIdentityVaultSync(): void {
 }
 
 function persistUserProfile(profile: UserProfile, friendSecretB64Url?: string): void {
+  if (profile.secretSeedHex) {
+    setInMemoryVaultSeedHex(profile.secretSeedHex, {
+      userId: profile.userId,
+      handle: profile.handle,
+    });
+  }
   if (typeof localStorage === 'undefined' || !PERSIST_ENABLED) return;
   try {
     if (friendSecretB64Url && friendSecretB64Url.length >= 22) {
       currentFriendSecretB64Url = friendSecretB64Url;
     }
-    localStorage.setItem(
-      PROFILE_STORAGE_KEY,
-      JSON.stringify({
-        ...profile,
-        friendSecretB64Url:
-          friendSecretB64Url ?? (currentFriendSecretB64Url || INITIAL_PROFILE_STATE.friendSecretB64Url),
-      }),
-    );
+    const serialized = JSON.stringify({
+      ...profile,
+      friendSecretB64Url:
+        friendSecretB64Url ?? (currentFriendSecretB64Url || INITIAL_PROFILE_STATE.friendSecretB64Url),
+    });
+    localStorage.setItem(PROFILE_STORAGE_KEY, stripSecretSeedForStorage(serialized));
     scheduleIdentityVaultSync();
   } catch {
     /* ignore quota errors */
@@ -1342,15 +1379,44 @@ const [webrtcStats, setWebrtcStats] = createSignal<WebRtcMeshStats>({
   signalsReceived: 0,
 });
 
+export type MediaEncryptionMode = 'sframe-e2ee' | 'dtls-srtp' | 'sframe-blocked';
+
+export interface SecondDevicePairingState {
+  phase: 'idle' | 'waiting' | 'sending' | 'receiving' | 'completed' | 'error';
+  pairId: string | null;
+  pairUri: string | null;
+  xferUri: string | null;
+  relayGroupId: string | null;
+  deviceLabel: string | null;
+  statusText: string | null;
+  error: string | null;
+}
+
+const IDLE_SECOND_DEVICE_PAIRING: SecondDevicePairingState = {
+  phase: 'idle',
+  pairId: null,
+  pairUri: null,
+  xferUri: null,
+  relayGroupId: null,
+  deviceLabel: null,
+  statusText: null,
+  error: null,
+};
+
 const [callSession, setCallSession] = createSignal<CallSessionState>({ ...IDLE_CALL_SESSION });
 const [mobileCallSheetExpanded, setMobileCallSheetExpanded] = createSignal<boolean>(false);
 const [webrtcCallTelemetry, setWebrtcCallTelemetry] = createSignal<WebRtcCallTelemetrySnapshot>({
   ...EMPTY_WEBRTC_CALL_TELEMETRY,
 });
+const [sframeMediaBlockedSignal, setSframeMediaBlockedSignal] = createSignal<boolean>(false);
 const [androidAudioRoute, setAndroidAudioRoute] = createSignal<AudioOutputRouteId>('speaker');
 const [availableAndroidAudioRoutes, setAvailableAndroidAudioRoutes] = createSignal<
   AudioOutputRouteId[]
 >(queryAvailableAndroidAudioRoutes(deviceManager));
+const [androidImeOpen, setAndroidImeOpen] = createSignal<boolean>(false);
+const [androidImeHeightPx, setAndroidImeHeightPx] = createSignal<number>(0);
+const [secondDevicePairingState, setSecondDevicePairingState] =
+  createSignal<SecondDevicePairingState>({ ...IDLE_SECOND_DEVICE_PAIRING });
 
 const webrtcMesh = new WebRtcPeerMesh(relayClient, {
   // Workspace-wide control group: every online member is subscribed regardless of open channel
@@ -1555,6 +1621,17 @@ export function normalizeColumnOrder(
   return [...DEFAULT_COLUMN_ORDER];
 }
 
+export const LIVE_PREVIEW_HEIGHT_MIN_PX = 72;
+export const LIVE_PREVIEW_HEIGHT_MAX_PX = 260;
+export const LIVE_PREVIEW_HEIGHT_DEFAULT_PX = 104;
+
+export function clampLivePreviewHeightPx(
+  raw: unknown,
+  fallback = LIVE_PREVIEW_HEIGHT_DEFAULT_PX,
+): number {
+  return clampNum(raw, LIVE_PREVIEW_HEIGHT_MIN_PX, LIVE_PREVIEW_HEIGHT_MAX_PX, fallback);
+}
+
 function defaultLayoutConfig(): WorkspaceLayoutConfig {
   return {
     preset: 'discord',
@@ -1568,7 +1645,7 @@ function defaultLayoutConfig(): WorkspaceLayoutConfig {
     mediaStageHeightPx: 280,
     mediaStageWidthPx: 460,
     mediaStageFloating: { ...DEFAULT_STAGE_FLOATING },
-    previewDeckHeightPx: 104,
+    previewDeckHeightPx: LIVE_PREVIEW_HEIGHT_DEFAULT_PX,
     tileLayouts: {},
   };
 }
@@ -1652,7 +1729,7 @@ function normalizeLayout(
       Math.max(d.mediaStageWidthPx, bounds.tileMinW),
     ),
     mediaStageFloating: normalizeRect(r.mediaStageFloating, d.mediaStageFloating),
-    previewDeckHeightPx: clampNum(r.previewDeckHeightPx, 72, 260, d.previewDeckHeightPx),
+    previewDeckHeightPx: clampLivePreviewHeightPx(r.previewDeckHeightPx, d.previewDeckHeightPx),
     tileLayouts: tiles,
   };
 }
@@ -1778,6 +1855,10 @@ export function updateLayoutConfig(patch: Partial<WorkspaceLayoutConfig>): void 
     preset: patch.preset ?? 'custom',
   };
   setLayoutAndPersist(normalizeLayout(merged));
+}
+
+export function setPreviewDeckHeightPx(heightPx: number): void {
+  updateLayoutConfig({ previewDeckHeightPx: clampLivePreviewHeightPx(heightPx) });
 }
 
 export function saveCustomLayoutPreset(): void {
@@ -1994,6 +2075,30 @@ function resolveChannelById(targetId?: string): Nt98TextChannel {
   return activeChannel();
 }
 
+export const mediaEncryptionMode = createMemo<MediaEncryptionMode>(() => {
+  const tel = webrtcCallTelemetry() as WebRtcCallTelemetrySnapshot & {
+    mediaEncryptionMode?: MediaEncryptionMode;
+  };
+  if (
+    tel.mediaEncryptionMode === 'sframe-e2ee' ||
+    tel.mediaEncryptionMode === 'dtls-srtp' ||
+    tel.mediaEncryptionMode === 'sframe-blocked'
+  ) {
+    return tel.mediaEncryptionMode;
+  }
+  if (sframeMediaBlockedSignal()) return 'sframe-blocked';
+  if (tel.sframeMediaEncrypted) return 'sframe-e2ee';
+  const meshCapable = Boolean(
+    (webrtcMesh as unknown as { sframeTransformCapable?: boolean }).sframeTransformCapable,
+  );
+  if (tel.activePeers === 0 && meshCapable) return 'sframe-e2ee';
+  // Voice over encrypted DataChannel SFrameKeyRing fallback when active call has no unencrypted RTP peers
+  if (connectedVoiceRoomId() && tel.activePeers === 0 && relayStatus().mode === 'LIVE') {
+    return 'sframe-e2ee';
+  }
+  return 'dtls-srtp';
+});
+
 function buildChannelFeedForPopout(targetId: string) {
   const ch = resolveChannelById(targetId);
   const resolvedId = ch.id;
@@ -2010,15 +2115,25 @@ function buildChannelFeedForPopout(targetId: string) {
       : (popoutLiveStreamsByChannel()[resolvedId] ?? null);
   const liveTypers =
     selfStream && selfStream.liveText.length > 0 ? [...peers, selfStream] : peers;
+  const dmPeer = resolvedId.startsWith('dm:') ? dmPeerOf(resolvedId) : null;
   return {
     channelName,
+    dmPeerAccepted: dmPeer ? isFriendAccepted(dmPeer) : true,
     messages,
     liveTypers,
     transfers: [...live, ...sim],
   };
 }
 
-function buildPopoutSnapshot(): PopoutSyncSnapshot {
+type ExtendedPopoutSyncSnapshot = PopoutSyncSnapshot & {
+  dmPeerAccepted?: boolean;
+  mediaEncryptionMode?: MediaEncryptionMode;
+  mediaRoute?: 'P2P' | 'TURN';
+  avgRttMs?: number;
+  sframeMediaEncrypted?: boolean;
+};
+
+function buildPopoutSnapshot(): ExtendedPopoutSyncSnapshot {
   const ch = activeChannel();
   const srv = activeServer();
   const prof = userProfile();
@@ -2026,6 +2141,8 @@ function buildPopoutSnapshot(): PopoutSyncSnapshot {
   const dev = deviceState();
   const cfg = layoutConfig();
   const vRoom = connectedVoiceRoomId();
+  const tel = webrtcCallTelemetry();
+  const activeDmPeer = ch.id.startsWith('dm:') ? dmPeerOf(ch.id) : null;
   const byTargetId: NonNullable<PopoutSyncSnapshot['byTargetId']> = {};
   const targetIds = new Set<string>([ch.id]);
   for (const w of poppedOutWindows()) {
@@ -2044,6 +2161,11 @@ function buildPopoutSnapshot(): PopoutSyncSnapshot {
     activeServerName: srv.name,
     connectedVoiceRoomId: vRoom,
     relayLive: relayStatus().mode === 'LIVE',
+    dmPeerAccepted: activeDmPeer ? isFriendAccepted(activeDmPeer) : true,
+    mediaEncryptionMode: mediaEncryptionMode(),
+    mediaRoute: tel.usingTurnRelay ? 'TURN' : 'P2P',
+    avgRttMs: tel.avgRttMs,
+    sframeMediaEncrypted: tel.sframeMediaEncrypted,
     localHandle: localHandle(),
     localDisplayName: prof.displayName,
     localAvatarColor: prof.avatarColor,
@@ -2133,11 +2255,15 @@ export function isPanelPoppedOut(kind: PopoutPanelKind, targetId?: string): bool
 const [_viewportWidth, setViewportWidth] = createSignal<number>(
   typeof window !== 'undefined' ? window.innerWidth : 1280,
 );
+export const viewportWidth = createMemo<number>(() => _viewportWidth());
+export const isCompactViewport = createMemo<boolean>(() => _viewportWidth() < 960);
 /**
- * Mobile shell activates ONLY on actual mobile platforms (Android / handheld mobile UA or `?mobile=1`),
- * NEVER when narrowing the desktop Windows / macOS / Linux window!
+ * Activates MobileAppShell on mobile platforms (Android / mobile UA / `?mobile=1`) OR
+ * non-Tauri browser viewports narrower than 768px (native Tauri desktop stays in desktop shell).
  */
-export const isMobileViewport = createMemo<boolean>(() => isMobilePlatform());
+export const isMobileViewport = createMemo<boolean>(
+  () => isMobilePlatform() || (!isTauriRuntime() && _viewportWidth() < 768),
+);
 const [mobileActiveTab, setMobileActiveTab] = createSignal<MobileTabId>('messages');
 
 /* ==========================================================================
@@ -2391,9 +2517,11 @@ async function loadPersistedMemberDirectories(): Promise<void> {
 }
 
 const lastRosterSyncAt = new Map<string, number>();
+let cachedSelfDhSigHex: string | undefined;
 
 function broadcastMemberRosterSync(serverId: string, force = false): void {
   if (!relayClient.isLive() || !serverId || isInternalNonServerWorkspaceId(serverId)) return;
+  if (!localIdentityBundle) return;
   const now = Date.now();
   if (!force && now - (lastRosterSyncAt.get(serverId) ?? 0) < 10_000) return;
   lastRosterSyncAt.set(serverId, now);
@@ -2409,6 +2537,7 @@ function broadcastMemberRosterSync(serverId: string, force = false): void {
       lastSeenMs: number;
       publicKeyHex?: string;
       dhPublicKeyHex?: string;
+      dhSigHex?: string;
       bio?: string;
       statusText?: string;
     }
@@ -2450,6 +2579,7 @@ function broadcastMemberRosterSync(serverId: string, force = false): void {
     lastSeenMs: now,
     publicKeyHex: prof.publicKeyHex,
     dhPublicKeyHex: prof.dhPublicKeyHex,
+    ...(cachedSelfDhSigHex ? { dhSigHex: cachedSelfDhSigHex } : {}),
     bio: prof.bio,
     statusText: prof.statusText,
   });
@@ -2487,7 +2617,7 @@ let dmOriginServerHint: Record<string, string> = {};
 function syncDeterministicIdentityFromSeed(seedHex: string): void {
   if (!seedHex) return;
   void deriveLocalIdentityBundle(seedHex)
-    .then((bundle) => {
+    .then(async (bundle) => {
       if (userProfile().secretSeedHex !== seedHex) return;
       localIdentityBundle = bundle;
       const rcExt = relayClient as unknown as {
@@ -2496,6 +2626,17 @@ function syncDeterministicIdentityFromSeed(seedHex: string): void {
       };
       rcExt.setIdentityBundle?.(bundle);
       rcExt.setIdentitySeed?.(bundle.secretSeedHex);
+
+      if (typeof bundle.signBytes === 'function') {
+        try {
+          const sigBytes = await bundle.signBytes(
+            buildMemberDhBindingBytes(localHandle(), bundle.publicKeyHex, bundle.dhPublicKeyHex),
+          );
+          cachedSelfDhSigHex = toHex(sigBytes);
+        } catch {
+          cachedSelfDhSigHex = undefined;
+        }
+      }
 
       const cur = userProfile();
       if (cur.publicKeyHex !== bundle.publicKeyHex || cur.dhPublicKeyHex !== bundle.dhPublicKeyHex) {
@@ -2511,7 +2652,7 @@ function syncDeterministicIdentityFromSeed(seedHex: string): void {
       // Upgrade/pre-register any known peers whose X25519 dhPublicKeyHex we already have
       for (const m of knownMembersAcrossServers()) {
         if (m.dhPublicKeyHex) {
-          void preRegisterEcdhDmForKnownPeer(m.handle, m.dhPublicKeyHex);
+          void preRegisterEcdhDmForKnownPeer(m.handle, m.dhPublicKeyHex, m.publicKeyHex);
         }
       }
     })
@@ -2570,10 +2711,13 @@ function registerPairwiseDmWorkspace(
 async function preRegisterEcdhDmForKnownPeer(
   peerHandle: string,
   peerDhPublicKeyHex?: string,
+  peerPublicKeyHex?: string,
+  dhSigHex?: string,
 ): Promise<string | null> {
   const me = localHandle();
   const peer = sanitizeHandle(peerHandle);
   const cleanDh = String(peerDhPublicKeyHex ?? '').trim().toLowerCase();
+  const cleanPub = String(peerPublicKeyHex ?? '').trim().toLowerCase();
   if (!peer || peer === me || !/^[0-9a-f]{64}$/.test(cleanDh)) return null;
   if (!localIdentityBundle) {
     localIdentityBundle = await deriveLocalIdentityBundle(userProfile().secretSeedHex).catch(
@@ -2583,8 +2727,27 @@ async function preRegisterEcdhDmForKnownPeer(
   if (!localIdentityBundle) return null;
 
   const dmId = canonicalDmChannelId(me, peer);
-  const cacheKey = `${me}:${peer}:${localIdentityBundle.dhPublicKeyHex}:${cleanDh}`;
   const existingFriend = friendsRaw().find((f) => f.handle === peer);
+  if (
+    existingFriend?.publicKeyHex &&
+    /^[0-9a-f]{64}$/i.test(existingFriend.publicKeyHex) &&
+    cleanPub &&
+    existingFriend.publicKeyHex.toLowerCase() !== cleanPub
+  ) {
+    return null;
+  }
+  if (dhSigHex) {
+    const verifyPub = cleanPub || existingFriend?.publicKeyHex?.toLowerCase() || '';
+    if (!/^[0-9a-f]{64}$/.test(verifyPub)) return null;
+    const validSig = await verifyEd25519HexSignature(
+      verifyPub,
+      buildMemberDhBindingBytes(peer, verifyPub, cleanDh),
+      dhSigHex,
+    );
+    if (!validSig) return null;
+  }
+
+  const cacheKey = `${me}:${peer}:${localIdentityBundle.dhPublicKeyHex}:${cleanDh}`;
   const cachedSecret = preRegisteredEcdhPeers.get(cacheKey);
   if (cachedSecret) {
     if (existingFriend) {
@@ -2597,12 +2760,18 @@ async function preRegisterEcdhDmForKnownPeer(
     return cachedSecret;
   }
 
-  const resolved = await resolveCanonicalPairwiseDmSecret({
-    myBundle: localIdentityBundle,
-    myHandle: me,
-    peerHandle: peer,
-    peerDhPublicKeyHex: cleanDh,
-  });
+  let resolved: { dmSecretB64Url: string; mode: 'ecdh' | 'handshake' };
+  try {
+    resolved = await resolveCanonicalPairwiseDmSecret({
+      myBundle: localIdentityBundle,
+      myHandle: me,
+      peerHandle: peer,
+      peerDhPublicKeyHex: cleanDh,
+    });
+  } catch {
+    // Fail-closed: reject invalid/non-contributory X25519 peer key
+    return null;
+  }
   preRegisteredEcdhPeers.set(cacheKey, resolved.dmSecretB64Url);
 
   if (existingFriend) {
@@ -2635,11 +2804,38 @@ async function sendFriendHandshakeToPeer(
 ): Promise<boolean> {
   const peer = sanitizeHandle(peerHandle);
   if (!peer || peer === localHandle() || !relayClient.isLive()) return false;
+  if (!localIdentityBundle) {
+    localIdentityBundle = await deriveLocalIdentityBundle(userProfile().secretSeedHex).catch(
+      () => null,
+    );
+  }
   const friend = friendsRaw().find((f) => f.handle === peer);
   const dmId = friend?.dmChannelId ?? canonicalDmChannelId(localHandle(), peer);
   const dmSecret = friend?.dmSecretB64Url ?? b64urlEncode(randomBytes(32));
   const inboxSecret = overrideInboxSecret ?? friendInboxSecretsByHandle.get(peer);
   const prof = userProfile();
+  const ts = Date.now();
+  const pubHex = localIdentityBundle?.publicKeyHex ?? prof.publicKeyHex;
+  const dhHex = localIdentityBundle?.dhPublicKeyHex ?? prof.dhPublicKeyHex;
+  let signatureHex: string | undefined;
+  if (typeof localIdentityBundle?.signBytes === 'function') {
+    try {
+      const sigBytes = await localIdentityBundle.signBytes(
+        buildFriendHandshakeBindingBytes({
+          from: localHandle(),
+          to: peer,
+          dmChannelId: dmId,
+          publicKeyHex: pubHex,
+          dhPublicKeyHex: dhHex,
+          dmSecretB64Url: dmSecret,
+          ts,
+        }),
+      );
+      signatureHex = toHex(sigBytes);
+    } catch {
+      signatureHex = undefined;
+    }
+  }
   const payload: FriendHandshakeControlPayload = {
     _ctrl: 'friend_handshake',
     action,
@@ -2654,12 +2850,14 @@ async function sendFriendHandshakeToPeer(
       relayStatus().baseUrl ||
       DEFAULT_PUBLIC_RELAY_URL ||
       CLOUD_DEFAULT_RELAY_URL,
-    publicKeyHex: prof.publicKeyHex,
-    dhPublicKeyHex: prof.dhPublicKeyHex,
+    publicKeyHex: pubHex,
+    dhPublicKeyHex: dhHex,
+    ...(cachedSelfDhSigHex ? { dhSigHex: cachedSelfDhSigHex } : {}),
+    ...(signatureHex ? { signatureHex } : {}),
     inboxSecretB64Url: currentFriendSecretB64Url,
     bio: prof.bio ?? '',
     statusText: prof.statusText,
-    ts: Date.now(),
+    ts,
   };
 
   let sentInbox = false;
@@ -2692,9 +2890,45 @@ async function handleFriendHandshake(hs: FriendHandshakeControlPayload): Promise
   const lastProcessed = processedHandshakeDigests.get(digest) ?? 0;
   const now = Date.now();
   if (now - lastProcessed < 3_500) return;
-  processedHandshakeDigests.set(digest, now);
 
   const existingFriend = friendsRaw().find((f) => f.handle === peer);
+  const incomingPub = typeof hs.publicKeyHex === 'string' ? hs.publicKeyHex.trim().toLowerCase() : '';
+  const pinnedPub = existingFriend?.publicKeyHex?.trim().toLowerCase() ?? '';
+  if (
+    pinnedPub &&
+    /^[0-9a-f]{64}$/.test(pinnedPub) &&
+    incomingPub &&
+    incomingPub !== pinnedPub
+  ) {
+    setHoverStatusHint(`Rejected friend handshake from @${peer}: publicKeyHex mismatch.`);
+    return;
+  }
+
+  if (hs.signatureHex) {
+    const verifyPub = incomingPub || pinnedPub;
+    const sigOk = await verifyEd25519HexSignature(
+      verifyPub,
+      buildFriendHandshakeBindingBytes(hs),
+      hs.signatureHex,
+    );
+    if (!sigOk) {
+      setHoverStatusHint(`Rejected forged friend handshake from @${peer} (invalid Ed25519 signature).`);
+      return;
+    }
+  } else if (hs.dhSigHex && hs.dhPublicKeyHex) {
+    const verifyPub = incomingPub || pinnedPub;
+    const sigOk = await verifyEd25519HexSignature(
+      verifyPub,
+      buildMemberDhBindingBytes(peer, verifyPub, hs.dhPublicKeyHex),
+      hs.dhSigHex,
+    );
+    if (!sigOk) {
+      setHoverStatusHint(`Rejected friend handshake from @${peer} (invalid DH key binding).`);
+      return;
+    }
+  }
+
+  processedHandshakeDigests.set(digest, now);
 
   if (action === 'decline') {
     if (existingFriend && existingFriend.status === 'pending_outgoing') {
@@ -2726,16 +2960,24 @@ async function handleFriendHandshake(hs: FriendHandshakeControlPayload): Promise
   }
 
   const dmId = canonicalDmChannelId(me, peer);
-  const resolved = await resolveCanonicalPairwiseDmSecret({
-    myBundle: localIdentityBundle,
-    myHandle: me,
-    peerHandle: peer,
-    peerDhPublicKeyHex: hs.dhPublicKeyHex ?? existingFriend?.dhPublicKeyHex,
-    existingSecretB64Url: existingFriend?.dmSecretB64Url,
-    existingProposerHandle: dmSecretProposerByHandle.get(peer),
-    incomingSecretB64Url: hs.dmSecretB64Url,
-    incomingProposerHandle: peer,
-  });
+  let resolved: { dmSecretB64Url: string; mode: 'ecdh' | 'handshake' };
+  try {
+    resolved = await resolveCanonicalPairwiseDmSecret({
+      myBundle: localIdentityBundle,
+      myHandle: me,
+      peerHandle: peer,
+      peerDhPublicKeyHex: hs.dhPublicKeyHex ?? existingFriend?.dhPublicKeyHex,
+      existingSecretB64Url: existingFriend?.dmSecretB64Url,
+      existingProposerHandle: dmSecretProposerByHandle.get(peer),
+      incomingSecretB64Url: hs.dmSecretB64Url,
+      incomingProposerHandle: peer,
+    });
+  } catch (err) {
+    setHoverStatusHint(
+      `Rejected friend handshake from @${peer}: ${err instanceof Error ? err.message : 'invalid X25519 key'}`,
+    );
+    return;
+  }
 
   dmSecretProposerByHandle.set(
     peer,
@@ -3383,6 +3625,7 @@ let incomingRingWatchdog: ReturnType<typeof setTimeout> | null = null;
 
 function clearCallRingTimers(): void {
   stopIncomingCallRingtoneLoop();
+  notifyAndroidNativeCallRinging(false);
   if (outgoingRingInterval !== null) {
     clearInterval(outgoingRingInterval);
     outgoingRingInterval = null;
@@ -3643,7 +3886,16 @@ function handleCallSignalControl(sig: CallSignalControlPayload): void {
           startedAtMs: null,
         });
         if (callDecision.playSound) {
-          startIncomingCallRingtoneLoop(() => deviceState().outputVolumePct ?? 100);
+          startIncomingCallRingtoneLoop(() => deviceState().outputVolumePct ?? 100, {
+            title: `Incoming ${sig.withVideo ? 'Video' : 'Voice'} Call`,
+            callerHandle: peer,
+          });
+        } else {
+          notifyAndroidNativeCallRinging(
+            true,
+            `Incoming ${sig.withVideo ? 'Video' : 'Voice'} Call`,
+            peer,
+          );
         }
         if (callDecision.showOsNotification) {
           dispatchSystemNotification({
@@ -5617,7 +5869,8 @@ export function importIdentityBackupJson(rawJson: string): { ok: boolean; error?
         for (const [k, v] of Object.entries(rawEntries)) {
           if (k.startsWith('nt98.') && !VAULT_EXCLUDED_IMPORT_KEYS.has(k) && typeof v === 'string') {
             try {
-              localStorage.setItem(k, v);
+              const valueToWrite = k === PROFILE_STORAGE_KEY ? stripSecretSeedForStorage(v) : v;
+              localStorage.setItem(k, valueToWrite);
             } catch {
               /* ignore */
             }
@@ -6812,9 +7065,22 @@ export async function rotateCurrentChannelEpoch(forceAuthorizedDemo = false): Pr
     action: AclAction,
     workspaceId?: string,
   ) => ReturnType<typeof verifyCommitAuthorization>;
+  const isExplicitLabParam =
+    typeof window !== 'undefined' &&
+    (() => {
+      try {
+        return new URLSearchParams(window.location.search).get('lab') === '1';
+      } catch {
+        return false;
+      }
+    })();
   const selfVerdict = verifyWithWs(localHandle(), { type: 'RotateEpoch' }, wsId);
   const actor =
-    forceAuthorizedDemo && !selfVerdict.ok && localRole() !== 'OWNER' && localRole() !== 'MOD'
+    isExplicitLabParam &&
+    forceAuthorizedDemo &&
+    !selfVerdict.ok &&
+    localRole() !== 'OWNER' &&
+    localRole() !== 'MOD'
       ? 'operator'
       : localHandle();
   const verdict = verifyWithWs(actor, { type: 'RotateEpoch' }, wsId);
@@ -7494,7 +7760,13 @@ export async function commitLocalMessage(): Promise<void> {
     scheduleTransientTimer(async () => {
       if (traySuspended()) return;
       const ackMs = Date.now();
-      const receipt = await ipcAcknowledgeViewportRender(channel.id, dto.message_id, ackMs);
+      const ackFn = ipcAcknowledgeViewportRender as (
+        ch: string,
+        mid: string,
+        ts: number,
+        bp?: number,
+      ) => Promise<{ rendered_at_ms: number }>;
+      const receipt = await ackFn(channel.id, dto.message_id, ackMs, 8500);
       const seenHms = formatHms(receipt.rendered_at_ms);
       applySingleCheckReceipt(channel.id, dto.message_id, seenHms, [
         {
@@ -7572,20 +7844,19 @@ function applySingleCheckReceipt(
   scheduleHistorySave(channelId);
 }
 
-/* IntersectionObserver >= 0.85 callback from ConsoleViewport */
-const pendingVisibleMessageIds = new Map<string, Set<string>>();
+/* IntersectionObserver >= 0.85 (8500 bp) callback from ConsoleViewport / PopoutShell / MobileAppShell */
+const pendingVisibleMessageIds = new Map<string, number>();
 
 export async function notifyMessageViewportIntersected(
   channelId: string,
   messageId: string,
   fromVisiblePopout = false,
+  intersectionRatioBp = 8500,
 ): Promise<void> {
-  let set = pendingVisibleMessageIds.get(channelId);
-  if (!set) {
-    set = new Set();
-    pendingVisibleMessageIds.set(channelId, set);
-  }
-  set.add(messageId);
+  const ratioBp = Math.max(0, Math.min(10_000, Math.round(Number(intersectionRatioBp) || 0)));
+  if (ratioBp < 8500) return;
+
+  pendingVisibleMessageIds.set(`${channelId}\u0000${messageId}`, ratioBp);
 
   if (traySuspended()) return;
   if (!fromVisiblePopout && typeof document !== 'undefined' && document.visibilityState !== 'visible') {
@@ -7609,7 +7880,13 @@ export async function notifyMessageViewportIntersected(
     if (relayClient.isLive()) {
       await relayClient.sendReceipt(channelId, messageId, now);
     } else {
-      await ipcAcknowledgeViewportRender(channelId, messageId, now);
+      const ackFn = ipcAcknowledgeViewportRender as (
+        ch: string,
+        mid: string,
+        ts: number,
+        bp?: number,
+      ) => Promise<unknown>;
+      await ackFn(channelId, messageId, now, ratioBp);
     }
     applySingleCheckReceipt(channelId, messageId, hms, [
       {
@@ -7624,9 +7901,10 @@ export async function notifyMessageViewportIntersected(
 
 function flushVisibleReceiptsOnFocus(): void {
   if (traySuspended() || document.visibilityState !== 'visible') return;
-  for (const [chId, ids] of pendingVisibleMessageIds.entries()) {
-    for (const id of ids) {
-      void notifyMessageViewportIntersected(chId, id);
+  for (const [key, bp] of pendingVisibleMessageIds.entries()) {
+    const sep = key.indexOf('\u0000');
+    if (sep > 0) {
+      void notifyMessageViewportIntersected(key.slice(0, sep), key.slice(sep + 1), false, bp);
     }
   }
 }
@@ -7661,11 +7939,30 @@ interface InboundFileOffer {
   swarmKeys: SwarmKeys | null;
   writable: { write(data: Uint8Array): Promise<void>; close(): Promise<void> } | null;
   tauriNativeTarget: { destPath: string } | null;
+  androidMediaStoreTargetId: string | null;
   parts: Uint8Array[];
   received: Map<number, Uint8Array>;
+  writtenChunkIndices: Set<number>;
   nextWriteIndex: number;
   startedAtMs: number;
   writtenBytes: number;
+}
+
+interface AndroidMediaStoreBridge {
+  openP2pMediaStoreTarget?: (
+    transferId: string,
+    fileName: string,
+    expectedBytes: number,
+  ) => string;
+  writeP2pMediaStoreChunk?: (targetId: string, chunkIndex: number, chunkB64: string) => string;
+  finishP2pMediaStoreTarget?: (targetId: string) => string;
+  abortP2pMediaStoreTarget?: (targetId: string) => boolean;
+}
+
+function getAndroidMediaStoreBridge(): AndroidMediaStoreBridge | null {
+  if (typeof window === 'undefined') return null;
+  const b = (window as unknown as { __NT98_ANDROID__?: AndroidMediaStoreBridge }).__NT98_ANDROID__;
+  return b && typeof b === 'object' ? b : null;
 }
 
 const outboundJobs = new Map<string, OutboundFileJob>();
@@ -7693,12 +7990,21 @@ function vanishLiveTransfer(transferId: string): void {
   const inc = inboundOffers.get(transferId);
   if (inc) {
     inc.aborted = true;
+    if (inc.androidMediaStoreTargetId) {
+      try {
+        getAndroidMediaStoreBridge()?.abortP2pMediaStoreTarget?.(inc.androidMediaStoreTargetId);
+      } catch {
+        /* ignore */
+      }
+      inc.androidMediaStoreTargetId = null;
+    }
     if (inc.tauriNativeTarget) {
       void ipcP2pFinishDownload(transferId, true).catch(() => undefined);
       inc.tauriNativeTarget = null;
     }
     inc.parts = [];
     inc.received.clear();
+    inc.writtenChunkIndices.clear();
     inboundOffers.delete(transferId);
   }
   setLiveTransfers((prev) => prev.filter((t) => t.transfer_id !== transferId));
@@ -7902,6 +8208,8 @@ export async function acceptIncomingP2pTransfer(transferId: string): Promise<voi
   if (!offer || offer.accepted || offer.aborted) return;
 
   let saveMode: 'fs-access-stream' | 'ram-blob' = 'ram-blob';
+  let nativeOpenErr: string | null = null;
+  const androidStore = getAndroidMediaStoreBridge();
   const showPicker = (
     window as unknown as {
       showSaveFilePicker?: (opts: { suggestedName: string }) => Promise<{
@@ -7909,13 +8217,29 @@ export async function acceptIncomingP2pTransfer(transferId: string): Promise<voi
       }>;
     }
   ).showSaveFilePicker;
-  if (typeof showPicker === 'function') {
+
+  if (typeof androidStore?.openP2pMediaStoreTarget === 'function') {
     try {
-      const handle = await showPicker({ suggestedName: offer.fileName });
-      offer.writable = await handle.createWritable();
-      saveMode = 'fs-access-stream';
-    } catch {
-      offer.writable = null;
+      const rawRes = androidStore.openP2pMediaStoreTarget(
+        transferId,
+        offer.fileName,
+        offer.totalBytes,
+      );
+      const parsed = JSON.parse(rawRes || '{}') as {
+        ok?: boolean;
+        targetId?: string;
+        destPath?: string;
+        error?: string;
+      };
+      if (!parsed.ok || !parsed.targetId) {
+        nativeOpenErr = parsed.error || 'Android MediaStore.Downloads rejected P2P target.';
+      } else {
+        offer.androidMediaStoreTargetId = parsed.targetId;
+        saveMode = 'fs-access-stream';
+      }
+    } catch (err) {
+      nativeOpenErr =
+        err instanceof Error ? err.message : 'Failed to open Android MediaStore download stream.';
     }
   } else if (isTauriRuntime()) {
     try {
@@ -7926,9 +8250,39 @@ export async function acceptIncomingP2pTransfer(transferId: string): Promise<voi
       );
       offer.tauriNativeTarget = { destPath: target.destPath };
       saveMode = 'fs-access-stream';
-    } catch {
+    } catch (err) {
       offer.tauriNativeTarget = null;
+      nativeOpenErr =
+        err instanceof Error ? err.message : 'Failed to open native OS download target.';
     }
+  } else if (typeof showPicker === 'function') {
+    try {
+      const handle = await showPicker({ suggestedName: offer.fileName });
+      offer.writable = await handle.createWritable();
+      saveMode = 'fs-access-stream';
+    } catch (err) {
+      offer.writable = null;
+      const errName = (err as { name?: string } | null)?.name ?? '';
+      if (errName === 'AbortError') {
+        setHoverStatusHint(`Cancelled saving "${offer.fileName}".`);
+        return;
+      }
+    }
+  }
+
+  if (nativeOpenErr) {
+    setHoverStatusHint(`Download failed to open native target: ${nativeOpenErr}`);
+    setLiveTransfers((prev) =>
+      prev.map((t) =>
+        t.transfer_id === transferId
+          ? {
+              ...t,
+              status_note: `Save failed: ${nativeOpenErr}`,
+            }
+          : t,
+      ),
+    );
+    return;
   }
 
   offer.accepted = true;
@@ -7968,6 +8322,15 @@ async function handleInboundP2pChunkReady(e: {
 }): Promise<void> {
   const offer = inboundOffers.get(e.transferId);
   if (!offer || !offer.accepted || offer.aborted || !offer.swarmKeys) return;
+  if (offer.writtenChunkIndices.has(e.index)) {
+    void relayClient.sendP2pControl(offer.channelId, {
+      type: 'ack',
+      transfer_id: e.transferId,
+      from: localHandle(),
+      chunk_index: e.index,
+    });
+    return;
+  }
 
   const fetched = await relayClient.fetchP2pChunk(e.transferId, e.index);
   if (!fetched || offer.aborted) return;
@@ -7981,21 +8344,84 @@ async function handleInboundP2pChunkReady(e: {
     return;
   }
 
-  if (offer.tauriNativeTarget) {
-    await ipcP2pWriteDownloadChunk(e.transferId, e.index * offer.chunkSize, plain);
-    offer.writtenBytes += plain.length;
-    offer.nextWriteIndex += 1;
+  if (offer.writtenChunkIndices.has(e.index)) return;
+
+  if (offer.androidMediaStoreTargetId) {
+    offer.received.set(e.index, plain);
+    const androidStore = getAndroidMediaStoreBridge();
+    while (offer.received.has(offer.nextWriteIndex)) {
+      const idx = offer.nextWriteIndex;
+      const chunk = offer.received.get(idx)!;
+      offer.received.delete(idx);
+      if (offer.writtenChunkIndices.has(idx)) {
+        offer.nextWriteIndex += 1;
+        continue;
+      }
+      const rawWrite = androidStore?.writeP2pMediaStoreChunk?.(
+        offer.androidMediaStoreTargetId,
+        idx,
+        b64encode(chunk),
+      );
+      const parsed = rawWrite
+        ? (JSON.parse(rawWrite) as { ok?: boolean; writtenBytes?: number; error?: string })
+        : { ok: false, error: 'Android MediaStore bridge unavailable' };
+      if (!parsed.ok) {
+        const msg = parsed.error || 'Android MediaStore chunk write failed';
+        setHoverStatusHint(`Download write error: ${msg}`);
+        setLiveTransfers((prev) =>
+          prev.map((t) =>
+            t.transfer_id === e.transferId ? { ...t, status_note: `Save failed: ${msg}` } : t,
+          ),
+        );
+        return;
+      }
+      offer.writtenChunkIndices.add(idx);
+      offer.writtenBytes =
+        typeof parsed.writtenBytes === 'number'
+          ? parsed.writtenBytes
+          : offer.writtenBytes + chunk.length;
+      offer.nextWriteIndex += 1;
+    }
+  } else if (offer.tauriNativeTarget) {
+    try {
+      const writeRes = await ipcP2pWriteDownloadChunk(
+        e.transferId,
+        e.index * offer.chunkSize,
+        plain,
+      );
+      offer.writtenChunkIndices.add(e.index);
+      offer.writtenBytes =
+        typeof writeRes?.writtenBytes === 'number'
+          ? writeRes.writtenBytes
+          : offer.writtenBytes + plain.length;
+      offer.nextWriteIndex = offer.writtenChunkIndices.size;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Native P2P chunk write failed';
+      setHoverStatusHint(`Download write error: ${msg}`);
+      setLiveTransfers((prev) =>
+        prev.map((t) =>
+          t.transfer_id === e.transferId ? { ...t, status_note: `Save failed: ${msg}` } : t,
+        ),
+      );
+      return;
+    }
   } else {
     offer.received.set(e.index, plain);
 
     while (offer.received.has(offer.nextWriteIndex)) {
-      const chunk = offer.received.get(offer.nextWriteIndex)!;
-      offer.received.delete(offer.nextWriteIndex);
+      const idx = offer.nextWriteIndex;
+      const chunk = offer.received.get(idx)!;
+      offer.received.delete(idx);
+      if (offer.writtenChunkIndices.has(idx)) {
+        offer.nextWriteIndex += 1;
+        continue;
+      }
       if (offer.writable) {
         await offer.writable.write(chunk);
       } else {
         offer.parts.push(chunk);
       }
+      offer.writtenChunkIndices.add(idx);
       offer.writtenBytes += chunk.length;
       offer.nextWriteIndex += 1;
     }
@@ -8003,6 +8429,7 @@ async function handleInboundP2pChunkReady(e: {
 
   const elapsedSec = Math.max(0.05, (performance.now() - offer.startedAtMs) / 1000);
   const mbps = Number((offer.writtenBytes / 1048576 / elapsedSec).toFixed(1));
+  const chunksDone = Math.max(offer.nextWriteIndex, offer.writtenChunkIndices.size);
 
   setLiveTransfers((prev) =>
     prev.map((t) =>
@@ -8010,10 +8437,10 @@ async function handleInboundP2pChunkReady(e: {
         ? {
             ...t,
             transferred_bytes: offer.writtenBytes,
-            chunks_done: offer.nextWriteIndex,
+            chunks_done: chunksDone,
             throughput_mbps: Math.max(0.1, mbps),
             blake3_bao_root_hex: fetched.baoHex,
-            status_note: `Verified ${offer.nextWriteIndex}/${offer.totalChunks} chunks (0 B relay disk)`,
+            status_note: `Verified ${chunksDone}/${offer.totalChunks} chunks (0 B relay disk)`,
           }
         : t,
     ),
@@ -8026,8 +8453,22 @@ async function handleInboundP2pChunkReady(e: {
     chunk_index: e.index,
   });
 
-  if (offer.nextWriteIndex >= offer.totalChunks) {
-    if (offer.tauriNativeTarget) {
+  if (offer.writtenChunkIndices.size >= offer.totalChunks) {
+    if (offer.androidMediaStoreTargetId) {
+      const androidStore = getAndroidMediaStoreBridge();
+      const rawFin = androidStore?.finishP2pMediaStoreTarget?.(offer.androidMediaStoreTargetId);
+      offer.androidMediaStoreTargetId = null;
+      try {
+        const fin = rawFin ? (JSON.parse(rawFin) as { ok?: boolean; destPath?: string; error?: string }) : null;
+        if (fin && fin.ok && fin.destPath) {
+          setHoverStatusHint(`Saved encrypted file to ${fin.destPath}`);
+        } else if (fin && fin.ok === false) {
+          setHoverStatusHint(`Download finalize failed: ${fin.error || 'MediaStore error'}`);
+        }
+      } catch {
+        /* ignore malformed finalize JSON */
+      }
+    } else if (offer.tauriNativeTarget) {
       const fin = await ipcP2pFinishDownload(e.transferId, false);
       offer.tauriNativeTarget = null;
       if (fin.destPath) {
@@ -8392,6 +8833,13 @@ relayClient.setHandlers({
 
   onAppMessage: (m) => {
     const isReplay = Boolean(m.replayed);
+    if (m.groupId.startsWith('nt98-pair:')) {
+      if (!isReplay && activeSecondDeviceOffer && m.groupId === activeSecondDeviceOffer.relayGroupId) {
+        pendingSecondDeviceRelayPayloads.set(activeSecondDeviceOffer.pairId, m.text);
+        void pollOrReceiveSecondDeviceTransfer(m.text);
+      }
+      return;
+    }
     const fallbackCtrl = unpackAppFallbackControlText(m.id, m.text);
     if (fallbackCtrl || m.groupId.startsWith(FRIEND_INBOX_PREFIX)) {
       if (isReplay) return;
@@ -8522,37 +8970,50 @@ relayClient.setHandlers({
         const targetWs = (typeof raw.workspaceId === 'string' && raw.workspaceId) || srvId;
         const members = Array.isArray(raw.members) ? raw.members : [];
         if (targetWs && servers().some((s) => s.id === targetWs)) {
-          for (const item of members) {
-            if (!item || typeof item !== 'object') continue;
-            const rec = item as {
-              handle?: unknown;
-              displayName?: unknown;
-              avatarColor?: unknown;
-              role?: unknown;
-              lastSeenMs?: unknown;
-              publicKeyHex?: unknown;
-              dhPublicKeyHex?: unknown;
-              bio?: unknown;
-              statusText?: unknown;
-            };
-            if (typeof rec.handle === 'string' && rec.handle.trim()) {
-              const dhPub = typeof rec.dhPublicKeyHex === 'string' ? rec.dhPublicKeyHex : undefined;
-              upsertServerMember(targetWs, {
-                handle: rec.handle,
-                displayName: typeof rec.displayName === 'string' ? rec.displayName : undefined,
-                avatarColor: typeof rec.avatarColor === 'string' ? rec.avatarColor : undefined,
-                role: typeof rec.role === 'string' ? (rec.role as ServerRoleLabel) : undefined,
-                lastSeenMs: typeof rec.lastSeenMs === 'number' ? rec.lastSeenMs : undefined,
-                publicKeyHex: typeof rec.publicKeyHex === 'string' ? rec.publicKeyHex : undefined,
-                dhPublicKeyHex: dhPub,
-                bio: typeof rec.bio === 'string' ? rec.bio : undefined,
-                statusText: typeof rec.statusText === 'string' ? rec.statusText : undefined,
-              });
-              if (dhPub) {
-                void preRegisterEcdhDmForKnownPeer(rec.handle, dhPub);
+          void (async () => {
+            for (const item of members) {
+              if (!item || typeof item !== 'object') continue;
+              const rec = item as {
+                handle?: unknown;
+                displayName?: unknown;
+                avatarColor?: unknown;
+                role?: unknown;
+                lastSeenMs?: unknown;
+                publicKeyHex?: unknown;
+                dhPublicKeyHex?: unknown;
+                dhSigHex?: unknown;
+                bio?: unknown;
+                statusText?: unknown;
+              };
+              if (typeof rec.handle === 'string' && rec.handle.trim()) {
+                const pubHex = typeof rec.publicKeyHex === 'string' ? rec.publicKeyHex : undefined;
+                const dhPub = typeof rec.dhPublicKeyHex === 'string' ? rec.dhPublicKeyHex : undefined;
+                const dhSig = typeof rec.dhSigHex === 'string' ? rec.dhSigHex : undefined;
+                let dhVerified = true;
+                if (dhPub && dhSig && pubHex) {
+                  dhVerified = await verifyEd25519HexSignature(
+                    pubHex,
+                    buildMemberDhBindingBytes(rec.handle, pubHex, dhPub),
+                    dhSig,
+                  );
+                }
+                upsertServerMember(targetWs, {
+                  handle: rec.handle,
+                  displayName: typeof rec.displayName === 'string' ? rec.displayName : undefined,
+                  avatarColor: typeof rec.avatarColor === 'string' ? rec.avatarColor : undefined,
+                  role: typeof rec.role === 'string' ? (rec.role as ServerRoleLabel) : undefined,
+                  lastSeenMs: typeof rec.lastSeenMs === 'number' ? rec.lastSeenMs : undefined,
+                  publicKeyHex: pubHex,
+                  dhPublicKeyHex: dhVerified ? dhPub : undefined,
+                  bio: typeof rec.bio === 'string' ? rec.bio : undefined,
+                  statusText: typeof rec.statusText === 'string' ? rec.statusText : undefined,
+                });
+                if (dhPub && dhVerified) {
+                  void preRegisterEcdhDmForKnownPeer(rec.handle, dhPub, pubHex, dhSig);
+                }
               }
             }
-          }
+          })();
         }
         break;
       }
@@ -8745,8 +9206,10 @@ relayClient.setHandlers({
         swarmKeys: null,
         writable: null,
         tauriNativeTarget: null,
+        androidMediaStoreTargetId: null,
         parts: [],
         received: new Map(),
+        writtenChunkIndices: new Set(),
         nextWriteIndex: 0,
         startedAtMs: 0,
         writtenBytes: 0,
@@ -8885,9 +9348,84 @@ export function initConsoleRuntime(): () => void {
   const onNativeHangup = () => {
     hangUpCall();
   };
+  const onAndroidAudioRoutesChanged = (ev: Event) => {
+    const detail = (
+      ev as CustomEvent<{ routes?: unknown; current?: unknown }>
+    )?.detail;
+    if (detail && Array.isArray(detail.routes)) {
+      const valid = detail.routes
+        .map((r) => String(r).toLowerCase() as AudioOutputRouteId)
+        .filter((r): r is AudioOutputRouteId =>
+          r === 'speaker' || r === 'earpiece' || r === 'bluetooth',
+        );
+      if (valid.length > 0) setAvailableAndroidAudioRoutes(valid);
+    } else {
+      setAvailableAndroidAudioRoutes(queryAvailableAndroidAudioRoutes(deviceManager));
+    }
+    if (detail && typeof detail.current === 'string') {
+      const cur = detail.current.toLowerCase();
+      if (cur === 'speaker' || cur === 'earpiece' || cur === 'bluetooth') {
+        setAndroidAudioRoute(cur);
+      }
+    }
+  };
+  const onAndroidIme = (ev: Event) => {
+    const detail = (ev as CustomEvent<{ open?: unknown; heightPx?: unknown }>)?.detail;
+    if (!detail || typeof detail !== 'object') return;
+    setAndroidImeOpen(Boolean(detail.open));
+    const h = Number(detail.heightPx ?? 0);
+    setAndroidImeHeightPx(Number.isFinite(h) && h > 0 ? Math.round(h) : 0);
+  };
+  const onAndroidPermissionResult = (ev: Event) => {
+    const detail = (
+      ev as CustomEvent<{ permission?: unknown; requestCode?: unknown; granted?: unknown }>
+    )?.detail;
+    if (!detail || typeof detail !== 'object') return;
+    if (
+      (detail.permission === 'BLUETOOTH_CONNECT' || detail.requestCode === 9811) &&
+      Boolean(detail.granted)
+    ) {
+      const routes = queryAvailableAndroidAudioRoutes(deviceManager);
+      setAvailableAndroidAudioRoutes(routes);
+      if (routes.includes('bluetooth')) {
+        const applied = applyAndroidAudioOutputRoute('bluetooth', deviceManager);
+        setAndroidAudioRoute(applied);
+      }
+    }
+  };
+  const handleAndroidCallActionDetail = (detail: {
+    action?: unknown;
+    callerHandle?: unknown;
+  } | null) => {
+    if (!detail) return;
+    if (detail.action === 'accept') {
+      void acceptIncomingCall();
+    } else if (detail.action === 'decline') {
+      declineIncomingCall();
+    }
+  };
+  const onAndroidCallAction = (ev: Event) => {
+    handleAndroidCallActionDetail(
+      (ev as CustomEvent<{ action?: unknown; callerHandle?: unknown }>)?.detail ?? null,
+    );
+  };
   if (typeof window !== 'undefined') {
     window.addEventListener('resize', onWindowResize);
     window.addEventListener('nt98:native-hangup', onNativeHangup);
+    window.addEventListener(
+      'nt98:android-audio-routes-changed',
+      onAndroidAudioRoutesChanged as EventListener,
+    );
+    window.addEventListener('nt98:android-ime', onAndroidIme as EventListener);
+    window.addEventListener(
+      'nt98:android-permission-result',
+      onAndroidPermissionResult as EventListener,
+    );
+    window.addEventListener('nt98:android-call-action', onAndroidCallAction as EventListener);
+    const pendingCallAction = consumePendingAndroidCallAction();
+    if (pendingCallAction) {
+      handleAndroidCallActionDetail(pendingCallAction);
+    }
   }
 
   // Phase 9–11: bidirectional presence heartbeat (servers + standalone friend DMs), stale sweep & `presence_bye` on unload
@@ -9332,16 +9870,23 @@ export function initConsoleRuntime(): () => void {
         break;
       }
       case 'ack-viewport-receipt': {
-        const raw = action.payload as { channelId?: unknown; messageId?: unknown } | string | undefined;
+        const raw = action.payload as
+          | { channelId?: unknown; messageId?: unknown; intersectionRatioBp?: unknown }
+          | string
+          | undefined;
         const messageId =
           typeof raw === 'string'
             ? raw
             : typeof raw?.messageId === 'string'
               ? raw.messageId
               : '';
+        const ratioBp =
+          typeof raw === 'object' && raw !== null && typeof raw.intersectionRatioBp === 'number'
+            ? raw.intersectionRatioBp
+            : 8500;
         if (messageId) {
           const targetId = resolvePopoutTargetChannelId(action.windowLabel, action.payload);
-          void notifyMessageViewportIntersected(targetId, messageId, true);
+          void notifyMessageViewportIntersected(targetId, messageId, true, ratioBp);
         }
         break;
       }
@@ -9543,12 +10088,15 @@ export function initConsoleRuntime(): () => void {
           .collectMediaStats()
           .then((snap) => {
             if (snap && callActive()) {
+              const ext = snap as WebRtcCallTelemetrySnapshot & { sframeMediaBlocked?: boolean };
+              setSframeMediaBlockedSignal(Boolean(ext.sframeMediaBlocked));
               setWebrtcCallTelemetry(snap);
             }
           })
           .catch(() => undefined);
       }
     } else if (webrtcCallTelemetry().updatedAtMs > 0) {
+      setSframeMediaBlockedSignal(false);
       setWebrtcCallTelemetry({ ...EMPTY_WEBRTC_CALL_TELEMETRY });
     }
 
@@ -9658,6 +10206,16 @@ export function initConsoleRuntime(): () => void {
       window.removeEventListener('pagehide', onBeforeUnload);
       window.removeEventListener('resize', onWindowResize);
       window.removeEventListener('nt98:native-hangup', onNativeHangup);
+      window.removeEventListener(
+        'nt98:android-audio-routes-changed',
+        onAndroidAudioRoutesChanged as EventListener,
+      );
+      window.removeEventListener('nt98:android-ime', onAndroidIme as EventListener);
+      window.removeEventListener(
+        'nt98:android-permission-result',
+        onAndroidPermissionResult as EventListener,
+      );
+      window.removeEventListener('nt98:android-call-action', onAndroidCallAction as EventListener);
     }
     if (muteExpiryPruneTimer !== null) {
       clearTimeout(muteExpiryPruneTimer);
@@ -9691,7 +10249,192 @@ export function initConsoleRuntime(): () => void {
   };
 }
 
+/* ==========================================================================
+   DeltaChat-Inspired Serverless "Add Second Device" Transfer ($0 Server Cost)
+   ========================================================================== */
+
+let activeSecondDeviceOffer: SecondDevicePairOffer | null = null;
+const pendingSecondDeviceRelayPayloads = new Map<string, string>();
+
+async function ensurePairRelayChannelRegistered(
+  relayGroupId: string,
+  pairId: string,
+  relayUrl?: string,
+): Promise<void> {
+  const routeDigest = await sha256(utf8(`nt98-pair-route-v1|${pairId}`));
+  const routeSecretB64 = b64urlEncode(routeDigest);
+  ensureRelayWorkspaceSecret(relayGroupId, routeSecretB64, {
+    name: `Device Pair ${pairId.slice(0, 8)}`,
+    relayUrl: relayUrl || undefined,
+  });
+  relayClient.registerGroup(relayGroupId, 1, relayGroupId);
+  if (relayClient.isLive()) {
+    await relayClient.flushSubscription().catch(() => false);
+  }
+}
+
+export async function startAddSecondDevicePairing(opts?: {
+  relayUrl?: string;
+  deviceLabel?: string;
+}): Promise<{ ok: boolean; pairUri?: string; error?: string }> {
+  try {
+    cancelSecondDevicePairing();
+    const configuredRelay =
+      opts?.relayUrl ??
+      relayStatus().baseUrl ??
+      (relayClient.getConfiguredRelayUrl() !== 'offline'
+        ? relayClient.getConfiguredRelayUrl()
+        : '');
+    const { pairUri, offer } = await createSecondDevicePairOffer({
+      relayUrl: configuredRelay || undefined,
+      deviceLabel: opts?.deviceLabel,
+    });
+    activeSecondDeviceOffer = offer;
+    setSecondDevicePairingState({
+      phase: 'waiting',
+      pairId: offer.pairId,
+      pairUri,
+      xferUri: null,
+      relayGroupId: offer.relayGroupId,
+      deviceLabel: offer.deviceLabel ?? null,
+      statusText: relayClient.isLive()
+        ? 'Waiting for encrypted transfer from your existing device (or paste transfer code)...'
+        : 'Offline pairing code ready — paste the encrypted transfer bundle from your existing device.',
+      error: null,
+    });
+    if (relayClient.isLive()) {
+      await ensurePairRelayChannelRegistered(offer.relayGroupId, offer.pairId, offer.relayUrl);
+    }
+    return { ok: true, pairUri };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to start device pairing.';
+    setSecondDevicePairingState({
+      ...IDLE_SECOND_DEVICE_PAIRING,
+      phase: 'error',
+      error: msg,
+    });
+    return { ok: false, error: msg };
+  }
+}
+
+export async function sendSecondDeviceTransferBundle(
+  pairUri: string,
+): Promise<{ ok: boolean; xferUri?: string; deliveredViaRelay?: boolean; error?: string }> {
+  try {
+    setSecondDevicePairingState((prev) => ({
+      ...prev,
+      phase: 'sending',
+      statusText: 'Encrypting identity, workspaces & keys with ephemeral X25519 ECDH...',
+      error: null,
+    }));
+    const bundle = await fulfillSecondDevicePairOffer(pairUri);
+    let deliveredViaRelay = false;
+    if (relayClient.isLive() && bundle.relayUrl !== 'offline' && bundle.relayUrl !== 'sim') {
+      await ensurePairRelayChannelRegistered(
+        bundle.relayGroupId,
+        bundle.pairId,
+        bundle.relayUrl || undefined,
+      );
+      deliveredViaRelay = await relayClient
+        .sendAppMessage(
+          bundle.relayGroupId,
+          `pair_${bundle.pairId.slice(0, 12)}_${toHex(randomBytes(4))}`,
+          bundle.sealedEnvelopeB64,
+          Date.now(),
+        )
+        .catch(() => false);
+      relayClient.unregisterWorkspace(bundle.relayGroupId);
+      installedWorkspaceSecrets.delete(bundle.relayGroupId);
+    }
+    setSecondDevicePairingState({
+      phase: 'completed',
+      pairId: bundle.pairId,
+      pairUri: null,
+      xferUri: bundle.xferUri,
+      relayGroupId: bundle.relayGroupId,
+      deviceLabel: null,
+      statusText: deliveredViaRelay
+        ? `Encrypted bundle sent over Blind Relay for @${bundle.handle ?? localHandle()}. You can also scan/copy the offline bundle.`
+        : `Encrypted offline transfer bundle ready for @${bundle.handle ?? localHandle()}.`,
+      error: null,
+    });
+    return { ok: true, xferUri: bundle.xferUri, deliveredViaRelay };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to encrypt device transfer bundle.';
+    setSecondDevicePairingState((prev) => ({
+      ...prev,
+      phase: 'error',
+      error: msg,
+    }));
+    return { ok: false, error: msg };
+  }
+}
+
+export async function pollOrReceiveSecondDeviceTransfer(
+  offlineXferUriOrSealed?: string,
+): Promise<{ ok: boolean; handle?: string | null; error?: string }> {
+  const offer = activeSecondDeviceOffer;
+  if (!offer) {
+    const err = 'No active second-device pairing session. Start pairing first.';
+    setSecondDevicePairingState((prev) => ({ ...prev, phase: 'error', error: err }));
+    return { ok: false, error: err };
+  }
+  const payload =
+    (offlineXferUriOrSealed && offlineXferUriOrSealed.trim()) ||
+    pendingSecondDeviceRelayPayloads.get(offer.pairId) ||
+    '';
+  if (!payload) {
+    return { ok: false, error: 'Still waiting for encrypted bundle from existing device.' };
+  }
+  setSecondDevicePairingState((prev) => ({
+    ...prev,
+    phase: 'receiving',
+    statusText: 'Decrypting & verifying Ed25519 identity consistency...',
+    error: null,
+  }));
+  const res = await completeSecondDevicePairReceive(offer, payload, {
+    applyToStorage: true,
+    syncNativeVault: true,
+  });
+  if (!res.ok) {
+    setSecondDevicePairingState((prev) => ({
+      ...prev,
+      phase: 'error',
+      error: res.error || 'Failed to complete device transfer.',
+    }));
+    return { ok: false, error: res.error };
+  }
+  pendingSecondDeviceRelayPayloads.delete(offer.pairId);
+  relayClient.unregisterWorkspace(offer.relayGroupId);
+  installedWorkspaceSecrets.delete(offer.relayGroupId);
+  activeSecondDeviceOffer = null;
+  await rehydrateStoreFromStorage();
+  setSecondDevicePairingState({
+    phase: 'completed',
+    pairId: offer.pairId,
+    pairUri: null,
+    xferUri: null,
+    relayGroupId: offer.relayGroupId,
+    deviceLabel: offer.deviceLabel ?? null,
+    statusText: `Account restored on this device for @${res.handle ?? userProfile().handle}.`,
+    error: null,
+  });
+  return { ok: true, handle: res.handle };
+}
+
+export function cancelSecondDevicePairing(): void {
+  if (activeSecondDeviceOffer) {
+    pendingSecondDeviceRelayPayloads.delete(activeSecondDeviceOffer.pairId);
+    relayClient.unregisterWorkspace(activeSecondDeviceOffer.relayGroupId);
+    installedWorkspaceSecrets.delete(activeSecondDeviceOffer.relayGroupId);
+    activeSecondDeviceOffer = null;
+  }
+  setSecondDevicePairingState({ ...IDLE_SECOND_DEVICE_PAIRING });
+}
+
 export {
+  parseSecondDevicePairUri,
+  requestAndroidRuntimePermission,
   activeNavMode,
   setActiveNavMode,
   homeSubView,
@@ -9706,6 +10449,9 @@ export {
   webrtcCallTelemetry,
   androidAudioRoute,
   availableAndroidAudioRoutes,
+  androidImeOpen,
+  androidImeHeightPx,
+  secondDevicePairingState,
   layoutConfig,
   sidetoneEnabled,
   activeDmId,

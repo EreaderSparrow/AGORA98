@@ -22,10 +22,11 @@ import androidx.core.content.ContextCompat
 /**
  * Keeps NT98 voice (WebRTC + E2EE audio transport) alive while backgrounded or screen-off.
  *
- * On Android 14/15 (`targetSdk = 35`), strictly verifies `RECORD_AUDIO` permission and passes
- * ONLY `ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE` (never `CONNECTED_DEVICE` or
- * `MEDIA_PROJECTION` without active OS tokens, which throws `SecurityException` on API 34+).
- * Holds both a partial CPU `WakeLock` and a low-latency `WifiManager.WifiLock` until `onDestroy()`.
+ * On Android 14/15 (`targetSdk = 35`), uses `ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE`
+ * when `RECORD_AUDIO` is granted and falls back to `ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK`
+ * for listen-only or pre-mic-grant calls (never `CONNECTED_DEVICE` or `MEDIA_PROJECTION` without
+ * active OS tokens). Stops cleanly on `onTaskRemoved` and returns `START_NOT_STICKY` so WakeLock
+ * and WifiLock are never orphaned after swipe-away destroys the WebView.
  */
 class Nt98VoiceForegroundService : Service() {
 
@@ -42,7 +43,12 @@ class Nt98VoiceForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_USER_DISCONNECT) {
+        if (intent == null) {
+            stopSelfCleanly()
+            return START_NOT_STICKY
+        }
+
+        if (intent.action == ACTION_USER_DISCONNECT) {
             Log.i(TAG, "User tapped Disconnect in voice notification shade; notifying MainActivity & WebView")
             runCatching { onUserDisconnectRequested?.invoke() }
             runCatching {
@@ -52,12 +58,12 @@ class Nt98VoiceForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        if (intent?.action == ACTION_STOP) {
+        if (intent.action == ACTION_STOP) {
             stopSelfCleanly()
             return START_NOT_STICKY
         }
 
-        val callTitle = intent?.getStringExtra(EXTRA_CALL_TITLE)
+        val callTitle = intent.getStringExtra(EXTRA_CALL_TITLE)
             ?.takeIf { it.isNotBlank() }
             ?: "NT98 voice connected"
 
@@ -66,39 +72,35 @@ class Nt98VoiceForegroundService : Service() {
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !hasMicPermission) {
-            Log.w(TAG, "Skipping microphone foreground service on API 34+: RECORD_AUDIO not granted")
-            stopSelf()
-            return START_NOT_STICKY
+        val fgsType = if (hasMicPermission) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        } else {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
         }
 
         val started = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
                     buildNotification(callTitle),
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                )
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMicPermission) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    buildNotification(callTitle),
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    fgsType
                 )
             } else {
                 startForeground(NOTIFICATION_ID, buildNotification(callTitle))
             }
         }.onFailure { err ->
-            Log.e(TAG, "Failed to enter foreground call mode: $err")
+            Log.e(TAG, "Failed to enter foreground call mode (hasMic=$hasMicPermission): $err")
         }.isSuccess
 
         if (!started) {
             isActive = false
+            isUsingMicrophoneType = false
             stopSelf()
             return START_NOT_STICKY
         }
 
         isActive = true
+        isUsingMicrophoneType = hasMicPermission
         acquireLocks()
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -109,7 +111,7 @@ class Nt98VoiceForegroundService : Service() {
         if (pssMb > PSS_BUDGET_MB) {
             Log.w(TAG, "PSS $pssMb MB exceeds $PSS_BUDGET_MB MB budget")
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onTimeout(startId: Int) {
@@ -123,8 +125,10 @@ class Nt98VoiceForegroundService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Voice survives swipe-away of the UI; only an explicit ACTION_STOP / ACTION_USER_DISCONNECT ends it.
-        Log.i(TAG, "Task removed from Recents; keeping active voice foreground service alive=${isActive}")
+        // WebRTC/WebAudio run inside MainActivity's WebView; swiping the task away destroys the
+        // WebView, so stop the FGS cleanly to avoid leaking WakeLock/WifiLock and an orphaned shade.
+        Log.i(TAG, "Task removed from Recents; stopping voice foreground service cleanly")
+        stopSelfCleanly()
         super.onTaskRemoved(rootIntent)
     }
 
@@ -174,6 +178,7 @@ class Nt98VoiceForegroundService : Service() {
 
     private fun stopSelfCleanly(callStopSelf: Boolean = true) {
         isActive = false
+        isUsingMicrophoneType = false
         runCatching { nativeOnServiceStopped() }
         releaseLocks()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
@@ -238,6 +243,9 @@ class Nt98VoiceForegroundService : Service() {
         var isActive: Boolean = false
 
         @Volatile
+        var isUsingMicrophoneType: Boolean = false
+
+        @Volatile
         var onUserDisconnectRequested: (() -> Unit)? = null
 
         init {
@@ -248,22 +256,16 @@ class Nt98VoiceForegroundService : Service() {
             context: Context,
             title: String = "NT98 voice connected",
             screenShare: Boolean = false
-        ) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val granted = ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.RECORD_AUDIO
-                ) == PackageManager.PERMISSION_GRANTED
-                if (!granted) {
-                    Log.w(TAG, "RECORD_AUDIO not granted yet; deferring Nt98VoiceForegroundService start")
-                    return
-                }
-            }
+        ): Boolean {
             val intent = Intent(context, Nt98VoiceForegroundService::class.java)
                 .putExtra(EXTRA_CALL_TITLE, title)
                 .putExtra(EXTRA_SCREEN_SHARE, screenShare)
-            runCatching { context.startForegroundService(intent) }
-                .onFailure { Log.w(TAG, "Unable to start Nt98VoiceForegroundService: $it") }
+            return runCatching {
+                context.startForegroundService(intent)
+                true
+            }.onFailure { err ->
+                Log.w(TAG, "Unable to start Nt98VoiceForegroundService: $err")
+            }.getOrDefault(false)
         }
 
         fun stop(context: Context) {

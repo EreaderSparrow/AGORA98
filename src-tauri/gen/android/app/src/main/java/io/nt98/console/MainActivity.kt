@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -31,6 +32,7 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.system.Os
 import android.util.Base64
 import android.util.Log
 import android.view.View
@@ -57,6 +59,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
@@ -65,6 +68,7 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -75,10 +79,18 @@ class MainActivity : TauriActivity() {
   private var callActive: Boolean = false
 
   @Volatile
+  private var activeCallTitle: String = "NT98 E2EE Call"
+
+  @Volatile
+  private var pendingVoiceFgsUpgradeOnMicGrant: Boolean = false
+
+  @Volatile
   private var callRinging: Boolean = false
 
   @Volatile
   private var ringingCallerHandle: String = ""
+
+  private val ringtoneLock = Any()
 
   @Volatile
   private var activeRingtone: Ringtone? = null
@@ -89,6 +101,9 @@ class MainActivity : TauriActivity() {
   @Volatile
   private var pendingAudioRouteAfterBtGrant: String? = null
 
+  private val callActionLock = Any()
+  private val callActionSeq = AtomicLong(0L)
+
   @Volatile
   private var pendingCallActionJson: String? = null
 
@@ -97,6 +112,15 @@ class MainActivity : TauriActivity() {
 
   private var activeAudioFocusRequest: AudioFocusRequest? = null
   private var audioDeviceCallback: AudioDeviceCallback? = null
+  // Stored as Any? to avoid API < 31 class verification failures for AudioManager.OnCommunicationDeviceChangedListener
+  private var commDeviceListener: Any? = null
+
+  @Volatile
+  private var enforcingAudioRoute: Boolean = false
+
+  @Volatile
+  private var lastAudioRouteEnforceMs: Long = 0L
+
   private var callActionReceiver: BroadcastReceiver? = null
 
   private var lastImeOpen: Boolean = false
@@ -115,8 +139,10 @@ class MainActivity : TauriActivity() {
     val mediaUri: Uri?,
     val fallbackFile: File?,
     val pfd: ParcelFileDescriptor?,
+    val fallbackRaf: RandomAccessFile?,
     val outStream: OutputStream?,
     var writtenBytes: Long = 0L,
+    var maxWrittenEnd: Long = 0L,
     val seenChunks: HashSet<Int> = HashSet()
   )
 
@@ -174,6 +200,7 @@ class MainActivity : TauriActivity() {
     registerCallActionReceiver()
     registerSystemBackHandler()
     handleIncomingCallActionIntent(intent)
+    cleanupStalePendingP2pMediaStoreEntriesAsync()
 
     Nt98VoiceForegroundService.onUserDisconnectRequested = {
       handleNativeNotificationDisconnect()
@@ -221,6 +248,12 @@ class MainActivity : TauriActivity() {
     if (Nt98VoiceForegroundService.isActive) {
       callActive = true
     }
+    if (callActive && hasRecordAudioPermission() &&
+      (!Nt98VoiceForegroundService.isActive || !Nt98VoiceForegroundService.isUsingMicrophoneType)
+    ) {
+      pendingVoiceFgsUpgradeOnMicGrant = false
+      Nt98VoiceForegroundService.start(this, activeCallTitle)
+    }
     appWebView?.let { wv ->
       wv.onResume()
       wv.resumeTimers()
@@ -247,16 +280,23 @@ class MainActivity : TauriActivity() {
       Nt98VoiceForegroundService.onUserDisconnectRequested = null
     }
     unregisterAudioRouteHotplugCallback()
-    // Preserve active voice FGS across configuration changes and UI swipe-away (`onTaskRemoved`);
-    // FGS stops only via explicit hangup (`setCallActive(false)`) or `ACTION_USER_DISCONNECT`.
+    // When finishing permanently (e.g. swipe-away or explicit exit, not config change), WebView
+    // and all WebRTC/WebAudio engines are destroyed—always tear down FGS, WakeLock/WifiLock,
+    // open P2P targets, and the OTA executor to prevent orphaned services and resource leaks.
     if (isFinishing && !isChangingConfigurations) {
       abortAllOpenP2pTargets()
-      if (!callActive) {
-        updateCallActiveState(false, "")
-      }
+      updateCallActiveState(false, "")
+      runCatching { otaExecutor.shutdown() }
     }
     appWebView = null
     super.onDestroy()
+  }
+
+  private fun hasRecordAudioPermission(): Boolean {
+    return ContextCompat.checkSelfPermission(
+      this,
+      Manifest.permission.RECORD_AUDIO
+    ) == PackageManager.PERMISSION_GRANTED
   }
 
   override fun onRequestPermissionsResult(
@@ -298,6 +338,29 @@ class MainActivity : TauriActivity() {
           granted = granted
         )
       }
+    }
+
+    val micIdx = permissions.indexOf(Manifest.permission.RECORD_AUDIO)
+    val micGranted = if (micIdx >= 0 && micIdx < grantResults.size) {
+      grantResults[micIdx] == PackageManager.PERMISSION_GRANTED
+    } else {
+      hasRecordAudioPermission()
+    }
+    if (micGranted && callActive &&
+      (pendingVoiceFgsUpgradeOnMicGrant ||
+        !Nt98VoiceForegroundService.isActive ||
+        !Nt98VoiceForegroundService.isUsingMicrophoneType)
+    ) {
+      pendingVoiceFgsUpgradeOnMicGrant = false
+      Nt98VoiceForegroundService.start(this, activeCallTitle)
+    }
+    if (micIdx >= 0) {
+      dispatchPermissionResultToWebView(
+        permission = "RECORD_AUDIO",
+        androidPermission = Manifest.permission.RECORD_AUDIO,
+        requestCode = requestCode,
+        granted = micGranted
+      )
     }
   }
 
@@ -364,27 +427,41 @@ class MainActivity : TauriActivity() {
   }
 
   private fun dispatchCallActionToWebView(action: String, callerHandle: String) {
+    val actionId = "ca-${System.currentTimeMillis()}-${callActionSeq.incrementAndGet()}"
     val payload = JSONObject().apply {
       put("action", action)
       put("callerHandle", callerHandle)
+      put("actionId", actionId)
     }.toString()
-    pendingCallActionJson = payload
+    synchronized(callActionLock) {
+      pendingCallActionJson = payload
+    }
     flushPendingCallActionIfReady()
   }
 
   private fun flushPendingCallActionIfReady() {
-    val payload = pendingCallActionJson ?: return
+    val payload = synchronized(callActionLock) { pendingCallActionJson } ?: return
     val wv = appWebView ?: return
-    val js = "window.dispatchEvent(new CustomEvent('nt98:android-call-action',{detail:$payload}));"
+    val js = "(function(){if(typeof document==='undefined'||document.readyState!=='complete')return 'defer';window.dispatchEvent(new CustomEvent('nt98:android-call-action',{detail:$payload}));return 'dispatched';})();"
     runOnUiThread {
-      wv.evaluateJavascript(js, null)
+      wv.evaluateJavascript(js) { result ->
+        if (result == "\"dispatched\"") {
+          synchronized(callActionLock) {
+            if (pendingCallActionJson == payload) {
+              pendingCallActionJson = null
+            }
+          }
+        }
+      }
     }
   }
 
   internal fun consumePendingCallActionJsonInternal(): String {
-    val out = pendingCallActionJson.orEmpty()
-    pendingCallActionJson = null
-    return out
+    synchronized(callActionLock) {
+      val out = pendingCallActionJson.orEmpty()
+      pendingCallActionJson = null
+      return out
+    }
   }
 
   private fun registerSystemBackHandler() {
@@ -445,30 +522,79 @@ class MainActivity : TauriActivity() {
 
   private fun registerAudioRouteHotplugCallback() {
     val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-    if (audioDeviceCallback != null) return
-    val cb = object : AudioDeviceCallback() {
-      override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-        notifyAudioRoutesChanged()
-      }
+    if (audioDeviceCallback == null) {
+      val cb = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+          notifyAudioRoutesChanged()
+        }
 
-      override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
-        val routes = queryAvailableAudioRoutes()
-        if (callActive && preferredAudioRoute == ROUTE_BLUETOOTH && !routes.contains(ROUTE_BLUETOOTH)) {
-          val fallback = if (routes.contains(ROUTE_EARPIECE)) ROUTE_EARPIECE else ROUTE_SPEAKER
-          applyAudioRouteInternal(fallback)
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+          val routes = queryAvailableAudioRoutes()
+          if (callActive && preferredAudioRoute == ROUTE_BLUETOOTH && !routes.contains(ROUTE_BLUETOOTH)) {
+            val fallback = if (routes.contains(ROUTE_EARPIECE)) ROUTE_EARPIECE else ROUTE_SPEAKER
+            applyAudioRouteInternal(fallback)
+          }
+          notifyAudioRoutesChanged()
+        }
+      }
+      audioDeviceCallback = cb
+      runCatching { audioManager.registerAudioDeviceCallback(cb, null) }
+    }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && commDeviceListener == null) {
+      val listener = AudioManager.OnCommunicationDeviceChangedListener { device ->
+        if (callActive && !enforcingAudioRoute) {
+          val actualRoute = when (device?.type) {
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> ROUTE_SPEAKER
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_USB_HEADSET -> ROUTE_EARPIECE
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+            AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_BLE_SPEAKER -> ROUTE_BLUETOOTH
+            else -> null
+          }
+          val desired = preferredAudioRoute
+          val now = SystemClock.elapsedRealtime()
+          if (desired == ROUTE_SPEAKER &&
+            actualRoute != ROUTE_SPEAKER &&
+            now - lastAudioRouteEnforceMs >= 400L &&
+            queryAvailableAudioRoutes().contains(ROUTE_SPEAKER)
+          ) {
+            lastAudioRouteEnforceMs = now
+            enforcingAudioRoute = true
+            try {
+              applyAudioRouteInternal(ROUTE_SPEAKER)
+            } finally {
+              enforcingAudioRoute = false
+            }
+          }
         }
         notifyAudioRoutesChanged()
       }
+      commDeviceListener = listener
+      runCatching {
+        audioManager.addOnCommunicationDeviceChangedListener(mainExecutor, listener)
+      }
     }
-    audioDeviceCallback = cb
-    runCatching { audioManager.registerAudioDeviceCallback(cb, null) }
   }
 
   private fun unregisterAudioRouteHotplugCallback() {
-    val cb = audioDeviceCallback ?: return
-    audioDeviceCallback = null
     val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-    runCatching { audioManager.unregisterAudioDeviceCallback(cb) }
+    val cb = audioDeviceCallback
+    if (cb != null) {
+      audioDeviceCallback = null
+      runCatching { audioManager.unregisterAudioDeviceCallback(cb) }
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      val listener = commDeviceListener as? AudioManager.OnCommunicationDeviceChangedListener
+      if (listener != null) {
+        commDeviceListener = null
+        runCatching { audioManager.removeOnCommunicationDeviceChangedListener(listener) }
+      }
+    }
   }
 
   private fun notifyAudioRoutesChanged() {
@@ -569,6 +695,8 @@ class MainActivity : TauriActivity() {
       }
       applyAudioRouteInternal(preferredAudioRoute)
       val cleanTitle = title.trim().ifEmpty { "NT98 E2EE Call" }
+      activeCallTitle = cleanTitle
+      pendingVoiceFgsUpgradeOnMicGrant = !hasRecordAudioPermission()
       Nt98VoiceForegroundService.start(this, cleanTitle)
       runOnUiThread {
         appWebView?.let { wv ->
@@ -577,6 +705,7 @@ class MainActivity : TauriActivity() {
         }
       }
     } else {
+      pendingVoiceFgsUpgradeOnMicGrant = false
       Nt98VoiceForegroundService.stop(this)
       audioManager?.let { am ->
         runCatching {
@@ -703,11 +832,13 @@ class MainActivity : TauriActivity() {
             it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
           }
         }
+        val prevPreferred = preferredAudioRoute
+        preferredAudioRoute = target
         val applied = chosen?.let { audioManager.setCommunicationDevice(it) } ?: false
         if (applied) {
-          preferredAudioRoute = target
           return queryCurrentAudioRoute()
         }
+        preferredAudioRoute = prevPreferred
       }
 
       // Fallback for API 29-30 or emulator virtual audio HALs without communicationDevice entries.
@@ -892,6 +1023,57 @@ class MainActivity : TauriActivity() {
      Streaming MediaStore.Downloads for Zero-Cache P2P Transfers (`Download/AGORA98`)
      ======================================================================== */
 
+  private fun cleanupStalePendingP2pMediaStoreEntriesAsync() {
+    runCatching {
+      otaExecutor.execute {
+        runCatching {
+          val resolver = contentResolver
+          val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.RELATIVE_PATH,
+            MediaStore.MediaColumns.IS_PENDING
+          )
+          val selection = "${MediaStore.MediaColumns.IS_PENDING} = 1 AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+          val selectionArgs = arrayOf("${Environment.DIRECTORY_DOWNLOADS}/AGORA98%")
+          val activeUris = p2pTargets.values.mapNotNull { it.mediaUri }.toSet()
+          val staleUris = mutableListOf<Uri>()
+          val cursor = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val queryArgs = Bundle().apply {
+              putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
+              putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+              putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
+            }
+            resolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, projection, queryArgs, null)
+          } else {
+            @Suppress("DEPRECATION")
+            val collection = MediaStore.setIncludePending(MediaStore.Downloads.EXTERNAL_CONTENT_URI)
+            resolver.query(collection, projection, selection, selectionArgs, null)
+          }
+          cursor?.use { c ->
+            val idCol = c.getColumnIndex(MediaStore.MediaColumns._ID)
+            if (idCol >= 0) {
+              while (c.moveToNext()) {
+                val id = c.getLong(idCol)
+                val uri = Uri.withAppendedPath(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id.toString())
+                if (!activeUris.contains(uri)) {
+                  staleUris.add(uri)
+                }
+              }
+            }
+          }
+          for (staleUri in staleUris) {
+            runCatching { resolver.delete(staleUri, null, null) }
+          }
+          if (staleUris.isNotEmpty()) {
+            Log.i(TAG, "Cleaned up ${staleUris.size} stale IS_PENDING MediaStore P2P entries")
+          }
+        }.onFailure { err ->
+          Log.w(TAG, "Stale IS_PENDING MediaStore cleanup skipped: $err")
+        }
+      }
+    }
+  }
+
   internal fun openP2pMediaStoreTargetInternal(
     transferId: String?,
     fileName: String?,
@@ -923,8 +1105,8 @@ class MainActivity : TauriActivity() {
       val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
         ?: error("MediaStore.Downloads returned null URI")
       val pfd = runCatching { resolver.openFileDescriptor(uri, "rw") }.getOrNull()
-      val outStream: OutputStream = if (pfd != null) {
-        FileOutputStream(pfd.fileDescriptor)
+      val outStream: OutputStream? = if (pfd != null) {
+        null
       } else {
         resolver.openOutputStream(uri, "w") ?: error("Unable to open MediaStore output stream")
       }
@@ -936,6 +1118,7 @@ class MainActivity : TauriActivity() {
         mediaUri = uri,
         fallbackFile = null,
         pfd = pfd,
+        fallbackRaf = null,
         outStream = outStream
       )
     }.getOrNull()
@@ -943,6 +1126,7 @@ class MainActivity : TauriActivity() {
     val resolvedTarget = mediaTarget ?: runCatching {
       val dir = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir, "AGORA98").apply { mkdirs() }
       val targetFile = File(dir, safeName)
+      val raf = RandomAccessFile(targetFile, "rw").apply { setLength(0L) }
       P2pMediaStoreTarget(
         targetId = cleanId,
         transferId = cleanId,
@@ -951,7 +1135,8 @@ class MainActivity : TauriActivity() {
         mediaUri = null,
         fallbackFile = targetFile,
         pfd = null,
-        outStream = FileOutputStream(targetFile)
+        fallbackRaf = raf,
+        outStream = null
       )
     }.getOrElse { err ->
       return JSONObject().apply {
@@ -975,6 +1160,13 @@ class MainActivity : TauriActivity() {
     targetId: String?,
     chunkIndex: Int,
     chunkB64: String?
+  ): String = writeP2pMediaStoreChunkAtInternal(targetId, chunkIndex, -1L, chunkB64)
+
+  internal fun writeP2pMediaStoreChunkAtInternal(
+    targetId: String?,
+    chunkIndex: Int,
+    byteOffset: Long,
+    chunkB64: String?
   ): String {
     val cleanId = targetId?.trim().orEmpty()
     val target = p2pTargets[cleanId]
@@ -986,6 +1178,12 @@ class MainActivity : TauriActivity() {
       return JSONObject().apply {
         put("ok", false)
         put("error", "Invalid negative P2P chunkIndex=$chunkIndex")
+      }.toString()
+    }
+    if (byteOffset < -1L) {
+      return JSONObject().apply {
+        put("ok", false)
+        put("error", "Invalid negative P2P byteOffset=$byteOffset")
       }.toString()
     }
     val rawB64 = chunkB64?.trim().orEmpty()
@@ -1007,10 +1205,31 @@ class MainActivity : TauriActivity() {
         }.toString()
       }
       return runCatching {
-        val out = target.outStream ?: error("MediaStore stream already closed")
-        out.write(decoded)
-        out.flush()
+        val effectiveOffset = if (byteOffset >= 0L) byteOffset else target.maxWrittenEnd
+        val fd = target.pfd?.fileDescriptor ?: target.fallbackRaf?.fd
+        if (fd != null) {
+          var written = 0
+          while (written < decoded.size) {
+            val n = Os.pwrite(
+              fd,
+              decoded,
+              written,
+              decoded.size - written,
+              effectiveOffset + written.toLong()
+            )
+            if (n <= 0) error("Os.pwrite returned $n at offset ${effectiveOffset + written}")
+            written += n
+          }
+        } else {
+          val out = target.outStream ?: error("MediaStore stream already closed")
+          if (byteOffset >= 0L && byteOffset != target.writtenBytes) {
+            error("Seekable FileDescriptor unavailable for out-of-order byteOffset=$byteOffset (written=${target.writtenBytes})")
+          }
+          out.write(decoded)
+          out.flush()
+        }
         target.writtenBytes += decoded.size.toLong()
+        target.maxWrittenEnd = maxOf(target.maxWrittenEnd, effectiveOffset + decoded.size.toLong())
         JSONObject().apply {
           put("ok", true)
           put("targetId", cleanId)
@@ -1040,7 +1259,9 @@ class MainActivity : TauriActivity() {
       return runCatching {
         target.outStream?.flush()
         runCatching { target.pfd?.fileDescriptor?.sync() }
+        runCatching { target.fallbackRaf?.fd?.sync() }
         runCatching { target.outStream?.close() }
+        runCatching { target.fallbackRaf?.close() }
         runCatching { target.pfd?.close() }
 
         target.mediaUri?.let { uri ->
@@ -1070,6 +1291,7 @@ class MainActivity : TauriActivity() {
     val target = p2pTargets.remove(cleanId) ?: return false
     synchronized(target) {
       runCatching { target.outStream?.close() }
+      runCatching { target.fallbackRaf?.close() }
       runCatching { target.pfd?.close() }
       target.mediaUri?.let { uri ->
         runCatching { contentResolver.delete(uri, null, null) }
@@ -1189,7 +1411,11 @@ class MainActivity : TauriActivity() {
       val chooser = Intent.createChooser(sendIntent, "Save AGORA98 Recovery Kit").apply {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       }
-      startActivity(chooser)
+      runOnUiThread {
+        runCatching { startActivity(chooser) }.onFailure { err ->
+          Log.e(TAG, "Failed launching recovery kit chooser on UI thread: $err")
+        }
+      }
       true
     }.onFailure { err ->
       Log.e(TAG, "Failed launching recovery kit share sheet: $err")
@@ -1810,6 +2036,11 @@ class MainActivity : TauriActivity() {
 
     @Keep
     @JavascriptInterface
+    fun requestBluetoothPermission(): Boolean =
+      activity.ensureBluetoothConnectPermissionIfNeeded(null)
+
+    @Keep
+    @JavascriptInterface
     fun areNotificationsEnabled(): Boolean = activity.areNotificationsEnabledInternal()
 
     @Keep
@@ -1861,6 +2092,15 @@ class MainActivity : TauriActivity() {
       chunkIndex: Int,
       chunkB64: String?
     ): String = activity.writeP2pMediaStoreChunkInternal(targetId, chunkIndex, chunkB64)
+
+    @Keep
+    @JavascriptInterface
+    fun writeP2pMediaStoreChunkAt(
+      targetId: String?,
+      chunkIndex: Int,
+      byteOffset: Long,
+      chunkB64: String?
+    ): String = activity.writeP2pMediaStoreChunkAtInternal(targetId, chunkIndex, byteOffset, chunkB64)
 
     @Keep
     @JavascriptInterface
@@ -1970,29 +2210,33 @@ class MainActivity : TauriActivity() {
   }
 
   private fun startNativeCallRingtone() {
-    runCatching {
-      if (activeRingtone?.isPlaying == true) return
-      val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE) ?: return
-      val rt = RingtoneManager.getRingtone(applicationContext, uri) ?: return
-      rt.audioAttributes = AudioAttributes.Builder()
-        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-        .build()
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        rt.isLooping = true
+    synchronized(ringtoneLock) {
+      runCatching {
+        if (activeRingtone?.isPlaying == true) return
+        val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE) ?: return
+        val rt = RingtoneManager.getRingtone(applicationContext, uri) ?: return
+        rt.audioAttributes = AudioAttributes.Builder()
+          .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+          .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+          rt.isLooping = true
+        }
+        rt.play()
+        activeRingtone = rt
+      }.onFailure { err ->
+        Log.w(TAG, "Unable to play native call ringtone: $err")
       }
-      rt.play()
-      activeRingtone = rt
-    }.onFailure { err ->
-      Log.w(TAG, "Unable to play native call ringtone: $err")
     }
   }
 
   private fun stopNativeCallRingtone() {
-    val rt = activeRingtone ?: return
-    activeRingtone = null
-    runCatching {
-      if (rt.isPlaying) rt.stop()
+    synchronized(ringtoneLock) {
+      val rt = activeRingtone ?: return
+      activeRingtone = null
+      runCatching {
+        if (rt.isPlaying) rt.stop()
+      }
     }
   }
 
@@ -2003,6 +2247,17 @@ class MainActivity : TauriActivity() {
     category: String
   ) {
     ensureAlertNotificationChannels()
+    // Guard POST_NOTIFICATIONS BEFORE starting any looping ringtone so denied permissions
+    // can never leave an unstoppable ringtone without a notification dismiss UI.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      val granted = ContextCompat.checkSelfPermission(
+        this,
+        Manifest.permission.POST_NOTIFICATIONS
+      ) == PackageManager.PERMISSION_GRANTED
+      if (!granted) return
+    }
+    if (!NotificationManagerCompat.from(this).areNotificationsEnabled()) return
+    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
     val isCall = category.trim().lowercase(Locale.ROOT) == "call"
     if (isCall) {
       callRinging = true
@@ -2011,14 +2266,6 @@ class MainActivity : TauriActivity() {
       }
       startNativeCallRingtone()
     }
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-      val granted = ContextCompat.checkSelfPermission(
-        this,
-        Manifest.permission.POST_NOTIFICATIONS
-      ) == PackageManager.PERMISSION_GRANTED
-      if (!granted) return
-    }
-    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
     runCatching {
       val openIntent = Intent(this, MainActivity::class.java).apply {
         flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -2063,6 +2310,12 @@ class MainActivity : TauriActivity() {
       }
 
       nm.notify(tag, ALERT_NOTIFICATION_ID, builder.build())
+    }.onFailure { err ->
+      Log.w(TAG, "Unable to post alert notification '$tag': $err")
+      if (isCall) {
+        callRinging = false
+        stopNativeCallRingtone()
+      }
     }
   }
 
@@ -2120,29 +2373,49 @@ class MainActivity : TauriActivity() {
               try { window.__NT98_ANDROID__.installPendingApk(); } catch (_) {}
             });
           }
+          // Never expose plaintext vault or secretSeedHex on window; identityVault.ts hydrates
+          // secrets strictly in-memory via __NT98_ANDROID__.readIdentityVaultJson().
+          try { delete window.__NT98_ANDROID_VAULT_SEED_JSON__; } catch (_) {}
           var search = window.location && window.location.search ? window.location.search : '';
           if (search.indexOf('handle=') !== -1 || search.indexOf('secret=') !== -1) return;
+          if (typeof localStorage === 'undefined') return;
           var rawVault = window.__NT98_ANDROID__.readIdentityVaultJson();
           if (!rawVault || rawVault.length < 2) return;
           var parsed = JSON.parse(rawVault);
           var entries = parsed && typeof parsed.entries === 'object' ? parsed.entries : null;
           if (!entries) return;
-          // Hydrate Keystore-decrypted vault strictly in memory (never write raw secretSeedHex to localStorage).
-          window.__NT98_ANDROID_VAULT_SEED_JSON__ = rawVault;
-          var count = 0;
+          var vaultSavedAt = Number(parsed.savedAtMs || entries['nt98.vault_saved_at_ms'] || '0') || 0;
+          var localSavedAt = Number(localStorage.getItem('nt98.vault_saved_at_ms') || '0') || 0;
+          var hasLocalProfile = Boolean(localStorage.getItem('nt98.profile.v3'));
+          var shouldRestore = !hasLocalProfile || (vaultSavedAt > 0 && vaultSavedAt > localSavedAt);
+          if (!shouldRestore) return;
+          var restoredCount = 0;
           for (var key in entries) {
-            if (Object.prototype.hasOwnProperty.call(entries, key) &&
-                key.indexOf('nt98.') === 0 &&
-                typeof entries[key] === 'string') {
-              count++;
+            if (!Object.prototype.hasOwnProperty.call(entries, key)) continue;
+            if (key.indexOf('nt98.') !== 0 || typeof entries[key] !== 'string') continue;
+            if (key === 'nt98.vault_saved_at_ms' || key === 'nt98.friend_secret.v5' || key === 'nt98.handle') continue;
+            if (key === 'nt98.profile.v3' || key === 'nt98.profile') {
+              try {
+                var prof = JSON.parse(entries[key]);
+                if (prof && typeof prof === 'object' && !Array.isArray(prof)) {
+                  delete prof.secretSeedHex;
+                  prof.secretSeedRedacted = true;
+                  localStorage.setItem(key, JSON.stringify(prof));
+                  restoredCount++;
+                }
+              } catch (_) {}
+            } else {
+              try {
+                localStorage.setItem(key, entries[key]);
+                restoredCount++;
+              } catch (_) {}
             }
           }
-          var vaultSavedAt = Number(parsed.savedAtMs || entries['nt98.vault_saved_at_ms'] || '0') || 0;
-          if (typeof localStorage !== 'undefined' && vaultSavedAt > 0) {
-            try { localStorage.setItem('nt98.vault_saved_at_ms', String(vaultSavedAt)); } catch (_) {}
-          }
-          if (count > 0) {
-            window.__NT98_VAULT_RESTORED_AT_BOOT__ = count;
+          if (restoredCount > 0) {
+            if (vaultSavedAt > 0) {
+              try { localStorage.setItem('nt98.vault_saved_at_ms', String(vaultSavedAt)); } catch (_) {}
+            }
+            window.__NT98_VAULT_RESTORED_AT_BOOT__ = restoredCount;
           }
         } catch (_) {}
       })();

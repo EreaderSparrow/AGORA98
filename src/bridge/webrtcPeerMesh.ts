@@ -53,6 +53,7 @@ import {
 import {
   SFRAME_EPOCH_GRACE_MS,
   SFRAME_RING_SIZE,
+  SFRAME_SENDER_EPOCH_GRACE_MS,
   SFrameReplayWindow,
   composeMlsKid,
   computeRfc9605Nonce,
@@ -518,16 +519,114 @@ function findAnnexBStartCode(buf: Uint8Array, fromOffset: number): { offset: num
   return null;
 }
 
-function isLikelyHevcAnnexBNalHeader(b0: number, b1: number): boolean {
+function isValidHevcTwoByteNalHeader(b0: number, b1: number): boolean {
   if ((b0 & 0x80) !== 0) return false; // forbidden_zero_bit
   const layerId = ((b0 & 0x01) << 5) | ((b1 >> 3) & 0x1f);
   const tidPlus1 = b1 & 0x07;
-  if (layerId !== 0 || tidPlus1 < 1 || tidPlus1 > 7) return false;
+  return layerId === 0 && tidPlus1 >= 1 && tidPlus1 <= 7;
+}
+
+function isLikelyHevcAnnexBNalHeader(b0: number, b1: number): boolean {
+  if (!isValidHevcTwoByteNalHeader(b0, b1)) return false;
   const hevcNalType = (b0 >> 1) & 0x3f;
   const h264NalType = b0 & 0x1f;
-  // HEVC VPS/SPS/PPS/AUD/SEI (types 32..40) or HEVC TRAIL_R (0x02, H.264 type 2 partition never used in WebRTC)
-  // or H.264 unspecified type 0 (e.g. HEVC VPS 0x40 has h264NalType === 0).
-  return h264NalType === 0 || h264NalType === 2 || (hevcNalType >= 32 && hevcNalType <= 40 && (b0 & 0x60) === 0x40 && b1 === 0x01);
+  // HEVC VPS/SPS/PPS/AUD/EOS/EOB/FD/SEI (types 32..40), H.264 unused types 0/2,
+  // or HEVC BLA/IDR/CRA IRAP slices (types 16..21 where H.264 nal_unit_type is SEI=6/EoSeq=10/EoStream=11 with non-zero nal_ref_idc).
+  if (h264NalType === 0 || h264NalType === 2) return true;
+  if (hevcNalType >= 32 && hevcNalType <= 40 && (b0 & 0x60) === 0x40) return true;
+  if (
+    hevcNalType >= 16 &&
+    hevcNalType <= 21 &&
+    (b0 & 0x60) === 0x20 &&
+    (h264NalType === 6 || h264NalType === 10 || h264NalType === 11)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function countTrailingZeroBytes(buf: Uint8Array): 0 | 1 | 2 {
+  const len = buf.byteLength;
+  if (len >= 2 && buf[len - 1] === 0 && buf[len - 2] === 0) return 2;
+  if (len >= 1 && buf[len - 1] === 0) return 1;
+  return 0;
+}
+
+/**
+ * ISO/IEC 14496-10 / 23008-2 Annex-B RBSP -> EBSP emulation-prevention escaping (`00 00 [00..03]` -> `00 00 03 [00..03]`).
+ * Prevents random AES-GCM ciphertext bytes from synthesizing fake `00 00 01` / `00 00 00 01` start codes
+ * inside H.264/HEVC RTP packetizers (including across the `unencryptedHdr || sframePayload` boundary via `initialZeroCount`).
+ */
+export function escapeAnnexBPayload(src: Uint8Array, initialZeroCount: 0 | 1 | 2 = 0): Uint8Array {
+  let extra = 0;
+  let z = initialZeroCount;
+  for (let i = 0; i < src.byteLength; i++) {
+    const b = src[i];
+    if (z === 2 && b <= 0x03) {
+      extra++;
+      z = 0;
+    }
+    z = b === 0 ? (z < 2 ? ((z + 1) as 1 | 2) : 2) : 0;
+  }
+  if (extra === 0 && initialZeroCount === 0) {
+    return src;
+  }
+  const out = new Uint8Array(src.byteLength + extra);
+  let w = 0;
+  z = initialZeroCount;
+  for (let i = 0; i < src.byteLength; i++) {
+    const b = src[i];
+    if (z === 2 && b <= 0x03) {
+      out[w++] = 0x03;
+      z = 0;
+    }
+    out[w++] = b;
+    z = b === 0 ? (z < 2 ? ((z + 1) as 1 | 2) : 2) : 0;
+  }
+  return out;
+}
+
+/** Exact inverse of `escapeAnnexBPayload` (`00 00 03 [00..03]` -> `00 00 [00..03]`). */
+export function unescapeAnnexBPayload(escaped: Uint8Array, initialZeroCount: 0 | 1 | 2 = 0): Uint8Array {
+  let removed = 0;
+  let z = initialZeroCount;
+  for (let i = 0; i < escaped.byteLength; i++) {
+    const b = escaped[i];
+    if (z === 2 && b === 0x03 && i + 1 < escaped.byteLength && escaped[i + 1] <= 0x03) {
+      removed++;
+      z = 0;
+      continue;
+    }
+    z = b === 0 ? (z < 2 ? ((z + 1) as 1 | 2) : 2) : 0;
+  }
+  if (removed === 0) {
+    return escaped;
+  }
+  const out = new Uint8Array(escaped.byteLength - removed);
+  let w = 0;
+  z = initialZeroCount;
+  for (let i = 0; i < escaped.byteLength; i++) {
+    const b = escaped[i];
+    if (z === 2 && b === 0x03 && i + 1 < escaped.byteLength && escaped[i + 1] <= 0x03) {
+      z = 0;
+      continue;
+    }
+    out[w++] = b;
+    z = b === 0 ? (z < 2 ? ((z + 1) as 1 | 2) : 2) : 0;
+  }
+  return out;
+}
+
+export function isAnnexBVideoBitstream(raw: Uint8Array, codecMime?: string | null): boolean {
+  const mime = String(codecMime ?? '').trim().toLowerCase();
+  if (mime === 'video/h264' || mime === 'video/hevc' || mime === 'video/h265') return true;
+  if (mime === 'video/vp8' || mime === 'video/vp9' || mime === 'video/av1') return false;
+  const len = raw.byteLength;
+  if (len < 4 || raw[0] !== 0 || raw[1] !== 0) return false;
+  const isVp8KeyMagic = len >= 6 && (raw[0] & 0x01) === 0 && raw[3] === 0x9d && raw[4] === 0x01 && raw[5] === 0x2a;
+  if (isVp8KeyMagic) return false;
+  const sc = findAnnexBStartCode(raw, 0);
+  return Boolean(sc && sc.offset === 0);
 }
 
 /**
@@ -550,7 +649,13 @@ export function computeVideoUnencryptedHeaderLength(
 
   if (mime === 'video/vp8') {
     const vp8Key = (raw[0] & 0x01) === 0;
-    return Math.min(len, vp8Key ? 10 : 1);
+    const target = vp8Key ? 10 : 1;
+    return len > target ? target : Math.max(1, len - 1);
+  }
+
+  if (mime === 'video/vp9') {
+    const target = isKeyFrame ? 16 : 3;
+    return len > target ? target : Math.max(1, len - 1);
   }
 
   if (mime === 'video/av1') {
@@ -574,13 +679,15 @@ export function computeVideoUnencryptedHeaderLength(
       }
       // Stop at first Frame (6), TileGroup (4), FrameHeader (3), or RedundantFrameHeader (7) OBU
       if (obuType === 6 || obuType === 4 || obuType === 3 || obuType === 7 || !hasSize) {
-        return Math.min(len, pos + hdrBytes + lebBytes + 2);
+        const target = pos + hdrBytes + lebBytes + 2;
+        return len > target ? target : Math.max(1, len - 1);
       }
       const nextPos = pos + hdrBytes + lebBytes + obuPayloadSize;
       if (nextPos <= pos || nextPos >= len) break;
       pos = nextPos;
     }
-    return Math.min(len, isKeyFrame ? 32 : 8);
+    const fbTarget = isKeyFrame ? 32 : 8;
+    return len > fbTarget ? fbTarget : Math.max(1, len - 1);
   }
 
   // Detect Annex-B byte stream (`00 00 01` or `00 00 00 01` at offset 0, excluding VP8 `9d 01 2a` keyframe magic)
@@ -616,10 +723,25 @@ export function computeVideoUnencryptedHeaderLength(
       }
       sc = findAnnexBStartCode(raw, nalIdx + 1);
     }
+
+    // Fallback for unlabelled (`mime === ''`) open-GOP HEVC slices (`IDR_N_LP=20` / `TSA_R=3`) that were not preceded by VPS/SPS
+    if (mime === '' && !treatAsHevc) {
+      let hevcSc: { offset: number; length: 3 | 4 } | null = firstSc;
+      while (hevcSc) {
+        const nalIdx = hevcSc.offset + hevcSc.length;
+        if (nalIdx + 1 >= len) break;
+        const hevcType = (raw[nalIdx] >> 1) & 0x3f;
+        if (hevcType < 32 && isValidHevcTwoByteNalHeader(raw[nalIdx], raw[nalIdx + 1])) {
+          return Math.min(len, nalIdx + 4);
+        }
+        hevcSc = findAnnexBStartCode(raw, nalIdx + 1);
+      }
+    }
     return len;
   }
 
-  return Math.min(len, isKeyFrame ? 32 : 8);
+  const defaultTarget = isKeyFrame ? 32 : 8;
+  return len > defaultTarget ? defaultTarget : Math.max(1, len - 1);
 }
 
 /* --------------------------------------------------------------------------
@@ -692,11 +814,13 @@ export function rankVideoCodecsForPeer<T extends VideoCodecCapabilityLike>(
   let wantedTokens =
     kind === 'camera'
       ? ['video/h264', 'video/vp9', 'video/vp8']
-      : preferred === 'Av1Hw'
-        ? ['video/av1', 'video/h264', 'video/hevc', 'video/h265', 'video/vp9']
-        : preferred === 'Vp9Hw'
-          ? ['video/vp9', 'video/h264', 'video/vp8']
-          : ['video/h264', 'video/hevc', 'video/h265', 'video/av1', 'video/vp9'];
+      : preferred === 'HevcHw'
+        ? ['video/hevc', 'video/h265', 'video/h264', 'video/av1', 'video/vp9']
+        : preferred === 'Av1Hw'
+          ? ['video/av1', 'video/h264', 'video/hevc', 'video/h265', 'video/vp9']
+          : preferred === 'Vp9Hw'
+            ? ['video/vp9', 'video/h264', 'video/vp8']
+            : ['video/h264', 'video/hevc', 'video/h265', 'video/av1', 'video/vp9'];
 
   const hasAnyH264 = codecs.some((c) => String(c?.mimeType ?? '').trim().toLowerCase() === 'video/h264');
   const androidNoHw =
@@ -853,7 +977,19 @@ export function isWebRtcSupported(): boolean {
   return typeof RTCPeerConnection !== 'undefined';
 }
 
-export function isEncodedTransformSupported(): boolean {
+export function isScriptTransformSupported(): boolean {
+  if (typeof RTCRtpSender === 'undefined' || typeof RTCRtpReceiver === 'undefined') return false;
+  const g = globalThis as unknown as { RTCRtpScriptTransform?: unknown };
+  return (
+    typeof g.RTCRtpScriptTransform === 'function' &&
+    typeof Worker === 'function' &&
+    typeof Blob === 'function' &&
+    typeof URL !== 'undefined' &&
+    typeof URL.createObjectURL === 'function'
+  );
+}
+
+export function isCreateEncodedStreamsSupported(): boolean {
   if (typeof RTCRtpSender === 'undefined' || typeof RTCRtpReceiver === 'undefined') return false;
   const senderProto = RTCRtpSender.prototype as unknown as {
     createEncodedStreams?: () => unknown;
@@ -867,6 +1003,519 @@ export function isEncodedTransformSupported(): boolean {
     typeof TransformStream !== 'undefined'
   );
 }
+
+export function isEncodedTransformSupported(): boolean {
+  return isScriptTransformSupported() || isCreateEncodedStreamsSupported();
+}
+
+const SFRAME_SCRIPT_TRANSFORM_WORKER_SRC = `
+'use strict';
+const SFRAME_RING_SIZE = 3;
+const SFRAME_EPOCH_GRACE_MS = 2500;
+const SFRAME_SENDER_EPOCH_GRACE_MS = 250;
+const SFRAME_CIPHER_AES_128_GCM = 0x0003;
+const SFRAME_REPLAY_WINDOW = 64n;
+const te = new TextEncoder();
+
+function be64(n) {
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, BigInt(n), false);
+  return b;
+}
+
+function concat2(a, b) {
+  const out = new Uint8Array(a.byteLength + b.byteLength);
+  out.set(a, 0);
+  out.set(b, a.byteLength);
+  return out;
+}
+
+function composeMlsKid(leaf, epoch) {
+  return ((BigInt(leaf >>> 0) << 8n) | (BigInt(epoch) & 0xffn));
+}
+
+function decomposeMlsKid(kid) {
+  return {
+    senderLeaf: Number((kid >> 8n) & 0xffffffffn),
+    epochLow8: Number(kid & 0xffn),
+  };
+}
+
+function minU64Len(v) {
+  if (v <= 0xffn) return 1;
+  if (v <= 0xffffn) return 2;
+  if (v <= 0xffffffn) return 3;
+  if (v <= 0xffffffffn) return 4;
+  if (v <= 0xffffffffffn) return 5;
+  if (v <= 0xffffffffffffn) return 6;
+  if (v <= 0xffffffffffffffn) return 7;
+  return 8;
+}
+
+function encodeRfc9605Header(kid, ctr) {
+  const xBit = kid <= 7n ? 0 : 0x80;
+  const kidLen = kid <= 7n ? 0 : minU64Len(kid);
+  const kBits = kid <= 7n ? Number(kid) : kidLen - 1;
+  const yBit = ctr <= 7n ? 0 : 0x08;
+  const ctrLen = ctr <= 7n ? 0 : minU64Len(ctr);
+  const cBits = ctr <= 7n ? Number(ctr) : ctrLen - 1;
+  const out = new Uint8Array(1 + kidLen + ctrLen);
+  out[0] = xBit | (kBits << 4) | yBit | cBits;
+  let off = 1;
+  for (let i = kidLen - 1; i >= 0; i--) out[off++] = Number((kid >> BigInt(i * 8)) & 0xffn);
+  for (let i = ctrLen - 1; i >= 0; i--) out[off++] = Number((ctr >> BigInt(i * 8)) & 0xffn);
+  return out;
+}
+
+function decodeRfc9605Header(buf) {
+  if (buf.byteLength < 1) throw new Error('short sframe');
+  const cfg = buf[0];
+  const x = (cfg & 0x80) !== 0;
+  const k = (cfg >> 4) & 0x07;
+  const y = (cfg & 0x08) !== 0;
+  const c = cfg & 0x07;
+  const kidLen = x ? k + 1 : 0;
+  const ctrLen = y ? c + 1 : 0;
+  const headerLen = 1 + kidLen + ctrLen;
+  if (buf.byteLength < headerLen) throw new Error('truncated sframe');
+  let kid = x ? 0n : BigInt(k);
+  let off = 1;
+  for (let i = 0; i < kidLen; i++) kid = (kid << 8n) | BigInt(buf[off++]);
+  let ctr = y ? 0n : BigInt(c);
+  for (let i = 0; i < ctrLen; i++) ctr = (ctr << 8n) | BigInt(buf[off++]);
+  return { kid, ctr, headerLen };
+}
+
+function computeRfc9605Nonce(salt, ctr) {
+  const iv = new Uint8Array(12);
+  iv.set(salt.subarray(0, 12), 0);
+  const cb = be64(ctr);
+  for (let i = 0; i < 8; i++) iv[4 + i] ^= cb[i];
+  return iv;
+}
+
+async function deriveKeySalt(sframeBase, kid) {
+  const prefix = te.encode('SFrame 1.0');
+  const saltInfo = new Uint8Array(prefix.byteLength + 2 + 8);
+  saltInfo.set(prefix, 0);
+  saltInfo[prefix.byteLength] = (SFRAME_CIPHER_AES_128_GCM >> 8) & 0xff;
+  saltInfo[prefix.byteLength + 1] = SFRAME_CIPHER_AES_128_GCM & 0xff;
+  saltInfo.set(be64(kid), prefix.byteLength + 2);
+  const hkdfKey = await crypto.subtle.importKey('raw', sframeBase, 'HKDF', false, ['deriveBits']);
+  const [keyBits, saltBits] = await Promise.all([
+    crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: saltInfo, info: te.encode('SFrame 1.0 Secret key') }, hkdfKey, 128),
+    crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: saltInfo, info: te.encode('SFrame 1.0 Secret salt') }, hkdfKey, 96),
+  ]);
+  const key = await crypto.subtle.importKey('raw', keyBits, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+  return { key, salt: new Uint8Array(saltBits) };
+}
+
+function findStartCode(buf, from) {
+  const lim = buf.byteLength - 3;
+  for (let i = Math.max(0, from); i <= lim; i++) {
+    if (buf[i] !== 0 || buf[i + 1] !== 0) continue;
+    if (buf[i + 2] === 1) return { offset: i, length: 3 };
+    if (buf[i + 2] === 0 && i + 3 < buf.byteLength && buf[i + 3] === 1) return { offset: i, length: 4 };
+  }
+  return null;
+}
+
+function validHevcHdr(b0, b1) {
+  if ((b0 & 0x80) !== 0) return false;
+  const layerId = ((b0 & 0x01) << 5) | ((b1 >> 3) & 0x1f);
+  const tid = b1 & 0x07;
+  return layerId === 0 && tid >= 1 && tid <= 7;
+}
+
+function likelyHevcHdr(b0, b1) {
+  if (!validHevcHdr(b0, b1)) return false;
+  const ht = (b0 >> 1) & 0x3f;
+  const at = b0 & 0x1f;
+  if (at === 0 || at === 2) return true;
+  if (ht >= 32 && ht <= 40 && (b0 & 0x60) === 0x40) return true;
+  if (ht >= 16 && ht <= 21 && (b0 & 0x60) === 0x20 && (at === 6 || at === 10 || at === 11)) return true;
+  return false;
+}
+
+function trailingZeros(buf) {
+  const n = buf.byteLength;
+  if (n >= 2 && buf[n - 1] === 0 && buf[n - 2] === 0) return 2;
+  if (n >= 1 && buf[n - 1] === 0) return 1;
+  return 0;
+}
+
+function escapeAnnexB(src, initZ) {
+  let extra = 0;
+  let z = initZ;
+  for (let i = 0; i < src.byteLength; i++) {
+    const b = src[i];
+    if (z === 2 && b <= 0x03) { extra++; z = 0; }
+    z = b === 0 ? (z < 2 ? z + 1 : 2) : 0;
+  }
+  if (extra === 0 && initZ === 0) return src;
+  const out = new Uint8Array(src.byteLength + extra);
+  let w = 0;
+  z = initZ;
+  for (let i = 0; i < src.byteLength; i++) {
+    const b = src[i];
+    if (z === 2 && b <= 0x03) { out[w++] = 0x03; z = 0; }
+    out[w++] = b;
+    z = b === 0 ? (z < 2 ? z + 1 : 2) : 0;
+  }
+  return out;
+}
+
+function unescapeAnnexB(esc, initZ) {
+  let rem = 0;
+  let z = initZ;
+  for (let i = 0; i < esc.byteLength; i++) {
+    const b = esc[i];
+    if (z === 2 && b === 0x03 && i + 1 < esc.byteLength && esc[i + 1] <= 0x03) { rem++; z = 0; continue; }
+    z = b === 0 ? (z < 2 ? z + 1 : 2) : 0;
+  }
+  if (rem === 0) return esc;
+  const out = new Uint8Array(esc.byteLength - rem);
+  let w = 0;
+  z = initZ;
+  for (let i = 0; i < esc.byteLength; i++) {
+    const b = esc[i];
+    if (z === 2 && b === 0x03 && i + 1 < esc.byteLength && esc[i + 1] <= 0x03) { z = 0; continue; }
+    out[w++] = b;
+    z = b === 0 ? (z < 2 ? z + 1 : 2) : 0;
+  }
+  return out;
+}
+
+function isAnnexBVideo(raw, mime) {
+  if (mime === 'video/h264' || mime === 'video/hevc' || mime === 'video/h265') return true;
+  if (mime === 'video/vp8' || mime === 'video/vp9' || mime === 'video/av1') return false;
+  const len = raw.byteLength;
+  if (len < 4 || raw[0] !== 0 || raw[1] !== 0) return false;
+  if (len >= 6 && (raw[0] & 0x01) === 0 && raw[3] === 0x9d && raw[4] === 0x01 && raw[5] === 0x2a) return false;
+  const sc = findStartCode(raw, 0);
+  return Boolean(sc && sc.offset === 0);
+}
+
+function computeHdrLen(raw, isKey, codecMime) {
+  const len = raw.byteLength;
+  if (len <= 1) return len;
+  const mime = String(codecMime || '').trim().toLowerCase();
+  if (mime === 'video/vp8') {
+    const t = (raw[0] & 0x01) === 0 ? 10 : 1;
+    return len > t ? t : Math.max(1, len - 1);
+  }
+  if (mime === 'video/vp9') {
+    const t = isKey ? 16 : 3;
+    return len > t ? t : Math.max(1, len - 1);
+  }
+  if (mime === 'video/av1') {
+    let pos = 0;
+    while (pos < len) {
+      const h = raw[pos];
+      const ot = (h >> 3) & 0x0f;
+      const ext = (h & 0x04) !== 0;
+      const sz = (h & 0x02) !== 0;
+      const hb = 1 + (ext ? 1 : 0);
+      if (pos + hb > len) break;
+      let lb = 0;
+      let ps = 0;
+      if (sz) {
+        for (let i = 0; i < 8 && pos + hb + i < len; i++) {
+          const b = raw[pos + hb + i];
+          ps |= (b & 0x7f) << (7 * i);
+          lb++;
+          if ((b & 0x80) === 0) break;
+        }
+      }
+      if (ot === 6 || ot === 4 || ot === 3 || ot === 7 || !sz) {
+        const t = pos + hb + lb + 2;
+        return len > t ? t : Math.max(1, len - 1);
+      }
+      const next = pos + hb + lb + ps;
+      if (next <= pos || next >= len) break;
+      pos = next;
+    }
+    const ft = isKey ? 32 : 8;
+    return len > ft ? ft : Math.max(1, len - 1);
+  }
+  const vp8Magic = len >= 6 && (raw[0] & 0x01) === 0 && raw[3] === 0x9d && raw[4] === 0x01 && raw[5] === 0x2a;
+  const fsc = !vp8Magic && raw[0] === 0 && raw[1] === 0 ? findStartCode(raw, 0) : null;
+  if (fsc && fsc.offset === 0 && (mime === '' || mime === 'video/h264' || mime === 'video/hevc' || mime === 'video/h265')) {
+    const fn = fsc.length;
+    const hevc = mime === 'video/hevc' || mime === 'video/h265' || (mime === '' && fn + 1 < len && likelyHevcHdr(raw[fn], raw[fn + 1]));
+    let sc = fsc;
+    while (sc) {
+      const ni = sc.offset + sc.length;
+      if (ni >= len) break;
+      if (hevc) {
+        if (((raw[ni] >> 1) & 0x3f) < 32) return Math.min(len, ni + 4);
+      } else {
+        const ht = raw[ni] & 0x1f;
+        if (ht >= 1 && ht <= 5) return Math.min(len, ni + 4);
+      }
+      sc = findStartCode(raw, ni + 1);
+    }
+    if (mime === '' && !hevc) {
+      let hsc = fsc;
+      while (hsc) {
+        const ni = hsc.offset + hsc.length;
+        if (ni + 1 >= len) break;
+        if (((raw[ni] >> 1) & 0x3f) < 32 && validHevcHdr(raw[ni], raw[ni + 1])) return Math.min(len, ni + 4);
+        hsc = findStartCode(raw, ni + 1);
+      }
+    }
+    return len;
+  }
+  const dt = isKey ? 32 : 8;
+  return len > dt ? dt : Math.max(1, len - 1);
+}
+
+const groups = new Map(); // groupId -> { newest, prevNewest, advancedAtMs, wireLeaf, bases: Map<epoch, { base, supersededAtMs }> }
+const keyCache = new Map(); // groupId:epoch:kid -> Promise<{key, salt}>
+const outboundCtrs = new Map(); // groupId:epoch:leaf -> bigint
+const peers = new Map(); // sessionId -> { groupId, remoteKnown, remoteSupported, primaryVideoMime, ptMap, replay: Map, activeReported }
+
+function getGroupKey(groupId, epoch, leaf) {
+  const g = groups.get(groupId);
+  const entry = g && g.bases.get(epoch);
+  if (!entry) return null;
+  const kid = composeMlsKid(leaf, epoch);
+  const cid = groupId + ':' + epoch + ':' + kid.toString();
+  let p = keyCache.get(cid);
+  if (!p) {
+    p = deriveKeySalt(entry.base, kid).catch((err) => { keyCache.delete(cid); throw err; });
+    keyCache.set(cid, p);
+    if (keyCache.size > 160) keyCache.delete(keyCache.keys().next().value);
+  }
+  return p;
+}
+
+function pruneGroup(groupId, now) {
+  const g = groups.get(groupId);
+  if (!g) return;
+  for (const [e, ent] of [...g.bases.entries()]) {
+    if (e <= g.newest - SFRAME_RING_SIZE || (ent.supersededAtMs !== null && now - ent.supersededAtMs > SFRAME_EPOCH_GRACE_MS)) {
+      g.bases.delete(e);
+    }
+  }
+}
+
+function nextCtr(ctrKey) {
+  let prev = outboundCtrs.get(ctrKey);
+  if (prev === undefined) {
+    const r = new Uint32Array(1);
+    crypto.getRandomValues(r);
+    prev = BigInt(r[0]) << 16n;
+  }
+  const next = prev + 1n;
+  outboundCtrs.set(ctrKey, next);
+  return next;
+}
+
+function checkReplay(win, ctr) {
+  if (win.highest === null) return true;
+  if (ctr > win.highest) return true;
+  const age = win.highest - ctr;
+  if (age >= SFRAME_REPLAY_WINDOW) return false;
+  return ((win.bitmap >> age) & 1n) === 0n;
+}
+
+function recordReplay(win, ctr) {
+  if (win.highest === null) {
+    win.highest = ctr;
+    win.bitmap = 1n;
+    return;
+  }
+  if (ctr > win.highest) {
+    const shift = ctr - win.highest;
+    win.bitmap = shift >= SFRAME_REPLAY_WINDOW ? 1n : (((win.bitmap << shift) | 1n) & ((1n << SFRAME_REPLAY_WINDOW) - 1n));
+    win.highest = ctr;
+    return;
+  }
+  win.bitmap |= 1n << (win.highest - ctr);
+}
+
+function resolveFrameMime(frame, peer) {
+  if (typeof frame.getMetadata === 'function') {
+    try {
+      const m = frame.getMetadata();
+      if (m && typeof m.mimeType === 'string' && m.mimeType) return m.mimeType.toLowerCase();
+      if (m && typeof m.payloadType === 'number' && peer && peer.ptMap && peer.ptMap[m.payloadType]) {
+        return peer.ptMap[m.payloadType];
+      }
+    } catch {}
+  }
+  return (peer && peer.primaryVideoMime) || '';
+}
+
+self.onmessage = (ev) => {
+  const msg = ev.data;
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.op === 'install-epoch') {
+    const now = Date.now();
+    let g = groups.get(msg.groupId);
+    if (!g) {
+      g = { newest: msg.epoch, prevNewest: -1, advancedAtMs: 0, wireLeaf: msg.wireLeaf >>> 0, bases: new Map() };
+      groups.set(msg.groupId, g);
+    }
+    g.wireLeaf = msg.wireLeaf >>> 0;
+    if (msg.epoch > g.newest) {
+      if (g.newest >= 0 && g.bases.has(g.newest)) {
+        g.prevNewest = g.newest;
+        g.advancedAtMs = now;
+      }
+      for (const [e, ent] of g.bases.entries()) {
+        if (e < msg.epoch && ent.supersededAtMs === null) ent.supersededAtMs = now;
+      }
+      g.newest = msg.epoch;
+    }
+    g.bases.set(msg.epoch, {
+      base: new Uint8Array(msg.sframeBase),
+      supersededAtMs: msg.epoch < g.newest ? now : null,
+    });
+    pruneGroup(msg.groupId, now);
+    return;
+  }
+  if (msg.op === 'peer-state') {
+    let p = peers.get(msg.sessionId);
+    if (!p) {
+      p = { groupId: msg.groupId, remoteKnown: false, remoteSupported: false, primaryVideoMime: '', ptMap: {}, replay: new Map(), activeReported: false };
+      peers.set(msg.sessionId, p);
+    }
+    p.groupId = msg.groupId;
+    p.remoteKnown = Boolean(msg.remoteSframeKnown);
+    p.remoteSupported = Boolean(msg.remoteSframeSupported);
+    if (typeof msg.primaryVideoMime === 'string') p.primaryVideoMime = msg.primaryVideoMime;
+    if (msg.ptMap && typeof msg.ptMap === 'object') p.ptMap = msg.ptMap;
+    return;
+  }
+  if (msg.op === 'remove-peer') {
+    peers.delete(msg.sessionId);
+  }
+};
+
+self.onrtctransform = (event) => {
+  const transformer = event.transformer;
+  const opts = transformer.options || {};
+  const sessionId = String(opts.sessionId || '');
+  const isVideo = opts.mediaKind === 'video';
+  const isEncrypt = opts.direction === 'encrypt';
+
+  const ts = new TransformStream({
+    transform: async (frame, controller) => {
+      try {
+        if (!frame.data || frame.data.byteLength === 0) return;
+        const peer = peers.get(sessionId);
+        if (!peer || !peer.remoteKnown || !peer.remoteSupported) {
+          return; // Fail closed: zero cleartext pass-through
+        }
+        const groupId = peer.groupId || String(opts.groupId || '');
+        const now = Date.now();
+        pruneGroup(groupId, now);
+        const g = groups.get(groupId);
+        if (!g || g.bases.size === 0) {
+          self.postMessage({ op: 'request-epoch', groupId });
+          return;
+        }
+        const raw = new Uint8Array(frame.data);
+        const mime = isVideo ? resolveFrameMime(frame, peer) : '';
+
+        if (isEncrypt) {
+          const hdrLen = isVideo ? computeHdrLen(raw, frame.type === 'key', mime) : 0;
+          if (raw.byteLength <= hdrLen) return;
+          const sendEpoch =
+            g.prevNewest >= 0 &&
+            g.prevNewest < g.newest &&
+            now - g.advancedAtMs < SFRAME_SENDER_EPOCH_GRACE_MS &&
+            g.bases.has(g.prevNewest)
+              ? g.prevNewest
+              : g.newest;
+          const kp = getGroupKey(groupId, sendEpoch, g.wireLeaf);
+          if (!kp) return;
+          const { key, salt } = await kp;
+          const ctr = nextCtr(groupId + ':' + sendEpoch + ':' + g.wireLeaf);
+          const kid = composeMlsKid(g.wireLeaf, sendEpoch);
+          const rfcHdr = encodeRfc9605Header(kid, ctr);
+          const iv = computeRfc9605Nonce(salt, ctr);
+          const unenc = raw.subarray(0, hdrLen);
+          const aad = concat2(unenc, rfcHdr);
+          const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, raw.subarray(hdrLen)));
+          let sframeWire = concat2(rfcHdr, ct);
+          if (isVideo && isAnnexBVideo(raw, mime)) {
+            sframeWire = escapeAnnexB(sframeWire, trailingZeros(unenc));
+          }
+          const out = new Uint8Array(hdrLen + sframeWire.byteLength);
+          out.set(unenc, 0);
+          out.set(sframeWire, hdrLen);
+          frame.data = out.buffer;
+          if (!peer.activeReported) {
+            peer.activeReported = true;
+            self.postMessage({ op: 'transform-active', sessionId, active: true });
+          }
+          controller.enqueue(frame);
+          return;
+        }
+
+        // Decrypt path
+        const hdrLen = isVideo ? computeHdrLen(raw, frame.type === 'key', mime) : 0;
+        if (raw.byteLength < hdrLen + 1 + 16) return;
+        const unenc = raw.subarray(0, hdrLen);
+        let sframePayload = raw.subarray(hdrLen);
+        if (isVideo && isAnnexBVideo(raw, mime)) {
+          sframePayload = unescapeAnnexB(sframePayload, trailingZeros(unenc));
+        }
+        if (sframePayload.byteLength < 1 + 16) return;
+        const { kid, ctr, headerLen } = decodeRfc9605Header(sframePayload);
+        const rfcHdr = sframePayload.subarray(0, headerLen);
+        const ct = sframePayload.subarray(headerLen);
+        if (ct.byteLength < 16) return;
+        const { senderLeaf, epochLow8 } = decomposeMlsKid(kid);
+        const aad = concat2(unenc, rfcHdr);
+
+        let decrypted = null;
+        const candidates = [...g.bases.keys()].sort((a, b) => b - a);
+        for (const candEpoch of candidates) {
+          if ((candEpoch & 0xff) !== epochLow8) continue;
+          const winKey = candEpoch + ':' + senderLeaf;
+          let win = peer.replay.get(winKey);
+          if (!win) {
+            win = { highest: null, bitmap: 0n };
+            peer.replay.set(winKey, win);
+          }
+          if (!checkReplay(win, ctr)) continue;
+          try {
+            const kp = getGroupKey(groupId, candEpoch, senderLeaf);
+            if (!kp) continue;
+            const { key, salt } = await kp;
+            const iv = computeRfc9605Nonce(salt, ctr);
+            decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, ct);
+            recordReplay(win, ctr);
+            break;
+          } catch {}
+        }
+        if (!decrypted) {
+          self.postMessage({ op: 'request-epoch', groupId, epochLow8 });
+          return;
+        }
+        const pt = new Uint8Array(decrypted);
+        const out = new Uint8Array(hdrLen + pt.byteLength);
+        out.set(unenc, 0);
+        out.set(pt, hdrLen);
+        frame.data = out.buffer;
+        if (!peer.activeReported) {
+          peer.activeReported = true;
+          self.postMessage({ op: 'transform-active', sessionId, active: true });
+        }
+        controller.enqueue(frame);
+      } catch {
+        /* Fail closed: drop malformed or unauthenticated frame */
+      }
+    },
+  });
+
+  transformer.readable.pipeThrough(ts).pipeTo(transformer.writable).catch(() => undefined);
+};
+`;
 
 export function webrtcSignalAad(epoch: number): Uint8Array {
   return appAad(epoch, 'webrtc_signal');
@@ -1097,8 +1746,12 @@ interface PeerSession {
   remoteSframeKnown: boolean;
   sframeSenderTransforms: WeakSet<RTCRtpSender>;
   sframeReceiverTransforms: WeakSet<RTCRtpReceiver>;
+  sframeAttachedSenderCount: number;
+  sframeAttachedReceiverCount: number;
   sframeTransformActive: boolean;
   sframeReplayWindows: Map<string, SFrameReplayWindow>;
+  negotiatedPrimaryVideoMime: string;
+  negotiatedVideoPtMimes: Record<number, string>;
   /** Cleanup callbacks for `ended` / `removetrack` listeners registered on remote media. */
   remoteMediaCleanup: Array<() => void>;
   /** Previous `getStats()` snapshot for accurate bitrate & encode-time delta calculation. */
@@ -1216,7 +1869,16 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
   private announceCooldown = new Map<string, number>();
   private sframeKeyCache = new Map<string, Promise<SframeMediaCipherKey>>();
   private sframeOutboundCounters = new Map<string, bigint>();
-  private sframeEpochGrace = new Map<string, { newest: number; epochs: Map<number, number | null> }>();
+  private sframeEpochGrace = new Map<
+    string,
+    { newest: number; previousNewest: number; advancedAtMs: number; epochs: Map<number, number | null> }
+  >();
+  private sframeScriptWorker: Worker | null = null;
+  private sframeScriptWorkerBlobUrl: string | null = null;
+  private sframeScriptWorkerFailed = false;
+  private epochChangeUnsub: (() => void) | null = null;
+  private meshSessionGen = 0;
+  private meshDisposed = false;
   private transceiverCodecSignatures = new WeakMap<RTCRtpTransceiver, string>();
   private lastTelemetrySnapshot: (WebRtcCallTelemetrySnapshot & { mediaEncryptionMode: MediaEncryptionMode }) | null =
     null;
@@ -1236,8 +1898,12 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     this.client = client;
     this.supported = isWebRtcSupported();
     this.sframeMediaEnabled = opts.sframeMediaEnabled !== false;
-    this.requireSframeE2ee = Boolean(opts.requireSframeE2ee);
     this.sframeTransformCapable = this.supported && this.sframeMediaEnabled && isEncodedTransformSupported();
+    // Fail-closed SFrame E2EE default whenever SFrame media encryption is active & supported on the platform
+    this.requireSframeE2ee =
+      opts.requireSframeE2ee !== undefined
+        ? Boolean(opts.requireSframeE2ee)
+        : this.sframeMediaEnabled && this.sframeTransformCapable;
     this.customIceServers = opts.iceServers ? cloneIceServers(opts.iceServers) : null;
     this.iceTransportPolicy = opts.iceTransportPolicy;
     this.iceServers = this.customIceServers ? cloneIceServers(this.customIceServers) : cloneDefaultStunServers();
@@ -1263,6 +1929,12 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
       void this.refreshIceServers();
     }
     this.installNetworkRoamingListeners();
+    if (typeof (this.client as { onEpochChange?: unknown }).onEpochChange === 'function') {
+      this.epochChangeUnsub = this.client.onEpochChange((groupId, epoch) => {
+        this.noteSframeGroupEpoch(groupId, epoch);
+        this.pushEpochKeyToSframeWorker(groupId, epoch);
+      });
+    }
     this.emitStats();
   }
 
@@ -2615,10 +3287,14 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     const now = Date.now();
     let rec = this.sframeEpochGrace.get(groupId);
     if (!rec) {
-      rec = { newest: epoch, epochs: new Map() };
+      rec = { newest: epoch, previousNewest: -1, advancedAtMs: 0, epochs: new Map() };
       this.sframeEpochGrace.set(groupId, rec);
     }
     if (epoch > rec.newest) {
+      if (rec.newest >= 0 && rec.epochs.has(rec.newest)) {
+        rec.previousNewest = rec.newest;
+        rec.advancedAtMs = now;
+      }
       for (const [e, sup] of rec.epochs.entries()) {
         if (e < epoch && sup === null) rec.epochs.set(e, now);
       }
@@ -2646,6 +3322,37 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
         }
       }
     }
+  }
+
+  /**
+   * Resolves the outbound SFrame epoch for `groupId`, honoring a 250ms sender switch grace
+   * when rotating mid-call so remote peers receive the MLS commit before RTP frames flip epochs.
+   */
+  private resolveSframeSendEpoch(groupId: string, curEpoch: number, now = Date.now()): number {
+    this.noteSframeGroupEpoch(groupId, curEpoch);
+    const rec = this.sframeEpochGrace.get(groupId);
+    if (
+      rec &&
+      rec.previousNewest >= 0 &&
+      rec.previousNewest < rec.newest &&
+      now - rec.advancedAtMs < SFRAME_SENDER_EPOCH_GRACE_MS &&
+      !this.isSframeEpochEvicted(groupId, rec.previousNewest)
+    ) {
+      return rec.previousNewest;
+    }
+    return curEpoch;
+  }
+
+  private nextSframeOutboundCounter(ctrKey: string): bigint {
+    let prev = this.sframeOutboundCounters.get(ctrKey);
+    if (prev === undefined) {
+      const rand = new Uint32Array(1);
+      crypto.getRandomValues(rand);
+      prev = BigInt(rand[0]) << 16n;
+    }
+    const next = prev + 1n;
+    this.sframeOutboundCounters.set(ctrKey, next);
+    return next;
   }
 
   private isSframeEpochEvicted(groupId: string, epoch: number): boolean {
@@ -2678,11 +3385,231 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     return p;
   }
 
+  private ensureSframeScriptWorker(): Worker | null {
+    if (this.sframeScriptWorker) return this.sframeScriptWorker;
+    if (this.sframeScriptWorkerFailed || !isScriptTransformSupported()) return null;
+    try {
+      const blob = new Blob([SFRAME_SCRIPT_TRANSFORM_WORKER_SRC], { type: 'text/javascript' });
+      const blobUrl = URL.createObjectURL(blob);
+      const worker = new Worker(blobUrl);
+      worker.onmessage = (ev: MessageEvent<unknown>) => {
+        const msg = ev.data as { op?: string; sessionId?: string; active?: boolean; groupId?: string } | null;
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.op === 'transform-active' && typeof msg.sessionId === 'string') {
+          const sess = this.peers.get(msg.sessionId);
+          if (sess && !sess.disposed) {
+            const nextActive = Boolean(msg.active) && sess.remoteSframeTransformSupported;
+            if (sess.sframeTransformActive !== nextActive) {
+              sess.sframeTransformActive = nextActive;
+              this.emitStats();
+            }
+          }
+          return;
+        }
+        if (msg.op === 'request-epoch' && typeof msg.groupId === 'string' && msg.groupId) {
+          const cur = this.client.getEpoch(msg.groupId);
+          this.pushEpochRingToSframeWorker(msg.groupId, cur);
+        }
+      };
+      worker.onerror = () => {
+        this.sframeScriptWorkerFailed = true;
+      };
+      this.sframeScriptWorker = worker;
+      this.sframeScriptWorkerBlobUrl = blobUrl;
+      return worker;
+    } catch {
+      this.sframeScriptWorkerFailed = true;
+      return null;
+    }
+  }
+
+  private terminateSframeScriptWorker(): void {
+    if (this.sframeScriptWorker) {
+      try {
+        this.sframeScriptWorker.onmessage = null;
+        this.sframeScriptWorker.onerror = null;
+        this.sframeScriptWorker.terminate();
+      } catch {
+        /* ignore */
+      }
+      this.sframeScriptWorker = null;
+    }
+    if (this.sframeScriptWorkerBlobUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      try {
+        URL.revokeObjectURL(this.sframeScriptWorkerBlobUrl);
+      } catch {
+        /* ignore */
+      }
+      this.sframeScriptWorkerBlobUrl = null;
+    }
+  }
+
+  private pushEpochKeyToSframeWorker(groupId: string, epoch: number): void {
+    const worker = this.sframeScriptWorker;
+    if (!worker || epoch < 0) return;
+    void this.client
+      .keysFor(groupId, epoch)
+      .then((epochKeys) => {
+        if (this.sframeScriptWorker !== worker) return;
+        worker.postMessage({
+          op: 'install-epoch',
+          groupId,
+          epoch,
+          sframeBase: epochKeys.sframeBase,
+          wireLeaf: this.client.wireLeaf,
+        });
+      })
+      .catch(() => undefined);
+  }
+
+  private pushEpochRingToSframeWorker(groupId: string, curEpoch: number): void {
+    for (const e of [curEpoch - 2, curEpoch - 1, curEpoch]) {
+      if (e >= 0 && !this.isSframeEpochEvicted(groupId, e)) {
+        this.pushEpochKeyToSframeWorker(groupId, e);
+      }
+    }
+  }
+
+  private syncPeerStateToSframeWorker(session: PeerSession): void {
+    const worker = this.sframeScriptWorker;
+    if (!worker) return;
+    worker.postMessage({
+      op: 'peer-state',
+      sessionId: session.remoteNonce,
+      groupId: session.groupId,
+      remoteSframeKnown: session.remoteSframeKnown,
+      remoteSframeSupported: session.remoteSframeTransformSupported,
+      primaryVideoMime: session.negotiatedPrimaryVideoMime,
+      ptMap: session.negotiatedVideoPtMimes,
+    });
+  }
+
+  private refreshNegotiatedVideoCodecsForSession(session: PeerSession): void {
+    const sdp =
+      session.pc.currentRemoteDescription?.sdp ??
+      session.pc.remoteDescription?.sdp ??
+      session.pc.currentLocalDescription?.sdp ??
+      session.pc.localDescription?.sdp ??
+      '';
+    if (!sdp) return;
+    const lines = sdp.split(/\r?\n/);
+    const rtpmap = new Map<number, string>();
+    const mVideoPts: number[] = [];
+    for (const line of lines) {
+      const mLine = /^m=video\s+\d+\s+\S+\s+(.+)$/i.exec(line);
+      if (mLine) {
+        for (const tok of mLine[1].trim().split(/\s+/)) {
+          const pt = Number(tok);
+          if (Number.isInteger(pt) && pt >= 0) mVideoPts.push(pt);
+        }
+        continue;
+      }
+      const rm = /^a=rtpmap:(\d+)\s+([a-zA-Z0-9._-]+)\/\d+/i.exec(line);
+      if (rm) {
+        const pt = Number(rm[1]);
+        const codecName = rm[2].trim().toLowerCase();
+        if (
+          codecName === 'h264' ||
+          codecName === 'hevc' ||
+          codecName === 'h265' ||
+          codecName === 'vp8' ||
+          codecName === 'vp9' ||
+          codecName === 'av1'
+        ) {
+          rtpmap.set(pt, codecName === 'h265' ? 'video/hevc' : `video/${codecName}`);
+        }
+      }
+    }
+    const ptObj: Record<number, string> = {};
+    for (const [pt, mime] of rtpmap.entries()) {
+      ptObj[pt] = mime;
+    }
+    let primary = '';
+    for (const pt of mVideoPts) {
+      const m = rtpmap.get(pt);
+      if (m) {
+        primary = m;
+        break;
+      }
+    }
+    if (!primary && rtpmap.size > 0) {
+      primary = rtpmap.values().next().value ?? '';
+    }
+    session.negotiatedVideoPtMimes = ptObj;
+    if (primary) {
+      session.negotiatedPrimaryVideoMime = primary;
+    }
+    this.syncPeerStateToSframeWorker(session);
+  }
+
+  private resolveVideoFrameCodecMime(
+    session: PeerSession,
+    frame: EncodedFrameLike,
+    endpoint?: RTCRtpSender | RTCRtpReceiver,
+  ): string {
+    const metaFrame = frame as EncodedFrameLike & {
+      getMetadata?: () => { mimeType?: string; payloadType?: number };
+    };
+    if (typeof metaFrame.getMetadata === 'function') {
+      try {
+        const meta = metaFrame.getMetadata();
+        if (typeof meta?.mimeType === 'string' && meta.mimeType.trim()) {
+          const m = meta.mimeType.trim().toLowerCase();
+          return m === 'video/h265' ? 'video/hevc' : m;
+        }
+        if (typeof meta?.payloadType === 'number') {
+          const fromSdp = session.negotiatedVideoPtMimes[meta.payloadType];
+          if (fromSdp) return fromSdp;
+          if (endpoint && typeof endpoint.getParameters === 'function') {
+            const params = endpoint.getParameters() as {
+              codecs?: Array<{ payloadType?: number; mimeType?: string }>;
+            };
+            const hit = params?.codecs?.find((c) => c.payloadType === meta.payloadType);
+            if (hit?.mimeType) {
+              const m = hit.mimeType.trim().toLowerCase();
+              return m === 'video/h265' ? 'video/hevc' : m;
+            }
+          }
+        }
+      } catch {
+        /* ignore metadata access failures */
+      }
+    }
+    if (session.negotiatedPrimaryVideoMime) {
+      return session.negotiatedPrimaryVideoMime;
+    }
+    if (endpoint && typeof endpoint.getParameters === 'function') {
+      try {
+        const params = endpoint.getParameters() as {
+          codecs?: Array<{ mimeType?: string }>;
+        };
+        for (const c of params?.codecs ?? []) {
+          const m = String(c?.mimeType ?? '').trim().toLowerCase();
+          if (
+            m === 'video/h264' ||
+            m === 'video/hevc' ||
+            m === 'video/h265' ||
+            m === 'video/vp8' ||
+            m === 'video/vp9' ||
+            m === 'video/av1'
+          ) {
+            return m === 'video/h265' ? 'video/hevc' : m;
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    return '';
+  }
+
   private syncEncodedTransformsForSession(session: PeerSession): void {
     if (!this.sframeTransformCapable || !session.encodedStreamsConfigured) {
       session.sframeTransformActive = false;
       return;
     }
+    this.syncPeerStateToSframeWorker(session);
+    this.pushEpochRingToSframeWorker(session.groupId, this.client.getEpoch(session.groupId));
     for (const entry of session.localSenders.values()) {
       for (const sender of entry.senders) {
         this.attachSenderSframeTransformIfSupported(session, sender, sender.track?.kind ?? 'video');
@@ -2693,7 +3620,10 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
         this.attachReceiverSframeTransformIfSupported(session, receiver, receiver.track?.kind ?? 'video');
       }
     }
-    session.sframeTransformActive = session.remoteSframeTransformSupported;
+    const totalAttached = session.sframeAttachedSenderCount + session.sframeAttachedReceiverCount;
+    session.sframeTransformActive = Boolean(
+      session.remoteSframeKnown && session.remoteSframeTransformSupported && totalAttached > 0,
+    );
   }
 
   private attachSenderSframeTransformIfSupported(
@@ -2703,6 +3633,36 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
   ): void {
     if (!this.sframeTransformCapable || !session.encodedStreamsConfigured) return;
     if (session.sframeSenderTransforms.has(sender)) return;
+
+    // Tier 1: Off-main-thread W3C RTCRtpScriptTransform Worker (macOS WKWebView, Linux WebKitGTK, modern Chromium/WebView2)
+    const worker = this.ensureSframeScriptWorker();
+    const ScriptTransformCtor = (
+      globalThis as unknown as {
+        RTCRtpScriptTransform?: new (w: Worker, options?: Record<string, unknown>) => unknown;
+      }
+    ).RTCRtpScriptTransform;
+    if (worker && typeof ScriptTransformCtor === 'function' && 'transform' in sender) {
+      try {
+        this.syncPeerStateToSframeWorker(session);
+        this.pushEpochRingToSframeWorker(session.groupId, this.client.getEpoch(session.groupId));
+        (sender as unknown as { transform: unknown }).transform = new ScriptTransformCtor(worker, {
+          direction: 'encrypt',
+          sessionId: session.remoteNonce,
+          groupId: session.groupId,
+          mediaKind,
+        });
+        session.sframeSenderTransforms.add(sender);
+        session.sframeAttachedSenderCount++;
+        if (session.remoteSframeKnown && session.remoteSframeTransformSupported) {
+          session.sframeTransformActive = true;
+        }
+        return;
+      } catch {
+        /* fall through to createEncodedStreams */
+      }
+    }
+
+    // Tier 2: Chromium / Android WebView createEncodedStreams fallback
     const encSender = sender as unknown as {
       createEncodedStreams?: () => EncodedStreamsPair;
     };
@@ -2711,6 +3671,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     try {
       const streams = encSender.createEncodedStreams();
       session.sframeSenderTransforms.add(sender);
+      session.sframeAttachedSenderCount++;
       const isVideo = mediaKind === 'video';
 
       const transform = new TransformStream<EncodedFrameLike, EncodedFrameLike>({
@@ -2719,31 +3680,24 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
             if (!frame.data || frame.data.byteLength === 0) {
               return;
             }
-            if (session.remoteSframeKnown && !session.remoteSframeTransformSupported) {
-              session.sframeTransformActive = false;
-              if (this.requireSframeE2ee) {
-                return; // Fail closed: drop frame when peer lacks SFrame and E2EE is required
-              }
-              controller.enqueue(frame);
-              return;
-            }
             if (!session.remoteSframeKnown || !session.remoteSframeTransformSupported) {
               session.sframeTransformActive = false;
-              return; // Fail closed before peer SFrame capability is confirmed
+              return; // Fail closed: zero cleartext pass-through when SFrame capability is unconfirmed or unsupported
             }
 
             const raw = new Uint8Array(frame.data);
-            const hdrLen = isVideo ? computeVideoUnencryptedHeaderLength(raw, frame.type === 'key') : 0;
+            const codecMime = isVideo ? this.resolveVideoFrameCodecMime(session, frame, sender) : '';
+            const hdrLen = isVideo ? computeVideoUnencryptedHeaderLength(raw, frame.type === 'key', codecMime) : 0;
             if (raw.byteLength <= hdrLen) {
               return; // Fail closed: never emit unencrypted short/header-only payload
             }
 
-            const epoch = this.client.getEpoch(session.groupId);
+            const curEpoch = this.client.getEpoch(session.groupId);
+            const epoch = this.resolveSframeSendEpoch(session.groupId, curEpoch);
             const leaf = this.client.wireLeaf;
             const { key, salt } = await this.deriveSframeMediaKey(session.groupId, epoch, leaf);
             const ctrKey = `${session.groupId}:${epoch}:${leaf}`;
-            const ctr = (this.sframeOutboundCounters.get(ctrKey) ?? 0n) + 1n;
-            this.sframeOutboundCounters.set(ctrKey, ctr);
+            const ctr = this.nextSframeOutboundCounter(ctrKey);
 
             const kid = composeMlsKid(leaf, epoch);
             const rfcHdr = encodeRfc9605Header(kid, ctr);
@@ -2758,10 +3712,13 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
                 bs(raw.subarray(hdrLen)),
               ),
             );
-            const out = new Uint8Array(hdrLen + rfcHdr.byteLength + ct.byteLength);
+            let sframePayload = concatBytes(rfcHdr, ct);
+            if (isVideo && isAnnexBVideoBitstream(raw, codecMime)) {
+              sframePayload = escapeAnnexBPayload(sframePayload, countTrailingZeroBytes(unencryptedHdr));
+            }
+            const out = new Uint8Array(hdrLen + sframePayload.byteLength);
             out.set(unencryptedHdr, 0);
-            out.set(rfcHdr, hdrLen);
-            out.set(ct, hdrLen + rfcHdr.byteLength);
+            out.set(sframePayload, hdrLen);
             frame.data = out.buffer;
             session.sframeTransformActive = true;
             controller.enqueue(frame);
@@ -2785,6 +3742,36 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
   ): void {
     if (!this.sframeTransformCapable || !session.encodedStreamsConfigured) return;
     if (session.sframeReceiverTransforms.has(receiver)) return;
+
+    // Tier 1: Off-main-thread W3C RTCRtpScriptTransform Worker
+    const worker = this.ensureSframeScriptWorker();
+    const ScriptTransformCtor = (
+      globalThis as unknown as {
+        RTCRtpScriptTransform?: new (w: Worker, options?: Record<string, unknown>) => unknown;
+      }
+    ).RTCRtpScriptTransform;
+    if (worker && typeof ScriptTransformCtor === 'function' && 'transform' in receiver) {
+      try {
+        this.syncPeerStateToSframeWorker(session);
+        this.pushEpochRingToSframeWorker(session.groupId, this.client.getEpoch(session.groupId));
+        (receiver as unknown as { transform: unknown }).transform = new ScriptTransformCtor(worker, {
+          direction: 'decrypt',
+          sessionId: session.remoteNonce,
+          groupId: session.groupId,
+          mediaKind,
+        });
+        session.sframeReceiverTransforms.add(receiver);
+        session.sframeAttachedReceiverCount++;
+        if (session.remoteSframeKnown && session.remoteSframeTransformSupported) {
+          session.sframeTransformActive = true;
+        }
+        return;
+      } catch {
+        /* fall through to createEncodedStreams */
+      }
+    }
+
+    // Tier 2: Chromium / Android WebView createEncodedStreams fallback
     const encReceiver = receiver as unknown as {
       createEncodedStreams?: () => EncodedStreamsPair;
     };
@@ -2793,6 +3780,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     try {
       const streams = encReceiver.createEncodedStreams();
       session.sframeReceiverTransforms.add(receiver);
+      session.sframeAttachedReceiverCount++;
       const isVideo = mediaKind === 'video';
 
       const transform = new TransformStream<EncodedFrameLike, EncodedFrameLike>({
@@ -2801,20 +3789,26 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
             if (!frame.data || frame.data.byteLength === 0) {
               return;
             }
-            if (session.remoteSframeKnown && !session.remoteSframeTransformSupported && !this.requireSframeE2ee) {
+            if (session.remoteSframeKnown && !session.remoteSframeTransformSupported) {
               session.sframeTransformActive = false;
-              controller.enqueue(frame);
-              return;
+              return; // Fail closed: reject unencrypted inbound media when remote peer lacks SFrame
             }
 
             const raw = new Uint8Array(frame.data);
-            const hdrLen = isVideo ? computeVideoUnencryptedHeaderLength(raw, frame.type === 'key') : 0;
-            if (raw.byteLength < hdrLen + 2 + 16) {
+            const codecMime = isVideo ? this.resolveVideoFrameCodecMime(session, frame, receiver) : '';
+            const hdrLen = isVideo ? computeVideoUnencryptedHeaderLength(raw, frame.type === 'key', codecMime) : 0;
+            if (raw.byteLength < hdrLen + 1 + 16) {
               return; // Fail closed: drop unencrypted/truncated frame
             }
 
             const unencryptedHdr = raw.subarray(0, hdrLen);
-            const sframePayload = raw.subarray(hdrLen);
+            let sframePayload: Uint8Array = raw.subarray(hdrLen);
+            if (isVideo && isAnnexBVideoBitstream(raw, codecMime)) {
+              sframePayload = unescapeAnnexBPayload(sframePayload, countTrailingZeroBytes(unencryptedHdr));
+            }
+            if (sframePayload.byteLength < 1 + 16) {
+              return;
+            }
             const { kid, ctr, headerLen } = decodeRfc9605Header(sframePayload);
             const rfcHdr = sframePayload.subarray(0, headerLen);
             const ct = sframePayload.subarray(headerLen);
@@ -2896,25 +3890,33 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
   }
 
   private async setLocalDescriptionTuned(session: PeerSession, desc: RTCSessionDescriptionInit): Promise<void> {
+    const targetOpus = this.localStreams.has('screen')
+      ? Math.max(this.opusBitrateBps, OPUS_HD_BITRATE_BPS)
+      : this.opusBitrateBps;
     const tuned: RTCSessionDescriptionInit = desc.sdp
-      ? { type: desc.type, sdp: mungeOpusSdp(desc.sdp, this.opusBitrateBps) }
+      ? { type: desc.type, sdp: mungeOpusSdp(desc.sdp, targetOpus) }
       : desc;
     try {
       await session.pc.setLocalDescription(tuned);
     } catch {
       await session.pc.setLocalDescription(desc);
     }
+    this.refreshNegotiatedVideoCodecsForSession(session);
   }
 
   private async setRemoteDescriptionTuned(session: PeerSession, desc: RTCSessionDescriptionInit): Promise<void> {
+    const targetOpus = this.localStreams.has('screen')
+      ? Math.max(this.opusBitrateBps, OPUS_HD_BITRATE_BPS)
+      : this.opusBitrateBps;
     const tuned: RTCSessionDescriptionInit = desc.sdp
-      ? { type: desc.type, sdp: mungeOpusSdp(desc.sdp, this.opusBitrateBps) }
+      ? { type: desc.type, sdp: mungeOpusSdp(desc.sdp, targetOpus) }
       : desc;
     try {
       await session.pc.setRemoteDescription(tuned);
     } catch {
       await session.pc.setRemoteDescription(desc);
     }
+    this.refreshNegotiatedVideoCodecsForSession(session);
   }
 
   private clearHaveLocalOfferWatchdog(session: PeerSession): void {
@@ -3613,7 +4615,9 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
   }
 
   resetPeers(): void {
+    this.meshSessionGen++;
     for (const p of this.peers.values()) {
+      this.sframeScriptWorker?.postMessage({ op: 'remove-peer', sessionId: p.remoteNonce });
       this.disposeSession(p);
     }
     this.peers.clear();
@@ -3624,7 +4628,10 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
   }
 
   dispose(): void {
+    this.meshDisposed = true;
     liveMeshes.delete(this);
+    this.epochChangeUnsub?.();
+    this.epochChangeUnsub = null;
     this.roamingListenersCleanup?.();
     this.roamingListenersCleanup = null;
     if (this.supported && this.client.isLive(this.signalGroupId) && this.peers.size > 0) {
@@ -3639,6 +4646,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
       });
     }
     this.resetPeers();
+    this.terminateSframeScriptWorker();
     this.outboundSignalQueues.clear();
     this.sframeKeyCache.clear();
     this.sframeOutboundCounters.clear();
@@ -3991,7 +4999,9 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     if (this.iceTransportPolicy) {
       baseCfg.iceTransportPolicy = this.iceTransportPolicy;
     }
-    if (this.sframeTransformCapable) {
+    const scriptCapable = isScriptTransformSupported();
+    const createStreamsCapable = isCreateEncodedStreamsSupported();
+    if (this.sframeTransformCapable && createStreamsCapable) {
       try {
         const extCfg = {
           ...baseCfg,
@@ -4002,12 +5012,12 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
           encodedStreamsConfigured: true,
         };
       } catch {
-        /* fallback to standard RTCConfiguration */
+        /* fallback to standard RTCConfiguration (still transform-capable if RTCRtpScriptTransform exists) */
       }
     }
     return {
       pc: new RTCPeerConnection(baseCfg),
-      encodedStreamsConfigured: false,
+      encodedStreamsConfigured: Boolean(this.sframeTransformCapable && scriptCapable),
     };
   }
 
@@ -4028,6 +5038,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
       return existing;
     }
     if (existing) {
+      this.sframeScriptWorker?.postMessage({ op: 'remove-peer', sessionId: remoteNonce });
       this.disposeSession(existing);
       this.peers.delete(remoteNonce);
     }
@@ -4035,8 +5046,12 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     const inFlight = this.pendingSessions.get(remoteNonce);
     if (inFlight) return inFlight;
 
+    const mySessionGen = this.meshSessionGen;
     const createPromise = (async (): Promise<PeerSession> => {
       const iceServers = await this.resolveIceServersForPeer();
+      if (this.meshDisposed || mySessionGen !== this.meshSessionGen) {
+        throw new Error('PeerMesh reset or disposed while resolving ICE servers');
+      }
       const { pc, encodedStreamsConfigured } = this.createPeerConnectionWithTransforms(iceServers);
       const session: PeerSession = {
         createdAtMs: Date.now(),
@@ -4071,8 +5086,12 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
         remoteSframeKnown: false,
         sframeSenderTransforms: new WeakSet(),
         sframeReceiverTransforms: new WeakSet(),
+        sframeAttachedSenderCount: 0,
+        sframeAttachedReceiverCount: 0,
         sframeTransformActive: false,
         sframeReplayWindows: new Map(),
+        negotiatedPrimaryVideoMime: '',
+        negotiatedVideoPtMimes: {},
         remoteMediaCleanup: [],
         prevStatsSample: null,
         localSenders: new Map(),

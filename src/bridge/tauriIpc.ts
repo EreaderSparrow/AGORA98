@@ -1164,11 +1164,13 @@ export async function ipcWriteNativeIdentityVault(payloadJson: string): Promise<
 export async function ipcSetWindowClickThrough(
   windowLabel: string,
   ignore: boolean,
+  alwaysOnTop?: boolean,
 ): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   const label = windowLabel.trim() || 'main';
   return await invoke<boolean>('set_window_click_through', {
     windowLabel: label,
     ignore: Boolean(ignore),
+    ...(alwaysOnTop !== undefined ? { alwaysOnTop: Boolean(alwaysOnTop) } : {}),
   });
 }

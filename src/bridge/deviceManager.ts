@@ -949,12 +949,17 @@ export class HardwareDeviceManager {
     const myCamSeq = ++this.cameraRequestSeq;
 
     return this.runSerializedUserMedia(async () => {
-      if (opts?.currentStream) {
-        stopStreamTracks(opts.currentStream);
-      }
       if (myCamSeq !== this.cameraRequestSeq) {
         throw makeAbortError('Camera preview request superseded by a newer request');
       }
+
+      let priorStreamStopped = false;
+      const stopPriorCurrentStreamIfNeeded = (): void => {
+        if (!priorStreamStopped && opts?.currentStream) {
+          priorStreamStopped = true;
+          stopStreamTracks(opts.currentStream);
+        }
+      };
 
       const platform = detectMediaCapturePlatform();
       const initialFps = platform === 'mac-webkit' && fps > 30 ? 30 : fps;
@@ -962,21 +967,19 @@ export class HardwareDeviceManager {
 
       if (typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getUserMedia === 'function') {
         const tiers = buildCameraConstraintTiers(cameraDeviceId, width, height, initialFps, platform);
+        const FIRST_OPEN_DRIVER_TIMEOUT_MS = 15_000;
         const explicitTimeout =
           typeof opts?.tierInitTimeoutMs === 'number' && opts.tierInitTimeoutMs > 0
             ? opts.tierInitTimeoutMs
             : this.hasGrantedVideoPermission
               ? CAMERA_DRIVER_INIT_TIMEOUT_MS
-              : 0;
+              : FIRST_OPEN_DRIVER_TIMEOUT_MS;
 
         const acquireTierBounded = async (videoConstraint: MediaTrackConstraints | true): Promise<MediaStream> => {
           const gumPromise = navigator.mediaDevices.getUserMedia({
             video: videoConstraint,
             audio: false,
           });
-          if (explicitTimeout <= 0) {
-            return gumPromise;
-          }
           let timedOut = false;
           let timerId: ReturnType<typeof globalThis.setTimeout> | null = null;
           try {
@@ -1005,11 +1008,32 @@ export class HardwareDeviceManager {
           if (myCamSeq !== this.cameraRequestSeq) {
             throw makeAbortError('Camera preview request superseded by a newer request');
           }
+          const tryOpenTier = async (): Promise<MediaStream> => {
+            try {
+              return await acquireTierBounded(tier.video);
+            } catch (tierErr) {
+              const errName = (tierErr as Error)?.name ?? '';
+              // Exclusive single-client UVC/Camera2 drivers throw NotReadableError/TrackStartError if prior stream is still open:
+              // release prior stream once and retry this exact tier before degrading resolution/FPS.
+              if (
+                opts?.currentStream &&
+                !priorStreamStopped &&
+                (errName === 'NotReadableError' || errName === 'TrackStartError')
+              ) {
+                stopPriorCurrentStreamIfNeeded();
+                return await acquireTierBounded(tier.video);
+              }
+              throw tierErr;
+            }
+          };
           try {
-            const acquired = await acquireTierBounded(tier.video);
+            const acquired = await tryOpenTier();
             if (myCamSeq !== this.cameraRequestSeq) {
               stopStreamTracks(acquired);
               throw makeAbortError('Camera preview request superseded by a newer request');
+            }
+            if (opts?.currentStream && opts.currentStream !== acquired) {
+              stopPriorCurrentStreamIfNeeded();
             }
             const vTrack = acquired.getVideoTracks?.()[0];
             // On macOS WKWebView, upgrade external 60/120 FPS cameras after opening while keeping built-in FaceTime HD at bright 1080p30
@@ -1046,8 +1070,14 @@ export class HardwareDeviceManager {
             this.rememberActiveCameraStream(acquired);
             return acquired;
           } catch (err) {
-            if ((err as Error)?.name === 'AbortError' && myCamSeq !== this.cameraRequestSeq) {
+            const errName = (err as Error)?.name ?? '';
+            if (errName === 'AbortError' && myCamSeq !== this.cameraRequestSeq) {
               throw err;
+            }
+            // User explicitly denied camera permission — abort remaining constraint tiers immediately
+            if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError' || errName === 'SecurityError') {
+              lastErr = err;
+              break;
             }
             lastErr = err;
           }
@@ -1060,6 +1090,7 @@ export class HardwareDeviceManager {
         if (myCamSeq !== this.cameraRequestSeq) {
           throw makeAbortError('Camera preview request superseded by a newer request');
         }
+        stopPriorCurrentStreamIfNeeded();
         const fb = this.createFallbackCameraStream(width, height, fps);
         this.rememberActiveCameraStream(fb);
         return fb;

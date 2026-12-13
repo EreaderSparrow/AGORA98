@@ -69,6 +69,7 @@ export function syncWebRtcMediaRelayUrl(
 
 export const SFRAME_RING_SIZE = 3;
 export const SFRAME_EPOCH_GRACE_MS = 2500;
+export const SFRAME_SENDER_EPOCH_GRACE_MS = 250;
 export const SFRAME_CIPHER_AES_128_GCM = 0x0003;
 export const SFRAME_TAG_BYTES = 16;
 export const SFRAME_HEADER_BYTES = 20; // Legacy fixed max reference; RFC 9605 headers are 1..17B
@@ -272,6 +273,8 @@ interface SFrameEpochEntry {
 export class SFrameKeyRing {
   private bases = new Map<number, SFrameEpochEntry>();
   private newest = -1;
+  private previousNewest = -1;
+  private newestAdvancedAtMs = 0;
   private leafKeys = new Map<string, Promise<LeafKey>>();
   private replayWindows = new Map<string, SFrameReplayWindow>();
   private outboundCounters = new Map<string, bigint>();
@@ -279,6 +282,10 @@ export class SFrameKeyRing {
   install(epoch: number, base: Uint8Array): void {
     const now = Date.now();
     if (epoch > this.newest) {
+      if (this.newest >= 0) {
+        this.previousNewest = this.newest;
+        this.newestAdvancedAtMs = now;
+      }
       for (const [e, entry] of this.bases.entries()) {
         if (e < epoch && entry.supersededAtMs === null) {
           entry.supersededAtMs = now;
@@ -292,6 +299,23 @@ export class SFrameKeyRing {
       supersededAtMs: epoch < this.newest ? now : null,
     });
     this.pruneExpired(now);
+  }
+
+  /**
+   * Returns the active outbound epoch honoring a 250ms sender switch grace during mid-call
+   * MLS commits so remote peers receive the commit before RTP frames flip to the new epoch.
+   */
+  activeSendEpoch(now = Date.now()): number {
+    this.pruneExpired(now);
+    if (
+      this.previousNewest >= 0 &&
+      this.previousNewest < this.newest &&
+      now - this.newestAdvancedAtMs < SFRAME_SENDER_EPOCH_GRACE_MS &&
+      this.bases.has(this.previousNewest)
+    ) {
+      return this.previousNewest;
+    }
+    return this.newest;
   }
 
   private pruneExpired(now = Date.now()): void {
@@ -2809,6 +2833,14 @@ export interface ScreenStartResult {
   codecLabel: string;
 }
 
+export function canCaptureSystemAudio(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = typeof navigator.userAgent === 'string' ? navigator.userAgent : '';
+  if (/Android/i.test(ua)) return false;
+  if (typeof navigator.mediaDevices?.getDisplayMedia !== 'function') return false;
+  return /\b(Chrome|Chromium|Edg)\//i.test(ua);
+}
+
 function detectPreferredWebRtcVideoCodecLabel(): string {
   if (typeof RTCRtpSender !== 'undefined' && typeof RTCRtpSender.getCapabilities === 'function') {
     try {
@@ -2890,6 +2922,7 @@ export class ScreenShareEngine {
 
   private isChromiumWebRtcZeroCopyEligible(): boolean {
     if (typeof navigator === 'undefined' || typeof navigator.userAgent !== 'string') return false;
+    if (/Android/i.test(navigator.userAgent)) return false;
     return /\b(Chrome|Chromium|Edg)\//i.test(navigator.userAgent);
   }
 
@@ -2934,9 +2967,18 @@ export class ScreenShareEngine {
     let note = '';
     let stream: MediaStream | null = null;
 
+    const isAndroidRuntime =
+      typeof navigator !== 'undefined' &&
+      typeof navigator.userAgent === 'string' &&
+      /Android/i.test(navigator.userAgent);
     const hasNativeDisplayMedia =
-      typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getDisplayMedia === 'function';
+      !isAndroidRuntime &&
+      typeof navigator !== 'undefined' &&
+      typeof navigator.mediaDevices?.getDisplayMedia === 'function';
     try {
+      if (isAndroidRuntime) {
+        throw new Error('getDisplayMedia screen capture is unsupported on Android WebView');
+      }
       if (!hasNativeDisplayMedia) {
         throw new Error('getDisplayMedia unavailable on this platform');
       }
@@ -3076,16 +3118,106 @@ export class ScreenShareEngine {
       this.webrtcMesh?.setRelayBaseUrl(cfg.relayBaseUrl);
     }
     this.syncThumbLoopState();
-    const t = this.stream?.getVideoTracks()[0];
+    const activeStream = this.stream;
+    const t = activeStream?.getVideoTracks()[0];
     if (t && this.source === 'DISPLAY') {
       try {
         await t.applyConstraints({
           width: { ideal: cfg.width },
           height: { ideal: cfg.height },
-          frameRate: { ideal: cfg.fps, max: cfg.fps },
+          frameRate: cfg.fps >= 60 ? { ideal: cfg.fps } : { ideal: cfg.fps, max: cfg.fps },
         });
       } catch {
         /* display surfaces may refuse live re-constraint */
+      }
+    }
+
+    if (activeStream && cfg.shareSystemAudio !== undefined) {
+      const wantAudio = Boolean(cfg.shareSystemAudio);
+      const liveAudioTracks = (activeStream.getAudioTracks?.() ?? []).filter((tr) => tr.readyState !== 'ended');
+      if (!wantAudio) {
+        for (const aTrack of liveAudioTracks) {
+          aTrack.enabled = false;
+        }
+      } else if (liveAudioTracks.length > 0) {
+        for (const aTrack of liveAudioTracks) {
+          aTrack.enabled = true;
+        }
+      } else if (
+        this.source === 'DISPLAY' &&
+        canCaptureSystemAudio() &&
+        typeof navigator !== 'undefined' &&
+        typeof navigator.mediaDevices?.getDisplayMedia === 'function'
+      ) {
+        try {
+          const upgraded = await navigator.mediaDevices.getDisplayMedia({
+            video: {
+              width: { ideal: cfg.width },
+              height: { ideal: cfg.height },
+              frameRate: cfg.fps >= 60 ? { ideal: cfg.fps } : { ideal: cfg.fps, max: cfg.fps },
+            },
+            audio: {
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+              suppressLocalAudioPlayback: false,
+              channelCount: { ideal: 2 },
+              sampleRate: { ideal: 48000 },
+            } as MediaTrackConstraints,
+            systemAudio: 'include',
+            windowAudio: 'system',
+            surfaceSwitching: 'include',
+            selfBrowserSurface: 'exclude',
+            monitorTypeSurfaces: 'include',
+          } as MediaStreamConstraints);
+
+          if (this.stopped || this.stream !== activeStream) {
+            for (const tr of upgraded.getTracks()) tr.stop();
+            return;
+          }
+
+          const newAudioTracks = upgraded.getAudioTracks?.() ?? [];
+          const newVideoTrack = upgraded.getVideoTracks?.()[0] ?? null;
+          for (const aTrack of newAudioTracks) {
+            if ('contentHint' in aTrack) {
+              try {
+                (aTrack as MediaStreamTrack & { contentHint: string }).contentHint = 'music';
+              } catch {
+                /* ignore */
+              }
+            }
+            if (typeof aTrack.applyConstraints === 'function') {
+              await aTrack
+                .applyConstraints({
+                  echoCancellation: false,
+                  noiseSuppression: false,
+                  autoGainControl: false,
+                })
+                .catch(() => undefined);
+            }
+            activeStream.addTrack?.(aTrack);
+          }
+          if (newVideoTrack) {
+            const oldVideoTracks = activeStream.getVideoTracks?.() ?? [];
+            activeStream.addTrack?.(newVideoTrack);
+            for (const oldVt of oldVideoTracks) {
+              if (oldVt !== newVideoTrack) {
+                activeStream.removeTrack?.(oldVt);
+                oldVt.stop();
+              }
+            }
+            newVideoTrack.addEventListener('ended', () => {
+              if (!this.stopped) this.ev.onEnded();
+            });
+          }
+          (
+            this.webrtcMesh as
+              | (WebRtcRelayMeshHandle & { setLocalMediaStream?: (kind: 'screen', s: MediaStream | null) => void })
+              | null
+          )?.setLocalMediaStream?.('screen', activeStream);
+        } catch {
+          /* user cancelled OS re-pick or surface lacks system audio; keep existing video stream undisturbed */
+        }
       }
     }
   }

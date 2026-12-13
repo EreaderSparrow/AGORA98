@@ -42,6 +42,7 @@ export type VirtualCallScenarioId =
   | 'p2p-1080p60'
   | 'screen-detail-1080p60'
   | 'screen-detail-1440p60-renegotiate'
+  | 'screen-uhd-4k60'
   | 'cloudflare-turn-relay';
 
 export const DEFAULT_VIRTUAL_CALL_SCENARIOS: ReadonlyArray<VirtualCallScenarioId> = [
@@ -250,6 +251,19 @@ function resolveScenarioSpec(id: VirtualCallScenarioId, opts?: VirtualCallSuiteO
         iceTransportPolicy: opts?.iceTransportPolicy ?? 'all',
         useTurnRelayUrl: false,
         renegotiateMidCallCamera: true,
+      };
+    case 'screen-uhd-4k60':
+      return {
+        id,
+        mediaKind: 'screen',
+        width: 3840,
+        height: 2160,
+        fps: 60,
+        opusBitrateBps: opts?.opusBitrateBps ?? OPUS_HD_BITRATE_BPS,
+        maxVideoBitrateBps: 35_000_000,
+        iceTransportPolicy: opts?.iceTransportPolicy ?? 'all',
+        useTurnRelayUrl: false,
+        renegotiateMidCallCamera: false,
       };
     case 'cloudflare-turn-relay':
       return {

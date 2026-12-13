@@ -1585,6 +1585,12 @@ export function clearWorkspaceOwner(workspaceId: string): void {
   if (activeRbacWorkspaceId === wsId) activeRbacWorkspaceId = null;
 }
 
+export function clearAllWorkspaceAuthRegistries(): void {
+  workspaceOwners.clear();
+  workspaceMemberRoles.clear();
+  activeRbacWorkspaceId = null;
+}
+
 export function setActiveRbacWorkspace(workspaceId: string | null): void {
   const wsId = typeof workspaceId === 'string' ? workspaceId.trim() : '';
   activeRbacWorkspaceId = wsId || null;
@@ -1774,32 +1780,30 @@ export async function sealSwarmChunk(
   return concatBytes(leafHash, ct);
 }
 
-/** Opens canonical v2 P2P chunk (`[32B leafHash][ct+tag]`) with legacy v1 fallback for interop. */
+/** Opens canonical v2 P2P chunk (`[32B leafHash][ct+tag]`) and verifies keyed Bao leaf hash in constant time (no legacy v1 downgrade). */
 export async function openSwarmChunk(sk: SwarmKeys, index: number, sealed: Uint8Array): Promise<Uint8Array> {
-  if (sealed.length >= 32 + 16) {
-    const leafHash = sealed.subarray(0, 32);
-    const ct = sealed.subarray(32);
-    const aadV2 = p2pSwarmV2Aad(sk.transferId, index, leafHash);
-    try {
-      return new Uint8Array(
-        await crypto.subtle.decrypt(
-          { name: 'AES-GCM', iv: bs(chunkNonce(index)), additionalData: bs(aadV2) },
-          sk.chunkKey,
-          bs(ct),
-        ),
-      );
-    } catch {
-      /* fall through to legacy v1 check */
-    }
+  if (sealed.length < 32 + 16) {
+    throw new Error(`P2P swarm v2 chunk truncated at index ${index} (${sealed.length}B < 48B)`);
   }
-  const aadLegacy = utf8(`nt98-p2p-swarm-v1|${sk.transferId}|${index}`);
-  return new Uint8Array(
+  const leafHash = sealed.subarray(0, 32);
+  const ct = sealed.subarray(32);
+  const aadV2 = p2pSwarmV2Aad(sk.transferId, index, leafHash);
+  const plain = new Uint8Array(
     await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: bs(chunkNonce(index)), additionalData: bs(aadLegacy) },
-      sk.legacyChunkKey,
-      bs(sealed),
+      { name: 'AES-GCM', iv: bs(chunkNonce(index)), additionalData: bs(aadV2) },
+      sk.chunkKey,
+      bs(ct),
     ),
   );
+  const expectedLeafHash = await swarmLeafHashBytes(sk, index, plain);
+  let diff = 0;
+  for (let i = 0; i < 32; i++) {
+    diff |= leafHash[i] ^ expectedLeafHash[i];
+  }
+  if (diff !== 0) {
+    throw new Error(`P2P swarm v2 Bao leaf hash verification failed at chunk ${index}`);
+  }
+  return plain;
 }
 
 /** Keyed Bao-style leaf hash hex: HMAC-SHA256(index || SHA-256(chunk)) — index-bound, plaintext-hash never exposed. */
@@ -2512,12 +2516,20 @@ interface GroupState {
   workspaceId: string;
 }
 
+interface WsPublishPending {
+  resolve: (res: { status: number; json: Record<string, unknown> | null }) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 interface ExtraRelaySlot {
   relayUrl: string;
   mode: 'LIVE' | 'SIM';
   connecting: boolean;
   lastError: string | null;
   es: EventSource | null;
+  ws: WebSocket | null;
+  wsPendingPublishes: Map<string, WsPublishPending>;
+  wsSubWaiters: Array<(ok: boolean) => void>;
   subSig: string;
   tagMap: Map<string, string>;
   initializedTags: Set<string>;
@@ -2539,6 +2551,12 @@ interface ExtraRelaySlot {
 
 function normalizeRelayUrlValue(raw?: string | null): string {
   return String(raw ?? '').trim().replace(/\/+$/, '');
+}
+
+function httpToWsUrl(httpUrl: string): string {
+  if (/^https:\/\//i.test(httpUrl)) return `wss://${httpUrl.slice(8)}`;
+  if (/^http:\/\//i.test(httpUrl)) return `ws://${httpUrl.slice(7)}`;
+  return httpUrl;
 }
 
 /* --------------------------------------------------------------------------
@@ -2567,6 +2585,13 @@ export class LiveRelayClient {
   private base: string | null = null;
   private lastConnectedPrimaryUrl: string | null = null;
   private es: EventSource | null = null;
+  private ws: WebSocket | null = null;
+  private wsReqSeq = 0;
+  private primaryWsPendingPublishes = new Map<string, WsPublishPending>();
+  private primaryWsSubWaiters: Array<(ok: boolean) => void> = [];
+  private wsCapableUrls = new Set<string>();
+  private wsUnsupportedUrls = new Set<string>();
+  private activeCatchupStreams = new Set<EventSource>();
   private primaryErrorGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private primaryConsecutivePublishFailures = 0;
   private subSig = '';
@@ -2577,6 +2602,9 @@ export class LiveRelayClient {
   private discoveredLookaheadEpochs = new Map<string, number>();
   private bgTagRotationOffset = 0;
   private pinnedPeerPubKeys = new Map<string, string>();
+  private authoritativePinnedPeers = new Set<string>();
+  private epochListeners = new Set<(groupId: string, epoch: number) => void>();
+  private statusListeners = new Set<(status: LiveRelayStatus) => void>();
   private refreshing = false;
   private refreshQueued = false;
   private healthTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3083,11 +3111,134 @@ export class LiveRelayClient {
     return this.identityBundle;
   }
 
-  pinPeerPublicKey(handle: string, publicKeyHex: string): void {
+  pinPeerPublicKey(handle: string, publicKeyHex: string): boolean {
     const clean = sanitizeHandle(handle);
     const hex = String(publicKeyHex ?? '').trim().toLowerCase();
-    if (!clean || !/^[0-9a-f]{64}$/.test(hex)) return;
+    if (!clean || !/^[0-9a-f]{64}$/.test(hex)) return false;
+    if (clean === this.handle) {
+      this.pinnedPeerPubKeys.set(clean, hex);
+      this.authoritativePinnedPeers.add(clean);
+      return true;
+    }
+    const existing = this.pinnedPeerPubKeys.get(clean);
+    if (existing && existing !== hex && this.authoritativePinnedPeers.has(clean)) {
+      return false;
+    }
     this.pinnedPeerPubKeys.set(clean, hex);
+    this.authoritativePinnedPeers.add(clean);
+    return true;
+  }
+
+  unpinPeerPublicKey(handle?: string): void {
+    if (handle !== undefined) {
+      const clean = sanitizeHandle(handle);
+      if (!clean) return;
+      this.pinnedPeerPubKeys.delete(clean);
+      this.authoritativePinnedPeers.delete(clean);
+      return;
+    }
+    this.pinnedPeerPubKeys.clear();
+    this.authoritativePinnedPeers.clear();
+    if (this.identityBundle && /^[0-9a-fA-F]{64}$/.test(this.identityBundle.publicKeyHex)) {
+      const ownHex = this.identityBundle.publicKeyHex.toLowerCase();
+      this.pinnedPeerPubKeys.set(this.handle, ownHex);
+      this.authoritativePinnedPeers.add(this.handle);
+    }
+  }
+
+  clearIdentityCaches(): void {
+    this.pinnedPeerPubKeys.clear();
+    this.authoritativePinnedPeers.clear();
+    this.identityBundle = null;
+    this.recentControlIds.clear();
+    this.leafHandles.clear();
+    this.roots.clear();
+    this.keyCache.clear();
+    clearAllWorkspaceAuthRegistries();
+  }
+
+  onEpochChange(listener: (groupId: string, epoch: number) => void): () => void {
+    this.epochListeners.add(listener);
+    return () => {
+      this.epochListeners.delete(listener);
+    };
+  }
+
+  private notifyEpochListeners(groupId: string, epoch: number): void {
+    for (const fn of [...this.epochListeners]) {
+      try {
+        fn(groupId, epoch);
+      } catch {
+        /* listener errors must not disrupt relay state */
+      }
+    }
+  }
+
+  async waitForWorkspaceReady(wsId: string, timeoutMs = 6000): Promise<boolean> {
+    if (this.offlineForced || !webCryptoAvailable()) return false;
+    const cleanWs = String(wsId ?? '').trim();
+    if (!this.started) {
+      this.start();
+    }
+    const checkReady = (): boolean => {
+      const target = cleanWs ? this.slotTargetForWorkspace(cleanWs) : ({ kind: 'primary' } as const);
+      if (target.kind === 'primary') {
+        return this.isPrimaryLive() && (this.es !== null || (this.ws !== null && this.ws.readyState === 1));
+      }
+      const slot = this.extraSlots.get(target.relayUrl);
+      return Boolean(
+        slot &&
+          slot.mode === 'LIVE' &&
+          (slot.es !== null || (slot.ws !== null && slot.ws.readyState === 1)),
+      );
+    };
+
+    await this.syncExtraSlots();
+    if (checkReady()) {
+      await this.flushSubscription();
+      return checkReady();
+    }
+
+    const boundedMs = Math.max(100, Math.min(30_000, Math.floor(timeoutMs)));
+    const deadline = Date.now() + boundedMs;
+    const becameLive = await new Promise<boolean>((resolve) => {
+      let settled = false;
+      let pollTimer: ReturnType<typeof setInterval> | null = null;
+      let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        this.statusListeners.delete(onStatus);
+        if (pollTimer !== null) globalThis.clearInterval(pollTimer);
+        if (timeoutTimer !== null) globalThis.clearTimeout(timeoutTimer);
+        resolve(ok);
+      };
+      const onStatus = () => {
+        if (checkReady()) finish(true);
+      };
+      this.statusListeners.add(onStatus);
+      if (checkReady()) {
+        finish(true);
+        return;
+      }
+      if (!this.base && !this.status.connecting) {
+        void this.connectCycle(undefined, undefined, this.connectEpoch);
+      }
+      pollTimer = globalThis.setInterval(() => {
+        if (checkReady()) {
+          finish(true);
+        } else if (Date.now() >= deadline) {
+          finish(false);
+        }
+      }, 60);
+      (pollTimer as unknown as { unref?: () => void })?.unref?.();
+      timeoutTimer = globalThis.setTimeout(() => finish(checkReady()), boundedMs);
+      (timeoutTimer as unknown as { unref?: () => void })?.unref?.();
+    });
+
+    if (!becameLive) return false;
+    await this.flushSubscription();
+    return checkReady();
   }
 
   setWorkspaceOwner(workspaceId: string, ownerHandle: string, ownerPubKeyHex?: string): void {
@@ -3164,6 +3315,8 @@ export class LiveRelayClient {
         service?: string;
         version?: string;
         active_subscribers?: number;
+        websocket_hibernation?: boolean;
+        ws_enabled?: boolean;
       };
       if (!json?.ok || json.service !== 'nt98-blind-relay') {
         return {
@@ -3174,6 +3327,11 @@ export class LiveRelayClient {
           activeSubscribers: 0,
           error: 'Endpoint did not identify as nt98-blind-relay',
         };
+      }
+      if (json.websocket_hibernation === true || json.ws_enabled === true) {
+        this.wsCapableUrls.add(clean);
+      } else {
+        this.wsCapableUrls.delete(clean);
       }
       return {
         ok: true,
@@ -3298,13 +3456,24 @@ export class LiveRelayClient {
 
   registerGroup(groupId: string, epoch: number, workspaceId = 'srv-nt98-core'): void {
     const existing = this.groups.get(groupId);
+    let epochChanged = false;
     if (!existing) {
       this.groups.set(groupId, { epoch, workspaceId });
-    } else if (existing.workspaceId !== workspaceId) {
-      existing.workspaceId = workspaceId;
-      this.roots.delete(groupId);
+      epochChanged = true;
+    } else {
+      if (existing.workspaceId !== workspaceId) {
+        existing.workspaceId = workspaceId;
+        this.roots.delete(groupId);
+      }
+      if (!isControlPlaneGroup(groupId) && epoch > existing.epoch) {
+        existing.epoch = epoch;
+        epochChanged = true;
+      }
     }
     if (!isControlPlaneGroup(groupId)) this.ensureControlGroup(workspaceId);
+    if (epochChanged) {
+      this.notifyEpochListeners(groupId, this.getEpoch(groupId));
+    }
     this.scheduleGroupSlotRefresh(groupId);
   }
 
@@ -3472,6 +3641,7 @@ export class LiveRelayClient {
     const g = this.groups.get(groupId);
     if (!g || epoch <= g.epoch) return;
     g.epoch = epoch;
+    this.notifyEpochListeners(groupId, epoch);
     this.handlers.onEpoch?.(groupId, epoch);
     this.scheduleGroupSlotRefresh(groupId);
   }
@@ -3494,6 +3664,13 @@ export class LiveRelayClient {
       relayPool: this.buildRelayPoolSnapshot(),
     };
     this.handlers.onStatus?.(this.status);
+    for (const fn of [...this.statusListeners]) {
+      try {
+        fn(this.status);
+      } catch {
+        /* ignore */
+      }
+    }
   }
 
   private clearPrimaryTimers(): void {
@@ -3547,11 +3724,64 @@ export class LiveRelayClient {
     this.clearPrimaryTimers();
     this.clearKeystrokeCoalesceTimers();
     this.closeAllExtraSlots();
+    this.closeCatchupStreams();
+    this.closePrimaryWebSocket();
     this.es?.close();
     this.es = null;
     this.subSig = '';
     this.transferRelayUrls.clear();
     this.directTransport?.onRelayDisconnected();
+  }
+
+  private closeCatchupStreams(): void {
+    for (const es of [...this.activeCatchupStreams]) {
+      try {
+        es.close();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.activeCatchupStreams.clear();
+  }
+
+  private closeWebSocketWithPending(
+    ws: WebSocket | null,
+    pendingMap: Map<string, WsPublishPending>,
+    subWaiters: Array<(ok: boolean) => void>,
+  ): void {
+    for (const [, p] of pendingMap) {
+      globalThis.clearTimeout(p.timer);
+      p.resolve({ status: 0, json: null });
+    }
+    pendingMap.clear();
+    for (const w of subWaiters.splice(0)) {
+      w(false);
+    }
+    if (ws) {
+      try {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        ws.close(1000, 'closed');
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  private closePrimaryWebSocket(): void {
+    const ws = this.ws;
+    this.ws = null;
+    this.closeWebSocketWithPending(ws, this.primaryWsPendingPublishes, this.primaryWsSubWaiters);
+  }
+
+  private shouldTryWebSocket(relayUrl: string): boolean {
+    if (typeof WebSocket !== 'function') return false;
+    const clean = normalizeRelayUrlValue(relayUrl);
+    if (!clean || this.wsUnsupportedUrls.has(clean)) return false;
+    if (this.wsCapableUrls.has(clean)) return true;
+    return typeof EventSource === 'undefined';
   }
 
   private scheduleNextHealthPoll(): void {
@@ -3560,9 +3790,9 @@ export class LiveRelayClient {
       this.healthTimer = null;
     }
     if (!this.started || this.offlineForced) return;
-    // Zero `/health` HTTP polling while the live SSE stream is open & healthy
+    // Zero `/health` HTTP polling while the live WS/SSE stream is open & healthy
     // (eliminates ~21,600 req/day/client on Cloudflare Workers Free!).
-    if (this.base !== null && this.es !== null) {
+    if (this.base !== null && (this.es !== null || (this.ws !== null && this.ws.readyState === 1))) {
       this.disconnectedBackoffIdx = 0;
       return;
     }
@@ -3583,6 +3813,7 @@ export class LiveRelayClient {
   private handlePrimaryStreamDrop(reason = 'Relay stream interrupted — reconnecting'): void {
     if (!this.started || this.offlineForced || !this.base) return;
     this.clearPrimaryTimers();
+    this.closePrimaryWebSocket();
     this.es?.close();
     this.es = null;
     this.subSig = '';
@@ -3681,7 +3912,7 @@ export class LiveRelayClient {
       }
     }
 
-    if (!foundUrl || typeof EventSource === 'undefined') {
+    if (!foundUrl || (typeof EventSource === 'undefined' && typeof WebSocket === 'undefined')) {
       if (!isStale()) {
         this.base = null;
         this.directTransport?.setRelayBaseUrl?.(null);
@@ -3865,6 +4096,8 @@ export class LiveRelayClient {
       globalThis.clearTimeout(slot.errorGraceTimer);
       slot.errorGraceTimer = null;
     }
+    this.closeWebSocketWithPending(slot.ws, slot.wsPendingPublishes, slot.wsSubWaiters);
+    slot.ws = null;
     slot.es?.close();
     slot.es = null;
     this.extraSlots.delete(relayUrl);
@@ -3921,6 +4154,9 @@ export class LiveRelayClient {
           connecting: true,
           lastError: null,
           es: null,
+          ws: null,
+          wsPendingPublishes: new Map(),
+          wsSubWaiters: [],
           subSig: '',
           tagMap: new Map(),
           initializedTags: new Set(),
@@ -3942,7 +4178,7 @@ export class LiveRelayClient {
         this.extraSlots.set(relayUrl, slot);
         changed = true;
         connectPromises.push(this.connectExtraSlot(slot));
-      } else if (slot.mode === 'LIVE' && slot.es) {
+      } else if (slot.mode === 'LIVE' && (slot.es || (slot.ws && slot.ws.readyState === 1))) {
         connectPromises.push(this.refreshExtraSlotSubscription(slot, false).then(() => undefined));
       } else if (!slot.connecting && slot.reconnectTimer === null) {
         connectPromises.push(this.connectExtraSlot(slot));
@@ -3960,7 +4196,7 @@ export class LiveRelayClient {
       slot.reconnectTimer = null;
     }
     if (!this.started || this.offlineForced || this.extraSlots.get(slot.relayUrl) !== slot) return;
-    if (slot.mode === 'LIVE' && slot.es !== null) {
+    if (slot.mode === 'LIVE' && (slot.es !== null || (slot.ws !== null && slot.ws.readyState === 1))) {
       slot.backoffIdx = 0;
       return;
     }
@@ -3981,6 +4217,8 @@ export class LiveRelayClient {
       globalThis.clearTimeout(slot.errorGraceTimer);
       slot.errorGraceTimer = null;
     }
+    this.closeWebSocketWithPending(slot.ws, slot.wsPendingPublishes, slot.wsSubWaiters);
+    slot.ws = null;
     slot.es?.close();
     slot.es = null;
     slot.subSig = '';
@@ -4008,7 +4246,7 @@ export class LiveRelayClient {
     const probe = await this.probeRelayHealth(slot.relayUrl);
     if (isStale()) return;
 
-    if (!probe.ok || typeof EventSource === 'undefined') {
+    if (!probe.ok || (typeof EventSource === 'undefined' && typeof WebSocket === 'undefined')) {
       slot.mode = 'SIM';
       slot.connecting = false;
       slot.lastError = probe.error ?? `Hosted Server Relay unreachable (${slot.relayUrl})`;
@@ -4058,12 +4296,197 @@ export class LiveRelayClient {
     }
   }
 
+  private async openRelayWebSocket(
+    relayUrl: string,
+    tags: string[],
+    sinceSeq: number,
+    pendingMap: Map<string, WsPublishPending>,
+    subWaiters: Array<(ok: boolean) => void>,
+    onEnvelope: (rawData: string) => void,
+    onDrop: (closedWs: WebSocket, reason: string) => void,
+  ): Promise<WebSocket | null> {
+    if (typeof WebSocket !== 'function' || tags.length === 0) return null;
+    const sinceSuffix = sinceSeq > 0 ? `&since=${sinceSeq}` : '';
+    const wsUrl = `${httpToWsUrl(relayUrl)}/v1/blind/ws?tags=${tags.join(',')}&client=${this.nonce}&replay=1${sinceSuffix}`;
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch {
+      this.wsUnsupportedUrls.add(normalizeRelayUrlValue(relayUrl));
+      return null;
+    }
+
+    let readyResolved = false;
+    const ready = await new Promise<boolean>((resolve) => {
+      const finish = (ok: boolean) => {
+        if (readyResolved) return;
+        readyResolved = true;
+        globalThis.clearTimeout(timer);
+        resolve(ok);
+      };
+      const timer = globalThis.setTimeout(() => finish(false), 2500);
+      (timer as unknown as { unref?: () => void })?.unref?.();
+
+      ws.onmessage = (ev: MessageEvent<unknown>) => {
+        if (typeof ev.data !== 'string') return;
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(ev.data) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        const eventType = typeof parsed.event === 'string' ? parsed.event : '';
+        if (eventType === 'ready') {
+          finish(true);
+          return;
+        }
+        if (eventType === 'subscribed') {
+          const waiter = subWaiters.shift();
+          waiter?.(Boolean(parsed.ok !== false));
+          return;
+        }
+        if (eventType === 'published') {
+          const reqId = typeof parsed.req_id === 'string' ? parsed.req_id : '';
+          if (reqId) {
+            const pend = pendingMap.get(reqId);
+            if (pend) {
+              pendingMap.delete(reqId);
+              globalThis.clearTimeout(pend.timer);
+              pend.resolve({ status: 200, json: parsed });
+            }
+          }
+          return;
+        }
+        if (eventType === 'error') {
+          const reqId = typeof parsed.req_id === 'string' ? parsed.req_id : '';
+          if (reqId) {
+            const pend = pendingMap.get(reqId);
+            if (pend) {
+              pendingMap.delete(reqId);
+              globalThis.clearTimeout(pend.timer);
+              const errStatus = typeof parsed.status === 'number' ? parsed.status : 400;
+              pend.resolve({ status: errStatus, json: parsed });
+            }
+          } else if (!readyResolved) {
+            finish(false);
+          } else {
+            const waiter = subWaiters.shift();
+            waiter?.(false);
+          }
+          return;
+        }
+        if (eventType === 'envelope' && parsed.data && typeof parsed.data === 'object') {
+          onEnvelope(JSON.stringify(parsed.data));
+        }
+      };
+
+      ws.onerror = () => {
+        if (!readyResolved) {
+          finish(false);
+        }
+      };
+
+      ws.onclose = () => {
+        if (!readyResolved) {
+          finish(false);
+          return;
+        }
+        onDrop(ws, `Relay WebSocket disconnected (${relayUrl})`);
+      };
+    });
+
+    if (!ready) {
+      this.wsUnsupportedUrls.add(normalizeRelayUrlValue(relayUrl));
+      this.closeWebSocketWithPending(ws, pendingMap, subWaiters);
+      return null;
+    }
+    return ws;
+  }
+
+  private async updateWebSocketTagsInPlace(
+    ws: WebSocket,
+    tags: string[],
+    subWaiters: Array<(ok: boolean) => void>,
+  ): Promise<boolean> {
+    if (ws.readyState !== 1 || tags.length === 0) return false;
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const waiter = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        globalThis.clearTimeout(timer);
+        resolve(ok);
+      };
+      const timer = globalThis.setTimeout(() => {
+        const idx = subWaiters.indexOf(waiter);
+        if (idx >= 0) subWaiters.splice(idx, 1);
+        waiter(false);
+      }, 1500);
+      (timer as unknown as { unref?: () => void })?.unref?.();
+      subWaiters.push(waiter);
+      try {
+        ws.send(JSON.stringify({ op: 'subscribe', tags, client: this.nonce }));
+      } catch {
+        const idx = subWaiters.indexOf(waiter);
+        if (idx >= 0) subWaiters.splice(idx, 1);
+        waiter(false);
+      }
+    });
+  }
+
+  private catchupColdTags(relayUrl: string, coldTags: string[], slot?: ExtraRelaySlot): void {
+    if (coldTags.length === 0 || typeof EventSource === 'undefined') return;
+    const url = `${relayUrl}/v1/blind/stream?tags=${coldTags.join(',')}&client=${this.nonce}&replay=1`;
+    let catchupEs: EventSource;
+    try {
+      catchupEs = new EventSource(url);
+    } catch {
+      return;
+    }
+    this.activeCatchupStreams.add(catchupEs);
+    let drainTimer: ReturnType<typeof setTimeout> | null = null;
+    const closeCatchup = () => {
+      if (drainTimer !== null) {
+        globalThis.clearTimeout(drainTimer);
+        drainTimer = null;
+      }
+      if (this.activeCatchupStreams.delete(catchupEs)) {
+        try {
+          catchupEs.close();
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+    const armDrainClose = (ms: number) => {
+      if (drainTimer !== null) globalThis.clearTimeout(drainTimer);
+      drainTimer = globalThis.setTimeout(closeCatchup, ms);
+      (drainTimer as unknown as { unref?: () => void })?.unref?.();
+    };
+    armDrainClose(2500);
+    catchupEs.addEventListener('envelope', (ev) => {
+      armDrainClose(120);
+      void this.onEnvelopeRaw((ev as MessageEvent<string>).data, slot);
+    });
+    catchupEs.addEventListener('ready', () => {
+      armDrainClose(120);
+    });
+    catchupEs.onerror = () => {
+      closeCatchup();
+    };
+  }
+
   private async refreshExtraSlotSubscription(
     slot: ExtraRelaySlot,
     force = false,
     expectedSlotEpoch?: number,
   ): Promise<boolean> {
-    if (typeof EventSource === 'undefined' || this.extraSlots.get(slot.relayUrl) !== slot) return false;
+    if (
+      (typeof EventSource === 'undefined' && typeof WebSocket === 'undefined') ||
+      this.extraSlots.get(slot.relayUrl) !== slot
+    ) {
+      return false;
+    }
     if (slot.refreshing) {
       slot.refreshQueued = true;
       return true;
@@ -4084,13 +4507,83 @@ export class LiveRelayClient {
         return false;
       }
       const sig = tags.slice().sort().join(',');
-      if (!force && sig === slot.subSig && slot.es) return true;
+      if (!force && sig === slot.subSig && (slot.es || (slot.ws && slot.ws.readyState === 1))) return true;
+      const coldTags = tags.filter((t) => !slot.initializedTags.has(t));
       const sinceSeq = this.computeSinceCursor(tags, slot.initializedTags, slot.tagLastSeq, slot.lastMaxSeq);
       const sinceSuffix = sinceSeq > 0 ? `&since=${sinceSeq}` : '';
       const prevMap = slot.tagMap;
       const preReadyMap = new Map(prevMap);
       for (const [tag, gId] of map) preReadyMap.set(tag, gId);
       slot.tagMap = preReadyMap;
+
+      if (!force && slot.ws && slot.ws.readyState === 1 && coldTags.length === 0) {
+        const updatedWs = await this.updateWebSocketTagsInPlace(slot.ws, tags, slot.wsSubWaiters);
+        if (updatedWs) {
+          for (const t of tags) slot.initializedTags.add(t);
+          slot.tagMap = map;
+          slot.subSig = sig;
+          slot.subscribedTagCount = tags.length;
+          this.emitStatus({});
+          return true;
+        }
+      }
+
+      if (this.shouldTryWebSocket(slot.relayUrl)) {
+        const nextWs = await this.openRelayWebSocket(
+          slot.relayUrl,
+          tags,
+          sinceSeq,
+          slot.wsPendingPublishes,
+          slot.wsSubWaiters,
+          (rawData) => {
+            if (slot.errorGraceTimer !== null) {
+              globalThis.clearTimeout(slot.errorGraceTimer);
+              slot.errorGraceTimer = null;
+            }
+            void this.onEnvelopeRaw(rawData, slot);
+          },
+          (closedWs, reason) => {
+            if (slot.ws === closedWs && this.extraSlots.get(slot.relayUrl) === slot) {
+              this.handleExtraSlotStreamDrop(slot, reason);
+            }
+          },
+        );
+        if (nextWs) {
+          if (
+            !this.started ||
+            this.offlineForced ||
+            this.extraSlots.get(slot.relayUrl) !== slot ||
+            slot.connectEpoch !== myEpoch
+          ) {
+            slot.tagMap = prevMap;
+            this.closeWebSocketWithPending(nextWs, slot.wsPendingPublishes, slot.wsSubWaiters);
+            return false;
+          }
+          if (coldTags.length > 0 && sinceSeq > 0) {
+            this.catchupColdTags(slot.relayUrl, coldTags, slot);
+          }
+          for (const t of tags) slot.initializedTags.add(t);
+          const oldWs = slot.ws;
+          const oldEs = slot.es;
+          slot.ws = nextWs;
+          slot.es = null;
+          slot.tagMap = map;
+          slot.subSig = sig;
+          slot.subscribedTagCount = tags.length;
+          this.emitStatus({});
+          if (oldWs && oldWs !== nextWs) {
+            this.closeWebSocketWithPending(oldWs, new Map(), []);
+          }
+          if (oldEs) oldEs.close();
+          return true;
+        }
+      }
+
+      if (typeof EventSource === 'undefined') {
+        slot.tagMap = prevMap;
+        return false;
+      }
+
       const url = `${slot.relayUrl}/v1/blind/stream?tags=${tags.join(',')}&client=${this.nonce}&replay=1${sinceSuffix}`;
       const next = new EventSource(url);
       next.addEventListener('envelope', (ev) => {
@@ -4150,13 +4643,19 @@ export class LiveRelayClient {
         next.close();
         return false;
       }
+      if (coldTags.length > 0 && sinceSeq > 0) {
+        this.catchupColdTags(slot.relayUrl, coldTags, slot);
+      }
       for (const t of tags) slot.initializedTags.add(t);
+      const oldWs = slot.ws;
       const old = slot.es;
+      slot.ws = null;
       slot.es = next;
       slot.tagMap = map;
       slot.subSig = sig;
       slot.subscribedTagCount = tags.length;
       this.emitStatus({});
+      if (oldWs) this.closeWebSocketWithPending(oldWs, slot.wsPendingPublishes, slot.wsSubWaiters);
       if (old) old.close();
       return true;
     } finally {
@@ -4177,14 +4676,14 @@ export class LiveRelayClient {
     if (tags.length === 0) return 0;
     const allInitialized = tags.every((t) => initializedTags.has(t));
     if (!allInitialized) {
-      // Only omit `since` when adding uninitialized tags; if all existing tags have per-tag cursors,
-      // replay from the minimum initialized cursor so existing tags don't flood duplicates.
+      // Return the minimum cursor across already-initialized tags to prevent duplicate replay floods
+      // on existing tags, while cold uninitialized tags catch up via a targeted cold-tag replay.
       const knownSeqs = tags
         .filter((t) => initializedTags.has(t))
         .map((t) => tagLastSeq.get(t) ?? 0)
         .filter((s) => s > 0);
       if (knownSeqs.length === 0) return 0;
-      return 0;
+      return Math.min(...knownSeqs);
     }
     let minSeq = Infinity;
     for (const t of tags) {
@@ -4204,7 +4703,7 @@ export class LiveRelayClient {
   ): Promise<void> {
     if (!baseUrl) return;
     const insp = await fetchJson<RelayInspectSnapshot>(`${baseUrl}/v1/blind/inspect`, 2000);
-    if (!insp || insp.active_routing_tags.length === 0) return;
+    if (!insp || !Array.isArray(insp.active_routing_tags) || insp.active_routing_tags.length === 0) return;
     const live = new Set(insp.active_routing_tags);
     const publishedTags = new Set(
       (insp.recent_opaque_envelopes ?? []).map((row) => row.routing_tag_hex),
@@ -4400,7 +4899,7 @@ export class LiveRelayClient {
   }
 
   private async refreshSubscription(force = false): Promise<boolean> {
-    if (!this.base || typeof EventSource === 'undefined') return false;
+    if (!this.base || (typeof EventSource === 'undefined' && typeof WebSocket === 'undefined')) return false;
     if (this.refreshing) {
       this.refreshQueued = true;
       return true;
@@ -4414,13 +4913,76 @@ export class LiveRelayClient {
         return false;
       }
       const sig = tags.slice().sort().join(',');
-      if (!force && sig === this.subSig && this.es) return true;
+      if (!force && sig === this.subSig && (this.es || (this.ws && this.ws.readyState === 1))) return true;
+      const coldTags = tags.filter((t) => !this.initializedTags.has(t));
       const sinceSeq = this.computeSinceCursor(tags, this.initializedTags, this.tagLastSeq, this.lastMaxSeq);
       const sinceSuffix = sinceSeq > 0 ? `&since=${sinceSeq}` : '';
       const prevMap = this.tagMap;
       const preReadyMap = new Map(prevMap);
       for (const [tag, gId] of map) preReadyMap.set(tag, gId);
       this.tagMap = preReadyMap;
+
+      if (!force && this.ws && this.ws.readyState === 1 && coldTags.length === 0) {
+        const updatedWs = await this.updateWebSocketTagsInPlace(this.ws, tags, this.primaryWsSubWaiters);
+        if (updatedWs) {
+          for (const t of tags) this.initializedTags.add(t);
+          this.tagMap = map;
+          this.subSig = sig;
+          this.emitStatus({ subscribedTagCount: tags.length });
+          return true;
+        }
+      }
+
+      if (this.shouldTryWebSocket(baseUrl)) {
+        const nextWs = await this.openRelayWebSocket(
+          baseUrl,
+          tags,
+          sinceSeq,
+          this.primaryWsPendingPublishes,
+          this.primaryWsSubWaiters,
+          (rawData) => {
+            if (this.primaryErrorGraceTimer !== null) {
+              globalThis.clearTimeout(this.primaryErrorGraceTimer);
+              this.primaryErrorGraceTimer = null;
+            }
+            void this.onEnvelopeRaw(rawData);
+          },
+          (closedWs) => {
+            if (this.ws === closedWs && this.base === baseUrl) {
+              this.handlePrimaryStreamDrop('Social Relay WebSocket closed — reconnecting');
+            }
+          },
+        );
+        if (nextWs) {
+          if (!this.started || this.offlineForced || myEpoch !== this.connectEpoch || this.base !== baseUrl) {
+            this.tagMap = prevMap;
+            this.closeWebSocketWithPending(nextWs, this.primaryWsPendingPublishes, this.primaryWsSubWaiters);
+            return false;
+          }
+          if (coldTags.length > 0 && sinceSeq > 0) {
+            this.catchupColdTags(baseUrl, coldTags);
+          }
+          for (const t of tags) this.initializedTags.add(t);
+          const oldWs = this.ws;
+          const oldEs = this.es;
+          this.ws = nextWs;
+          this.es = null;
+          this.tagMap = map;
+          this.subSig = sig;
+          this.emitStatus({ subscribedTagCount: tags.length });
+          if (oldWs && oldWs !== nextWs) {
+            this.closeWebSocketWithPending(oldWs, new Map(), []);
+          }
+          if (oldEs) oldEs.close();
+          return true;
+        }
+      }
+
+      if (typeof EventSource === 'undefined') {
+        this.tagMap = prevMap;
+        return false;
+      }
+
       const url = `${baseUrl}/v1/blind/stream?tags=${tags.join(',')}&client=${this.nonce}&replay=1${sinceSuffix}`;
       const next = new EventSource(url);
       next.addEventListener('envelope', (ev) => {
@@ -4471,12 +5033,18 @@ export class LiveRelayClient {
         next.close();
         return false;
       }
+      if (coldTags.length > 0 && sinceSeq > 0) {
+        this.catchupColdTags(baseUrl, coldTags);
+      }
       for (const t of tags) this.initializedTags.add(t);
+      const oldWs = this.ws;
       const old = this.es;
+      this.ws = null;
       this.es = next;
       this.tagMap = map;
       this.subSig = sig;
       this.emitStatus({ subscribedTagCount: tags.length });
+      if (oldWs) this.closePrimaryWebSocket();
       if (old) old.close();
       return true;
     } finally {
@@ -4486,6 +5054,33 @@ export class LiveRelayClient {
         void this.refreshSubscription();
       }
     }
+  }
+
+  private async publishViaWebSocket(
+    ws: WebSocket,
+    pendingMap: Map<string, WsPublishPending>,
+    envelopeObj: Record<string, unknown>,
+  ): Promise<{ status: number; json: Record<string, unknown> | null } | null> {
+    if (ws.readyState !== 1) return null;
+    const reqId = `ws-${++this.wsReqSeq}-${Date.now().toString(36)}`;
+    return await new Promise<{ status: number; json: Record<string, unknown> | null } | null>((resolve) => {
+      const timer = globalThis.setTimeout(() => {
+        pendingMap.delete(reqId);
+        resolve(null);
+      }, 2500);
+      (timer as unknown as { unref?: () => void })?.unref?.();
+      pendingMap.set(reqId, {
+        timer,
+        resolve: (res) => resolve(res),
+      });
+      try {
+        ws.send(JSON.stringify({ op: 'publish', req_id: reqId, ...envelopeObj }));
+      } catch {
+        globalThis.clearTimeout(timer);
+        pendingMap.delete(reqId);
+        resolve(null);
+      }
+    });
   }
 
   /* ----- publish helpers (strictly routed to the group's own relay slot) ----- */
@@ -4510,18 +5105,42 @@ export class LiveRelayClient {
           : null;
     if (!targetBase) return { status: 0, json: null };
     const keys = await this.keysFor(groupId, tagEpoch);
+    const envelopeObj: Record<string, unknown> = {
+      routing_tag_hex: keys.routeTagHex,
+      sender_nonce: this.nonce,
+      kind,
+      epoch,
+      payload_b64: b64encode(payload),
+      ...extra,
+    };
+
+    if (!opts?.keepalive) {
+      const activeWs =
+        target.kind === 'primary' ? this.ws : (this.extraSlots.get(target.relayUrl)?.ws ?? null);
+      const pendingMap =
+        target.kind === 'primary'
+          ? this.primaryWsPendingPublishes
+          : (this.extraSlots.get(target.relayUrl)?.wsPendingPublishes ?? null);
+      if (activeWs && pendingMap && activeWs.readyState === 1) {
+        const wsRes = await this.publishViaWebSocket(activeWs, pendingMap, envelopeObj);
+        if (wsRes && wsRes.status > 0) {
+          if (target.kind === 'primary') {
+            this.primaryConsecutivePublishFailures = 0;
+          } else {
+            const slot = this.extraSlots.get(target.relayUrl);
+            if (slot) slot.consecutivePublishFailures = 0;
+          }
+          this.handlers.onPublished?.({ kind, bytes: payload.length, ok: wsRes.status === 200 });
+          return wsRes;
+        }
+      }
+    }
+
     try {
       const init: RequestInit = {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          routing_tag_hex: keys.routeTagHex,
-          sender_nonce: this.nonce,
-          kind,
-          epoch,
-          payload_b64: b64encode(payload),
-          ...extra,
-        }),
+        body: JSON.stringify(envelopeObj),
       };
       if (opts?.keepalive) {
         init.keepalive = true;
@@ -5165,14 +5784,28 @@ export class LiveRelayClient {
     const targetUrl = recorded ?? (groupId ? this.effectiveRelayUrlForGroup(groupId) : this.base);
     if (!targetUrl) return;
     try {
-      await fetch(`${targetUrl}/v1/blind/p2p-transfer/${encodeURIComponent(transferId)}`, { method: 'DELETE' });
+      const headers: Record<string, string> = {};
+      if (groupId) {
+        const keys = await this.keysFor(groupId, this.getEpoch(groupId)).catch(() => null);
+        if (keys?.routeTagHex) {
+          headers['x-nt98-routing-tag'] = keys.routeTagHex;
+        }
+      }
+      await fetch(`${targetUrl}/v1/blind/p2p-transfer/${encodeURIComponent(transferId)}`, {
+        method: 'DELETE',
+        headers,
+      });
     } catch {
       /* already purged */
     }
   }
 
-  async swarmKeysFor(groupId: string, transferId: string): Promise<SwarmKeys> {
-    const keys = await this.keysFor(groupId, this.getEpoch(groupId));
+  async swarmKeysFor(groupId: string, transferId: string, epochOverride?: number): Promise<SwarmKeys> {
+    const useEpoch =
+      typeof epochOverride === 'number' && Number.isFinite(epochOverride) && epochOverride >= 0
+        ? Math.floor(epochOverride)
+        : this.getEpoch(groupId);
+    const keys = await this.keysFor(groupId, useEpoch);
     return deriveSwarmKeys(keys, transferId);
   }
 

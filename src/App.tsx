@@ -1,5 +1,6 @@
 import {
   type Component,
+  ErrorBoundary,
   For,
   type JSX,
   Show,
@@ -47,6 +48,8 @@ import {
 import {
   activeChannel,
   activeNavMode,
+  closeGettingStartedModal,
+  closeSettingsModal,
   crispPixelMode,
   dockBackOsWindow,
   hasAnyServer,
@@ -58,7 +61,11 @@ import {
   openGettingStartedModal,
   poppedOutWindows,
   scaledMinBounds,
+  setCryptoModalOpen,
   setHoverStatusHint,
+  setProfileSetupModalOpen,
+  setRelayModalOpen,
+  setScreenShareModalOpen,
   setUiScale,
   traySuspended,
   uiScale,
@@ -800,13 +807,75 @@ const MainConsoleApp: Component = () => {
       {/* Managed hidden <audio> sinks for incoming WebRTC voice (always mounted on desktop & mobile) */}
       <RemoteVoiceAudioSinks />
 
-      {/* Modals & Onboarding (ProfileSetupModal mounted last so mandatory first-run onboarding stays topmost) */}
-      <SettingsModal />
-      <GettingStartedModal />
-      <UncappedScreenShareModal />
-      <CryptoInspectorModal />
-      <RelaySettingsModal />
-      <ProfileSetupModal />
+      {/* Modals & Onboarding (each isolated in an ErrorBoundary so a dialog fault never crashes the console) */}
+      {(
+        [
+          { name: 'Settings', close: closeSettingsModal, render: () => <SettingsModal /> },
+          { name: 'Getting Started', close: closeGettingStartedModal, render: () => <GettingStartedModal /> },
+          {
+            name: 'Screen Share',
+            close: () => setScreenShareModalOpen(false),
+            render: () => <UncappedScreenShareModal />,
+          },
+          {
+            name: 'Crypto Inspector',
+            close: () => setCryptoModalOpen(false),
+            render: () => <CryptoInspectorModal />,
+          },
+          {
+            name: 'Relay Settings',
+            close: () => setRelayModalOpen(false),
+            render: () => <RelaySettingsModal />,
+          },
+          {
+            name: 'Profile Setup',
+            close: () => setProfileSetupModalOpen(false),
+            render: () => <ProfileSetupModal />,
+          },
+        ] as ReadonlyArray<{ name: string; close: () => void; render: () => JSX.Element }>
+      ).map((entry) => (
+        <ErrorBoundary
+          fallback={(err, reset) => (
+            <div class="nt98-modal-backdrop" role="alertdialog" aria-modal="true" aria-label={`${entry.name} Error`}>
+              <div class="nt98-modal-window win98-outset" style={{ 'max-width': '420px', width: '92%' }}>
+                <div class="nt98-modal-titlebar">
+                  <span class="nt98-modal-title">{entry.name} — Dialog Recovery</span>
+                </div>
+                <div style={{ padding: '12px', display: 'flex', 'flex-direction': 'column', gap: '10px' }}>
+                  <div style={{ 'font-size': '12px', color: 'var(--nt98-ui-text)' }}>
+                    The {entry.name} dialog encountered an unexpected error and was isolated to protect your session.
+                  </div>
+                  <code
+                    class="win98-inset"
+                    style={{
+                      padding: '6px 8px',
+                      'font-size': '11px',
+                      color: 'var(--nt98-danger-text, #ff6b6b)',
+                      'word-break': 'break-word',
+                    }}
+                  >
+                    {err instanceof Error ? err.message : String(err)}
+                  </code>
+                  <div style={{ display: 'flex', gap: '8px', 'justify-content': 'flex-end' }}>
+                    <button
+                      type="button"
+                      class="win98-btn win98-btn-primary"
+                      onClick={() => {
+                        entry.close();
+                        reset();
+                      }}
+                    >
+                      Close &amp; Recover
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        >
+          {entry.render()}
+        </ErrorBoundary>
+      ))}
 
       {/* Universal Hover Tooltip Overlay */}
       <Win98Tooltip />
@@ -821,7 +890,38 @@ const MainConsoleApp: Component = () => {
 export const App: Component = () => {
   const popout = parsePopoutQuery();
   if (popout && popout.isPopout) {
-    return <PopoutShell kind={popout.kind} targetId={popout.targetId} title={popout.title} />;
+    return (
+      <ErrorBoundary
+        fallback={(err, reset) => (
+          <main class="nt98-popout-shell win98-outset" style={{ padding: '14px', gap: '10px' }}>
+            <strong style={{ color: 'var(--nt98-ui-text)' }}>Pop-out Window Recovery</strong>
+            <div style={{ 'font-size': '12px', color: 'var(--nt98-ui-muted)' }}>
+              {err instanceof Error ? err.message : String(err)}
+            </div>
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <button type="button" class="win98-btn win98-btn-primary" onClick={reset}>
+                Retry
+              </button>
+              <button
+                type="button"
+                class="win98-btn"
+                onClick={() => {
+                  try {
+                    window.close();
+                  } catch {
+                    /* ignore */
+                  }
+                }}
+              >
+                Close Window
+              </button>
+            </div>
+          </main>
+        )}
+      >
+        <PopoutShell kind={popout.kind} targetId={popout.targetId} title={popout.title} />
+      </ErrorBoundary>
+    );
   }
   return <MainConsoleApp />;
 };

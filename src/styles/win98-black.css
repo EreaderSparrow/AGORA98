@@ -2997,13 +2997,31 @@ video.nt98-stream-video::-webkit-media-text-track-container,
   background-color: var(--nt98-status-accent-bg);
 }
 
-/* Hidden managed WebRTC voice <audio> sinks */
+/* Hidden managed WebRTC voice <audio> sinks + floating autoplay unlock CTA */
 .nt98-remote-audio-host {
+  position: fixed;
+  width: 0;
+  height: 0;
+  overflow: visible;
+  pointer-events: none;
+  z-index: calc(var(--nt98-z-modal, 420) + 40);
+}
+
+.nt98-remote-audio-sink {
   position: absolute;
   width: 0;
   height: 0;
-  overflow: hidden;
+  opacity: 0;
   pointer-events: none;
+}
+
+.nt98-audio-unlock-cta {
+  position: fixed;
+  right: 14px;
+  bottom: 36px;
+  pointer-events: auto;
+  z-index: calc(var(--nt98-z-modal, 420) + 45);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.75);
 }
 
 .nt98-menu-option.is-checked .nt98-menu-option-title {
@@ -4075,6 +4093,11 @@ video.nt98-stream-video::-webkit-media-text-track-container,
 
 .nt98-popout-topbar.is-ghost {
   opacity: 0.04;
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 40;
   transition: opacity 140ms ease;
 }
 
@@ -4132,7 +4155,7 @@ video.nt98-stream-video::-webkit-media-text-track-container,
   bottom: 0;
   width: 14px;
   height: 14px;
-  z-index: 25;
+  z-index: calc(var(--nt98-z-modal, 420) + 35);
   cursor: nwse-resize;
   touch-action: none;
   background:

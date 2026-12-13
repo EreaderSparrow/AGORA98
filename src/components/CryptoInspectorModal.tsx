@@ -18,7 +18,6 @@ import {
   runtimeTelemetry,
   setCryptoModalOpen,
   testUnauthorizedKick,
-  userPrefs,
 } from '../state/consoleStore';
 import { EXCLUDED_PLATFORMS, MLS_EXPORTER_LABELS, SUPPORTED_PLATFORMS } from '../types/nt98';
 import { Nt98Icon } from './Nt98Icons';
@@ -56,7 +55,8 @@ export const CryptoInspectorModal: Component = () => {
   let dialogRef: HTMLDivElement | undefined;
 
   const showLabMutationControls = () => {
-    if (Boolean(userPrefs().demoBotEnabled)) return true;
+    // Contract #8: Lab mutation controls are strictly DEV or explicit ?lab=1 only (never unlocked by demoBotEnabled in prod).
+    if (import.meta.env.DEV) return true;
     return isLabQueryParam();
   };
 

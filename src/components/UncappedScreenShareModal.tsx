@@ -5,8 +5,10 @@ import {
   batch,
   createEffect,
   createMemo,
+  createSignal,
   onCleanup,
 } from 'solid-js';
+import { canCaptureSystemAudio } from '../bridge/liveMediaWebAudio';
 import {
   applyUncappedScreenShare,
   callActive,
@@ -80,6 +82,7 @@ function defaultLoopbackForOs(os: HostOsKind): SystemAudioLoopbackMode {
 
 export const UncappedScreenShareModal: Component = () => {
   let dialogRef: HTMLDivElement | undefined;
+  const [startingShare, setStartingShare] = createSignal(false);
 
   const hostOs = createMemo<HostOsKind>(() =>
     detectHostOs(platformMediaCaps().os_name, isMobileViewport()),
@@ -302,15 +305,29 @@ export const UncappedScreenShareModal: Component = () => {
                         onClick={() => {
                           const cur = screenShareConfig();
                           const pixels = preset.w * preset.h;
-                          // Auto-scale target/max bitrate ladder for 4K / 1440p so 4K60 never starves at 1080p bitrates
-                          const minTargetKbps = pixels >= 3840 * 2160 ? 30000 : pixels >= 2560 * 1440 ? 20000 : 12000;
-                          const minMaxKbps = pixels >= 3840 * 2160 ? 45000 : pixels >= 2560 * 1440 ? 35000 : 25000;
+                          // Auto-scale target/max bitrate ladder proportionally up OR down with chosen resolution
+                          const targetKbps =
+                            pixels >= 3840 * 2160
+                              ? 30000
+                              : pixels >= 2560 * 1440
+                                ? 20000
+                                : pixels >= 1920 * 1080
+                                  ? 12000
+                                  : 6000;
+                          const maxKbps =
+                            pixels >= 3840 * 2160
+                              ? 45000
+                              : pixels >= 2560 * 1440
+                                ? 35000
+                                : pixels >= 1920 * 1080
+                                  ? 25000
+                                  : 12000;
                           void applyUncappedScreenShare({
                             ...cur,
                             width: preset.w,
                             height: preset.h,
-                            target_bitrate_kbps: Math.max(cur.target_bitrate_kbps, minTargetKbps),
-                            max_bitrate_kbps: Math.max(cur.max_bitrate_kbps, minMaxKbps),
+                            target_bitrate_kbps: targetKbps,
+                            max_bitrate_kbps: maxKbps,
                           });
                         }}
                       >
@@ -386,6 +403,12 @@ export const UncappedScreenShareModal: Component = () => {
                 </span>
               </div>
 
+              <Show when={!canCaptureSystemAudio()}>
+                <div style={{ 'margin-top': '6px', 'font-size': '11px', color: 'var(--nt98-ui-muted)' }}>
+                  OS WebView display capture on this platform streams video only (system audio loopback is unavailable).
+                </div>
+              </Show>
+
               <div style={{ 'margin-top': '8px' }}>
                 <button
                   type="button"
@@ -456,7 +479,7 @@ export const UncappedScreenShareModal: Component = () => {
                 fallback={
                   <button
                     type="button"
-                    disabled={!callActive()}
+                    disabled={!callActive() || startingShare()}
                     class="win98-btn win98-btn-green"
                     style={
                       isMobileViewport()
@@ -469,14 +492,18 @@ export const UncappedScreenShareModal: Component = () => {
                         : { padding: '0.35rem 0.85rem', 'font-weight': '700', 'font-size': '0.78rem' }
                     }
                     onClick={() => {
-                      void startLiveUncappedScreenShare().then(() => {
-                        if (liveScreenStats().active) {
-                          setScreenShareModalOpen(false);
-                        }
-                      });
+                      if (startingShare()) return;
+                      setStartingShare(true);
+                      void startLiveUncappedScreenShare()
+                        .then(() => {
+                          if (liveScreenStats().active) {
+                            setScreenShareModalOpen(false);
+                          }
+                        })
+                        .finally(() => setStartingShare(false));
                     }}
                   >
-                    Start Screen Share
+                    {startingShare() ? 'Opening Capture Picker...' : 'Start Screen Share'}
                   </button>
                 }
               >

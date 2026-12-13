@@ -365,13 +365,21 @@ const MobileChatStream: Component<{
     });
   });
 
+  let stickToBottom = true;
+  let lastMobileChId = '';
   createEffect(() => {
+    const chId = activeChannel().id;
     const count = activeChannelMessages().length;
     const txCount = ephemeralTransfers().length;
     const kb = Boolean(props.compactKeyboard);
+    if (chId !== lastMobileChId) {
+      lastMobileChId = chId;
+      stickToBottom = true;
+    }
     if ((count >= 0 || txCount >= 0 || kb) && scrollRef) {
+      const shouldScroll = stickToBottom || kb;
       queueMicrotask(() => {
-        if (scrollRef) scrollRef.scrollTop = scrollRef.scrollHeight;
+        if (scrollRef && shouldScroll) scrollRef.scrollTop = scrollRef.scrollHeight;
         receiptObserver.reobserveAll();
       });
     }
@@ -409,6 +417,10 @@ const MobileChatStream: Component<{
         ref={scrollRef}
         role="log"
         aria-live="polite"
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stickToBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 72;
+        }}
         onClick={() => {
           if (openReceiptId() !== null) setOpenReceiptId(null);
         }}
@@ -1546,6 +1558,10 @@ export const MobileAppShell: Component = () => {
       vv?.removeEventListener('resize', onViewportResize);
       window.removeEventListener('orientationchange', onOrientationChange);
       screenOrientation?.removeEventListener?.('change', onOrientationChange);
+      if (focusOutTimer !== undefined) {
+        window.clearTimeout(focusOutTimer);
+        focusOutTimer = undefined;
+      }
     });
   });
 
@@ -5028,7 +5044,7 @@ export const MobileAppShell: Component = () => {
                       'font-weight': '700',
                     }}
                   >
-                    {totalUnreadDms()}
+                    {totalUnreadDms() > 99 ? '99+' : totalUnreadDms()}
                   </span>
                 </Show>
               </button>

@@ -22,10 +22,12 @@ import {
   secondDevicePairingState,
   setProfileSetupModalOpen,
   startAddSecondDevicePairing,
+  tryParseSecondDeviceTransferUri,
   userProfile,
 } from '../state/consoleStore';
 import { NT98_AVATAR_SWATCHES, Nt98Icon } from './Nt98Icons';
 import { QrMatrixSvg } from './QrMatrixSvg';
+import { QrScannerInput } from './QrScannerInput';
 
 const SUPPORTS_DVH =
   typeof CSS !== 'undefined' && typeof CSS.supports === 'function'
@@ -81,6 +83,7 @@ export const ProfileSetupModal: Component = () => {
     null,
   );
   const [offlineXferInput, setOfflineXferInput] = createSignal<string>('');
+  const parsedOfflineXfer = createMemo(() => tryParseSecondDeviceTransferUri(offlineXferInput()));
   const [copiedPairUri, setCopiedPairUri] = createSignal<boolean>(false);
 
   createEffect(() => {
@@ -619,6 +622,13 @@ export const ProfileSetupModal: Component = () => {
                       <strong style={{ 'font-size': '11px', color: 'var(--nt98-ui-text)' }}>
                         Offline / Air-Gapped Transfer Bundle (<code>nt98-xfer://v1</code>)
                       </strong>
+                      <QrScannerInput
+                        mobile={isMobileViewport()}
+                        testIdPrefix="nt98-second-device-offline-qr"
+                        expectedFormatLabel="nt98-xfer://v1 transfer bundle"
+                        validate={(raw) => Boolean(tryParseSecondDeviceTransferUri(raw))}
+                        onScan={(decoded) => setOfflineXferInput(decoded)}
+                      />
                       <textarea
                         class="nt98-text-input win98-inset"
                         rows={2}
@@ -626,17 +636,23 @@ export const ProfileSetupModal: Component = () => {
                         data-testid="nt98-second-device-offline-input"
                         value={offlineXferInput()}
                         onInput={(e) => setOfflineXferInput(e.currentTarget.value)}
-                        placeholder="Paste nt98-xfer://v1?... bundle exported from your existing device..."
+                        placeholder="Paste or scan nt98-xfer://v1?... bundle exported from your existing device..."
                         style={{
                           width: '100%',
                           'font-size': isMobileViewport() ? '16px' : '0.72rem',
                           color: 'var(--nt98-ui-text)',
                         }}
                       />
+                      <Show when={offlineXferInput().trim().length > 0 && !parsedOfflineXfer()}>
+                        <div class="nt98-rbac-verdict is-denied" role="status" style={{ 'font-size': '11px' }}>
+                          Invalid transfer bundle. Expected an <code>nt98-xfer://v1</code> URI or sealed JSON bundle.
+                        </div>
+                      </Show>
                       <button
                         type="button"
                         class="win98-btn win98-btn-green"
                         data-testid="nt98-second-device-import-offline"
+                        disabled={!parsedOfflineXfer()}
                         style={isMobileViewport() ? { 'min-height': '48px', width: '100%' } : undefined}
                         onClick={() => void pollOrReceiveSecondDeviceTransfer(offlineXferInput())}
                       >

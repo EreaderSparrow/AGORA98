@@ -16,10 +16,12 @@ import {
 import { installOrDownloadUpdate } from '../bridge/autoUpdater';
 import { deviceManager } from '../bridge/deviceManager';
 import { identityVaultApi } from '../bridge/identityVault';
+import { canCaptureSystemAudio } from '../bridge/liveMediaWebAudio';
 import { ipcOneClickSetupLocalRelay } from '../bridge/tauriIpc';
 import { DEFAULT_WEBRTC_STUN_SERVERS } from '../bridge/webrtcPeerMesh';
 import { MediaStreamVideo } from './MediaStreamVideo';
 import { QrMatrixSvg } from './QrMatrixSvg';
+import { QrScannerInput } from './QrScannerInput';
 import {
   RELAY_PRESET_URLS,
   activeChannel,
@@ -49,7 +51,6 @@ import {
   myFriendInviteUri,
   notificationPrefs,
   openSettingsModal,
-  parseSecondDevicePairUri,
   platformMediaCaps,
   profileSetupModalOpen,
   refreshHardwareDevices,
@@ -75,6 +76,7 @@ import {
   toggleInteractiveDemoBot,
   toggleTraySuspension,
   traySuspended,
+  tryParseSecondDevicePairUri,
   uiScale,
   updateCheckState,
   updateChecking,
@@ -538,6 +540,7 @@ export const SettingsModal: Component = () => {
   const [recoveryBusy, setRecoveryBusy] = createSignal<boolean>(false);
   const [recoveryNotice, setRecoveryNotice] = createSignal<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [pairUriInput, setPairUriInput] = createSignal<string>('');
+  const parsedPairUri = createMemo(() => tryParseSecondDevicePairUri(pairUriInput()));
   const [pairBusy, setPairBusy] = createSignal<boolean>(false);
   const [copiedXferUri, setCopiedXferUri] = createSignal<boolean>(false);
 
@@ -838,13 +841,15 @@ export const SettingsModal: Component = () => {
     window.addEventListener('keydown', onKeyDown, true);
     onCleanup(() => {
       window.removeEventListener('keydown', onKeyDown, true);
-      if (prevFocus && typeof prevFocus.focus === 'function' && document.contains(prevFocus)) {
-        queueMicrotask(() => {
-          if (!document.querySelector('.nt98-modal-window')) {
-            prevFocus.focus();
-          }
-        });
-      }
+      queueMicrotask(() => {
+        if (document.querySelector('.nt98-modal-window')) return;
+        if (prevFocus && typeof prevFocus.focus === 'function' && document.contains(prevFocus)) {
+          prevFocus.focus();
+          return;
+        }
+        const fallback = document.querySelector<HTMLElement>('.nt98-console-input, .nt98-menubar-btn, button');
+        fallback?.focus?.();
+      });
     });
   });
 
@@ -2361,9 +2366,16 @@ export const SettingsModal: Component = () => {
                         <Nt98Icon name="lock" /> Add Second Device (QR / Pairing Code)
                       </div>
                       <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted)', 'line-height': '1.35' }}>
-                        On your new device, open <strong>Profile Setup → Add as Second Device</strong> and paste its{' '}
+                        On your new device, open <strong>Profile Setup → Add as Second Device</strong> and scan its QR code or paste its{' '}
                         <code>nt98-pair://v1</code> pairing code here to transfer your profile, friends, and encrypted keys directly via X25519 + AES-256-GCM.
                       </div>
+                      <QrScannerInput
+                        mobile={isMobileViewport()}
+                        testIdPrefix="nt98-settings-pair-qr"
+                        expectedFormatLabel="nt98-pair://v1 pairing code"
+                        validate={(raw) => Boolean(tryParseSecondDevicePairUri(raw))}
+                        onScan={(decoded) => setPairUriInput(decoded)}
+                      />
                       <textarea
                         rows={2}
                         spellcheck={false}
@@ -2371,18 +2383,32 @@ export const SettingsModal: Component = () => {
                         class="nt98-text-input win98-inset"
                         value={pairUriInput()}
                         onInput={(e) => setPairUriInput(e.currentTarget.value)}
-                        placeholder="nt98-pair://v1?id=...&pk=...&relay=..."
+                        placeholder="nt98-pair://v1?id=...&pk=...&relay=...#rk=..."
                         style={{
                           width: '100%',
                           color: 'var(--nt98-ui-text)',
                           'font-size': isMobileViewport() ? '16px' : '11px',
                         }}
                       />
-                      <Show when={parseSecondDevicePairUri(pairUriInput())}>
+                      <Show
+                        when={parsedPairUri()}
+                        fallback={
+                          <Show when={pairUriInput().trim().length > 0}>
+                            <div
+                              class="nt98-rbac-verdict is-denied"
+                              role="status"
+                              style={{ 'font-size': '11px' }}
+                            >
+                              Invalid pairing code. Expected an <code>nt98-pair://v1</code> URI from your new device.
+                            </div>
+                          </Show>
+                        }
+                      >
                         {(parsed) => (
                           <div style={{ 'font-size': '11px', color: 'var(--nt98-status-accent)' }}>
                             Verified pairing target: <code>{parsed().pairId.slice(0, 12)}…</code>
                             {parsed().relayUrl ? ` · Relay: ${parsed().relayUrl}` : ' · Offline Bundle Mode'}
+                            {parsed().routingKeyB64Url ? ' · Authenticated Relay Key ✓' : ''}
                           </div>
                         )}
                       </Show>
@@ -2392,7 +2418,7 @@ export const SettingsModal: Component = () => {
                           data-testid="nt98-settings-send-second-device"
                           class="win98-btn win98-btn-green"
                           style={mobileActionBtnStyle(true)}
-                          disabled={pairBusy() || !parseSecondDevicePairUri(pairUriInput())}
+                          disabled={pairBusy() || !parsedPairUri()}
                           onClick={() => void handleSendToSecondDevice()}
                         >
                           {pairBusy() ? 'Encrypting & Sending...' : 'Send Account to Second Device'}
@@ -3331,13 +3357,33 @@ export const SettingsModal: Component = () => {
                                 type="button"
                                 class={`win98-btn ${active() ? 'win98-btn-green is-active' : ''}`}
                                 style={mobileChipBtnStyle()}
-                                onClick={() =>
+                                onClick={() => {
+                                  const cur = screenShareConfig();
+                                  const pixels = preset.w * preset.h;
+                                  const targetKbps =
+                                    pixels >= 3840 * 2160
+                                      ? 30000
+                                      : pixels >= 2560 * 1440
+                                        ? 20000
+                                        : pixels >= 1920 * 1080
+                                          ? 12000
+                                          : 6000;
+                                  const maxKbps =
+                                    pixels >= 3840 * 2160
+                                      ? 45000
+                                      : pixels >= 2560 * 1440
+                                        ? 35000
+                                        : pixels >= 1920 * 1080
+                                          ? 25000
+                                          : 12000;
                                   void applyUncappedScreenShare({
-                                    ...screenShareConfig(),
+                                    ...cur,
                                     width: preset.w,
                                     height: preset.h,
-                                  })
-                                }
+                                    target_bitrate_kbps: targetKbps,
+                                    max_bitrate_kbps: maxKbps,
+                                  });
+                                }}
                                 data-tip-title={`Resolution: ${preset.label}`}
                                 data-tip={`Stream your screen at ${preset.w}×${preset.h} (${preset.sub}).`}
                               >
@@ -3422,12 +3468,14 @@ export const SettingsModal: Component = () => {
                         max={80000}
                         step={1000}
                         value={screenShareConfig().target_bitrate_kbps}
-                        onInput={(e) =>
+                        onInput={(e) => {
+                          const targetKbps = Number(e.currentTarget.value);
                           void applyUncappedScreenShare({
                             ...screenShareConfig(),
-                            target_bitrate_kbps: Number(e.currentTarget.value),
-                          })
-                        }
+                            target_bitrate_kbps: targetKbps,
+                            max_bitrate_kbps: Math.max(targetKbps, Math.round(targetKbps * 1.35)),
+                          });
+                        }}
                         data-tip-title="Screen Share Bitrate"
                         data-tip="Set target video bandwidth (higher Mbps preserves razor-sharp game detail and fine text)."
                       />
@@ -3458,6 +3506,11 @@ export const SettingsModal: Component = () => {
                       >
                         Share System/Game Audio: {systemAudioEnabled() ? 'ON' : 'OFF'}
                       </button>
+                      <Show when={!canCaptureSystemAudio()}>
+                        <span style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
+                          System audio capture via display picker is unavailable on this OS WebView (video-only screen share).
+                        </span>
+                      </Show>
                     </div>
                   </div>
                 </Match>

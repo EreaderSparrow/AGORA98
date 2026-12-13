@@ -23,6 +23,7 @@ import {
 import { shouldMirrorCameraStream } from '../bridge/deviceManager';
 import {
   type PopoutSyncSnapshot,
+  type PopoutTargetFeed,
   buildPopoutWindowLabel,
   popoutManager,
 } from '../bridge/popoutWindowManager';
@@ -30,6 +31,8 @@ import {
   ipcCloseCurrentWindow,
   ipcMinimizeWindow,
   ipcSetAlwaysOnTop,
+  ipcSetWindowClickThrough,
+  ipcStartResizeDragging,
   ipcToggleMaximizeWindow,
   isMacOsPlatform,
   isTauriRuntime,
@@ -145,17 +148,27 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
   const [fitMode, setFitMode] = createSignal<'contain' | 'cover'>('contain');
   const [draft, setDraft] = createSignal('');
   const [fileDropHover, setFileDropHover] = createSignal(false);
+  const [snapshotHydrated, setSnapshotHydrated] = createSignal(false);
 
   let logScrollRef: HTMLDivElement | undefined;
   let chatFileInputRef: HTMLInputElement | undefined;
   let filesPickerRef: HTMLInputElement | undefined;
+  const MAX_ACKED_RECEIPT_IDS = 500;
   const ackedReceiptIds = new Set<string>();
   let sendChildAction: ((type: string, payload?: unknown) => void) | null = null;
   let pinnedBeforeClickThrough = false;
+  let dockCloseTimer: number | undefined;
+  let stickToBottom = true;
+  let lastScrolledChannelId = '';
 
   const hasChatFeed = () => props.kind === 'chat' || props.kind === 'part2';
   const followsActiveChannel = () =>
     props.kind === 'part1' || props.kind === 'part2' || props.kind === 'part3';
+
+  const targetFeed = createMemo<PopoutTargetFeed | undefined>(() => {
+    if (followsActiveChannel()) return undefined;
+    return snapshot().byTargetId?.[props.targetId];
+  });
 
   const effectiveChannelId = createMemo(() => {
     if (followsActiveChannel()) {
@@ -167,8 +180,20 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
   const isDmFeed = createMemo(() => effectiveChannelId().startsWith('dm:'));
   const dmPeerAccepted = createMemo(() => {
     if (!isDmFeed()) return true;
+    // Fail-closed before the first authoritative snapshot arrives from the main window
+    if (!snapshotHydrated()) return false;
     const ext = snapshot() as PopoutSyncSnapshot & { dmPeerAccepted?: boolean };
-    return ext.dmPeerAccepted !== false;
+    if (!followsActiveChannel()) {
+      const feed = targetFeed();
+      if (feed) {
+        return feed.dmPeerAccepted === true;
+      }
+      if (ext.activeChannelId === effectiveChannelId()) {
+        return ext.dmPeerAccepted === true;
+      }
+      return false;
+    }
+    return ext.dmPeerAccepted === true;
   });
 
   const receiptObserver = createViewportReceiptObserver((chId, msgId, ratioBp) => {
@@ -176,6 +201,10 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     if (!resolvedCh || !msgId) return;
     const key = `${resolvedCh}::${msgId}`;
     if (!ackedReceiptIds.has(key)) {
+      if (ackedReceiptIds.size >= MAX_ACKED_RECEIPT_IDS) {
+        const oldest = ackedReceiptIds.values().next().value;
+        if (oldest !== undefined) ackedReceiptIds.delete(oldest);
+      }
       ackedReceiptIds.add(key);
       sendChildAction?.('ack-viewport-receipt', {
         channelId: resolvedCh,
@@ -203,11 +232,14 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
 
   const dockBackAndClose = () => {
     sendChildAction?.('dock-back', { windowLabel, kind: props.kind, targetId: props.targetId });
-    void popoutManager.closeAndDockBack(windowLabel).catch(() => undefined);
     if (typeof window !== 'undefined') {
-      window.setTimeout(() => {
+      if (dockCloseTimer !== undefined) window.clearTimeout(dockCloseTimer);
+      dockCloseTimer = window.setTimeout(() => {
+        dockCloseTimer = undefined;
         closeSelfWindow();
       }, 40);
+    } else {
+      closeSelfWindow();
     }
   };
 
@@ -238,17 +270,9 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     }
     const desiredAlwaysOnTop = ignore ? true : pinnedBeforeClickThrough;
     if (isTauriRuntime()) {
-      try {
-        const { invoke } = await import('@tauri-apps/api/core');
-        await invoke('set_window_click_through', {
-          windowLabel,
-          ignore,
-          alwaysOnTop: desiredAlwaysOnTop,
-        });
-        return;
-      } catch {
-        // Fallback to Tauri v2 Window API if custom IPC command is unavailable
-      }
+      // Routes through Tauri IPC command `set_window_click_through` (enforced per-window on Rust side)
+      const ok = await ipcSetWindowClickThrough(windowLabel, ignore, desiredAlwaysOnTop);
+      if (ok) return;
       try {
         const { getCurrentWindow } = await import('@tauri-apps/api/window');
         const win = getCurrentWindow();
@@ -262,12 +286,15 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
 
   onMount(() => {
     const trackCleanups = new Map<string, () => void>();
+    let lastAppliedUiScale: number | null = null;
+    let lastAppliedChatFontPx: number | null = null;
+    let lastAppliedPreviewFontPx: number | null = null;
 
     const watchStreamLifecycle = (tileId: string, stream: MediaStream) => {
       trackCleanups.get(tileId)?.();
       const checkAlive = () => {
         const tracks = stream.getVideoTracks?.() ?? [];
-        if (tracks.length > 0 && tracks.every((t) => t.readyState === 'ended')) {
+        if (tracks.length === 0 || tracks.every((t) => t.readyState === 'ended')) {
           trackCleanups.get(tileId)?.();
           trackCleanups.delete(tileId);
           removeStreamTile(tileId);
@@ -288,6 +315,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
 
     const conn = popoutManager.connectAsPopoutChild(windowLabel, {
       onSnapshot: (s: PopoutSyncSnapshot) => {
+        setSnapshotHydrated(true);
         setSnapshot(s);
         if (!s.cameraActive) {
           trackCleanups.get('self:camera')?.();
@@ -301,18 +329,23 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
         }
         if (typeof document !== 'undefined' && Number.isFinite(s.uiScale)) {
           const scale = Math.max(0.8, Math.min(1.5, s.uiScale));
-          document.documentElement.style.setProperty('--nt98-ui-scale', String(scale));
+          if (scale !== lastAppliedUiScale) {
+            lastAppliedUiScale = scale;
+            document.documentElement.style.setProperty('--nt98-ui-scale', String(scale));
+          }
           if (s.chatFontSizePx) {
-            document.documentElement.style.setProperty(
-              '--nt98-chat-font-size',
-              `${Math.round(s.chatFontSizePx * scale * 10) / 10}px`,
-            );
+            const chatPx = Math.round(s.chatFontSizePx * scale * 10) / 10;
+            if (chatPx !== lastAppliedChatFontPx) {
+              lastAppliedChatFontPx = chatPx;
+              document.documentElement.style.setProperty('--nt98-chat-font-size', `${chatPx}px`);
+            }
           }
           if (s.previewFontSizePx) {
-            document.documentElement.style.setProperty(
-              '--nt98-preview-font-size',
-              `${Math.round(s.previewFontSizePx * scale * 10) / 10}px`,
-            );
+            const previewPx = Math.round(s.previewFontSizePx * scale * 10) / 10;
+            if (previewPx !== lastAppliedPreviewFontPx) {
+              lastAppliedPreviewFontPx = previewPx;
+              document.documentElement.style.setProperty('--nt98-preview-font-size', `${previewPx}px`);
+            }
           }
         }
       },
@@ -363,15 +396,34 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
         popoutRestoreBus = null;
       }
     }
+    const flushVisibleReceiptsOnFocus = () => {
+      if (!hasChatFeed()) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      receiptObserver.reobserveAll();
+      sendChildAction?.('flush-visible-receipts', { channelId: effectiveChannelId() });
+    };
+
     if (typeof window !== 'undefined') {
       window.addEventListener('keydown', onHotKey);
       window.addEventListener('nt98:restore-popout-clicks', onExternalRestore);
+      window.addEventListener('focus', flushVisibleReceiptsOnFocus);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', flushVisibleReceiptsOnFocus);
     }
 
     onCleanup(() => {
+      if (dockCloseTimer !== undefined && typeof window !== 'undefined') {
+        window.clearTimeout(dockCloseTimer);
+        dockCloseTimer = undefined;
+      }
       if (typeof window !== 'undefined') {
         window.removeEventListener('keydown', onHotKey);
         window.removeEventListener('nt98:restore-popout-clicks', onExternalRestore);
+        window.removeEventListener('focus', flushVisibleReceiptsOnFocus);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', flushVisibleReceiptsOnFocus);
       }
       try {
         popoutRestoreBus?.close();
@@ -387,10 +439,6 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     });
   });
 
-  const targetFeed = createMemo(() => {
-    if (followsActiveChannel()) return undefined;
-    return snapshot().byTargetId?.[props.targetId];
-  });
   const chatChannelName = createMemo(
     () => targetFeed()?.channelName || snapshot().activeChannelName,
   );
@@ -429,10 +477,18 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
   });
 
   createEffect(() => {
+    const chId = effectiveChannelId();
     const msgCount = chatMessages().length;
+    if (chId !== lastScrolledChannelId) {
+      lastScrolledChannelId = chId;
+      stickToBottom = true;
+    }
     if (hasChatFeed() && msgCount >= 0 && logScrollRef) {
+      const shouldScroll = stickToBottom;
       queueMicrotask(() => {
-        if (logScrollRef) logScrollRef.scrollTop = logScrollRef.scrollHeight;
+        if (logScrollRef && shouldScroll) {
+          logScrollRef.scrollTop = logScrollRef.scrollHeight;
+        }
         receiptObserver.reobserveAll();
       });
     }
@@ -450,28 +506,36 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     setGhostBar((g) => !g);
   };
 
-  const visibleVideoStreams = createMemo(() => {
-    const entries = Object.entries(streams()).filter(([tileId, st]) => {
-      if (tileId.endsWith(':voice')) return false;
-      const vTracks = st?.getVideoTracks?.();
-      if (
-        Array.isArray(vTracks) &&
-        vTracks.length > 0 &&
-        vTracks.every((t) => t.readyState === 'ended')
-      ) {
-        return false;
+  // Key <For> on stable string tileId[] so updating streams() never unmounts existing <MediaStreamVideo> nodes
+  const visibleVideoTileIds = createMemo<string[]>(
+    () => {
+      const map = streams();
+      const ids = Object.keys(map).filter((tileId) => {
+        if (tileId.endsWith(':voice')) return false;
+        const st = map[tileId];
+        const vTracks = st?.getVideoTracks?.();
+        if (!Array.isArray(vTracks) || vTracks.length === 0) {
+          return false;
+        }
+        if (vTracks.every((t) => t.readyState === 'ended')) {
+          return false;
+        }
+        return true;
+      });
+      if (props.kind === 'tile') {
+        const exact = ids.filter((id) => id === props.targetId);
+        return exact.length > 0 ? exact : ids.slice(0, 1);
       }
-      return true;
-    });
-    if (props.kind === 'tile') {
-      const exact = entries.filter(([id]) => id === props.targetId);
-      return exact.length > 0 ? exact : entries.slice(0, 1);
-    }
-    return entries;
-  });
+      return ids;
+    },
+    [],
+    {
+      equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]),
+    },
+  );
 
   const popoutTileCountAttr = createMemo(() => {
-    const n = visibleVideoStreams().length;
+    const n = visibleVideoTileIds().length;
     if (n <= 1) return '1';
     if (n === 2) return '2';
     if (n <= 4) return '4';
@@ -492,6 +556,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     if (!dmPeerAccepted()) return;
     const text = draft().trim();
     if (!text) return;
+    stickToBottom = true;
     if (followsActiveChannel()) {
       sendChildAction?.('send-msg', { text, channelId: effectiveChannelId() });
     } else {
@@ -527,7 +592,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
   const renderStageSurface = (inPart2 = false) => (
     <div class={`nt98-popout-media-wrap ${inPart2 ? 'is-in-part2' : ''}`}>
       <Show
-        when={visibleVideoStreams().length > 0}
+        when={visibleVideoTileIds().length > 0}
         fallback={
           <Show
             when={(props.kind === 'stage' || props.kind === 'part2') && snapshot().callActive}
@@ -650,21 +715,24 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
         }
       >
         <div
-          class={`nt98-popout-video-grid ${visibleVideoStreams().length === 1 ? 'is-single' : ''}`}
+          class={`nt98-popout-video-grid ${visibleVideoTileIds().length === 1 ? 'is-single' : ''}`}
           data-tile-count={popoutTileCountAttr()}
         >
-          <For each={visibleVideoStreams()}>
-            {([tileId, stream]) => (
-              <div class="nt98-popout-video-cell">
-                <MediaStreamVideo
-                  stream={stream}
-                  fit={fitMode()}
-                  muted={true}
-                  mirror={tileId === 'self:camera' && shouldMirrorCameraStream(stream)}
-                />
-                <span class="nt98-popout-tile-tag">{friendlyPopoutTileTag(tileId)}</span>
-              </div>
-            )}
+          <For each={visibleVideoTileIds()}>
+            {(tileId) => {
+              const stream = () => streams()[tileId] ?? null;
+              return (
+                <div class="nt98-popout-video-cell" data-tile-id={tileId}>
+                  <MediaStreamVideo
+                    stream={stream()}
+                    fit={fitMode()}
+                    muted={true}
+                    mirror={tileId === 'self:camera' && shouldMirrorCameraStream(stream())}
+                  />
+                  <span class="nt98-popout-tile-tag">{friendlyPopoutTileTag(tileId)}</span>
+                </div>
+              );
+            }}
           </For>
         </div>
       </Show>
@@ -799,7 +867,14 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
         }}
       />
 
-      <div ref={logScrollRef} class="nt98-historic-log win98-inset">
+      <div
+        ref={logScrollRef}
+        class="nt98-historic-log win98-inset"
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stickToBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 64;
+        }}
+      >
         <For each={chatMessages()}>
           {(msg, idx) => (
             <div
@@ -1222,6 +1297,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
             type="button"
             class={`win98-btn nt98-popout-btn ${pinned() ? 'win98-btn-primary is-active' : ''}`}
             aria-pressed={pinned()}
+            aria-label={pinned() ? 'Unpin Always On Top' : 'Pin Always On Top'}
             onClick={togglePin}
             data-tip-title="Pin Always On Top"
             data-tip="Keep this popped-out window above games and all other desktop windows."
@@ -1238,6 +1314,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
             type="button"
             class={`win98-btn nt98-popout-btn ${ghostBar() ? 'win98-btn-amber is-active' : ''}`}
             aria-pressed={ghostBar()}
+            aria-label={ghostBar() ? 'Disable Ghost Bar Mode' : 'Enable Ghost Bar Mode'}
             onClick={toggleGhost}
             data-tip-title="Ghost Bar Mode"
             data-tip="When enabled, this top bar fades to near-invisible (4% opacity) until you hover the window."
@@ -1627,6 +1704,12 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
           aria-hidden="true"
           data-tip-title="Resize Window"
           data-tip="Drag any edge or corner to resize this pop-out window."
+          onPointerDown={(e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            void ipcStartResizeDragging('SouthEast');
+          }}
         />
       </Show>
       <Win98Tooltip />

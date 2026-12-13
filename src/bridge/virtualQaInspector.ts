@@ -3227,6 +3227,19 @@ async function probeLiveForgedAcceptAndDmCallDisconnect(
 
         const malloryDmSecret = relay.generateWorkspaceSecretB64Url();
         const malloryInboxSecret = relay.generateWorkspaceSecretB64Url();
+        const mallorySeedHex = relay.toHex(relay.randomBytes(32));
+        const malloryIdentity = await social.deriveLocalIdentityBundle(mallorySeedHex);
+        (
+          mallory as unknown as {
+            setIdentityBundle?: (b: unknown) => void;
+            setIdentitySeed?: (s: string) => void;
+          }
+        ).setIdentityBundle?.(malloryIdentity);
+        (
+          mallory as unknown as {
+            setIdentitySeed?: (s: string) => void;
+          }
+        ).setIdentitySeed?.(mallorySeedHex);
         const dmId = social.canonicalDmChannelId(myHandle, malloryHandle);
         const dmCtrl = relay.workspaceControlGroupId(dmId);
 
@@ -3242,7 +3255,44 @@ async function probeLiveForgedAcceptAndDmCallDisconnect(
         if (!mLive) return 'mallory test client failed to go live';
         await sleep(200);
 
-        // 1) Forged unsolicited `action: 'accept'` from unknown stranger MUST be rejected
+        // 1a) Unsigned `action: 'request'` MUST be rejected (mandatory Ed25519 signature gate)
+        await mallory.sendControlMessage(myInboxCtrl, {
+          _ctrl: 'friend_handshake',
+          action: 'request',
+          from: malloryHandle,
+          to: myHandle,
+          displayName: 'Mallory Unsigned',
+          avatarColor: '#ff3333',
+          dmChannelId: dmId,
+          dmSecretB64Url: malloryDmSecret,
+          inboxSecretB64Url: malloryInboxSecret,
+          relayUrl,
+          ts: Date.now(),
+        } as unknown as Parameters<RelayClient['sendControlMessage']>[1]);
+        await sleep(200);
+        if (store.getFriendshipStatus(malloryHandle) !== 'none') {
+          failures.push(
+            `unsigned friend_handshake(request) was not rejected (status=${store.getFriendshipStatus(malloryHandle)})`,
+          );
+        }
+
+        // 1b) Signed unsolicited `action: 'accept'` from unknown stranger MUST STILL be rejected
+        const acceptTs = Date.now();
+        const acceptSigHex = malloryIdentity.signBytes
+          ? relay.toHex(
+              await malloryIdentity.signBytes(
+                social.buildFriendHandshakeBindingBytes({
+                  from: malloryHandle,
+                  to: myHandle,
+                  dmChannelId: dmId,
+                  publicKeyHex: malloryIdentity.publicKeyHex,
+                  dhPublicKeyHex: malloryIdentity.dhPublicKeyHex,
+                  dmSecretB64Url: malloryDmSecret,
+                  ts: acceptTs,
+                }),
+              ),
+            )
+          : '';
         await mallory.sendControlMessage(myInboxCtrl, {
           _ctrl: 'friend_handshake',
           action: 'accept',
@@ -3252,16 +3302,48 @@ async function probeLiveForgedAcceptAndDmCallDisconnect(
           avatarColor: '#ff3333',
           dmChannelId: dmId,
           dmSecretB64Url: malloryDmSecret,
+          publicKeyHex: malloryIdentity.publicKeyHex,
+          dhPublicKeyHex: malloryIdentity.dhPublicKeyHex,
+          signatureHex: acceptSigHex,
           inboxSecretB64Url: malloryInboxSecret,
           relayUrl,
-          ts: Date.now(),
+          ts: acceptTs,
         } as unknown as Parameters<RelayClient['sendControlMessage']>[1]);
         await sleep(250);
         if (store.isFriendAccepted(malloryHandle) || store.getFriendshipStatus(malloryHandle) === 'accepted') {
           failures.push(`forged unsolicited friend_handshake(accept) bypassed friend gate (status=${store.getFriendshipStatus(malloryHandle)})`);
         }
 
-        // 2) Valid `action: 'request'` lands in `pending_incoming` (still not accepted)
+        // 2) Valid Ed25519-signed `action: 'request'` lands in `pending_incoming` (still not accepted)
+        const reqTs = Date.now();
+        const myDhPub =
+          store.userProfile().dhPublicKeyHex ||
+          (myInvite as { dhPublicKeyHex?: string }).dhPublicKeyHex;
+        const reqDmSecret = myDhPub
+          ? await malloryIdentity.derivePairwiseDmSecretB64Url(
+              myDhPub,
+              `nt98-pairwise-dm-v1:${dmId}`,
+            )
+          : malloryDmSecret;
+        mallory.setWorkspaceSecret(dmId, reqDmSecret);
+        mallory.registerGroup(dmId, 1, dmId);
+        mallory.registerGroup(dmCtrl, 1, dmId);
+        await mallory.flushSubscription().catch(() => false);
+        const reqSigHex = malloryIdentity.signBytes
+          ? relay.toHex(
+              await malloryIdentity.signBytes(
+                social.buildFriendHandshakeBindingBytes({
+                  from: malloryHandle,
+                  to: myHandle,
+                  dmChannelId: dmId,
+                  publicKeyHex: malloryIdentity.publicKeyHex,
+                  dhPublicKeyHex: malloryIdentity.dhPublicKeyHex,
+                  dmSecretB64Url: reqDmSecret,
+                  ts: reqTs,
+                }),
+              ),
+            )
+          : '';
         await mallory.sendControlMessage(myInboxCtrl, {
           _ctrl: 'friend_handshake',
           action: 'request',
@@ -3270,10 +3352,13 @@ async function probeLiveForgedAcceptAndDmCallDisconnect(
           displayName: 'Mallory Peer',
           avatarColor: '#4a9eff',
           dmChannelId: dmId,
-          dmSecretB64Url: malloryDmSecret,
+          dmSecretB64Url: reqDmSecret,
+          publicKeyHex: malloryIdentity.publicKeyHex,
+          dhPublicKeyHex: malloryIdentity.dhPublicKeyHex,
+          signatureHex: reqSigHex,
           inboxSecretB64Url: malloryInboxSecret,
           relayUrl,
-          ts: Date.now(),
+          ts: reqTs,
         } as unknown as Parameters<RelayClient['sendControlMessage']>[1]);
         const gotReq = await waitFor(
           () => store.getFriendshipStatus(malloryHandle) === 'pending_incoming',
@@ -4126,7 +4211,11 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
         for (const [k, want] of Object.entries(seededEntries)) {
           if (k === vault.VAULT_SAVED_AT_STORAGE_KEY) continue;
           const got = localStorage.getItem(k);
-          if (k === 'nt98.profile.v3' && vault.isAndroidInMemorySeedMode() && got !== null) {
+          const redactionActive =
+            typeof vault.isNativeVaultSeedRedactionActive === 'function'
+              ? vault.isNativeVaultSeedRedactionActive()
+              : vault.isAndroidInMemorySeedMode();
+          if (k === 'nt98.profile.v3' && redactionActive && got !== null) {
             try {
               const wantObj = JSON.parse(want) as Record<string, unknown>;
               const gotObj = JSON.parse(got) as Record<string, unknown>;
@@ -4347,6 +4436,202 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
         } else if (g.window) {
           if (prevAndroidWin === undefined) delete g.window.__NT98_ANDROID__;
           else g.window.__NT98_ANDROID__ = prevAndroidWin;
+        }
+        restoreStorage(snap);
+        if (store) {
+          await store.rehydrateStoreFromStorage();
+        }
+      }
+      return failures;
+    },
+  );
+
+  // 3c) Second-Device Transfer (#rk= routing, non-throwing tryParse, Ed25519 outer sig) + Desktop/Android seed redaction & watermark clobber recovery
+  await col.run(
+    'second-device-transfer-and-seed-hygiene',
+    'identity',
+    'Second-Device Transfer (#rk= secret route, non-throwing tryParse, Ed25519 outer sig tamper reject) + Desktop Tauri seed redaction & watermark-clobber recovery',
+    'blocker',
+    async () => {
+      if (typeof localStorage === 'undefined') return { skip: 'localStorage unavailable' };
+      const snap = snapshotStorage();
+      const failures: string[] = [];
+      const g = globalThis as unknown as {
+        __NT98_ANDROID__?: Record<string, unknown>;
+        __NT98_ANDROID_VAULT_SEED_JSON__?: string;
+        window?: Record<string, unknown>;
+      };
+      const prevAndroidGlobal = g.__NT98_ANDROID__;
+      const createdTempWindow = typeof g.window === 'undefined';
+      const prevWinTauri = g.window?.__TAURI_INTERNALS__;
+      const prevWinAndroid = g.window?.__NT98_ANDROID__;
+      try {
+        // (1) Non-throwing tryParseSecondDevicePairUri / tryParseSecondDeviceTransferUri
+        if (vault.tryParseSecondDevicePairUri('') !== null || vault.tryParseSecondDevicePairUri('not-a-uri') !== null) {
+          failures.push('tryParseSecondDevicePairUri did not return null on empty/invalid input');
+        }
+        if (
+          vault.tryParseSecondDeviceTransferUri('') !== null ||
+          vault.tryParseSecondDeviceTransferUri('not-a-bundle') !== null
+        ) {
+          failures.push('tryParseSecondDeviceTransferUri did not return null on empty/invalid input');
+        }
+
+        // (2) #rk= secret routing + Ed25519 outer transcript signature + tamper rejection
+        const senderSeedHex = '42'.repeat(32);
+        localStorage.setItem(
+          'nt98.profile.v3',
+          JSON.stringify({
+            userId: 'u_pair_qa',
+            handle: 'qapairdevice',
+            displayName: 'QA Pair Device',
+            secretSeedHex: senderSeedHex,
+            avatarColor: '#2bd968',
+          }),
+        );
+        localStorage.setItem('nt98.enc_hist.v4:ch-pair-qa', 'enc-pair-history-qa');
+
+        const { pairUri, offer } = await vault.createSecondDevicePairOffer({
+          relayUrl: 'https://relay.agora98.workers.dev',
+          deviceLabel: 'QA Tablet',
+        });
+        if (!pairUri.includes('#rk=')) {
+          failures.push('createSecondDevicePairOffer did not mint #rk= secret fragment');
+        }
+        if (offer.relayGroupId === `nt98-pair:${offer.pairId}`) {
+          failures.push('offer.relayGroupId leaked raw public pairId instead of #rk=-derived group tag');
+        }
+        const parsedPair = vault.tryParseSecondDevicePairUri(pairUri);
+        if (!parsedPair || !parsedPair.routingKeyB64Url || parsedPair.relayGroupId !== offer.relayGroupId) {
+          failures.push('tryParseSecondDevicePairUri failed to parse #rk= routing key & derived relayGroupId');
+        }
+
+        const bundle = await vault.fulfillSecondDevicePairOffer(pairUri);
+        const parsedXfer = vault.tryParseSecondDeviceTransferUri(bundle.xferUri);
+        if (!parsedXfer || !parsedXfer.sigHex || !parsedXfer.senderPubHex) {
+          failures.push('fulfillSecondDevicePairOffer did not produce Ed25519-signed envelope');
+        } else {
+          // Tamper with outer Ed25519 signature -> MUST fail closed without mutating storage
+          const flippedSig =
+            (parsedXfer.sigHex[0] === '0' ? 'f' : '0') + parsedXfer.sigHex.slice(1);
+          const forgedJson = JSON.stringify({ ...parsedXfer, sigHex: flippedSig });
+          const forgedRes = await vault.completeSecondDevicePairReceive(offer, forgedJson, {
+            applyToStorage: false,
+            syncNativeVault: false,
+          });
+          if (forgedRes.ok) {
+            failures.push('completeSecondDevicePairReceive accepted tampered Ed25519 outer signature');
+          }
+        }
+
+        localStorage.clear();
+        const goodReceive = await vault.completeSecondDevicePairReceive(offer, bundle.xferUri, {
+          syncNativeVault: false,
+        });
+        if (!goodReceive.ok || goodReceive.handle !== 'qapairdevice') {
+          failures.push(`valid Second-Device Transfer failed: ${goodReceive.error ?? 'unknown'}`);
+        }
+        if (localStorage.getItem('nt98.enc_hist.v4:ch-pair-qa') !== 'enc-pair-history-qa') {
+          failures.push('Second-Device Transfer failed to restore dynamic nt98.enc_hist.v4:* key');
+        }
+
+        // (3) Desktop Tauri native vault write scrubs plaintext secretSeedHex from localStorage
+        let tauriVaultDisk = '';
+        const mockTauri = {
+          invoke: async (cmd: string, args?: Record<string, unknown>) => {
+            if (cmd === 'write_native_identity_vault') {
+              tauriVaultDisk = String(args?.payloadJson ?? '');
+              return true;
+            }
+            if (cmd === 'read_native_identity_vault') {
+              return tauriVaultDisk;
+            }
+            return null;
+          },
+        };
+        delete g.__NT98_ANDROID__;
+        if (createdTempWindow) {
+          g.window = {
+            __TAURI_INTERNALS__: mockTauri,
+            dispatchEvent: () => true,
+            addEventListener: () => undefined,
+            removeEventListener: () => undefined,
+          };
+        } else if (g.window) {
+          delete g.window.__NT98_ANDROID__;
+          g.window.__TAURI_INTERNALS__ = mockTauri;
+        }
+        localStorage.setItem(
+          'nt98.profile.v3',
+          JSON.stringify({
+            userId: 'u_desktop_redact',
+            handle: 'qadesktopredact',
+            displayName: 'QA Desktop Redact',
+            secretSeedHex: senderSeedHex,
+          }),
+        );
+        const tauriSync = await vault.syncToNativeVaultNow({ allowLabSession: true, force: true });
+        const afterDesktopRaw = localStorage.getItem('nt98.profile.v3') ?? '';
+        if (!tauriSync.ok || tauriSync.target !== 'tauri') {
+          failures.push('Desktop Tauri syncToNativeVaultNow did not target tauri IPC');
+        } else if (afterDesktopRaw.includes(senderSeedHex)) {
+          failures.push('Desktop Tauri localStorage retained plaintext secretSeedHex after native vault sync');
+        }
+
+        // (4) Wiping __NT98_ANDROID_VAULT_SEED_JSON__ & DOCUMENT_START watermark-clobber recovery
+        const clobberVaultJson = JSON.stringify({
+          format: 'agora98-native-vault-v1',
+          version: 1,
+          appVersion: '0.5.4',
+          savedAtMs: 7777,
+          handle: 'qaclobberrecovered',
+          userId: 'u_clobber',
+          entries: {
+            'nt98.profile.v3': JSON.stringify({
+              userId: 'u_clobber',
+              handle: 'qaclobberrecovered',
+              displayName: 'Clobber Recovered',
+              secretSeedHex: '99'.repeat(32),
+            }),
+            'nt98.enc_hist.v4:ch-clobber': 'enc-clobber-ok',
+            'nt98.vault_saved_at_ms': '7777',
+          },
+        });
+        const mockAndroid = {
+          readIdentityVaultJson: () => clobberVaultJson,
+          writeIdentityVaultJson: () => true,
+        };
+        g.__NT98_ANDROID__ = mockAndroid;
+        if (g.window) {
+          delete g.window.__TAURI_INTERNALS__;
+          g.window.__NT98_ANDROID__ = mockAndroid;
+          g.window.__NT98_ANDROID_VAULT_SEED_JSON__ = clobberVaultJson;
+        }
+        // Simulate buggy pre-clobbered watermark (savedAt=7777 == vault 7777) while localStorage still holds stale profile
+        localStorage.clear();
+        localStorage.setItem(
+          'nt98.profile.v3',
+          JSON.stringify({ userId: 'u_clobber', handle: 'qastalebeforeclobber' }),
+        );
+        localStorage.setItem('nt98.vault_saved_at_ms', '7777');
+        const clobberHeal = vault.restoreFromNativeVaultSync({ allowLabSession: true });
+        if (!clobberHeal.restored || clobberHeal.handle !== 'qaclobberrecovered') {
+          failures.push('restoreFromNativeVaultSync failed to recover when watermark was pre-clobbered to vaultSavedAt');
+        }
+        if (g.window && '__NT98_ANDROID_VAULT_SEED_JSON__' in g.window) {
+          failures.push('window.__NT98_ANDROID_VAULT_SEED_JSON__ was not wiped after hydration');
+        }
+      } finally {
+        if (prevAndroidGlobal === undefined) delete g.__NT98_ANDROID__;
+        else g.__NT98_ANDROID__ = prevAndroidGlobal;
+        if (createdTempWindow) {
+          delete g.window;
+        } else if (g.window) {
+          if (prevWinTauri === undefined) delete g.window.__TAURI_INTERNALS__;
+          else g.window.__TAURI_INTERNALS__ = prevWinTauri;
+          if (prevWinAndroid === undefined) delete g.window.__NT98_ANDROID__;
+          else g.window.__NT98_ANDROID__ = prevWinAndroid;
+          delete g.window.__NT98_ANDROID_VAULT_SEED_JSON__;
         }
         restoreStorage(snap);
         if (store) {

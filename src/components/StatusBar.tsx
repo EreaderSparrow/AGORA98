@@ -195,14 +195,31 @@ export const StatusBar: Component = () => {
     };
 
     let ro: ResizeObserver | null = null;
+    const observedTargets = new Set<HTMLElement>();
     const refreshObservedTargets = () => {
       if (!ro || typeof document === 'undefined') return;
-      ro.disconnect();
-      if (footerRef) ro.observe(footerRef);
-      const targets = document.querySelectorAll<HTMLElement>(
+      const nextTargets = new Set<HTMLElement>();
+      if (footerRef) nextTargets.add(footerRef);
+      const queried = document.querySelectorAll<HTMLElement>(
         '.nt98-desktop-body, .nt98-guild-rail, .nt98-workspace, [data-workspace-part], .nt98-dock-left, .nt98-dock-center, .nt98-dock-right',
       );
-      targets.forEach((el) => ro?.observe(el));
+      queried.forEach((el) => nextTargets.add(el));
+      let changed = false;
+      for (const el of observedTargets) {
+        if (!nextTargets.has(el)) {
+          ro.unobserve(el);
+          observedTargets.delete(el);
+          changed = true;
+        }
+      }
+      for (const el of nextTargets) {
+        if (!observedTargets.has(el)) {
+          ro.observe(el);
+          observedTargets.add(el);
+          changed = true;
+        }
+      }
+      if (changed) scheduleMeasure();
     };
 
     if (typeof ResizeObserver !== 'undefined') {
@@ -215,15 +232,36 @@ export const StatusBar: Component = () => {
     let mo: MutationObserver | null = null;
     if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
       const workspaceEl = document.querySelector('.nt98-desktop-body') ?? document.body;
-      mo = new MutationObserver(() => {
-        refreshObservedTargets();
-        scheduleMeasure();
+      mo = new MutationObserver((records) => {
+        let structuralChange = false;
+        for (const rec of records) {
+          if (rec.type === 'attributes') {
+            structuralChange = true;
+            break;
+          }
+          if (rec.type === 'childList') {
+            const target = rec.target as HTMLElement | null;
+            if (
+              target &&
+              (target.classList?.contains('nt98-desktop-body') ||
+                target.classList?.contains('nt98-workspace') ||
+                target.classList?.contains('nt98-home-hub'))
+            ) {
+              structuralChange = true;
+              break;
+            }
+          }
+        }
+        if (structuralChange) {
+          refreshObservedTargets();
+          scheduleMeasure();
+        }
       });
       mo.observe(workspaceEl, {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['data-column-order', 'data-workspace-part', 'class'],
+        attributeFilter: ['data-column-order', 'data-workspace-part'],
       });
     }
 

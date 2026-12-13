@@ -23,6 +23,7 @@
 import {
   type Component,
   For,
+  Show,
   createEffect,
   createMemo,
   createSignal,
@@ -290,18 +291,28 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
           return;
         }
         attempts += 1;
-        if (attempts > 40) return;
-        if (typeof requestAnimationFrame === 'function') {
+        if (attempts <= 40 && typeof requestAnimationFrame === 'function') {
           rafId = requestAnimationFrame(pollConnect);
-        } else {
-          timerId = globalThis.setTimeout(pollConnect, 16);
+        } else if (attempts <= 100) {
+          timerId = globalThis.setTimeout(pollConnect, 250);
         }
       };
+      const onVisibilityCheck = () => {
+        if (!cancelled && el.isConnected) {
+          setDomConnected(true);
+        }
+      };
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisibilityCheck);
+      }
       queueMicrotask(pollConnect);
       onCleanup(() => {
         cancelled = true;
         if (rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
         if (timerId !== undefined) globalThis.clearTimeout(timerId);
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', onVisibilityCheck);
+        }
       });
       return;
     }
@@ -329,10 +340,13 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
     if (!raw) return;
 
     const cleanups: Array<() => void> = [];
+    const wiredUnmuteTracks = new WeakSet<MediaStreamTrack>();
 
     // Track-unmute listeners: WebRTC & macOS AVCaptureSession video tracks fire `unmute` when the first frame arrives
     const wireVideoTrackUnmute = () => {
       for (const vt of raw.getVideoTracks?.() ?? []) {
+        if (wiredUnmuteTracks.has(vt)) continue;
+        wiredUnmuteTracks.add(vt);
         const onUnmute = () => {
           armFirstFrameCallback(el);
           tryPlay();
@@ -344,9 +358,10 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
     };
     wireVideoTrackUnmute();
 
-    // Late-arriving tracks (WebRTC renegotiation) update audioTrackCount & refresh pure-video wrapper if needed
+    // Late-arriving tracks (WebRTC renegotiation) update audioTrackCount, wire unmute, & refresh pure-video wrapper
     const onTrackChange = () => {
       setAudioTrackCount(raw.getAudioTracks?.().length ?? 0);
+      wireVideoTrackUnmute();
       applyBoundStream();
       if (!effectiveMuted()) {
         setAutoplayForcedMute(false);
@@ -728,7 +743,6 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
       const st = audioPlaybackStream();
       if (st) {
         ensureLocalSinkBoostGraph(st);
-        return;
       }
     }
 
@@ -926,33 +940,74 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
   });
 
   return (
-    <audio
-      ref={setAudioEl}
-      class="nt98-remote-audio-sink"
-      autoplay
-      muted={
-        Boolean(deviceState().speakerDeafened) ||
-        peerGainSpec().muted ||
-        externallyPumped() ||
-        localGraphRunning()
-      }
-      data-tile-id={props.tileId}
-      aria-hidden="true"
-      onLoadedMetadata={tryPlay}
-    />
+    <>
+      <audio
+        ref={setAudioEl}
+        class="nt98-remote-audio-sink"
+        autoplay
+        muted={
+          Boolean(deviceState().speakerDeafened) ||
+          peerGainSpec().muted ||
+          externallyPumped() ||
+          localGraphRunning()
+        }
+        data-tile-id={props.tileId}
+        aria-hidden="true"
+        onLoadedMetadata={tryPlay}
+      />
+      <Show when={needsGestureUnlock()}>
+        <button
+          type="button"
+          class="win98-btn win98-btn-primary nt98-audio-unlock-cta"
+          data-testid={`nt98-audio-unlock-${props.tileId}`}
+          role="alert"
+          aria-label="Click to unlock remote call audio playback"
+          onClick={() => {
+            setNeedsGestureUnlock(false);
+            tryPlay();
+          }}
+        >
+          Click to Unlock Call Audio
+        </button>
+      </Show>
+    </>
   );
 };
 
 export const RemoteVoiceAudioSinks: Component = () => {
+  const [streamTracksRev, setStreamTracksRev] = createSignal(0);
+
+  // Subscribe to dynamic addtrack / removetrack on remote streams so late-arriving screen-share audio mounts immediately
+  createEffect(() => {
+    const entries = remoteMediaStreams();
+    const cleanups: Array<() => void> = [];
+    for (const entry of entries) {
+      const st = entry.stream;
+      if (!st || typeof st.addEventListener !== 'function') continue;
+      const bump = () => setStreamTracksRev((n) => n + 1);
+      st.addEventListener('addtrack', bump);
+      st.addEventListener('removetrack', bump);
+      cleanups.push(() => {
+        st.removeEventListener('addtrack', bump);
+        st.removeEventListener('removetrack', bump);
+      });
+    }
+    onCleanup(() => {
+      for (const fn of cleanups) fn();
+    });
+  });
+
   const voiceTileIds = createMemo<string[]>(
-    () =>
-      remoteMediaStreams()
+    () => {
+      void streamTracksRev();
+      return remoteMediaStreams()
         .filter(
           (e) =>
             e.kind === 'voice' ||
             (e.kind === 'screen' && (e.stream?.getAudioTracks?.().length ?? 0) > 0),
         )
-        .map((e) => e.tileId),
+        .map((e) => e.tileId);
+    },
     [],
     {
       equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]),
@@ -960,7 +1015,7 @@ export const RemoteVoiceAudioSinks: Component = () => {
   );
 
   return (
-    <div class="nt98-remote-audio-host" aria-hidden="true">
+    <div class="nt98-remote-audio-host">
       <For each={voiceTileIds()}>{(tileId) => <RemoteVoiceAudioSink tileId={tileId} />}</For>
     </div>
   );

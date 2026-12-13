@@ -94,13 +94,21 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
     });
   });
 
-  // Auto-scroll Historic Console Log & re-observe rows when messages or ephemeral transfers update
+  // Auto-scroll Historic Console Log only when user is near the bottom (or switching channels) — never hijack history reading
+  let stickToBottom = true;
+  let lastScrollChannelId = '';
   createEffect(() => {
+    const chId = activeChannel().id;
     const count = activeChannelMessages().length;
     const transferCount = ephemeralTransfers().length;
+    if (chId !== lastScrollChannelId) {
+      lastScrollChannelId = chId;
+      stickToBottom = true;
+    }
     if ((count >= 0 || transferCount >= 0) && logScrollRef) {
+      const shouldScroll = stickToBottom;
       queueMicrotask(() => {
-        if (logScrollRef) {
+        if (logScrollRef && shouldScroll) {
           logScrollRef.scrollTop = logScrollRef.scrollHeight;
         }
         receiptObserver.reobserveAll();
@@ -342,6 +350,10 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
         role="log"
         aria-live="polite"
         aria-label="Encrypted Chat History"
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stickToBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 72;
+        }}
       >
         <div class="nt98-log-motd">
           <strong>{isDm() ? activeChannel().name : `#${activeChannel().name}`}</strong> —{' '}

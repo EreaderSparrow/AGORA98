@@ -1486,7 +1486,9 @@ export const HomeHubView: Component = () => {
         style={{ display: 'none' }}
         onChange={(e) => {
           const f = e.currentTarget.files?.[0];
-          if (f) void seedRealLocalFile(f);
+          const dmThread = activeDmThread();
+          const dmAllowed = !isDmConversationActive() || Boolean(dmThread && isFriendAccepted(dmThread.peerHandle));
+          if (f && dmAllowed) void seedRealLocalFile(f);
           e.currentTarget.value = '';
         }}
       />

@@ -11,6 +11,7 @@ import {
 import { ipcMinimizeWindow, ipcQuitApplication } from '../bridge/tauriIpc';
 import {
   activeChannel,
+  activeDmId,
   activeNavMode,
   activeServer,
   applyLayoutPreset,
@@ -20,6 +21,7 @@ import {
   cryptoModalOpen,
   deleteOrLeaveServer,
   deviceState,
+  dmThreadsAll,
   exportIdentityBackupJson,
   gettingStartedModalOpen,
   hangUpCall,
@@ -270,7 +272,13 @@ export const MenuBar: Component = () => {
           const curIdx = MENU_ORDER.indexOf(openMenu()!);
           const nextIdx =
             (curIdx + (e.key === 'ArrowRight' ? 1 : -1) + MENU_ORDER.length) % MENU_ORDER.length;
-          setOpenMenu(MENU_ORDER[nextIdx]);
+          const nextKey = MENU_ORDER[nextIdx];
+          setOpenMenu(nextKey);
+          queueMicrotask(() => {
+            menubarRef
+              ?.querySelector<HTMLButtonElement>(`[data-menu-key="${nextKey}"]`)
+              ?.focus();
+          });
           return;
         }
         if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -299,7 +307,7 @@ export const MenuBar: Component = () => {
       }
 
       const mod = isMacPlatform ? e.metaKey : e.ctrlKey;
-      if (mod && !e.altKey) {
+      if (mod && !e.altKey && !isEditableElement(e.target)) {
         const lower = e.key.toLowerCase();
         if (lower === 'o') {
           e.preventDefault();
@@ -316,7 +324,7 @@ export const MenuBar: Component = () => {
         }
       }
 
-      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && !isEditableElement(e.target)) {
         if (e.key === 'F1') {
           e.preventDefault();
           setOpenMenu(null);
@@ -706,7 +714,9 @@ export const MenuBar: Component = () => {
                       void popOutPanelToOsWindow(
                         'part1',
                         'main',
-                        `AGORA98 ${activeServer().name || 'Channels & Controls'}`,
+                        activeNavMode() === 'home'
+                          ? 'AGORA98 Home & Controls'
+                          : `AGORA98 ${activeServer().name || 'Channels & Controls'}`,
                       ),
                     )
                   }
@@ -723,6 +733,20 @@ export const MenuBar: Component = () => {
                   tip="Detach both Chat and Voice/Video together in one OS window."
                   onSelect={() =>
                     closeAndRun(() => {
+                      if (activeNavMode() === 'home') {
+                        const dmId = activeDmId();
+                        const dm = dmId ? dmThreadsAll().find((t) => t.id === dmId) : undefined;
+                        if (!dm) {
+                          setHoverStatusHint('Open a DM or switch to a server before popping out chat.');
+                          return;
+                        }
+                        void popOutPanelToOsWindow(
+                          'part2',
+                          dm.id,
+                          `AGORA98 @${dm.peerHandle} + Voice/Video`,
+                        );
+                        return;
+                      }
                       const ch = activeChannel();
                       const label = ch.id.startsWith('dm:') ? ch.name : `#${ch.name || 'chat'}`;
                       void popOutPanelToOsWindow(
@@ -745,6 +769,16 @@ export const MenuBar: Component = () => {
                   tip="Detach just the active channel or private DM chat into its own OS window."
                   onSelect={() =>
                     closeAndRun(() => {
+                      if (activeNavMode() === 'home') {
+                        const dmId = activeDmId();
+                        const dm = dmId ? dmThreadsAll().find((t) => t.id === dmId) : undefined;
+                        if (!dm) {
+                          setHoverStatusHint('Open a DM or switch to a server before popping out chat.');
+                          return;
+                        }
+                        void popOutPanelToOsWindow('chat', dm.id, `AGORA98 @${dm.peerHandle}`);
+                        return;
+                      }
                       const ch = activeChannel();
                       const label = ch.id.startsWith('dm:') ? ch.name : `#${ch.name || 'chat'}`;
                       void popOutPanelToOsWindow('chat', ch.id || 'general', `AGORA98 ${label}`);
@@ -778,13 +812,27 @@ export const MenuBar: Component = () => {
                   tipTitle="Pop Out Part 3"
                   tip="Detach Members & P2P File Share into its own OS window."
                   onSelect={() =>
-                    closeAndRun(() =>
+                    closeAndRun(() => {
+                      if (activeNavMode() === 'home') {
+                        const dmId = activeDmId();
+                        const dm = dmId ? dmThreadsAll().find((t) => t.id === dmId) : undefined;
+                        if (!dm) {
+                          setHoverStatusHint('Open a DM or switch to a server before popping out Members & Files.');
+                          return;
+                        }
+                        void popOutPanelToOsWindow(
+                          'part3',
+                          dm.id,
+                          `AGORA98 @${dm.peerHandle} Files`,
+                        );
+                        return;
+                      }
                       void popOutPanelToOsWindow(
                         'part3',
                         activeChannel()?.id || 'files',
                         'AGORA98 Members & P2P Files',
-                      ),
-                    )
+                      );
+                    })
                   }
                 />
                 <Show when={poppedOutWindows().length > 0}>

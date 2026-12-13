@@ -59,6 +59,8 @@ function queryVisibleZoneElement(zone: StatusBarZoneId): HTMLElement | null {
     document.querySelectorAll<HTMLElement>(`.nt98-workspace [data-workspace-part="${zone}"]`),
   );
   for (const el of candidates) {
+    // Collapsed 20px expander buttons should not collapse StatusBar telemetry into `%`
+    if (el.classList.contains('nt98-dock-expander')) continue;
     if (el.getBoundingClientRect().width > 0.5) {
       return el;
     }
@@ -347,7 +349,12 @@ export const StatusBar: Component = () => {
               class="win98-btn win98-btn-green nt98-tile-btn nt98-update-pill"
               data-testid="nt98-statusbar-update-install"
               aria-label={`Update v${updateCheckResult()?.latestVersion} Ready — Install`}
-              style={{ 'min-width': 0, 'max-width': '100%', padding: '1px 3px' }}
+              style={{
+                'min-width': 0,
+                'max-width': '100%',
+                padding: (seg()?.width ?? 56) >= 132 ? '1px 4px' : '0 2px',
+                'font-size': (seg()?.width ?? 56) >= 132 ? undefined : '0.58rem',
+              }}
               onClick={(e) => void handleInstallReadyUpdate(e)}
             >
               <span class="nt98-ellipsis">
@@ -457,7 +464,7 @@ export const StatusBar: Component = () => {
               class="nt98-ellipsis"
               style={{ 'font-size': '0.58rem', color: 'var(--nt98-ui-muted)' }}
             >
-              %
+              {scalePct()}%
             </span>
           }
         >

@@ -685,74 +685,20 @@ export class HardwareDeviceManager {
     }
 
     const ctx = createAudioContextSafe(Ctor);
-    await resumeAudioContextBounded(ctx);
-
     let sourceNode: AudioNode | null = null;
     const synthNodes: AudioScheduledSourceNode[] = [];
-
-    if (stream) {
-      sourceNode = ctx.createMediaStreamSource(stream);
-    } else {
-      // Explicit lab/autotest synthetic oscillator fallback (`allowFallback === true`)
-      const osc = ctx.createOscillator();
-      osc.type = 'sine';
-      osc.frequency.value = 261.63;
-      const lfo = ctx.createOscillator();
-      lfo.frequency.value = 1.8;
-      const lfoGain = ctx.createGain();
-      lfoGain.gain.value = 0.08;
-      const carrierGain = ctx.createGain();
-      carrierGain.gain.value = 0.1;
-      lfo.connect(lfoGain);
-      lfoGain.connect(carrierGain.gain);
-      osc.connect(carrierGain);
-      osc.start();
-      lfo.start();
-      synthNodes.push(osc, lfo);
-      sourceNode = carrierGain;
-    }
-
-    const gainNode = ctx.createGain();
-    gainNode.gain.value = clampNumber(gainPct, 0, 200, 100) / 100;
-
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 1024;
-    analyser.smoothingTimeConstant = 0.4;
-
-    sourceNode.connect(gainNode);
-    gainNode.connect(analyser);
-    if (loopback === true) {
-      analyser.connect(ctx.destination);
-    }
-
-    const timeData = new Float32Array(analyser.fftSize);
+    let gainNode: GainNode | null = null;
+    let analyser: AnalyserNode | null = null;
+    let timerId: ReturnType<typeof globalThis.setInterval> | null = null;
     let stopped = false;
 
-    const sampleMeter = () => {
-      if (stopped) return;
-      analyser.getFloatTimeDomainData(timeData);
-      let sumSq = 0;
-      let peak = 0;
-      for (let i = 0; i < timeData.length; i++) {
-        const s = timeData[i];
-        sumSq += s * s;
-        const a = Math.abs(s);
-        if (a > peak) peak = a;
-      }
-      const rms = Math.sqrt(sumSq / timeData.length);
-      // Scale cleanly to 0..100 for responsive retro VU metering
-      const rmsPct = Math.min(100, Math.round(Math.min(1, rms * 2.4) * 100));
-      const peakPct = Math.min(100, Math.round(Math.min(1, peak * 1.15) * 100));
-      onLevel(rmsPct, peakPct);
-    };
-
-    const timerId = window.setInterval(sampleMeter, 50); // 20 Hz callback
-    sampleMeter();
-
-    return () => {
+    const cleanup = (closeCtx = true) => {
       if (stopped) return;
       stopped = true;
-      window.clearInterval(timerId);
+      if (timerId !== null) {
+        globalThis.clearInterval(timerId);
+        timerId = null;
+      }
       for (const osc of synthNodes) {
         try {
           osc.stop();
@@ -762,8 +708,8 @@ export class HardwareDeviceManager {
       }
       try {
         sourceNode?.disconnect();
-        gainNode.disconnect();
-        analyser.disconnect();
+        gainNode?.disconnect();
+        analyser?.disconnect();
       } catch {
         // Ignore teardown races
       }
@@ -771,9 +717,79 @@ export class HardwareDeviceManager {
         for (const t of stream.getTracks()) t.stop();
         stream = null;
       }
-      void ctx.close().catch(() => undefined);
+      if (closeCtx) {
+        void ctx.close().catch(() => undefined);
+      }
       onLevel(0, 0);
     };
+
+    try {
+      await resumeAudioContextBounded(ctx);
+
+      if (stream) {
+        sourceNode = ctx.createMediaStreamSource(stream);
+      } else {
+        // Explicit lab/autotest synthetic oscillator fallback (`allowFallback === true`)
+        const osc = ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.value = 261.63;
+        const lfo = ctx.createOscillator();
+        lfo.frequency.value = 1.8;
+        const lfoGain = ctx.createGain();
+        lfoGain.gain.value = 0.08;
+        const carrierGain = ctx.createGain();
+        carrierGain.gain.value = 0.1;
+        lfo.connect(lfoGain);
+        lfoGain.connect(carrierGain.gain);
+        osc.connect(carrierGain);
+        osc.start();
+        lfo.start();
+        synthNodes.push(osc, lfo);
+        sourceNode = carrierGain;
+      }
+
+      gainNode = ctx.createGain();
+      gainNode.gain.value = clampNumber(gainPct, 0, 200, 100) / 100;
+
+      analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      analyser.smoothingTimeConstant = 0.4;
+
+      sourceNode.connect(gainNode);
+      gainNode.connect(analyser);
+      if (loopback === true) {
+        analyser.connect(ctx.destination);
+      }
+
+      const activeAnalyser = analyser;
+      const timeData = new Float32Array(activeAnalyser.fftSize);
+
+      const sampleMeter = () => {
+        if (stopped) return;
+        activeAnalyser.getFloatTimeDomainData(timeData);
+        let sumSq = 0;
+        let peak = 0;
+        for (let i = 0; i < timeData.length; i++) {
+          const s = timeData[i];
+          sumSq += s * s;
+          const a = Math.abs(s);
+          if (a > peak) peak = a;
+        }
+        const rms = Math.sqrt(sumSq / timeData.length);
+        // Scale cleanly to 0..100 for responsive retro VU metering
+        const rmsPct = Math.min(100, Math.round(Math.min(1, rms * 2.4) * 100));
+        const peakPct = Math.min(100, Math.round(Math.min(1, peak * 1.15) * 100));
+        onLevel(rmsPct, peakPct);
+      };
+
+      timerId = globalThis.setInterval(sampleMeter, 50); // 20 Hz callback
+      sampleMeter();
+    } catch (err) {
+      cleanup(true);
+      throw err;
+    }
+
+    return () => cleanup(true);
   }
 
   async playSpeakerTestTone(
@@ -790,104 +806,121 @@ export class HardwareDeviceManager {
     }
 
     const ctx = createAudioContextSafe(Ctor) as AudioContextWithSink;
-    await resumeAudioContextBounded(ctx);
-
-    const masterGain = ctx.createGain();
-    const scaledVolume = (clampNumber(volumePct, 0, 200, 100) / 100) * 0.24;
-    masterGain.gain.value = scaledVolume;
-
-    let sinkApplied = !speakerDeviceId || speakerDeviceId === 'default';
     let routedEl: HTMLAudioElement | null = null;
-    let detail = 'Played Win98 two-tone stereo chime (523.25 Hz -> 659.25 Hz)';
+    try {
+      await resumeAudioContextBounded(ctx);
 
-    if (!sinkApplied) {
-      if (typeof ctx.setSinkId === 'function') {
-        try {
-          await ctx.setSinkId(speakerDeviceId);
-          sinkApplied = true;
-          masterGain.connect(ctx.destination);
-          detail = `Played Win98 stereo chime on selected output device`;
-        } catch {
-          sinkApplied = false;
+      const masterGain = ctx.createGain();
+      const scaledVolume = (clampNumber(volumePct, 0, 200, 100) / 100) * 0.24;
+      masterGain.gain.value = scaledVolume;
+
+      let sinkApplied = !speakerDeviceId || speakerDeviceId === 'default';
+      let detail = 'Played Win98 two-tone stereo chime (523.25 Hz -> 659.25 Hz)';
+
+      if (!sinkApplied) {
+        if (typeof ctx.setSinkId === 'function') {
+          try {
+            await ctx.setSinkId(speakerDeviceId);
+            sinkApplied = true;
+            masterGain.connect(ctx.destination);
+            detail = `Played Win98 stereo chime on selected output device`;
+          } catch {
+            sinkApplied = false;
+          }
         }
-      }
 
-      if (!sinkApplied && typeof Audio !== 'undefined' && typeof ctx.createMediaStreamDestination === 'function') {
-        try {
-          const dest = ctx.createMediaStreamDestination();
-          masterGain.connect(dest);
-          const audioEl = new Audio();
-          audioEl.srcObject = dest.stream;
-          routedEl = audioEl;
-          sinkApplied = await this.applyOutputSink(audioEl, speakerDeviceId);
-          await audioEl.play().catch(() => undefined);
-          detail = sinkApplied
-            ? 'Played Win98 stereo chime via HTMLAudioElement output sink'
-            : 'Played Win98 stereo chime on system default output (browser restricted setSinkId)';
-        } catch {
+        if (!sinkApplied && typeof Audio !== 'undefined' && typeof ctx.createMediaStreamDestination === 'function') {
+          try {
+            const dest = ctx.createMediaStreamDestination();
+            masterGain.connect(dest);
+            const audioEl = new Audio();
+            audioEl.srcObject = dest.stream;
+            routedEl = audioEl;
+            sinkApplied = await this.applyOutputSink(audioEl, speakerDeviceId);
+            await audioEl.play().catch(() => undefined);
+            detail = sinkApplied
+              ? 'Played Win98 stereo chime via HTMLAudioElement output sink'
+              : 'Played Win98 stereo chime on system default output (browser restricted setSinkId)';
+          } catch {
+            masterGain.connect(ctx.destination);
+          }
+        } else if (!sinkApplied) {
           masterGain.connect(ctx.destination);
+          detail = 'Played Win98 stereo chime on system default output (setSinkId unsupported)';
         }
-      } else if (!sinkApplied) {
-        masterGain.connect(ctx.destination);
-        detail = 'Played Win98 stereo chime on system default output (setSinkId unsupported)';
-      }
-    } else {
-      masterGain.connect(ctx.destination);
-    }
-
-    // Crisp Win98 two-tone stereo chime: C5 (523.25 Hz) -> E5 (659.25 Hz)
-    const now = ctx.currentTime + 0.01;
-    const scheduleTone = (freq: number, startSec: number, durationSec: number, panVal: number) => {
-      const oscMain = ctx.createOscillator();
-      oscMain.type = 'triangle';
-      oscMain.frequency.setValueAtTime(freq, startSec);
-
-      const oscHarm = ctx.createOscillator();
-      oscHarm.type = 'sine';
-      oscHarm.frequency.setValueAtTime(freq * 2, startSec);
-
-      const harmGain = ctx.createGain();
-      harmGain.gain.setValueAtTime(0.18, startSec);
-
-      const env = ctx.createGain();
-      env.gain.setValueAtTime(0.0001, startSec);
-      env.gain.linearRampToValueAtTime(1.0, startSec + 0.01);
-      env.gain.exponentialRampToValueAtTime(0.0001, startSec + durationSec);
-
-      const panner = typeof ctx.createStereoPanner === 'function' ? ctx.createStereoPanner() : null;
-      if (panner) {
-        panner.pan.setValueAtTime(panVal, startSec);
-      }
-
-      oscMain.connect(env);
-      oscHarm.connect(harmGain);
-      harmGain.connect(env);
-
-      if (panner) {
-        env.connect(panner);
-        panner.connect(masterGain);
       } else {
-        env.connect(masterGain);
+        masterGain.connect(ctx.destination);
       }
 
-      oscMain.start(startSec);
-      oscHarm.start(startSec);
-      oscMain.stop(startSec + durationSec + 0.02);
-      oscHarm.stop(startSec + durationSec + 0.02);
-    };
+      // Crisp Win98 two-tone stereo chime: C5 (523.25 Hz) -> E5 (659.25 Hz)
+      const now = ctx.currentTime + 0.01;
+      const scheduleTone = (freq: number, startSec: number, durationSec: number, panVal: number) => {
+        const oscMain = ctx.createOscillator();
+        oscMain.type = 'triangle';
+        oscMain.frequency.setValueAtTime(freq, startSec);
 
-    scheduleTone(523.25, now, 0.19, -0.2);
-    scheduleTone(659.25, now + 0.14, 0.3, 0.2);
+        const oscHarm = ctx.createOscillator();
+        oscHarm.type = 'sine';
+        oscHarm.frequency.setValueAtTime(freq * 2, startSec);
 
-    window.setTimeout(() => {
+        const harmGain = ctx.createGain();
+        harmGain.gain.setValueAtTime(0.18, startSec);
+
+        const env = ctx.createGain();
+        env.gain.setValueAtTime(0.0001, startSec);
+        env.gain.linearRampToValueAtTime(1.0, startSec + 0.01);
+        env.gain.exponentialRampToValueAtTime(0.0001, startSec + durationSec);
+
+        const panner = typeof ctx.createStereoPanner === 'function' ? ctx.createStereoPanner() : null;
+        if (panner) {
+          panner.pan.setValueAtTime(panVal, startSec);
+        }
+
+        oscMain.connect(env);
+        oscHarm.connect(harmGain);
+        harmGain.connect(env);
+
+        if (panner) {
+          env.connect(panner);
+          panner.connect(masterGain);
+        } else {
+          env.connect(masterGain);
+        }
+
+        oscMain.start(startSec);
+        oscHarm.start(startSec);
+        oscMain.stop(startSec + durationSec + 0.02);
+        oscHarm.stop(startSec + durationSec + 0.02);
+      };
+
+      scheduleTone(523.25, now, 0.19, -0.2);
+      scheduleTone(659.25, now + 0.14, 0.3, 0.2);
+
+      globalThis.setTimeout(() => {
+        if (routedEl) {
+          routedEl.pause();
+          routedEl.srcObject = null;
+        }
+        void ctx.close().catch(() => undefined);
+      }, 560);
+
+      return { ok: true, sinkApplied, detail };
+    } catch (err) {
       if (routedEl) {
-        routedEl.pause();
-        routedEl.srcObject = null;
+        try {
+          routedEl.pause();
+          routedEl.srcObject = null;
+        } catch {
+          /* ignore */
+        }
       }
       void ctx.close().catch(() => undefined);
-    }, 560);
-
-    return { ok: true, sinkApplied, detail };
+      return {
+        ok: false,
+        sinkApplied: false,
+        detail: err instanceof Error ? err.message : 'Speaker test tone failed',
+      };
+    }
   }
 
   async startCameraPreview(
@@ -1252,6 +1285,13 @@ export class HardwareDeviceManager {
     if (!track) return () => undefined;
     let disposed = false;
     let recovering = false;
+    let currentTrack: MediaStreamTrack = track;
+    let currentPreferredId = preferredDeviceId;
+
+    const onTrackEnded = () => {
+      if (disposed) return;
+      void recoverToDefault();
+    };
 
     const recoverToDefault = async () => {
       if (disposed || recovering) return;
@@ -1273,11 +1313,27 @@ export class HardwareDeviceManager {
           stopStreamTracks(fallbackStream);
           return;
         }
+        const prevTrack = currentTrack;
+        const prevPreferredId = currentPreferredId ?? 'default';
+        prevTrack.removeEventListener?.('ended', onTrackEnded);
+        try {
+          if (prevTrack !== nextTrack && prevTrack.readyState !== 'ended') {
+            prevTrack.stop();
+          }
+        } catch {
+          /* ignore */
+        }
+        currentTrack = nextTrack;
+        const nextDevId =
+          typeof nextTrack.getSettings === 'function' ? nextTrack.getSettings().deviceId : undefined;
+        currentPreferredId = nextDevId || 'default';
+        nextTrack.addEventListener?.('ended', onTrackEnded);
+
         const fallbackLabel =
           nextTrack.label || (kind === 'audioinput' ? 'Default System Microphone' : 'Default System Camera');
         dispatchDeviceFallbackNotice(kind, fallbackLabel, {
           reason: 'device-unplugged',
-          previousDeviceId: preferredDeviceId ?? 'default',
+          previousDeviceId: prevPreferredId,
         });
         onRecovered?.(fallbackStream, nextTrack);
       } catch {
@@ -1287,22 +1343,17 @@ export class HardwareDeviceManager {
       }
     };
 
-    const onTrackEnded = () => {
-      if (disposed) return;
-      void recoverToDefault();
-    };
-
-    track.addEventListener?.('ended', onTrackEnded);
+    currentTrack.addEventListener?.('ended', onTrackEnded);
 
     const unsubDevices = this.onDevicesChanged(() => {
       if (disposed) return;
-      if (track.readyState === 'ended') {
+      if (currentTrack.readyState === 'ended') {
         void recoverToDefault();
         return;
       }
       if (
-        preferredDeviceId &&
-        preferredDeviceId !== 'default' &&
+        currentPreferredId &&
+        currentPreferredId !== 'default' &&
         typeof navigator !== 'undefined' &&
         typeof navigator.mediaDevices?.enumerateDevices === 'function'
       ) {
@@ -1310,7 +1361,7 @@ export class HardwareDeviceManager {
           .enumerateDevices()
           .then((list) => {
             if (disposed) return;
-            const stillPresent = list.some((d) => d.kind === kind && d.deviceId === preferredDeviceId);
+            const stillPresent = list.some((d) => d.kind === kind && d.deviceId === currentPreferredId);
             if (!stillPresent) {
               void recoverToDefault();
             }
@@ -1322,7 +1373,7 @@ export class HardwareDeviceManager {
     return () => {
       if (disposed) return;
       disposed = true;
-      track.removeEventListener?.('ended', onTrackEnded);
+      currentTrack.removeEventListener?.('ended', onTrackEnded);
       unsubDevices();
     };
   }

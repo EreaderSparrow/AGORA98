@@ -9,6 +9,7 @@ import {
   onCleanup,
   onMount,
 } from 'solid-js';
+import { Portal } from 'solid-js/web';
 import { deviceManager } from '../bridge/deviceManager';
 import {
   availableCameras,
@@ -72,10 +73,45 @@ export const UserProfileHardwareDock: Component = () => {
   const [deviceFallbackNotice, setDeviceFallbackNotice] = createSignal<string | null>(null);
 
   let dockRef: HTMLDivElement | undefined;
+  let popoverRef: HTMLDivElement | undefined;
   let micCaretRef: HTMLButtonElement | undefined;
   let speakerCaretRef: HTMLButtonElement | undefined;
   let cameraCaretRef: HTMLButtonElement | undefined;
   let fallbackTimer: number | undefined;
+  const [popoverCoords, setPopoverCoords] = createSignal<{ left: number; top: number }>({
+    left: 8,
+    top: 80,
+  });
+
+  const triggerElFor = (kind: DevicePopoverKind): HTMLButtonElement | undefined =>
+    kind === 'mic'
+      ? micCaretRef
+      : kind === 'speaker'
+        ? speakerCaretRef
+        : kind === 'camera'
+          ? cameraCaretRef
+          : undefined;
+
+  const recomputePopoverCoords = () => {
+    if (typeof window === 'undefined') return;
+    const kind = openPopover();
+    if (!kind) return;
+    const anchor = triggerElFor(kind) ?? dockRef;
+    if (!anchor) return;
+    const rect = anchor.getBoundingClientRect();
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const popW = Math.min(vw - 12, Math.max(248, popoverRef?.offsetWidth ?? 268));
+    const popH = Math.min(vh - 16, Math.max(140, popoverRef?.offsetHeight ?? 240));
+    const left = Math.max(6, Math.min(rect.left, vw - popW - 6));
+    const aboveTop = rect.top - popH - 6;
+    const belowTop = rect.bottom + 6;
+    const top =
+      aboveTop >= 6 || belowTop + popH > vh - 6
+        ? Math.max(6, Math.min(aboveTop, vh - popH - 6))
+        : Math.max(6, belowTop);
+    setPopoverCoords({ left: Math.round(left), top: Math.round(top) });
+  };
 
   const stopQuickMirror = (clearError = true) => {
     const owned = ownedMirrorStream();
@@ -173,14 +209,7 @@ export const UserProfileHardwareDock: Component = () => {
   });
 
   const focusTriggerFor = (kind: DevicePopoverKind) => {
-    const btn =
-      kind === 'mic'
-        ? micCaretRef
-        : kind === 'speaker'
-          ? speakerCaretRef
-          : kind === 'camera'
-            ? cameraCaretRef
-            : undefined;
+    const btn = triggerElFor(kind);
     if (btn && typeof btn.focus === 'function') {
       queueMicrotask(() => {
         if (typeof document !== 'undefined' && document.contains(btn)) btn.focus();
@@ -193,8 +222,10 @@ export const UserProfileHardwareDock: Component = () => {
     setOpenPopover(next);
     if (next !== null) {
       void refreshHardwareDevices(false);
+      recomputePopoverCoords();
       queueMicrotask(() => {
-        const firstBtn = dockRef?.querySelector<HTMLButtonElement>('.nt98-device-popover button');
+        recomputePopoverCoords();
+        const firstBtn = popoverRef?.querySelector<HTMLButtonElement>('button');
         firstBtn?.focus();
       });
     }
@@ -216,22 +247,63 @@ export const UserProfileHardwareDock: Component = () => {
     }
   };
 
+  createEffect(() => {
+    if (openPopover() === null || typeof window === 'undefined') return;
+    recomputePopoverCoords();
+    queueMicrotask(recomputePopoverCoords);
+    const onViewport = () => recomputePopoverCoords();
+    window.addEventListener('resize', onViewport);
+    window.addEventListener('scroll', onViewport, true);
+    onCleanup(() => {
+      window.removeEventListener('resize', onViewport);
+      window.removeEventListener('scroll', onViewport, true);
+    });
+  });
+
   onMount(() => {
-    const onDocClick = (e: MouseEvent) => {
+    const onDocPointerDown = (e: PointerEvent) => {
       if (!openPopover()) return;
       const target = e.target as Node | null;
-      if (dockRef && target && !dockRef.contains(target)) {
-        setOpenPopover(null);
+      if (target && (dockRef?.contains(target) || popoverRef?.contains(target))) {
+        return;
       }
+      setOpenPopover(null);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       const cur = openPopover();
-      if (e.key === 'Escape' && cur !== null) {
+      if (cur === null) return;
+      if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
         setOpenPopover(null);
         focusTriggerFor(cur);
+        return;
+      }
+      if (
+        e.key === 'ArrowDown' ||
+        e.key === 'ArrowUp' ||
+        e.key === 'Home' ||
+        e.key === 'End'
+      ) {
+        const items = popoverRef
+          ? Array.from(popoverRef.querySelectorAll<HTMLButtonElement>('button:not([disabled])'))
+          : [];
+        if (items.length === 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+        let nextIdx = 0;
+        if (e.key === 'Home') {
+          nextIdx = 0;
+        } else if (e.key === 'End') {
+          nextIdx = items.length - 1;
+        } else if (e.key === 'ArrowDown') {
+          nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % items.length;
+        } else {
+          nextIdx = curIdx <= 0 ? items.length - 1 : curIdx - 1;
+        }
+        items[nextIdx]?.focus();
       }
     };
     const onFallbackEvent = (e: Event) => {
@@ -258,13 +330,13 @@ export const UserProfileHardwareDock: Component = () => {
       showDeviceFallbackBanner(text);
     };
 
-    document.addEventListener('mousedown', onDocClick);
+    document.addEventListener('pointerdown', onDocPointerDown, true);
     window.addEventListener('keydown', onKeyDown, true);
     if (typeof window !== 'undefined') {
       window.addEventListener('nt98:device-fallback-notice', onFallbackEvent);
     }
     onCleanup(() => {
-      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('pointerdown', onDocPointerDown, true);
       window.removeEventListener('keydown', onKeyDown, true);
       if (typeof window !== 'undefined') {
         window.removeEventListener('nt98:device-fallback-notice', onFallbackEvent);
@@ -312,9 +384,19 @@ export const UserProfileHardwareDock: Component = () => {
         )}
       </Show>
 
-      {/* Anchored Quick Device Popover (Mic / Speaker / Camera) */}
+      {/* Anchored Quick Device Popover (Portal-mounted, viewport-clamped) */}
       <Show when={openPopover() !== null}>
-        <div class="nt98-device-popover" role="dialog" aria-label="Quick Device Picker">
+        <Portal>
+          <div
+            ref={popoverRef}
+            class="nt98-device-popover"
+            role="dialog"
+            aria-label="Quick Device Picker"
+            style={{
+              left: `${popoverCoords().left}px`,
+              top: `${popoverCoords().top}px`,
+            }}
+          >
           <div class="nt98-device-popover-header">
             <span>
               {openPopover() === 'mic'
@@ -536,7 +618,8 @@ export const UserProfileHardwareDock: Component = () => {
               Close
             </button>
           </div>
-        </div>
+          </div>
+        </Portal>
       </Show>
 
       {/* Active Voice / Video Call Status Row — Exact Active Call Target */}

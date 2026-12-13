@@ -2052,11 +2052,18 @@ async function probeMobileTouchTargets(col: QaCollector, store: StoreModule | nu
   };
 
   const startedTab = store?.mobileActiveTab() ?? 'messages';
+  const startedCallSheetExpanded = store?.mobileCallSheetExpanded() ?? false;
+  const startedCallActive = store?.callActive() ?? false;
+  const startedCamActive = store?.localCameraStream() !== null;
   const sizeOffenders: string[] = [];
   const gapOffenders: string[] = [];
   const popoverOverflowOffenders: string[] = [];
   let checkedCount = 0;
   let pairCount = 0;
+  let tempQaFriendHandle: string | null = null;
+  let startedAuditCall = false;
+  let startedAuditCam = false;
+  let mobileFallback: CaptureFallbackState | null = null;
 
   const auditView = async (viewLabel: string) => {
     await nextFrame();
@@ -2158,11 +2165,169 @@ async function probeMobileTouchTargets(col: QaCollector, store: StoreModule | nu
         closeFn();
         await sleep(20);
       }
+
+      // Server channel chat drill-down (`serverChatOpen`) + bottom sheets (`activeSheet('members' | 'files')`)
+      if (store.hasAnyServer()) {
+        store.setMobileActiveTab('servers');
+        await sleep(30);
+        const chName = store.activeChannel()?.name;
+        const chBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('.nt98-mobile-shell button')).find((b) =>
+          chName ? (b.textContent ?? '').includes(chName) : (b.textContent ?? '').includes('general'),
+        );
+        if (chBtn) {
+          chBtn.click();
+          await sleep(40);
+          await auditView('mobile:server-chat');
+
+          for (const [sheetName, selector] of [
+            ['members', 'button[aria-label*="Server Members"], button[aria-label*="Members"]'],
+            ['files', 'button[aria-label="P2P Files"]'],
+          ] as const) {
+            const trigger = document.querySelector<HTMLButtonElement>(`.nt98-mobile-shell ${selector}`);
+            if (trigger) {
+              trigger.click();
+              const sheet = await waitFor(() => document.querySelector<HTMLElement>('[data-testid="nt98-mobile-bottom-sheet"]'), 800);
+              if (sheet) {
+                await auditView(`mobile:sheet-${sheetName}`);
+                const shr = sheet.getBoundingClientRect();
+                if (shr.right > window.innerWidth + 2 || shr.bottom > window.innerHeight + 2) {
+                  popoverOverflowOffenders.push(
+                    `mobile:sheet-${sheetName} overflows ${window.innerWidth}x${window.innerHeight} (bottom=${round(shr.bottom)}, right=${round(shr.right)})`,
+                  );
+                }
+                const closeBtn = sheet.querySelector<HTMLButtonElement>('button[aria-label="Close sheet"]');
+                closeBtn?.click();
+                await waitFor(() => !document.querySelector('[data-testid="nt98-mobile-bottom-sheet"]'), 600);
+              }
+            }
+          }
+          const backFn = (window as unknown as { __NT98_HANDLE_ANDROID_BACK__?: () => boolean }).__NT98_HANDLE_ANDROID_BACK__;
+          backFn?.();
+          await sleep(30);
+        }
+      }
+
+      // DM chat drill-down (`dmChatOpen`) + DM P2P files sheet (when gated button exists)
+      store.setMobileActiveTab('messages');
+      await sleep(30);
+      if (store.dmThreadsAll().length === 0) {
+        const relayMod = await import('./liveRelayClient');
+        const h = `qadm${Date.now().toString(36).slice(-4)}`;
+        const uri = relayMod.encodeFriendInviteUri({
+          relayUrl: 'https://relay.agora98.workers.dev',
+          handle: `@${h}`,
+          displayName: 'QA DM Peer',
+          avatarColor: '#2bd968',
+          dmSecretB64Url: '0123456789abcdef0123456789abcdef0123456789A',
+        });
+        const addRes = await store.addFriendByInviteOrHandle(uri).catch(() => ({ ok: false }));
+        if (addRes.ok) {
+          tempQaFriendHandle = h;
+          await store.acceptFriendRequest(h).catch(() => undefined);
+          store.openFriendDm(h);
+          store.closeDm();
+          await sleep(30);
+        }
+      }
+      const targetPeer = store.dmThreadsAll()[0]?.peerHandle ?? tempQaFriendHandle;
+      if (targetPeer) {
+        const dmRowBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('.nt98-mobile-shell button')).find((b) =>
+          (b.textContent ?? '').includes(`@${targetPeer}`),
+        );
+        if (dmRowBtn) {
+          dmRowBtn.click();
+          await sleep(40);
+          await auditView('mobile:dm-chat');
+          const dmFilesBtn = document.querySelector<HTMLButtonElement>('.nt98-mobile-shell button[aria-label="P2P Files"]');
+          if (dmFilesBtn) {
+            dmFilesBtn.click();
+            const dmSheet = await waitFor(() => document.querySelector<HTMLElement>('[data-testid="nt98-mobile-bottom-sheet"]'), 800);
+            if (dmSheet) {
+              await auditView('mobile:dm-sheet-files');
+              dmSheet.querySelector<HTMLButtonElement>('button[aria-label="Close sheet"]')?.click();
+              await waitFor(() => !document.querySelector('[data-testid="nt98-mobile-bottom-sheet"]'), 600);
+            }
+          }
+          const backFn = (window as unknown as { __NT98_HANDLE_ANDROID_BACK__?: () => boolean }).__NT98_HANDLE_ANDROID_BACK__;
+          backFn?.();
+          store.closeDm();
+          await sleep(30);
+        }
+      }
+
+      // Mini-Call Bar, Expanded Call Stage Sheet & Fullscreen Card Viewer
+      const room = store.activeServer()?.voiceRooms?.[0];
+      if (store.hasAnyServer() && room) {
+        mobileFallback = installCaptureFallback({ forceSynthetic: true, timeoutMs: 2500 });
+        if (!startedCallActive) {
+          await withTimeout(Promise.resolve(store.toggleVoiceRoom(room.id)), 4000, 'mobile-qa-voice-join').catch(() => undefined);
+          startedAuditCall = Boolean(await waitFor(() => store.callActive(), 2500));
+        }
+        if (store.callActive()) {
+          store.setMobileCallSheetExpanded(false);
+          const miniBar = await waitFor(() => document.querySelector<HTMLElement>('[data-testid="nt98-mobile-mini-call-bar"]'), 1200);
+          if (miniBar) {
+            await auditView('mobile:mini-call-bar');
+            const mbr = miniBar.getBoundingClientRect();
+            if (mbr.right > window.innerWidth + 2 || mbr.bottom > window.innerHeight + 2) {
+              popoverOverflowOffenders.push(
+                `MiniCallBar overflows ${window.innerWidth}x${window.innerHeight} (bottom=${round(mbr.bottom)}, right=${round(mbr.right)})`,
+              );
+            }
+          }
+
+          store.setMobileCallSheetExpanded(true);
+          const callSheet = await waitFor(() => document.querySelector<HTMLElement>('[data-testid="nt98-mobile-call-sheet"]'), 1200);
+          if (callSheet) {
+            await auditView('mobile:call-stage-sheet');
+            const csr = callSheet.getBoundingClientRect();
+            if (csr.right > window.innerWidth + 2 || csr.bottom > window.innerHeight + 2) {
+              popoverOverflowOffenders.push(
+                `CallStageSheet overflows ${window.innerWidth}x${window.innerHeight} (bottom=${round(csr.bottom)}, right=${round(csr.right)})`,
+              );
+            }
+            if (!startedCamActive && !store.localCameraStream()) {
+              await withTimeout(Promise.resolve(store.toggleCameraActive()), 3500, 'mobile-qa-cam').catch(() => undefined);
+              startedAuditCam = Boolean(await waitFor(() => store.localCameraStream(), 2500));
+            }
+            const cardEl = await waitFor(
+              () => document.querySelector<HTMLElement>('[data-testid^="nt98-mobile-video-card-"], .nt98-mobile-shell [data-tile-id="self:camera"]'),
+              1500,
+            );
+            if (cardEl) {
+              cardEl.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, detail: 2 }));
+              const fsViewer = await waitFor(() => document.querySelector<HTMLElement>('[data-testid="nt98-mobile-fullscreen-viewer"]'), 1200);
+              if (fsViewer) {
+                await auditView('mobile:fullscreen-viewer');
+                const fsr = fsViewer.getBoundingClientRect();
+                if (fsr.right > window.innerWidth + 2 || fsr.bottom > window.innerHeight + 2) {
+                  popoverOverflowOffenders.push(
+                    `FullscreenViewer overflows ${window.innerWidth}x${window.innerHeight} (bottom=${round(fsr.bottom)}, right=${round(fsr.right)})`,
+                  );
+                }
+                clickButtonByText(fsViewer, 'Exit');
+                await waitFor(() => !document.querySelector('[data-testid="nt98-mobile-fullscreen-viewer"]'), 800);
+              }
+            }
+          }
+        }
+      }
     } else {
       await auditView('mobile');
     }
   } finally {
     if (store) {
+      if (startedAuditCam && store.localCameraStream()) {
+        await withTimeout(Promise.resolve(store.toggleCameraActive()), 2500, 'mobile-qa-cam-stop').catch(() => undefined);
+      }
+      if (startedAuditCall && store.callActive()) {
+        store.hangUpCall();
+      }
+      store.setMobileCallSheetExpanded(startedCallSheetExpanded);
+      if (tempQaFriendHandle) {
+        store.closeDm();
+        store.removeFriend(tempQaFriendHandle);
+      }
       if (store.settingsModalOpen()) store.closeSettingsModal();
       store.setCryptoModalOpen(false);
       store.setRelayModalOpen(false);
@@ -2170,6 +2335,8 @@ async function probeMobileTouchTargets(col: QaCollector, store: StoreModule | nu
       store.closeGettingStartedModal();
       store.setMobileActiveTab(startedTab);
     }
+    mobileFallback?.stopAll();
+    mobileFallback?.restore();
   }
 
   await col.run('mobile-touch-targets', 'geometry', `Mobile .is-mobile touch targets >= 48px (${window.innerWidth}x${window.innerHeight})`, 'major', () => ({

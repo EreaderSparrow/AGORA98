@@ -40,6 +40,7 @@ import {
   liveVoiceStats,
   localCameraStream,
   localHandle,
+  mediaEncryptionMode,
   normalizeColumnOrder,
   popOutPanelToOsWindow,
   poppedOutWindows,
@@ -633,7 +634,7 @@ const StageTileView: Component<{
     const snap = webrtcCallTelemetry();
     const peerMetrics: WebRtcPeerMediaMetrics | undefined = tile.peerHandle
       ? snap.peers[tile.peerHandle]
-      : Object.values(snap.peers)[0];
+      : undefined;
 
     if (!tile.own && peerMetrics) {
       const w = peerMetrics.rxWidth || dim?.w || 0;
@@ -660,9 +661,9 @@ const StageTileView: Component<{
 
     if (tile.own && tile.kind === 'screen') {
       const st = liveScreenStats();
-      const w = dim?.w || st.width || peerMetrics?.txWidth || 0;
-      const h = dim?.h || st.height || peerMetrics?.txHeight || 0;
-      const fps = Math.round(st.measuredFps || screenShareConfig().fps || peerMetrics?.txFps || 0);
+      const w = dim?.w || st.width || 0;
+      const h = dim?.h || st.height || 0;
+      const fps = Math.round(st.measuredFps || screenShareConfig().fps || 0);
       const parts: string[] = [];
       if (w > 0 && h > 0) {
         parts.push(`${w}×${h} (${formatAspectLabel(w, h)})`);
@@ -670,28 +671,27 @@ const StageTileView: Component<{
       if (fps > 0) {
         parts.push(`${fps} FPS`);
       }
-      const kbps = Math.round(peerMetrics?.txVideoBitrateKbps || st.bitrateKbps || 0);
+      const kbps = Math.round(st.bitrateKbps || snap.totalTxKbps || 0);
       if (kbps > 0) {
         parts.push(`TX ${kbps} kbps`);
       }
-      if (peerMetrics?.videoCodec) parts.push(peerMetrics.videoCodec);
       if (parts.length > 0) return parts.join(' · ');
     }
 
-    if (tile.own && peerMetrics && peerMetrics.txVideoBitrateKbps > 0) {
-      const w = dim?.w || peerMetrics.txWidth || 0;
-      const h = dim?.h || peerMetrics.txHeight || 0;
-      const fps = Math.round(peerMetrics.txFps || deviceState().cameraFps || 0);
+    if (tile.own && tile.kind === 'camera') {
       const parts: string[] = [];
-      if (w > 0 && h > 0) {
-        parts.push(`${w}×${h} (${formatAspectLabel(w, h)})`);
+      if (dim && dim.w > 0 && dim.h > 0) {
+        parts.push(`${dim.w}×${dim.h} (${formatAspectLabel(dim.w, dim.h)})`);
+      } else if (deviceState().cameraResolution) {
+        parts.push(deviceState().cameraResolution);
       }
-      if (fps > 0) {
-        parts.push(`${fps} FPS`);
+      if (deviceState().cameraFps > 0) {
+        parts.push(`${deviceState().cameraFps} FPS`);
       }
-      parts.push(`TX ${Math.round(peerMetrics.txVideoBitrateKbps)} kbps`);
-      if (peerMetrics.videoCodec) parts.push(peerMetrics.videoCodec);
-      return parts.join(' · ');
+      if (snap.totalTxKbps > 0) {
+        parts.push(`TX ${Math.round(snap.totalTxKbps)} kbps`);
+      }
+      if (parts.length > 0) return parts.join(' · ');
     }
 
     const baseSubtitle = tile.subtitle;
@@ -956,14 +956,17 @@ const StageTileView: Component<{
               onKeyDown={(e) => {
                 if (isPip()) {
                   const r = layout().floatingRect;
+                  const host = props.bodyRef();
                   const minW = Math.max(150, scaledMinBounds().tileMinW);
                   const minH = Math.max(100, scaledMinBounds().tileMinH);
+                  const maxW = Math.max(minW, (host?.clientWidth ?? 800) - r.x);
+                  const maxH = Math.max(minH, (host?.clientHeight ?? 600) - r.y);
                   if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
                     e.preventDefault();
                     updateVideoTileLayout(props.id, {
                       floatingRect: {
                         ...r,
-                        width: Math.max(minW, r.width + (e.key === 'ArrowRight' ? 16 : -16)),
+                        width: clamp(r.width + (e.key === 'ArrowRight' ? 16 : -16), minW, maxW),
                       },
                     });
                   } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -971,7 +974,7 @@ const StageTileView: Component<{
                     updateVideoTileLayout(props.id, {
                       floatingRect: {
                         ...r,
-                        height: Math.max(minH, r.height + (e.key === 'ArrowDown' ? 16 : -16)),
+                        height: clamp(r.height + (e.key === 'ArrowDown' ? 16 : -16), minH, maxH),
                       },
                     });
                   }
@@ -1151,6 +1154,18 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
     }
   });
 
+  // Clear stale peerAudioMenu when stage is popped out or active call ends
+  createEffect(() => {
+    const menu = peerAudioMenu();
+    if (!menu) return;
+    if (
+      isPanelPoppedOut('stage', 'main') ||
+      (!callActive() && !mediaStageHasContent())
+    ) {
+      closePeerAudioMenu(false);
+    }
+  });
+
   const [stageBodyCompact, setStageBodyCompact] = createSignal(false);
   let stageBodyRo: ResizeObserver | null = null;
 
@@ -1177,6 +1192,7 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
       window.removeEventListener('keydown', onEsc);
       stageBodyRo?.disconnect();
       stageBodyRo = null;
+      if (peerAudioMenu()) closePeerAudioMenu(false);
     });
   });
 
@@ -1295,16 +1311,29 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
 
         <div class="nt98-stage-actions nt98-toolbar-row">
           <span
-            class="nt98-badge nt98-badge-green"
+            class={`nt98-badge ${
+              mediaEncryptionMode() === 'sframe-e2ee'
+                ? 'nt98-badge-green'
+                : mediaEncryptionMode() === 'sframe-blocked'
+                  ? 'nt98-badge-danger'
+                  : 'nt98-badge-amber'
+            }`}
+            data-testid="nt98-stage-encryption-badge"
             data-tip-title="Media Encryption"
             data-tip={
-              webrtcCallTelemetry().sframeMediaEncrypted
-                ? 'End-to-end encrypted with WebRTC Encoded Transform SFrame AES-128-GCM + DTLS-SRTP.'
-                : 'Encrypted peer-to-peer WebRTC media transport.'
+              mediaEncryptionMode() === 'sframe-e2ee'
+                ? 'End-to-end encrypted with RFC 9605 SFrame AES-128-GCM + DTLS-SRTP.'
+                : mediaEncryptionMode() === 'sframe-blocked'
+                  ? 'SFrame E2EE is required but unsupported on this transport — media blocked.'
+                  : 'DTLS-SRTP transport encryption only (WebRTC Encoded Transform SFrame unavailable on this engine).'
             }
           >
             <Nt98Icon name="lock" />{' '}
-            {webrtcCallTelemetry().sframeMediaEncrypted ? 'SFRAME E2EE' : 'E2EE MEDIA'}
+            {mediaEncryptionMode() === 'sframe-e2ee'
+              ? 'SFRAME E2EE'
+              : mediaEncryptionMode() === 'sframe-blocked'
+                ? 'E2EE BLOCKED'
+                : 'DTLS-SRTP ONLY (NO SFRAME)'}
           </span>
 
           <Show when={webrtcCallTelemetry().activePeers > 0}>
@@ -1627,23 +1656,25 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
                   </Show>
                 }
               >
-                <div
-                  class={`nt98-media-deck-grid nt98-stage-grid ${
-                    !hasManualTileHeights() ? 'is-autofit' : ''
-                  }`}
-                  data-tile-count={gridTileCountAttr()}
-                >
-                  <For each={gridIds()}>
-                    {(id) => (
-                      <StageTileView
-                        id={id}
-                        bodyRef={() => stageBodyRef}
-                        focused={() => false}
-                        onToggleFocus={() => setFocusedTileId(id)}
-                      />
-                    )}
-                  </For>
-                </div>
+                <Show when={gridIds().length > 0}>
+                  <div
+                    class={`nt98-media-deck-grid nt98-stage-grid ${
+                      !hasManualTileHeights() ? 'is-autofit' : ''
+                    }`}
+                    data-tile-count={gridTileCountAttr()}
+                  >
+                    <For each={gridIds()}>
+                      {(id) => (
+                        <StageTileView
+                          id={id}
+                          bodyRef={() => stageBodyRef}
+                          focused={() => false}
+                          onToggleFocus={() => setFocusedTileId(id)}
+                        />
+                      )}
+                    </For>
+                  </div>
+                </Show>
               </Show>
 
               <Show when={dockRightIds().length > 0}>

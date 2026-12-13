@@ -115,6 +115,7 @@ export function parsePopoutQuery(
 
 export interface PopoutTargetChannelFeed {
   channelName: string;
+  dmPeerAccepted?: boolean;
   messages: ConsoleHistoricMessage[];
   liveTypers: LiveTyperStream[];
   transfers: EphemeralTransferDescriptor[];
@@ -126,6 +127,11 @@ export interface PopoutSyncSnapshot {
   activeServerName?: string;
   connectedVoiceRoomId?: string | null;
   relayLive?: boolean;
+  dmPeerAccepted?: boolean;
+  mediaEncryptionMode?: 'sframe-e2ee' | 'dtls-srtp' | 'sframe-blocked';
+  mediaRoute?: 'P2P' | 'TURN';
+  avgRttMs?: number;
+  sframeMediaEncrypted?: boolean;
   localHandle?: string;
   localDisplayName?: string;
   localAvatarColor?: string;
@@ -241,9 +247,10 @@ interface HostChildLoopbackPeer {
 interface TauriWebviewWindowLike {
   close: () => Promise<void>;
   destroy?: () => Promise<void>;
+  unminimize?: () => Promise<void>;
   setFocus?: () => Promise<void>;
   show?: () => Promise<void>;
-  once?: (event: string, handler: ( payload?: unknown) => void) => Promise<() => void>;
+  once?: (event: string, handler: (payload?: unknown) => void) => Promise<() => void>;
 }
 
 function defaultDimensionsForKind(kind: PopoutPanelKind): { width: number; height: number } {
@@ -588,6 +595,14 @@ export class PopoutWindowManager {
       /* ignore transient loopback negotiation race */
     } finally {
       peer.negotiating = false;
+      if (peer.renegotiateQueued && peer.pc.signalingState === 'stable') {
+        peer.renegotiateQueued = false;
+        queueMicrotask(() => {
+          if (this.hostPeers.get(peer.childId) === peer) {
+            void this.negotiateHostLoopback(peer);
+          }
+        });
+      }
     }
   }
 
@@ -623,11 +638,25 @@ export class PopoutWindowManager {
     if (isTauriRuntime()) {
       try {
         const { WebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+        const attachDestroyed = (targetWin: TauriWebviewWindowLike) => {
+          void targetWin.once?.('tauri://destroyed', () => {
+            if (this.tauriWindows.has(windowLabel)) {
+              this.tauriWindows.delete(windowLabel);
+              this.emitAction({ type: 'dock-back', windowLabel });
+            }
+          });
+        };
+
         const existing = await WebviewWindow.getByLabel(windowLabel);
         if (existing) {
+          const existingLike = existing as unknown as TauriWebviewWindowLike;
+          await existingLike.unminimize?.().catch(() => undefined);
           await existing.show().catch(() => undefined);
           await existing.setFocus().catch(() => undefined);
-          this.tauriWindows.set(windowLabel, existing as unknown as TauriWebviewWindowLike);
+          if (!this.tauriWindows.has(windowLabel)) {
+            attachDestroyed(existingLike);
+          }
+          this.tauriWindows.set(windowLabel, existingLike);
           return { mode: 'tauri', windowLabel };
         }
 
@@ -646,25 +675,46 @@ export class PopoutWindowManager {
         });
 
         await new Promise<void>((resolve, reject) => {
-          const safety = globalThis.setTimeout(() => resolve(), 1500);
-          void win.once('tauri://created', () => {
+          let settled = false;
+          let unlistenCreated: (() => void) | null = null;
+          let unlistenError: (() => void) | null = null;
+          const finish = (err?: unknown) => {
+            if (settled) return;
+            settled = true;
             globalThis.clearTimeout(safety);
-            resolve();
-          });
-          void win.once('tauri://error', (err) => {
-            globalThis.clearTimeout(safety);
-            reject(err);
-          });
+            try {
+              unlistenCreated?.();
+            } catch {
+              /* ignore */
+            }
+            try {
+              unlistenError?.();
+            } catch {
+              /* ignore */
+            }
+            if (err !== undefined) reject(err);
+            else resolve();
+          };
+          const safety = globalThis.setTimeout(() => finish(), 1500);
+          void win
+            .once('tauri://created', () => finish())
+            .then((unlisten) => {
+              if (settled) unlisten();
+              else unlistenCreated = unlisten;
+            })
+            .catch(() => undefined);
+          void win
+            .once('tauri://error', (err) => finish(err))
+            .then((unlisten) => {
+              if (settled) unlisten();
+              else unlistenError = unlisten;
+            })
+            .catch(() => undefined);
         });
 
-        void win.once('tauri://destroyed', () => {
-          if (this.tauriWindows.has(windowLabel)) {
-            this.tauriWindows.delete(windowLabel);
-            this.emitAction({ type: 'dock-back', windowLabel });
-          }
-        });
-
-        this.tauriWindows.set(windowLabel, win as unknown as TauriWebviewWindowLike);
+        const winLike = win as unknown as TauriWebviewWindowLike;
+        attachDestroyed(winLike);
+        this.tauriWindows.set(windowLabel, winLike);
         return { mode: 'tauri', windowLabel };
       } catch {
         // Fall through to browser popup / inline-fallback if capability restricted

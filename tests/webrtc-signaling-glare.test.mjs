@@ -1589,6 +1589,8 @@ describe('Zero-Dep Node 25 WebRTC Signaling, Glare, Renegotiation, Pairwise DM/C
     const alicePeer = await createLivePeer({ baseUrl, handle: 'alice', workspaceId: sharedServerId, secret: sharedServerSecret });
     const bobPeer = await createLivePeer({ baseUrl, handle: 'bob', workspaceId: sharedServerId, secret: sharedServerSecret });
     const charlieSpy = await createLivePeer({ baseUrl, handle: 'charlie', workspaceId: sharedServerId, secret: sharedServerSecret });
+    alicePeer.client.setIdentityBundle(aliceId1);
+    bobPeer.client.setIdentityBundle(bobId);
     activePeers.push(alicePeer, bobPeer, charlieSpy);
 
     // Subscribe Alice to her dedicated `friend-inbox:alice` control group using her inboxSecretB64Url

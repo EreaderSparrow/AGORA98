@@ -30,8 +30,6 @@ import {
   ipcCloseCurrentWindow,
   ipcMinimizeWindow,
   ipcSetAlwaysOnTop,
-  ipcStartDragging,
-  ipcStartResizeDragging,
   ipcToggleMaximizeWindow,
   isMacOsPlatform,
   isTauriRuntime,
@@ -49,6 +47,8 @@ import { MediaStreamVideo } from './MediaStreamVideo';
 import { Nt98Icon } from './Nt98Icons';
 import { POPOUT_BUS_CHANNEL_NAME } from './stageLayoutHelper';
 import { Win98Tooltip } from './Win98Tooltip';
+import { WindowResizeGrips } from './WindowResizeGrips';
+import { createViewportReceiptObserver } from './viewportReceiptHelper';
 
 export interface PopoutShellProps {
   kind: PopoutPanelKind;
@@ -149,7 +149,6 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
   let logScrollRef: HTMLDivElement | undefined;
   let chatFileInputRef: HTMLInputElement | undefined;
   let filesPickerRef: HTMLInputElement | undefined;
-  let intersectionObserver: IntersectionObserver | null = null;
   const ackedReceiptIds = new Set<string>();
   let sendChildAction: ((type: string, payload?: unknown) => void) | null = null;
   let pinnedBeforeClickThrough = false;
@@ -165,11 +164,29 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     return props.targetId || snapshot().activeChannelId || 'general';
   });
 
+  const isDmFeed = createMemo(() => effectiveChannelId().startsWith('dm:'));
+  const dmPeerAccepted = createMemo(() => {
+    if (!isDmFeed()) return true;
+    const ext = snapshot() as PopoutSyncSnapshot & { dmPeerAccepted?: boolean };
+    return ext.dmPeerAccepted !== false;
+  });
+
+  const receiptObserver = createViewportReceiptObserver((chId, msgId, ratioBp) => {
+    const resolvedCh = chId || effectiveChannelId();
+    if (!resolvedCh || !msgId) return;
+    const key = `${resolvedCh}::${msgId}`;
+    if (!ackedReceiptIds.has(key)) {
+      ackedReceiptIds.add(key);
+      sendChildAction?.('ack-viewport-receipt', {
+        channelId: resolvedCh,
+        messageId: msgId,
+        intersectionRatioBp: ratioBp,
+      });
+    }
+  }, 0.85);
+
   const observePopoutMessageRow = (el: HTMLDivElement, channelId: string, messageId: string) => {
-    if (!intersectionObserver) return;
-    el.dataset.channelId = channelId;
-    el.dataset.messageId = messageId;
-    intersectionObserver.observe(el);
+    receiptObserver.observeRow(el, channelId, messageId);
   };
 
   const closeSelfWindow = () => {
@@ -312,33 +329,9 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     };
     sendChildAction('request-sync', { kind: props.kind, targetId: props.targetId });
 
-    // 0.85-threshold IntersectionObserver in detached Chat / Part 2 window for single-✓ read receipts
-    if (hasChatFeed() && typeof IntersectionObserver !== 'undefined' && logScrollRef) {
-      intersectionObserver = new IntersectionObserver(
-        (entries) => {
-          for (const entry of entries) {
-            if (entry.isIntersecting && entry.intersectionRatio >= 0.85) {
-              const target = entry.target as HTMLElement;
-              const chId = target.dataset.channelId || effectiveChannelId();
-              const msgId = target.dataset.messageId;
-              if (chId && msgId) {
-                const key = `${chId}::${msgId}`;
-                if (!ackedReceiptIds.has(key)) {
-                  ackedReceiptIds.add(key);
-                  sendChildAction?.('ack-viewport-receipt', {
-                    channelId: chId,
-                    messageId: msgId,
-                  });
-                }
-              }
-            }
-          }
-        },
-        {
-          root: logScrollRef,
-          threshold: [0.85],
-        },
-      );
+    // 0.85-threshold post-mount IntersectionObserver in detached Chat / Part 2 window for single-✓ read receipts
+    if (hasChatFeed() && logScrollRef) {
+      receiptObserver.attach(logScrollRef);
     }
 
     const onHotKey = (e: KeyboardEvent) => {
@@ -385,8 +378,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
       popoutRestoreBus = null;
       for (const fn of trackCleanups.values()) fn();
       trackCleanups.clear();
-      intersectionObserver?.disconnect();
-      intersectionObserver = null;
+      receiptObserver.disconnect();
       sendChildAction = null;
       conn.dispose();
     });
@@ -438,6 +430,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     if (hasChatFeed() && msgCount >= 0 && logScrollRef) {
       queueMicrotask(() => {
         if (logScrollRef) logScrollRef.scrollTop = logScrollRef.scrollHeight;
+        receiptObserver.reobserveAll();
       });
     }
   });
@@ -483,7 +476,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
   });
 
   const forwardFileToMain = (file: File | undefined | null) => {
-    if (!file) return;
+    if (!file || !dmPeerAccepted()) return;
     sendChildAction?.('send-file', {
       file,
       fileName: file.name,
@@ -493,6 +486,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
 
   const submitChat = (e: Event) => {
     e.preventDefault();
+    if (!dmPeerAccepted()) return;
     const text = draft().trim();
     if (!text) return;
     if (followsActiveChannel()) {
@@ -571,9 +565,29 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
                 <strong style={{ color: 'var(--nt98-ui-text-bright)', 'font-size': '0.85rem' }}>
                   <Nt98Icon name="speaker" /> Encrypted Voice Call Active
                 </strong>
-                <span class="nt98-badge nt98-badge-green">
-                  <Nt98Icon name="lock" /> 48 kHz Opus · E2EE
-                </span>
+                {(() => {
+                  const ext = snapshot() as PopoutSyncSnapshot & {
+                    mediaEncryptionMode?: 'sframe-e2ee' | 'dtls-srtp' | 'sframe-blocked';
+                  };
+                  const mode = ext.mediaEncryptionMode ?? 'dtls-srtp';
+                  const cls =
+                    mode === 'sframe-e2ee'
+                      ? 'nt98-badge nt98-badge-green'
+                      : mode === 'sframe-blocked'
+                        ? 'nt98-badge nt98-badge-danger'
+                        : 'nt98-badge nt98-badge-amber';
+                  const label =
+                    mode === 'sframe-e2ee'
+                      ? '48 kHz Opus · SFRAME E2EE'
+                      : mode === 'sframe-blocked'
+                        ? 'E2EE BLOCKED'
+                        : 'DTLS-SRTP ONLY (NO SFRAME)';
+                  return (
+                    <span class={cls} data-testid="nt98-popout-sframe-badge">
+                      <Nt98Icon name="lock" /> {label}
+                    </span>
+                  );
+                })()}
               </div>
 
               <div class="nt98-stage-voice-cards">
@@ -751,6 +765,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     <div
       class="nt98-popout-chat-wrap"
       onDragOver={(e) => {
+        if (!dmPeerAccepted()) return;
         if (e.dataTransfer?.types.includes('Files')) {
           e.preventDefault();
           setFileDropHover(true);
@@ -765,6 +780,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
       onDrop={(e) => {
         e.preventDefault();
         setFileDropHover(false);
+        if (!dmPeerAccepted()) return;
         forwardFileToMain(e.dataTransfer?.files?.[0]);
       }}
     >
@@ -773,7 +789,9 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
         type="file"
         style={{ display: 'none' }}
         onChange={(e) => {
-          forwardFileToMain(e.currentTarget.files?.[0]);
+          if (dmPeerAccepted()) {
+            forwardFileToMain(e.currentTarget.files?.[0]);
+          }
           e.currentTarget.value = '';
         }}
       />
@@ -853,8 +871,10 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
             type="text"
             class="nt98-console-input"
             aria-label={`Message ${chatChannelName()}`}
+            disabled={!dmPeerAccepted()}
             value={draft()}
             onInput={(e) => {
+              if (!dmPeerAccepted()) return;
               const val = e.currentTarget.value;
               setDraft(val);
               sendChildAction?.('send-keystroke', {
@@ -863,7 +883,11 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
                 channelId: effectiveChannelId(),
               });
             }}
-            placeholder={`Message ${chatChannelName()} (Enter to send)...`}
+            placeholder={
+              !dmPeerAccepted()
+                ? 'Accept friend request before sending direct messages...'
+                : `Message ${chatChannelName()} (Enter to send)...`
+            }
             autocomplete="off"
             spellcheck={false}
           />
@@ -872,7 +896,10 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
         <button
           type="button"
           class="win98-btn"
-          onClick={() => chatFileInputRef?.click()}
+          disabled={!dmPeerAccepted()}
+          onClick={() => {
+            if (dmPeerAccepted()) chatFileInputRef?.click();
+          }}
           aria-label="Send Encrypted File"
           data-tip-title="Send Encrypted File (Direct P2P)"
           data-tip="Pick any file to stream directly peer-to-peer with zero cloud storage."
@@ -880,7 +907,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
           <Nt98Icon name="paperclip" />
         </button>
 
-        <button type="submit" class="win98-btn win98-btn-primary">
+        <button type="submit" class="win98-btn win98-btn-primary" disabled={!dmPeerAccepted()}>
           Send ↵
         </button>
       </form>
@@ -894,7 +921,9 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
         type="file"
         style={{ display: 'none' }}
         onChange={(e) => {
-          forwardFileToMain(e.currentTarget.files?.[0]);
+          if (dmPeerAccepted()) {
+            forwardFileToMain(e.currentTarget.files?.[0]);
+          }
           e.currentTarget.value = '';
         }}
       />
@@ -909,6 +938,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
       <div
         class={`nt98-filehub-drop win98-inset ${fileDropHover() ? 'is-hover' : ''}`}
         onDragOver={(e) => {
+          if (!dmPeerAccepted()) return;
           if (e.dataTransfer?.types.includes('Files')) {
             e.preventDefault();
             e.stopPropagation();
@@ -925,17 +955,23 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
           e.preventDefault();
           e.stopPropagation();
           setFileDropHover(false);
+          if (!dmPeerAccepted()) return;
           forwardFileToMain(e.dataTransfer?.files?.[0]);
         }}
       >
-        <div class="nt98-filehub-drop-title">Drag &amp; drop a file here</div>
+        <div class="nt98-filehub-drop-title">
+          {dmPeerAccepted() ? 'Drag & drop a file here' : 'Friend acceptance required for P2P files'}
+        </div>
         <div class="nt98-filehub-drop-sub">
           Direct peer-to-peer · end-to-end encrypted · zero cloud storage
         </div>
         <button
           type="button"
           class="win98-btn win98-btn-primary"
-          onClick={() => filesPickerRef?.click()}
+          disabled={!dmPeerAccepted()}
+          onClick={() => {
+            if (dmPeerAccepted()) filesPickerRef?.click();
+          }}
         >
           Select File to Send (Direct P2P)
         </button>
@@ -1101,12 +1137,6 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
       <header
         class={`nt98-popout-topbar ${ghostBar() ? 'is-ghost' : ''}`}
         data-tauri-drag-region
-        onMouseDown={(e) => {
-          if (e.button !== 0 || e.detail > 1) return;
-          const target = e.target as HTMLElement | null;
-          if (target?.closest('button, input, select, textarea, a, [role="button"]')) return;
-          void ipcStartDragging();
-        }}
         onDblClick={(e) => {
           const target = e.target as HTMLElement | null;
           if (target?.closest('button')) return;
@@ -1587,17 +1617,13 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
         </Show>
       </div>
 
+      <WindowResizeGrips enabled={isTauri} />
       <Show when={isTauri}>
         <div
           class="nt98-popout-resize-grip"
-          onPointerDown={(e) => {
-            if (e.button === 0) {
-              e.preventDefault();
-              void ipcStartResizeDragging('SouthEast');
-            }
-          }}
+          aria-hidden="true"
           data-tip-title="Resize Window"
-          data-tip="Drag the bottom-right corner to resize this pop-out window."
+          data-tip="Drag any edge or corner to resize this pop-out window."
         />
       </Show>
       <Win98Tooltip />

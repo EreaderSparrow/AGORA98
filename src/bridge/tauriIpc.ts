@@ -359,14 +359,10 @@ export const protocolSim = new BrowserProtocolSimulator();
 
 export async function ipcGetRuntimeTelemetry(): Promise<RuntimeTelemetryDto> {
   if (isTauriRuntime()) {
-    try {
-      const raw = await invoke<Partial<RuntimeTelemetryDto> & Record<string, unknown>>(
-        'get_runtime_telemetry',
-      );
-      return normalizeTelemetry(raw);
-    } catch {
-      // Fallback cleanly if webview bridge initializes asynchronously
-    }
+    const raw = await invoke<Partial<RuntimeTelemetryDto> & Record<string, unknown>>(
+      'get_runtime_telemetry',
+    );
+    return normalizeTelemetry(raw);
   }
   return buildSimTelemetry();
 }
@@ -374,15 +370,11 @@ export async function ipcGetRuntimeTelemetry(): Promise<RuntimeTelemetryDto> {
 export async function ipcSetTraySuspensionMode(suspended: boolean): Promise<RuntimeTelemetryDto> {
   protocolSim.traySuspended = suspended;
   if (isTauriRuntime()) {
-    try {
-      const raw = await invoke<Partial<RuntimeTelemetryDto> & Record<string, unknown>>(
-        'set_tray_suspension_mode',
-        { suspended },
-      );
-      return normalizeTelemetry(raw);
-    } catch {
-      // Fallback to local simulator state
-    }
+    const raw = await invoke<Partial<RuntimeTelemetryDto> & Record<string, unknown>>(
+      'set_tray_suspension_mode',
+      { suspended },
+    );
+    return normalizeTelemetry(raw);
   }
   return buildSimTelemetry();
 }
@@ -394,6 +386,16 @@ export async function ipcSendKeystrokeDatagram(
   isBackspace: boolean,
   isCommitted: boolean,
 ): Promise<KeystrokeTransportStats> {
+  if (isTauriRuntime()) {
+    return await invoke<KeystrokeTransportStats>('send_keystroke_datagram', {
+      channelId,
+      liveText,
+      cursorPos,
+      isBackspace,
+      isCommitted,
+    });
+  }
+
   protocolSim.localMonotonicSeq += 1;
   protocolSim.encodePacket({
     channelId,
@@ -404,26 +406,6 @@ export async function ipcSendKeystrokeDatagram(
     isBackspace,
     isCommitted,
   });
-
-  if (isTauriRuntime()) {
-    try {
-      return await invoke<KeystrokeTransportStats>('send_keystroke_datagram', {
-        channelId,
-        channel_id: channelId,
-        liveText,
-        live_text: liveText,
-        cursorPos,
-        cursor_pos: cursorPos,
-        isBackspace,
-        is_backspace: isBackspace,
-        isCommitted,
-        is_committed: isCommitted,
-      });
-    } catch {
-      // Fallback to simulator stats
-    }
-  }
-
   protocolSim.keystrokeStats = {
     ...protocolSim.keystrokeStats,
     sent_datagrams: protocolSim.keystrokeStats.sent_datagrams + 1,
@@ -436,15 +418,10 @@ export async function ipcCommitEncryptedMessage(
   plaintext: string,
 ): Promise<CommittedMessageDto> {
   if (isTauriRuntime()) {
-    try {
-      return await invoke<CommittedMessageDto>('commit_encrypted_message', {
-        channelId,
-        channel_id: channelId,
-        plaintext,
-      });
-    } catch {
-      // Fallback
-    }
+    return await invoke<CommittedMessageDto>('commit_encrypted_message', {
+      channelId,
+      plaintext,
+    });
   }
   const now = Date.now();
   const epoch = protocolSim.getEpoch(channelId);
@@ -464,20 +441,19 @@ export async function ipcAcknowledgeViewportRender(
   channelId: string,
   messageId: string,
   renderedAtMs: number,
+  intersectionRatioBp: number = 8500,
 ): Promise<ViewportRenderReceipt> {
+  const safeBp = Math.max(0, Math.min(10_000, Math.round(intersectionRatioBp)));
   if (isTauriRuntime()) {
-    try {
-      return await invoke<ViewportRenderReceipt>('acknowledge_viewport_render', {
-        channelId,
-        channel_id: channelId,
-        messageId,
-        message_id: messageId,
-        renderedAtMs,
-        rendered_at_ms: renderedAtMs,
-      });
-    } catch {
-      // Fallback
-    }
+    return await invoke<ViewportRenderReceipt>('acknowledge_viewport_render', {
+      channelId,
+      messageId,
+      renderedAtMs,
+      intersectionRatioBp: safeBp,
+    });
+  }
+  if (safeBp < 8500) {
+    throw new Error(`Viewport intersection ${safeBp}bp < 8500bp minimum`);
   }
   const epoch = protocolSim.getEpoch(channelId);
   return {
@@ -492,30 +468,21 @@ export async function ipcAcknowledgeViewportRender(
 }
 
 export async function ipcRotateChannelMlsEpoch(channelId: string): Promise<number> {
+  if (isTauriRuntime()) {
+    const rustEpoch = await invoke<number>('rotate_channel_mls_epoch', {
+      channelId,
+    });
+    protocolSim.channelEpochs.set(channelId, rustEpoch);
+    return rustEpoch;
+  }
   const nextEpoch = protocolSim.getEpoch(channelId) + 1;
   protocolSim.channelEpochs.set(channelId, nextEpoch);
-  if (isTauriRuntime()) {
-    try {
-      const rustEpoch = await invoke<number>('rotate_channel_mls_epoch', {
-        channelId,
-        channel_id: channelId,
-      });
-      protocolSim.channelEpochs.set(channelId, rustEpoch);
-      return rustEpoch;
-    } catch {
-      // Fallback
-    }
-  }
   return nextEpoch;
 }
 
 export async function ipcGetPlatformMediaCapabilities(): Promise<PlatformMediaCapabilities> {
   if (isTauriRuntime()) {
-    try {
-      return await invoke<PlatformMediaCapabilities>('get_platform_media_capabilities');
-    } catch {
-      // Fallback
-    }
+    return await invoke<PlatformMediaCapabilities>('get_platform_media_capabilities');
   }
   const host = detectHostPlatform();
   if (host === 'windows') {
@@ -566,15 +533,11 @@ export async function ipcConfigureUncappedScreenshare(
   config: UncappedScreenShareConfig,
 ): Promise<MediaTelemetrySnapshot> {
   if (isTauriRuntime()) {
-    try {
-      const snap = await invoke<MediaTelemetrySnapshot>('configure_uncapped_screenshare', {
-        config,
-      });
-      protocolSim.mediaTelemetry = snap;
-      return snap;
-    } catch {
-      // Fallback
-    }
+    const snap = await invoke<MediaTelemetrySnapshot>('configure_uncapped_screenshare', {
+      config,
+    });
+    protocolSim.mediaTelemetry = snap;
+    return snap;
   }
   const codecName =
     config.codec === 'Av1Hw'
@@ -601,13 +564,9 @@ export async function ipcConfigureUncappedScreenshare(
 
 export async function ipcStopUncappedScreenshare(): Promise<MediaTelemetrySnapshot> {
   if (isTauriRuntime()) {
-    try {
-      const snap = await invoke<MediaTelemetrySnapshot>('stop_uncapped_screenshare');
-      protocolSim.mediaTelemetry = snap;
-      return snap;
-    } catch {
-      // Fallback
-    }
+    const snap = await invoke<MediaTelemetrySnapshot>('stop_uncapped_screenshare');
+    protocolSim.mediaTelemetry = snap;
+    return snap;
   }
   const snap: MediaTelemetrySnapshot = {
     ...protocolSim.mediaTelemetry,
@@ -655,16 +614,10 @@ export async function ipcStartEphemeralP2pOffer(
   const chosenPath = osSourcePath || sample.path;
 
   if (isTauriRuntime()) {
-    try {
-      return await invoke<EphemeralTransferDescriptor>('start_ephemeral_p2p_offer', {
-        channelId,
-        channel_id: channelId,
-        osSourcePath: chosenPath,
-        os_source_path: chosenPath,
-      });
-    } catch {
-      // Fallback
-    }
+    return await invoke<EphemeralTransferDescriptor>('start_ephemeral_p2p_offer', {
+      channelId,
+      osSourcePath: chosenPath,
+    });
   }
 
   const epoch = protocolSim.getEpoch(channelId);
@@ -693,14 +646,9 @@ export async function ipcAbortEphemeralP2pTransfer(transferId: string): Promise<
   // Instant Auto-Vanish Rule: purge immediately from memory store!
   protocolSim.activeTransfers.delete(transferId);
   if (isTauriRuntime()) {
-    try {
-      await invoke<void>('abort_ephemeral_p2p_transfer', {
-        transferId,
-        transfer_id: transferId,
-      });
-    } catch {
-      // Already vanished locally
-    }
+    await invoke<void>('abort_ephemeral_p2p_transfer', {
+      transferId,
+    });
   }
 }
 
@@ -708,15 +656,10 @@ export async function ipcListEphemeralTransfers(
   channelId: string,
 ): Promise<EphemeralTransferDescriptor[]> {
   if (isTauriRuntime()) {
-    try {
-      const list = await invoke<EphemeralTransferDescriptor[]>('list_ephemeral_transfers', {
-        channelId,
-        channel_id: channelId,
-      });
-      return list.filter((t) => t.phase === 'ActiveSwarm' && t.transferred_bytes < t.total_bytes);
-    } catch {
-      // Fallback
-    }
+    const list = await invoke<EphemeralTransferDescriptor[]>('list_ephemeral_transfers', {
+      channelId,
+    });
+    return list.filter((t) => t.phase === 'ActiveSwarm' && t.transferred_bytes < t.total_bytes);
   }
   const result: EphemeralTransferDescriptor[] = [];
   for (const item of protocolSim.activeTransfers.values()) {
@@ -841,16 +784,17 @@ export async function ipcCheckAppUpdate(
   currentVersion: string = APP_VERSION,
 ): Promise<AppUpdateCheckResult> {
   if (isTauriRuntime()) {
-    try {
-      const rustRes = await invoke<AppUpdateCheckResult>('check_app_update', {
-        currentVersion,
-        current_version: currentVersion,
-      });
-      if (rustRes && (rustRes.error === null || rustRes.error === undefined)) {
-        return rustRes;
-      }
-    } catch {
-      // Fallback to browser GitHub Releases API check
+    const rustRes = await invoke<AppUpdateCheckResult>('check_app_update', {
+      currentVersion,
+    });
+    if (rustRes && (rustRes.error === null || rustRes.error === undefined)) {
+      return rustRes;
+    }
+    if (typeof rustRes?.error === 'string' && rustRes.error.includes('ANDROID_USE_FETCH_UPDATER')) {
+      return checkAppUpdate(currentVersion);
+    }
+    if (rustRes) {
+      return rustRes;
     }
   }
   return checkAppUpdate(currentVersion);
@@ -862,35 +806,21 @@ export async function ipcDownloadAndInstallUpdate(
   expectedSha256: string | null = null,
 ): Promise<{ ok: boolean; pathOrAction: string }> {
   if (isTauriRuntime()) {
-    try {
-      return await invoke<{ ok: boolean; pathOrAction: string }>('download_and_install_update', {
-        assetUrl,
-        asset_url: assetUrl,
-        assetName,
-        asset_name: assetName,
-        expectedSha256,
-        expected_sha256: expectedSha256,
-      });
-    } catch {
-      // Fallback to browser direct download
-    }
-  }
-  if (typeof window !== 'undefined' && typeof window.open === 'function' && assetUrl) {
-    window.open(assetUrl, '_blank', 'noopener,noreferrer');
+    return await invoke<{ ok: boolean; pathOrAction: string }>('download_and_install_update', {
+      assetUrl,
+      assetName,
+      expectedSha256,
+    });
   }
   return {
-    ok: Boolean(assetUrl),
-    pathOrAction: assetUrl ? `browser-download:${assetName}` : 'No installer asset URL provided',
+    ok: false,
+    pathOrAction: 'Native update installer requires Tauri runtime with SHA-256 verification',
   };
 }
 
 export async function ipcOneClickSetupLocalRelay(): Promise<LocalRelaySetupStatus> {
   if (isTauriRuntime()) {
-    try {
-      return await invoke<LocalRelaySetupStatus>('one_click_setup_local_relay');
-    } catch {
-      // Fallback to local health probe / standalone guidance
-    }
+    return await invoke<LocalRelaySetupStatus>('one_click_setup_local_relay');
   }
   return setupLocalPrivateRelay();
 }
@@ -901,28 +831,20 @@ export async function ipcOneClickSetupLocalRelay(): Promise<LocalRelaySetupStatu
 
 export async function ipcSetCloseToTrayEnabled(enabled: boolean): Promise<boolean> {
   const next = Boolean(enabled);
-  protocolSim.closeToTrayEnabled = next;
   if (isTauriRuntime()) {
-    try {
-      const rustVal = await invoke<boolean>('set_close_to_tray_enabled', { enabled: next });
-      protocolSim.closeToTrayEnabled = Boolean(rustVal);
-      return protocolSim.closeToTrayEnabled;
-    } catch {
-      // Fallback to simulator preference
-    }
+    const rustVal = await invoke<boolean>('set_close_to_tray_enabled', { enabled: next });
+    protocolSim.closeToTrayEnabled = Boolean(rustVal);
+    return protocolSim.closeToTrayEnabled;
   }
+  protocolSim.closeToTrayEnabled = next;
   return protocolSim.closeToTrayEnabled;
 }
 
 export async function ipcGetCloseToTrayEnabled(): Promise<boolean> {
   if (isTauriRuntime()) {
-    try {
-      const rustVal = await invoke<boolean>('get_close_to_tray_enabled');
-      protocolSim.closeToTrayEnabled = Boolean(rustVal);
-      return protocolSim.closeToTrayEnabled;
-    } catch {
-      // Fallback to simulator preference (default false)
-    }
+    const rustVal = await invoke<boolean>('get_close_to_tray_enabled');
+    protocolSim.closeToTrayEnabled = Boolean(rustVal);
+    return protocolSim.closeToTrayEnabled;
   }
   return protocolSim.closeToTrayEnabled;
 }
@@ -1114,15 +1036,11 @@ export async function ipcSetRelayConnectionState(connected: boolean): Promise<Ru
   const flag = Boolean(connected);
   protocolSim.blindRelayConnected = flag;
   if (isTauriRuntime()) {
-    try {
-      const raw = await invoke<Partial<RuntimeTelemetryDto> & Record<string, unknown>>(
-        'set_relay_connection_state',
-        { connected: flag },
-      );
-      return normalizeTelemetry(raw);
-    } catch {
-      // Fallback to local simulator state
-    }
+    const raw = await invoke<Partial<RuntimeTelemetryDto> & Record<string, unknown>>(
+      'set_relay_connection_state',
+      { connected: flag },
+    );
+    return normalizeTelemetry(raw);
   }
   return buildSimTelemetry();
 }
@@ -1131,31 +1049,21 @@ export async function ipcP2pOpenDownloadTarget(
   transferId: string,
   fileName: string,
   totalBytes: number = 0,
-  destPath?: string,
 ): Promise<P2pDownloadTargetDto> {
   const safeBytes = Math.max(0, Math.floor(totalBytes || 0));
   if (isTauriRuntime()) {
-    try {
-      const res = await invoke<P2pDownloadTargetDto>('p2p_open_download_target', {
-        transferId,
-        transfer_id: transferId,
-        fileName,
-        file_name: fileName,
-        totalBytes: safeBytes,
-        total_bytes: safeBytes,
-        destPath: destPath ?? null,
-        dest_path: destPath ?? null,
-      });
-      protocolSim.activeDownloads.set(transferId, {
-        fileName: res.fileName,
-        destPath: res.destPath,
-        totalBytes: res.totalBytes,
-        writtenBytes: 0,
-      });
-      return res;
-    } catch (err) {
-      throw err instanceof Error ? err : new Error(String(err));
-    }
+    const res = await invoke<P2pDownloadTargetDto>('p2p_open_download_target', {
+      transferId,
+      fileName,
+      totalBytes: safeBytes,
+    });
+    protocolSim.activeDownloads.set(transferId, {
+      fileName: res.fileName,
+      destPath: res.destPath,
+      totalBytes: res.totalBytes,
+      writtenBytes: 0,
+    });
+    return res;
   }
 
   const safeName =
@@ -1163,7 +1071,7 @@ export async function ipcP2pOpenDownloadTarget(
       .trim()
       .replace(/[/\\:*?"<>|\x00-\x1f]/g, '_')
       .replace(/^\.+|\.+$/g, '') || 'agora98-transfer.bin';
-  const simDest = destPath?.trim() || `Downloads/AGORA98/${safeName}`;
+  const simDest = `Downloads/AGORA98/${safeName}`;
   protocolSim.activeDownloads.set(transferId, {
     fileName: safeName,
     destPath: simDest,
@@ -1190,10 +1098,8 @@ export async function ipcP2pWriteDownloadChunk(
   if (isTauriRuntime()) {
     const res = await invoke<P2pDownloadChunkResultDto>('p2p_write_download_chunk', {
       transferId,
-      transfer_id: transferId,
       offset: safeOffset,
       chunkB64,
-      chunk_b64: chunkB64,
     });
     const entry = protocolSim.activeDownloads.get(transferId);
     if (entry) {
@@ -1225,7 +1131,6 @@ export async function ipcP2pFinishDownload(
     try {
       return await invoke<P2pDownloadFinishDto>('p2p_finish_download', {
         transferId,
-        transfer_id: transferId,
         abort: isAbort,
       });
     } finally {
@@ -1245,24 +1150,15 @@ export async function ipcP2pFinishDownload(
 
 export async function ipcReadNativeIdentityVault(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
-  try {
-    const raw = await invoke<string | null>('read_native_identity_vault');
-    return typeof raw === 'string' && raw.trim().length > 0 ? raw : null;
-  } catch {
-    return null;
-  }
+  const raw = await invoke<string | null>('read_native_identity_vault');
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw : null;
 }
 
 export async function ipcWriteNativeIdentityVault(payloadJson: string): Promise<boolean> {
   if (!isTauriRuntime()) return false;
-  try {
-    return await invoke<boolean>('write_native_identity_vault', {
-      payloadJson,
-      payload_json: payloadJson,
-    });
-  } catch {
-    return false;
-  }
+  return await invoke<boolean>('write_native_identity_vault', {
+    payloadJson,
+  });
 }
 
 export async function ipcSetWindowClickThrough(
@@ -1271,13 +1167,8 @@ export async function ipcSetWindowClickThrough(
 ): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   const label = windowLabel.trim() || 'main';
-  try {
-    return await invoke<boolean>('set_window_click_through', {
-      windowLabel: label,
-      window_label: label,
-      ignore: Boolean(ignore),
-    });
-  } catch {
-    return false;
-  }
+  return await invoke<boolean>('set_window_click_through', {
+    windowLabel: label,
+    ignore: Boolean(ignore),
+  });
 }

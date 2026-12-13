@@ -57,7 +57,9 @@ interface AndroidNotificationBridge {
   postNotification?: (tag: string, title: string, body: string, category: string) => void;
   cancelNotification?: (tag: string) => void;
   requestNotificationPermission?: () => boolean;
+  requestBluetoothPermission?: () => boolean;
   areNotificationsEnabled?: () => boolean;
+  setCallRinging?: (ringing: boolean, title: string, callerHandle: string) => void;
 }
 
 function getAndroidNotifBridge(): AndroidNotificationBridge | null {
@@ -485,8 +487,21 @@ export function playCallRingBurst(volumePct = 100): void {
   );
 }
 
-export function startIncomingCallRingtoneLoop(getVolumePct: () => number): void {
+export function startIncomingCallRingtoneLoop(
+  getVolumePct: () => number,
+  meta?: { title?: string; callerHandle?: string },
+): void {
   stopIncomingCallRingtoneLoop();
+  const android = getAndroidNotifBridge();
+  try {
+    android?.setCallRinging?.(
+      true,
+      meta?.title || 'Incoming AGORA98 Call',
+      meta?.callerHandle || '',
+    );
+  } catch {
+    /* ignore */
+  }
   playCallRingBurst(getVolumePct());
   ringtoneInterval = globalThis.setInterval(() => {
     playCallRingBurst(getVolumePct());
@@ -499,6 +514,11 @@ export function stopIncomingCallRingtoneLoop(): void {
     ringtoneInterval = null;
   }
   const android = getAndroidNotifBridge();
+  try {
+    android?.setCallRinging?.(false, '', '');
+  } catch {
+    /* ignore */
+  }
   try {
     android?.cancelNotification?.('nt98-incoming-call');
   } catch {
@@ -526,26 +546,113 @@ export function getSystemNotificationPermission(): 'granted' | 'denied' | 'defau
   return Notification.permission;
 }
 
-export async function requestSystemNotificationPermission(): Promise<
-  'granted' | 'denied' | 'default' | 'unsupported'
-> {
+export async function requestAndroidRuntimePermission(
+  permission: 'POST_NOTIFICATIONS' | 'BLUETOOTH_CONNECT',
+  timeoutMs = 15_000,
+): Promise<boolean> {
+  const android = getAndroidNotifBridge();
+  if (!android) return false;
+
+  if (permission === 'POST_NOTIFICATIONS' && typeof android.areNotificationsEnabled === 'function') {
+    try {
+      if (android.areNotificationsEnabled()) return true;
+    } catch {
+      /* continue to request */
+    }
+  }
+
+  const canListen =
+    typeof window !== 'undefined' &&
+    typeof window.addEventListener === 'function' &&
+    typeof window.removeEventListener === 'function';
+
+  if (!canListen) {
+    try {
+      const immediate =
+        permission === 'POST_NOTIFICATIONS'
+          ? android.requestNotificationPermission?.()
+          : android.requestBluetoothPermission?.();
+      if (permission === 'POST_NOTIFICATIONS' && typeof android.areNotificationsEnabled === 'function') {
+        return Boolean(android.areNotificationsEnabled());
+      }
+      return Boolean(immediate);
+    } catch {
+      return false;
+    }
+  }
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (granted: boolean) => {
+      if (settled) return;
+      settled = true;
+      globalThis.clearTimeout(timer);
+      window.removeEventListener('nt98:android-permission-result', onPermResult as EventListener);
+      resolve(granted);
+    };
+
+    const onPermResult = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        permission?: string;
+        requestCode?: number;
+        granted?: boolean;
+      }>)?.detail;
+      if (!detail || typeof detail !== 'object') return;
+      const expectedCode = permission === 'POST_NOTIFICATIONS' ? 9810 : 9811;
+      if (detail.permission === permission || detail.requestCode === expectedCode) {
+        finish(Boolean(detail.granted));
+      }
+    };
+
+    const timer = globalThis.setTimeout(() => {
+      if (permission === 'POST_NOTIFICATIONS' && typeof android.areNotificationsEnabled === 'function') {
+        try {
+          finish(Boolean(android.areNotificationsEnabled()));
+          return;
+        } catch {
+          /* ignore */
+        }
+      }
+      finish(false);
+    }, Math.max(250, timeoutMs));
+
+    window.addEventListener('nt98:android-permission-result', onPermResult as EventListener);
+    try {
+      const reqRes =
+        permission === 'POST_NOTIFICATIONS'
+          ? android.requestNotificationPermission?.()
+          : android.requestBluetoothPermission?.();
+      // On Android < 13 or already-granted states, `requestNotificationPermission()` returns true synchronously.
+      if (
+        permission === 'POST_NOTIFICATIONS' &&
+        typeof android.areNotificationsEnabled === 'function' &&
+        android.areNotificationsEnabled()
+      ) {
+        finish(true);
+      } else if (reqRes === true && permission === 'POST_NOTIFICATIONS') {
+        // Wait briefly for system dialog result unless areNotificationsEnabled already true
+      }
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+export async function requestSystemNotificationPermission(
+  timeoutMs = 15_000,
+): Promise<'granted' | 'denied' | 'default' | 'unsupported'> {
   const android = getAndroidNotifBridge();
   if (android) {
-    let reqOk: boolean | undefined;
-    try {
-      reqOk = android.requestNotificationPermission?.();
-    } catch {
-      reqOk = undefined;
-    }
     if (typeof android.areNotificationsEnabled === 'function') {
       try {
-        return android.areNotificationsEnabled() ? 'granted' : 'denied';
+        if (android.areNotificationsEnabled()) return 'granted';
       } catch {
-        return 'denied';
+        /* continue to request */
       }
     }
-    if (typeof reqOk === 'boolean') {
-      return reqOk ? 'granted' : 'denied';
+    if (typeof android.requestNotificationPermission === 'function') {
+      const granted = await requestAndroidRuntimePermission('POST_NOTIFICATIONS', timeoutMs);
+      return granted ? 'granted' : 'denied';
     }
     return 'granted';
   }

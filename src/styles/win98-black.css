@@ -332,12 +332,15 @@ body,
 }
 
 .nt98-shell.is-desktop {
-  min-width: 960px;
-  min-height: 600px;
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .nt98-shell.is-mobile {
   width: 100vw;
+  height: 100vh;
   height: 100dvh;
   min-width: 0;
   min-height: 0;
@@ -1041,17 +1044,15 @@ select.nt98-select.nt98-user-dock-presence-select:hover {
   font-size: 0.54rem;
 }
 
-/* Quick Hardware Device Popover (Anchored Above User Dock — viewport-clamped & scrollable) */
+/* Quick Hardware Device Popover (Portal-mounted, viewport-clamped & scrollable) */
 .nt98-device-popover {
-  position: absolute;
-  left: 0;
-  right: auto;
-  min-width: max(100%, 15.5rem);
-  max-width: min(22rem, calc(100vw - 64px));
-  max-height: min(320px, calc(100vh - 140px));
+  position: fixed;
+  min-width: 15.5rem;
+  max-width: min(22rem, calc(100vw - 12px));
+  max-height: min(340px, calc(100vh - 16px));
+  max-height: min(340px, calc(100dvh - 16px));
   overflow-y: auto;
-  bottom: calc(100% + 4px);
-  z-index: var(--nt98-z-popover);
+  z-index: var(--nt98-z-dropdown, 425);
   padding: 6px;
   display: flex;
   flex-direction: column;
@@ -1422,8 +1423,8 @@ select.nt98-select.nt98-user-dock-presence-select:hover {
 .nt98-live-deck {
   display: flex;
   flex-direction: column;
-  min-height: 92px;
-  max-height: 158px;
+  min-height: 64px;
+  max-height: 340px;
   background-color: var(--nt98-ui-bg);
   border-top: 1px solid var(--nt98-ui-bevel-hi);
   flex-shrink: 0;
@@ -1898,7 +1899,7 @@ select.nt98-select.nt98-user-dock-presence-select:hover {
 }
 
 .nt98-input-field-wrap:focus-within {
-  outline: 1px dotted var(--nt98-status-accent);
+  outline: 2px solid var(--nt98-status-accent);
   outline-offset: -2px;
 }
 
@@ -2022,6 +2023,7 @@ select.nt98-select.nt98-user-dock-presence-select:hover {
 
 .nt98-modal-window {
   width: min(52rem, 96vw);
+  max-height: calc(100vh - max(1.75rem, 28px) - 26px);
   max-height: calc(100dvh - max(1.75rem, 28px) - 26px);
   overflow: hidden;
   display: flex;
@@ -2267,6 +2269,7 @@ select option {
 
 .nt98-statusbar.is-column-locked {
   display: block;
+  height: calc(24px * var(--nt98-ui-scale, 1));
 }
 
 .nt98-statusbar-part2-group {
@@ -2546,12 +2549,12 @@ select option {
 
 .nt98-vu-fill {
   height: 100%;
-  background: linear-gradient(90deg, var(--nt98-status-accent-dim) 0%, var(--nt98-status-accent) 78%, var(--nt98-status-warn) 100%);
+  background-color: var(--nt98-status-accent);
   transition: width 40ms linear;
 }
 
 .nt98-vu-fill.is-amber {
-  background: linear-gradient(90deg, #6b4900 0%, var(--nt98-status-warn) 100%);
+  background-color: var(--nt98-status-warn);
 }
 
 .nt98-vu-peak {
@@ -4718,12 +4721,7 @@ video.nt98-stream-video::-webkit-media-text-track-container,
 
 .nt98-participant-meter-fill {
   height: 100%;
-  background: linear-gradient(
-    90deg,
-    var(--nt98-status-accent-dim) 0%,
-    var(--nt98-status-accent) 80%,
-    var(--nt98-status-warn) 100%
-  );
+  background-color: var(--nt98-status-accent);
   transition: width 45ms linear;
 }
 
@@ -4801,4 +4799,116 @@ video.nt98-stream-video::-webkit-media-text-track-container,
   inset: 0;
   width: 100%;
   height: 100%;
+}
+
+/* ==========================================================================
+   8-Way Frameless Window Resize Grips (PopoutShell + Win/Linux Main Window)
+   ========================================================================== */
+.nt98-resize-grips {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: calc(var(--nt98-z-modal, 420) + 25);
+}
+
+.nt98-resize-edge,
+.nt98-resize-corner {
+  position: fixed;
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+}
+
+.nt98-resize-edge.is-n {
+  top: 0;
+  left: 8px;
+  right: 8px;
+  height: 3px;
+  cursor: ns-resize;
+}
+
+.nt98-resize-edge.is-s {
+  bottom: 0;
+  left: 8px;
+  right: 8px;
+  height: 4px;
+  cursor: ns-resize;
+}
+
+.nt98-resize-edge.is-w {
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 4px;
+  cursor: ew-resize;
+}
+
+.nt98-resize-edge.is-e {
+  right: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 4px;
+  cursor: ew-resize;
+}
+
+.nt98-resize-corner.is-nw {
+  top: 0;
+  left: 0;
+  width: 8px;
+  height: 8px;
+  cursor: nwse-resize;
+}
+
+.nt98-resize-corner.is-ne {
+  top: 0;
+  right: 0;
+  width: 8px;
+  height: 8px;
+  cursor: nesw-resize;
+}
+
+.nt98-resize-corner.is-sw {
+  bottom: 0;
+  left: 0;
+  width: 8px;
+  height: 8px;
+  cursor: nesw-resize;
+}
+
+.nt98-resize-corner.is-se {
+  bottom: 0;
+  right: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+}
+
+/* ==========================================================================
+   Compact Desktop Responsiveness Below 960x600 (No Hard Viewport Clipping)
+   ========================================================================== */
+@media (max-width: 959px) {
+  .nt98-shell.is-desktop .nt98-dock-left,
+  .nt98-shell.is-desktop .nt98-dock-right {
+    max-width: 32vw;
+    min-width: 148px !important;
+  }
+
+  .nt98-shell.is-desktop .nt98-dock-center {
+    min-width: 220px !important;
+  }
+
+  .nt98-shell.is-desktop .nt98-guild-rail {
+    width: 44px;
+    min-width: 44px;
+  }
+}
+
+@media (max-height: 599px) {
+  .nt98-shell.is-desktop .nt98-dock-stage {
+    min-height: 112px !important;
+  }
+
+  .nt98-shell.is-desktop .nt98-dock-chat {
+    min-height: 120px !important;
+  }
 }

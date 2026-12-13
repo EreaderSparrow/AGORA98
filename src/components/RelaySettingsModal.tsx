@@ -229,12 +229,21 @@ export const RelaySettingsModal: Component = () => {
                     'calc(100vw - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 12px)',
                   'max-width': '100%',
                   'max-height':
-                    'calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px)',
+                    typeof CSS !== 'undefined' &&
+                    typeof CSS.supports === 'function' &&
+                    CSS.supports('height', '100dvh')
+                      ? 'calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px)'
+                      : 'calc(100vh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px)',
                   outline: 'none',
                 }
               : {
                   width: 'min(96vw, calc(620px * var(--nt98-ui-scale, 1)))',
-                  'max-height': 'calc(100dvh - max(1.75rem, 28px) - 26px)',
+                  'max-height':
+                    typeof CSS !== 'undefined' &&
+                    typeof CSS.supports === 'function' &&
+                    CSS.supports('height', '100dvh')
+                      ? 'calc(100dvh - max(1.75rem, 28px) - 26px)'
+                      : 'calc(100vh - max(1.75rem, 28px) - 26px)',
                   outline: 'none',
                 }
           }

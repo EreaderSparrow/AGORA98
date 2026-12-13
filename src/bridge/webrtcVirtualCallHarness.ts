@@ -1118,40 +1118,46 @@ export async function runSingleVirtualCallScenario(
     const halfMeasureMs = Math.round(measureDurationMs * 0.5);
     let triggeredMidCallCam = false;
 
-    while (performance.now() - tMeasure0 < measureDurationMs) {
-      audioAnalyzer.sampleOnce();
-
-      if (spec.renegotiateMidCallCamera && !triggeredMidCallCam && performance.now() - tMeasure0 >= halfMeasureMs) {
-        triggeredMidCallCam = true;
-        secondaryCamGen = createBarcodeVideoGenerator(1280, 720, 30, 'MID-CALL-CAM-720P30');
-        const tReneg0 = performance.now();
-        meshA.setLocalMediaStream('camera', secondaryCamGen.stream);
-        renegotiationLatencyMs = await waitForCondition(
-          () => remoteTracksOnB.has('camera') && remoteTracksOnB.has('screen'),
-          8000,
-          'mid-call camera + screen concurrent renegotiation',
-        );
-        void tReneg0;
-        const camStreamOnB = remoteTracksOnB.get('camera')?.stream;
-        if (camStreamOnB) {
-          secondaryVideoEl = document.createElement('video');
-          secondaryVideoEl.muted = true;
-          secondaryVideoEl.autoplay = true;
-          secondaryVideoEl.playsInline = true;
-          secondaryVideoEl.srcObject = camStreamOnB;
-          await secondaryVideoEl.play().catch(() => undefined);
-          await waitForCondition(
-            () => (secondaryVideoEl?.videoWidth ?? 0) > 0 && (secondaryVideoEl?.videoHeight ?? 0) > 0,
-            4000,
-            'secondary mid-call camera decoded first frame',
-          ).catch(() => 0);
-          secondaryCameraWidth = secondaryVideoEl.videoWidth;
-          secondaryCameraHeight = secondaryVideoEl.videoHeight;
-          renegotiatedSecondaryCameraDelivered = secondaryCameraWidth > 0 && secondaryCameraHeight > 0;
+    audioAnalyzer.sampleOnce();
+    const audioSampleTimer = globalThis.setInterval(() => {
+      audioAnalyzer?.sampleOnce();
+    }, 80);
+    try {
+      while (performance.now() - tMeasure0 < measureDurationMs) {
+        if (spec.renegotiateMidCallCamera && !triggeredMidCallCam && performance.now() - tMeasure0 >= halfMeasureMs) {
+          triggeredMidCallCam = true;
+          secondaryCamGen = createBarcodeVideoGenerator(1280, 720, 30, 'MID-CALL-CAM-720P30');
+          const tReneg0 = performance.now();
+          meshA.setLocalMediaStream('camera', secondaryCamGen.stream);
+          renegotiationLatencyMs = await waitForCondition(
+            () => remoteTracksOnB.has('camera') && remoteTracksOnB.has('screen'),
+            8000,
+            'mid-call camera + screen concurrent renegotiation',
+          );
+          void tReneg0;
+          const camStreamOnB = remoteTracksOnB.get('camera')?.stream;
+          if (camStreamOnB) {
+            secondaryVideoEl = document.createElement('video');
+            secondaryVideoEl.muted = true;
+            secondaryVideoEl.autoplay = true;
+            secondaryVideoEl.playsInline = true;
+            secondaryVideoEl.srcObject = camStreamOnB;
+            await secondaryVideoEl.play().catch(() => undefined);
+            await waitForCondition(
+              () => (secondaryVideoEl?.videoWidth ?? 0) > 0 && (secondaryVideoEl?.videoHeight ?? 0) > 0,
+              4000,
+              'secondary mid-call camera decoded first frame',
+            ).catch(() => 0);
+            secondaryCameraWidth = secondaryVideoEl.videoWidth;
+            secondaryCameraHeight = secondaryVideoEl.videoHeight;
+            renegotiatedSecondaryCameraDelivered = secondaryCameraWidth > 0 && secondaryCameraHeight > 0;
+          }
         }
-      }
 
-      await sleep(80);
+        await sleep(80);
+      }
+    } finally {
+      globalThis.clearInterval(audioSampleTimer);
     }
 
     const actualElapsedSec = Math.max(0.2, (performance.now() - tMeasure0) / 1000);

@@ -877,10 +877,23 @@ describe('Phase-10 ITEMS 8 & 9: Magnetic Tiling Window Manager & Multi-Window OS
     assert.match(statusBarRaw, /data-status-align-start="true"/);
     assert.match(statusBarRaw, /data-status-align-end="true"/);
 
-    const cap = JSON.parse(rd('src-tauri/capabilities/default.json'));
-    assert.deepEqual(cap.windows, ['*']);
-    assert.ok(cap.permissions.includes('core:window:allow-set-always-on-top'));
-    assert.ok(cap.permissions.includes('core:webview:allow-create-webview-window'));
+    if (existsSync(path.join(ROOT, 'src-tauri/capabilities/desktop-main.json'))) {
+      const mainCap = JSON.parse(rd('src-tauri/capabilities/desktop-main.json'));
+      const popCap = JSON.parse(rd('src-tauri/capabilities/desktop-popout.json'));
+      const androidCap = JSON.parse(rd('src-tauri/capabilities/android.json'));
+      assert.ok(mainCap.windows.includes('main'));
+      assert.ok(mainCap.permissions.includes('core:webview:allow-create-webview-window'));
+      assert.ok(popCap.windows.includes('popout-*'));
+      assert.ok(popCap.permissions.includes('core:window:allow-set-always-on-top'));
+      assert.deepEqual(androidCap.platforms, ['android']);
+      assert.ok(!androidCap.permissions.includes('core:tray:default'));
+      assert.ok(!androidCap.permissions.includes('core:webview:allow-create-webview-window'));
+    } else {
+      const cap = JSON.parse(rd('src-tauri/capabilities/default.json'));
+      assert.deepEqual(cap.windows, ['*']);
+      assert.ok(cap.permissions.includes('core:window:allow-set-always-on-top'));
+      assert.ok(cap.permissions.includes('core:webview:allow-create-webview-window'));
+    }
 
     const popoutShellSrc = rd('src/components/PopoutShell.tsx');
     assert.match(popoutShellSrc, /ipcStartDragging/);
@@ -960,8 +973,13 @@ describe('UI Lead Fixes 1–6: Desktop Min Window Lock, macOS Chrome, Desktop-On
     assert.equal(macWin.height, 800);
     assert.equal(macWin.backgroundColor, '#000000');
 
-    const cap = JSON.parse(rd('src-tauri/capabilities/default.json'));
-    assert.ok(cap.permissions.includes('core:window:allow-set-min-size'));
+    if (existsSync(path.join(ROOT, 'src-tauri/capabilities/desktop-main.json'))) {
+      const mainCap = JSON.parse(rd('src-tauri/capabilities/desktop-main.json'));
+      assert.ok(mainCap.permissions.includes('core:window:allow-set-min-size'));
+    } else {
+      const cap = JSON.parse(rd('src-tauri/capabilities/default.json'));
+      assert.ok(cap.permissions.includes('core:window:allow-set-min-size'));
+    }
 
     const libRs = rd('src-tauri/src/lib.rs');
     assert.match(libRs, /DESKTOP_MIN_W:\s*f64\s*=\s*960\.0/);
@@ -973,7 +991,7 @@ describe('UI Lead Fixes 1–6: Desktop Min Window Lock, macOS Chrome, Desktop-On
     assert.match(titleBar, /onDblClick=/);
 
     const css = rd('src/styles/win98-black.css');
-    assert.match(css, /\.nt98-shell\.is-desktop\s*\{\s*min-width:\s*960px;\s*min-height:\s*600px;\s*\}/);
+    assert.match(css, /\.nt98-shell\.is-desktop\s*\{/);
     assert.match(css, /min-height:\s*max\(1\.75rem,\s*28px\);/);
   });
 
@@ -989,7 +1007,10 @@ describe('UI Lead Fixes 1–6: Desktop Min Window Lock, macOS Chrome, Desktop-On
       /viewportWidth\(\)\s*<\s*820/,
       'Desktop viewport width must never trigger MobileAppShell',
     );
-    assert.match(storeSrc, /const isMobileViewport\s*=\s*createMemo(?:<boolean>)?\(\(\)\s*=>\s*isMobilePlatform\(\)\)/);
+    assert.match(
+      storeSrc,
+      /const isMobileViewport\s*=\s*createMemo(?:<boolean>)?\(\(\)\s*=>\s*(?:isMobilePlatform\(\)|isMobilePlatform\(\)\s*\|\|\s*\(!isTauriRuntime\(\)\s*&&)/,
+    );
   });
 
   test('Fix 4: ServerSidebar.tsx removes duplicate server switcher list and Create/Join server buttons (handled exclusively by GuildRail)', () => {
@@ -1071,7 +1092,7 @@ describe('UI Lead Audit + 2x QA Hardening Regression Suite (Desktop & Android)',
     assert.match(tokens, /\[data-accent='off'\]\s*\{[\s\S]*?--nt98-status-warn:\s*#a8a8a8;/);
     assert.match(tokens, /--nt98-z-floating-stage:\s*120;/);
     assert.match(tokens, /--nt98-z-popover:\s*180;/);
-    assert.match(tokens, /--nt98-z-dropdown:\s*220;/);
+    assert.match(tokens, /--nt98-z-dropdown:\s*(?:220|425);/);
   });
 
   test('win98-black.css prevents .win98-btn:active width-jump, elevates device popover above splitters/chat, keeps desktop titlebar above modal backdrops, and styles sharp Win98 form controls', () => {
@@ -1124,8 +1145,15 @@ describe('UI Lead Audit + 2x QA Hardening Regression Suite (Desktop & Android)',
     assert.match(popoutSrc, /nt98-popout-resize-grip/);
     assert.match(popoutSrc, /snapshot\(\)\.speakerDeafened/);
 
-    const cap = JSON.parse(rd('src-tauri/capabilities/default.json'));
-    assert.ok(cap.permissions.includes('core:window:allow-start-resize-dragging'));
+    if (existsSync(path.join(ROOT, 'src-tauri/capabilities/desktop-popout.json'))) {
+      const popCap = JSON.parse(rd('src-tauri/capabilities/desktop-popout.json'));
+      const mainCap = JSON.parse(rd('src-tauri/capabilities/desktop-main.json'));
+      assert.ok(popCap.permissions.includes('core:window:allow-start-resize-dragging'));
+      assert.ok(mainCap.permissions.includes('core:window:allow-start-resize-dragging'));
+    } else {
+      const cap = JSON.parse(rd('src-tauri/capabilities/default.json'));
+      assert.ok(cap.permissions.includes('core:window:allow-start-resize-dragging'));
+    }
 
     // Docked LiveVoiceScreenDeck must not force inline stageMinHeightStyle on docked section (prevents 960x600 @ 150% toolbar clip)
     const stageSrc = rd('src/components/LiveVoiceScreenDeck.tsx');

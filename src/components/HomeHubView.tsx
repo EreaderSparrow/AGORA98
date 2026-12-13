@@ -26,6 +26,7 @@ import {
   layoutConfig,
   localHandle,
   myFriendInviteUri,
+  normalizeColumnOrder,
   openFriendDm,
   pendingIncomingFriends,
   pendingOutgoingFriends,
@@ -38,7 +39,7 @@ import {
   swapPart2VerticalOrder,
   updateLayoutConfig,
 } from '../state/consoleStore';
-import type { FriendRecord, UserPresenceStatus } from '../types/nt98';
+import type { FriendRecord, UserPresenceStatus, WorkspaceColumnId } from '../types/nt98';
 import { ConsoleViewport, RightDockPanel } from './ConsoleViewport';
 import {
   LiveVoiceScreenDeck,
@@ -221,20 +222,67 @@ export const HomeHubView: Component = () => {
     window.setTimeout(() => fileInputRef?.click(), 30);
   };
 
-  return (
-    <div class="nt98-home-hub">
-      <input
-        ref={fileInputRef}
-        type="file"
-        style={{ display: 'none' }}
-        onChange={(e) => {
-          const f = e.currentTarget.files?.[0];
-          if (f) void seedRealLocalFile(f);
-          e.currentTarget.value = '';
-        }}
-      />
+  const orderedCols = createMemo<WorkspaceColumnId[]>(() =>
+    normalizeColumnOrder(cfg().columnOrder),
+  );
 
-      {/* LEFT: Unified Home Navigation Sidebar (exact 1:1 width, collapse & splitter parity with ServerSidebar) */}
+  const isHomeColumnVisible = (col: WorkspaceColumnId): boolean => {
+    if (col === 'part3') return isDmConversationActive();
+    return true;
+  };
+
+  const isHomeFixedExpanded = (col: WorkspaceColumnId): boolean => {
+    if (col === 'part1') return !cfg().leftSidebarCollapsed;
+    if (col === 'part3') return isDmConversationActive() && showRightPanel();
+    return false;
+  };
+
+  const renderHomeSeamSplitter = (seamIdx: 0 | 1) => {
+    const cols = () => orderedCols();
+    const leftCol = () => cols()[seamIdx];
+    const rightCol = () => cols()[seamIdx + 1];
+    return (
+      <Show
+        when={
+          isHomeColumnVisible(leftCol()) &&
+          isHomeColumnVisible(rightCol()) &&
+          (isHomeFixedExpanded(leftCol()) || isHomeFixedExpanded(rightCol()))
+        }
+      >
+        {(() => {
+          const resizeLeft = () => isHomeFixedExpanded(leftCol());
+          const targetCol = () => (resizeLeft() ? leftCol() : rightCol());
+          const isPart1 = () => targetCol() === 'part1';
+          return (
+            <PanelSplitter
+              axis="x"
+              invert={!resizeLeft()}
+              measureSelector={isPart1() ? '.nt98-dock-left' : '.nt98-dock-right'}
+              value={() =>
+                isPart1()
+                  ? Math.max(bounds().sidebarMinW, cfg().leftSidebarWidthPx)
+                  : Math.max(bounds().rightMinW, cfg().rightPanelWidthPx)
+              }
+              min={() => (isPart1() ? bounds().sidebarMinW : bounds().rightMinW)}
+              max={isPart1() ? 480 : 560}
+              defaultValue={isPart1() ? 248 : 268}
+              onChange={(v) =>
+                updateLayoutConfig(
+                  isPart1()
+                    ? { leftSidebarWidthPx: v, preset: 'custom' }
+                    : { rightPanelWidthPx: v, preset: 'custom' },
+                )
+              }
+              tipTitle={isPart1() ? 'Resize Sidebar' : 'Resize Right Panel'}
+              tip="Drag left or right to resize this workspace column."
+            />
+          );
+        })()}
+      </Show>
+    );
+  };
+
+  const renderHomePart1 = () => (
       <Show
         when={!cfg().leftSidebarCollapsed}
         fallback={
@@ -455,21 +503,10 @@ export const HomeHubView: Component = () => {
             <UserProfileHardwareDock />
           </aside>
         </div>
-
-        <PanelSplitter
-          axis="x"
-          measureSelector=".nt98-dock-left"
-          value={() => Math.max(bounds().sidebarMinW, cfg().leftSidebarWidthPx)}
-          min={() => bounds().sidebarMinW}
-          max={480}
-          defaultValue={248}
-          onChange={(v) => updateLayoutConfig({ leftSidebarWidthPx: v, preset: 'custom' })}
-          tipTitle="Resize Sidebar"
-          tip="Drag left or right to resize the Friends and Direct Messages sidebar."
-        />
       </Show>
+  );
 
-      {/* CENTER: Persistent Media Stage Dock + (Active DM Conversation OR Friends View) */}
+  const renderHomePart2 = () => (
       <div
         class="nt98-dock-center"
         data-workspace-part="part2"
@@ -1242,7 +1279,7 @@ export const HomeHubView: Component = () => {
                         data-tip-title="Swap Chat & Voice/Video (Up / Down)"
                         data-tip="Swap the vertical order of DM Chat and Voice/Video."
                       >
-                        <Nt98Icon name={dock() === 'top' ? 'chevron-up' : 'chevron-down'} size={10} />{' '}
+                        <Nt98Icon name={dock() === 'top' ? 'chevron-down' : 'chevron-up'} size={10} />{' '}
                         <span class="nt98-btn-label-full">Swap 2A/2B</span>
                       </button>
 
@@ -1399,8 +1436,9 @@ export const HomeHubView: Component = () => {
           </Show>
         </section>
       </div>
+  );
 
-      {/* RIGHT: Collapsible Participants & P2P File Share Dock in DM Mode */}
+  const renderHomePart3 = () => (
       <Show when={isDmConversationActive() ? activeDmThread() : null}>
         {(thread) => (
           <Show
@@ -1419,18 +1457,6 @@ export const HomeHubView: Component = () => {
               </button>
             }
           >
-            <PanelSplitter
-              axis="x"
-              invert
-              measureSelector=".nt98-dock-right"
-              value={() => Math.max(bounds().rightMinW, cfg().rightPanelWidthPx)}
-              min={() => bounds().rightMinW}
-              max={560}
-              defaultValue={268}
-              onChange={(v) => updateLayoutConfig({ rightPanelWidthPx: v, preset: 'custom' })}
-              tipTitle="Resize Right Panel"
-              tip="Drag left or right to resize Participants and P2P File Share."
-            />
             <div
               class="nt98-dock-right"
               data-workspace-part="part3"
@@ -1444,6 +1470,35 @@ export const HomeHubView: Component = () => {
           </Show>
         )}
       </Show>
+  );
+
+  const renderHomeColumn = (col: WorkspaceColumnId) => {
+    if (col === 'part1') return renderHomePart1();
+    if (col === 'part2') return renderHomePart2();
+    return renderHomePart3();
+  };
+
+  return (
+    <div class="nt98-home-hub" data-column-order={orderedCols().join(',')}>
+      <input
+        ref={fileInputRef}
+        type="file"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const f = e.currentTarget.files?.[0];
+          if (f) void seedRealLocalFile(f);
+          e.currentTarget.value = '';
+        }}
+      />
+      <For each={orderedCols()}>
+        {(part, idx) => (
+          <>
+            <Show when={idx() === 1}>{renderHomeSeamSplitter(0)}</Show>
+            <Show when={idx() === 2}>{renderHomeSeamSplitter(1)}</Show>
+            {renderHomeColumn(part)}
+          </>
+        )}
+      </For>
     </div>
   );
 };

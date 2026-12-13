@@ -76,6 +76,7 @@ import {
   localCameraStream,
   localDraft,
   localHandle,
+  mediaEncryptionMode,
   mobileActiveTab,
   mobileCallSheetExpanded,
   myFriendInviteUri,
@@ -148,6 +149,7 @@ import {
   openPeerAudioMenu,
   peerAudioMenu,
 } from './stageLayoutHelper';
+import { createViewportReceiptObserver } from './viewportReceiptHelper';
 
 /** True when the WebView supports dynamic viewport units (Android WebView >= 108); falls back to vh/vw on older engines. */
 const SUPPORTS_DVH =
@@ -346,35 +348,20 @@ const MobileChatStream: Component<{
   let scrollRef: HTMLDivElement | undefined;
   let composerInputRef: HTMLInputElement | undefined;
   let fileInputRef: HTMLInputElement | undefined;
-  let observer: IntersectionObserver | null = null;
   const [openReceiptId, setOpenReceiptId] = createSignal<string | null>(null);
 
+  const receiptObserver = createViewportReceiptObserver((ch, id, ratioBp) => {
+    void notifyMessageViewportIntersected(ch, id, false, ratioBp);
+  }, 0.85);
+
   const observeRow = (el: HTMLDivElement, msg: ConsoleHistoricMessage) => {
-    if (!observer) return;
-    el.dataset.channelId = msg.channelId;
-    el.dataset.messageId = msg.id;
-    observer.observe(el);
+    receiptObserver.observeRow(el, msg.channelId, msg.id);
   };
 
   onMount(() => {
-    if (typeof IntersectionObserver !== 'undefined' && scrollRef) {
-      observer = new IntersectionObserver(
-        (entries) => {
-          for (const entry of entries) {
-            if (entry.isIntersecting && entry.intersectionRatio >= 0.85) {
-              const target = entry.target as HTMLElement;
-              const ch = target.dataset.channelId;
-              const id = target.dataset.messageId;
-              if (ch && id) void notifyMessageViewportIntersected(ch, id);
-            }
-          }
-        },
-        { root: scrollRef, threshold: [0.85] },
-      );
-    }
+    receiptObserver.attach(scrollRef);
     onCleanup(() => {
-      observer?.disconnect();
-      observer = null;
+      receiptObserver.disconnect();
     });
   });
 
@@ -385,6 +372,7 @@ const MobileChatStream: Component<{
     if ((count >= 0 || txCount >= 0 || kb) && scrollRef) {
       queueMicrotask(() => {
         if (scrollRef) scrollRef.scrollTop = scrollRef.scrollHeight;
+        receiptObserver.reobserveAll();
       });
     }
   });
@@ -406,6 +394,10 @@ const MobileChatStream: Component<{
         type="file"
         style={{ display: 'none' }}
         onChange={(e) => {
+          if (props.disabled) {
+            e.currentTarget.value = '';
+            return;
+          }
           const f = e.currentTarget.files?.[0];
           if (f) void seedRealLocalFile(f);
           e.currentTarget.value = '';
@@ -834,10 +826,15 @@ export const MobileAppShell: Component = () => {
     }
   });
 
-  // Soft-keyboard detection (input focus + visualViewport shrink > 130px)
+  // Soft-keyboard detection (input focus + visualViewport shrink > 130px + native nt98:android-ime)
   const [inputFocused, setInputFocused] = createSignal(false);
   const [viewportKeyboardOpen, setViewportKeyboardOpen] = createSignal(false);
-  const keyboardOpen = createMemo(() => inputFocused() || viewportKeyboardOpen());
+  const [androidImeOpen, setAndroidImeOpen] = createSignal(false);
+  const [pttHolding, setPttHolding] = createSignal(false);
+  let pttMutedBeforeHold = false;
+  const keyboardOpen = createMemo(
+    () => inputFocused() || viewportKeyboardOpen() || androidImeOpen(),
+  );
 
   // Unified Tab 1 (`Messages`) segmented state: 'chats' (default) | 'friends' | 'add'
   const [messagesSubTab, setMessagesSubTab] = createSignal<'chats' | 'friends' | 'add'>('chats');
@@ -1101,14 +1098,22 @@ export const MobileAppShell: Component = () => {
       liveScreenStats().active,
   );
 
-  const showMiniCallBar = createMemo(
-    () =>
-      !mobileCallSheetExpanded() &&
-      (callActive() ||
-        callSession().phase === 'outgoing_ringing' ||
-        Boolean(localCameraStream()) ||
-        liveScreenStats().active),
-  );
+  const showMiniCallBar = createMemo(() => {
+    if (
+      mobileCallSheetExpanded() ||
+      (keyboardOpen() &&
+        (androidImeOpen() ||
+          (typeof window !== 'undefined' && window.innerHeight < 520)))
+    ) {
+      return false;
+    }
+    return (
+      callActive() ||
+      callSession().phase === 'outgoing_ringing' ||
+      Boolean(localCameraStream()) ||
+      liveScreenStats().active
+    );
+  });
 
   const showCallStageSheet = createMemo(
     () => mobileCallSheetExpanded() && callSheetEligible(),
@@ -1496,12 +1501,27 @@ export const MobileAppShell: Component = () => {
       );
     };
 
+    const onAndroidIme = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{ open?: boolean; visible?: boolean; heightPx?: number } | undefined>
+      ).detail;
+      if (!detail || typeof detail !== 'object') return;
+      const isOpen =
+        typeof detail.open === 'boolean'
+          ? detail.open
+          : typeof detail.visible === 'boolean'
+            ? detail.visible
+            : Number(detail.heightPx ?? 0) > 80;
+      setAndroidImeOpen(Boolean(isOpen));
+    };
+
     const screenOrientation = typeof screen !== 'undefined' ? screen.orientation : undefined;
 
     window.addEventListener('popstate', onPopState);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('resize', onViewportResize);
     window.addEventListener('nt98:apk-update-progress', onApkUpdateProgress);
+    window.addEventListener('nt98:android-ime', onAndroidIme);
     vv?.addEventListener('resize', onViewportResize);
     window.addEventListener('orientationchange', onOrientationChange);
     screenOrientation?.addEventListener?.('change', onOrientationChange);
@@ -1522,6 +1542,7 @@ export const MobileAppShell: Component = () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', onViewportResize);
       window.removeEventListener('nt98:apk-update-progress', onApkUpdateProgress);
+      window.removeEventListener('nt98:android-ime', onAndroidIme);
       vv?.removeEventListener('resize', onViewportResize);
       window.removeEventListener('orientationchange', onOrientationChange);
       screenOrientation?.removeEventListener?.('change', onOrientationChange);
@@ -1856,21 +1877,28 @@ export const MobileAppShell: Component = () => {
     const routeTag = (primary?.usingTurnRelay ?? snap.usingTurnRelay) ? 'TURN' : 'P2P';
     const rtt = Math.round(primary?.rttMs ?? snap.avgRttMs ?? 0);
 
+    const encMode = mediaEncryptionMode();
+    const encTag =
+      encMode === 'sframe-e2ee'
+        ? ' · SFRAME'
+        : encMode === 'sframe-blocked'
+          ? ' · E2EE BLOCKED'
+          : ' · DTLS-SRTP';
     const rxW = primary?.rxWidth || 0;
     const rxH = primary?.rxHeight || 0;
     const rxFps = Math.round(primary?.rxFps || 0);
     if (rxW > 0 && rxH > 0) {
-      return `${rxW}×${rxH} · ${rxFps > 0 ? rxFps : 30} fps · ${rtt} ms · ${routeTag}`;
+      return `${rxW}×${rxH} · ${rxFps > 0 ? rxFps : 30} fps · ${rtt} ms · ${routeTag}${encTag}`;
     }
 
     const txW = primary?.txWidth || 0;
     const txH = primary?.txHeight || 0;
     const txFps = Math.round(primary?.txFps || 0);
     if (txW > 0 && txH > 0) {
-      return `${txW}×${txH} · ${txFps > 0 ? txFps : deviceState().cameraFps} fps · ${rtt} ms · ${routeTag}`;
+      return `${txW}×${txH} · ${txFps > 0 ? txFps : deviceState().cameraFps} fps · ${rtt} ms · ${routeTag}${encTag}`;
     }
 
-    return `${rtt} ms · ${routeTag}${snap.sframeMediaEncrypted ? ' · SFRAME' : ''}`;
+    return `${rtt} ms · ${routeTag}${encTag}`;
   });
 
   // Handlers
@@ -3144,6 +3172,21 @@ export const MobileAppShell: Component = () => {
                       >
                         <Nt98Icon name="video" size={16} />
                       </button>
+                      <button
+                        type="button"
+                        class="win98-btn"
+                        data-testid="nt98-mobile-dm-files-btn"
+                        style={{
+                          ...TOUCH_TARGET_STYLE,
+                          padding: '0 8px',
+                          'font-size': scaledChromePx(15),
+                        }}
+                        aria-label="P2P Files"
+                        title="Zero-Cache P2P File Share"
+                        onClick={() => setActiveSheet('files')}
+                      >
+                        <Nt98Icon name="folder" size={16} />
+                      </button>
                     </Show>
                   </div>
                 </header>
@@ -3797,7 +3840,13 @@ export const MobileAppShell: Component = () => {
                               'letter-spacing': '0.5px',
                             }}
                           >
-                            VOICE &amp; VIDEO ROOMS (SFRAME E2EE)
+                            VOICE &amp; VIDEO ROOMS (
+                            {mediaEncryptionMode() === 'sframe-e2ee'
+                              ? 'SFRAME E2EE'
+                              : mediaEncryptionMode() === 'sframe-blocked'
+                                ? 'E2EE BLOCKED'
+                                : 'DTLS-SRTP ONLY'}
+                            )
                           </div>
                           <button
                             type="button"
@@ -4103,8 +4152,14 @@ export const MobileAppShell: Component = () => {
                           'text-overflow': 'ellipsis',
                           'white-space': 'nowrap',
                         }}
+                        title={
+                          activeChannel().topic
+                            ? `${activeServer().name} — ${activeChannel().topic}`
+                            : activeServer().name
+                        }
                       >
                         {activeServer().name}
+                        {activeChannel().topic ? ` · ${activeChannel().topic}` : ''}
                       </div>
                     </div>
                     <div style={{ display: 'flex', 'align-items': 'center', gap: TOUCH_GAP, 'flex-shrink': '0' }}>
@@ -4759,8 +4814,8 @@ export const MobileAppShell: Component = () => {
             'min-height': TOUCH_MIN,
             'padding-top': '4px',
             'padding-bottom': '8px',
-            'padding-left': 'calc(env(safe-area-inset-left, 0px) + 8px)',
-            'padding-right': 'calc(env(safe-area-inset-right, 0px) + 8px)',
+            'padding-left': '8px',
+            'padding-right': '8px',
             display: 'flex',
             'align-items': 'center',
             'justify-content': 'space-between',
@@ -5612,7 +5667,7 @@ export const MobileAppShell: Component = () => {
             </div>
           </div>
 
-          {/* Secondary Stage Action Strip: Honest Screen Capture / Flip Camera */}
+          {/* Secondary Stage Action Strip: Hold-to-Talk PTT / Screen Capture / Flip Camera */}
           <div
             style={{
               display: 'flex',
@@ -5625,6 +5680,51 @@ export const MobileAppShell: Component = () => {
               'flex-shrink': '0',
             }}
           >
+            <button
+              type="button"
+              data-testid="nt98-mobile-ptt-hold"
+              aria-pressed={pttHolding()}
+              class={`win98-btn ${pttHolding() ? 'win98-btn-green is-active' : ''}`}
+              style={{
+                ...TOUCH_TARGET_STYLE,
+                padding: '0 12px',
+                gap: '6px',
+                'font-size': scaledChromePx(12),
+                'font-weight': '700',
+                'touch-action': 'none',
+                'user-select': 'none',
+              }}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  /* ignore */
+                }
+                pttMutedBeforeHold = deviceState().micMuted;
+                setPttHolding(true);
+                if (pttMutedBeforeHold) toggleMicMute();
+              }}
+              onPointerUp={() => {
+                if (!pttHolding()) return;
+                setPttHolding(false);
+                if (pttMutedBeforeHold && !deviceState().micMuted) toggleMicMute();
+              }}
+              onPointerCancel={() => {
+                if (!pttHolding()) return;
+                setPttHolding(false);
+                if (pttMutedBeforeHold && !deviceState().micMuted) toggleMicMute();
+              }}
+              onLostPointerCapture={() => {
+                if (!pttHolding()) return;
+                setPttHolding(false);
+                if (pttMutedBeforeHold && !deviceState().micMuted) toggleMicMute();
+              }}
+            >
+              <Nt98Icon name={pttHolding() ? 'mic' : 'mic-off'} size={14} />
+              <span>{pttHolding() ? 'Talking...' : 'Hold PTT'}</span>
+            </button>
+
             <button
               type="button"
               aria-pressed={liveScreenStats().active}

@@ -26,6 +26,26 @@ import { Nt98Icon } from './Nt98Icons';
 const FOCUSABLE_SELECTOR =
   'input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
 
+const SUPPORTS_DVH =
+  typeof CSS !== 'undefined' && typeof CSS.supports === 'function'
+    ? CSS.supports('height', '100dvh')
+    : false;
+
+function redactKeyHex(hex: string): string {
+  const clean = (hex ?? '').trim();
+  if (clean.length <= 16) return '[REDACTED]';
+  return `${clean.slice(0, 8)}…${clean.slice(-4)} [REDACTED]`;
+}
+
+function isLabQueryParam(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return new URLSearchParams(window.location.search).get('lab') === '1';
+  } catch {
+    return false;
+  }
+}
+
 function isTopmostDialog(el: HTMLElement | undefined): boolean {
   if (!el || typeof document === 'undefined') return true;
   const dialogs = document.querySelectorAll('.nt98-modal-window');
@@ -37,12 +57,7 @@ export const CryptoInspectorModal: Component = () => {
 
   const showLabMutationControls = () => {
     if (Boolean(userPrefs().demoBotEnabled)) return true;
-    if (typeof window === 'undefined') return false;
-    try {
-      return new URLSearchParams(window.location.search).get('lab') === '1';
-    } catch {
-      return false;
-    }
+    return isLabQueryParam();
   };
 
   createEffect(() => {
@@ -154,13 +169,16 @@ export const CryptoInspectorModal: Component = () => {
                   width:
                     'calc(100vw - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 12px)',
                   'max-width': '100%',
-                  'max-height':
-                    'calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px)',
+                  'max-height': SUPPORTS_DVH
+                    ? 'calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px)'
+                    : 'calc(100vh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px)',
                   outline: 'none',
                 }
               : {
                   width: 'min(96vw, calc(840px * var(--nt98-ui-scale, 1)))',
-                  'max-height': 'calc(100dvh - max(1.75rem, 28px) - 26px)',
+                  'max-height': SUPPORTS_DVH
+                    ? 'calc(100dvh - max(1.75rem, 28px) - 26px)'
+                    : 'calc(100vh - max(1.75rem, 28px) - 26px)',
                   outline: 'none',
                 }
           }
@@ -237,7 +255,7 @@ export const CryptoInspectorModal: Component = () => {
                     type="button"
                     class="win98-btn win98-btn-green"
                     style={mobileActionBtnStyle()}
-                    onClick={() => void rotateCurrentChannelEpoch(true)}
+                    onClick={() => void rotateCurrentChannelEpoch(isLabQueryParam())}
                   >
                     Commit Mod Epoch Ratchet → E#{activeChannel().mlsEpoch + 1}
                   </button>
@@ -257,7 +275,7 @@ export const CryptoInspectorModal: Component = () => {
                     MLS-Exporter(&quot;{MLS_EXPORTER_LABELS.SFRAME_V1}&quot;, ctx, 32):
                   </span>{' '}
                   <code style={{ color: 'var(--nt98-status-accent)', 'word-break': 'break-all' }}>
-                    {activeMlsExporters().sframeBaseSecretHex}
+                    {redactKeyHex(activeMlsExporters().sframeBaseSecretHex)}
                   </code>
                 </div>
                 <div>
@@ -265,7 +283,7 @@ export const CryptoInspectorModal: Component = () => {
                     MLS-Exporter(&quot;{MLS_EXPORTER_LABELS.KEYSTROKE_DG_V1}&quot;, epoch_be, 32):
                   </span>{' '}
                   <code style={{ color: 'var(--nt98-status-accent)', 'word-break': 'break-all' }}>
-                    {activeMlsExporters().keystrokeDgKeyHex}
+                    {redactKeyHex(activeMlsExporters().keystrokeDgKeyHex)}
                   </code>
                 </div>
                 <div>
@@ -273,7 +291,7 @@ export const CryptoInspectorModal: Component = () => {
                     MLS-Exporter(&quot;{MLS_EXPORTER_LABELS.P2P_SWARM_V1}&quot;, xfer_id, 32):
                   </span>{' '}
                   <code style={{ color: 'var(--nt98-status-accent)', 'word-break': 'break-all' }}>
-                    {activeMlsExporters().p2pSwarmSecretHex}
+                    {redactKeyHex(activeMlsExporters().p2pSwarmSecretHex)}
                   </code>
                 </div>
                 <div>
@@ -330,7 +348,7 @@ export const CryptoInspectorModal: Component = () => {
                       type="button"
                       class="win98-btn win98-btn-green"
                       style={mobileActionBtnStyle()}
-                      onClick={() => void rotateCurrentChannelEpoch(true)}
+                      onClick={() => void rotateCurrentChannelEpoch(isLabQueryParam())}
                     >
                       Authorized Mod Epoch Commit
                     </button>

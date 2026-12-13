@@ -8,17 +8,29 @@ import {
   createSignal,
   onCleanup,
 } from 'solid-js';
+import { identityVaultApi } from '../bridge/identityVault';
 import {
+  cancelSecondDevicePairing,
   hasCompletedProfileSetup,
   importIdentityBackupJson,
   isMobileViewport,
   openGettingStartedModal,
+  pollOrReceiveSecondDeviceTransfer,
   profileSetupModalOpen,
+  rehydrateStoreFromStorage,
   saveUserProfile,
+  secondDevicePairingState,
   setProfileSetupModalOpen,
+  startAddSecondDevicePairing,
   userProfile,
 } from '../state/consoleStore';
 import { NT98_AVATAR_SWATCHES, Nt98Icon } from './Nt98Icons';
+import { QrMatrixSvg } from './QrMatrixSvg';
+
+const SUPPORTS_DVH =
+  typeof CSS !== 'undefined' && typeof CSS.supports === 'function'
+    ? CSS.supports('height', '100dvh')
+    : false;
 
 const FOCUSABLE_SELECTOR =
   'input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
@@ -59,11 +71,17 @@ export const ProfileSetupModal: Component = () => {
   const [avatarColor, setAvatarColor] = createSignal<string>(NT98_AVATAR_SWATCHES[0].hex);
   const [formError, setFormError] = createSignal<string | null>(null);
 
+  const [setupMode, setSetupMode] = createSignal<'create' | 'pair-second-device'>('create');
   const [restoreOpen, setRestoreOpen] = createSignal<boolean>(false);
   const [restoreJson, setRestoreJson] = createSignal<string>('');
+  const [restorePassphrase, setRestorePassphrase] = createSignal<string>('');
+  const [showRestorePassphrase, setShowRestorePassphrase] = createSignal<boolean>(false);
+  const [restoreBusy, setRestoreBusy] = createSignal<boolean>(false);
   const [restoreStatus, setRestoreStatus] = createSignal<{ kind: 'ok' | 'err'; text: string } | null>(
     null,
   );
+  const [offlineXferInput, setOfflineXferInput] = createSignal<string>('');
+  const [copiedPairUri, setCopiedPairUri] = createSignal<boolean>(false);
 
   createEffect(() => {
     if (!profileSetupModalOpen()) return;
@@ -80,10 +98,15 @@ export const ProfileSetupModal: Component = () => {
     setHandleManuallyEdited(completed);
     setStatusText(current.statusText || 'Ready to squad up');
     setAvatarColor(current.avatarColor || NT98_AVATAR_SWATCHES[0].hex);
+    setSetupMode('create');
     setFormError(null);
     setRestoreStatus(null);
     setRestoreOpen(false);
     setRestoreJson('');
+    setRestorePassphrase('');
+    setShowRestorePassphrase(false);
+    setOfflineXferInput('');
+    setCopiedPairUri(false);
 
     const scheduleFocus =
       typeof requestAnimationFrame === 'function' ? requestAnimationFrame : queueMicrotask;
@@ -205,33 +228,89 @@ export const ProfileSetupModal: Component = () => {
     });
   };
 
-  const handleRestoreBackup = () => {
+  const handleRestoreBackup = async () => {
     const raw = restoreJson().trim();
     if (!raw) {
       setRestoreStatus({
         kind: 'err',
-        text: 'Paste your Identity Backup JSON or load a .json file first.',
+        text: 'Paste your .nt98key / Identity Backup JSON or load a file first.',
       });
       return;
     }
-    const res = importIdentityBackupJson(raw);
-    if (!res.ok) {
+    setRestoreBusy(true);
+    setRestoreStatus(null);
+    try {
+      const res = await identityVaultApi.importRecoveryKit(raw, restorePassphrase());
+      if (!res.ok) {
+        setRestoreStatus({
+          kind: 'err',
+          text:
+            res.error ||
+            'Could not restore backup — check your passphrase / 24-word key and file format.',
+        });
+        return;
+      }
+      if (res.legacyBackupJson) {
+        const legacyRes = importIdentityBackupJson(res.legacyBackupJson);
+        if (!legacyRes.ok) {
+          setRestoreStatus({
+            kind: 'err',
+            text: legacyRes.error || 'Restored recovery kit did not contain valid identity state.',
+          });
+          return;
+        }
+      } else {
+        await rehydrateStoreFromStorage();
+      }
+      const restored = userProfile();
+      setDisplayName(restored.displayName);
+      setHandleInput(restored.handle);
+      setHandleManuallyEdited(true);
+      setStatusText(restored.statusText || 'Ready to squad up');
+      setAvatarColor(restored.avatarColor || NT98_AVATAR_SWATCHES[0].hex);
+      setRestoreStatus({
+        kind: 'ok',
+        text: `Identity restored for ${restored.displayName} (@${restored.handle}). Review below or click Save Profile.`,
+      });
+    } catch (err) {
       setRestoreStatus({
         kind: 'err',
-        text: res.error || 'Could not restore backup — please check that the JSON is valid.',
+        text: err instanceof Error ? err.message : 'Failed to decrypt or import recovery kit.',
       });
-      return;
+    } finally {
+      setRestoreBusy(false);
     }
-    const restored = userProfile();
-    setDisplayName(restored.displayName);
-    setHandleInput(restored.handle);
-    setHandleManuallyEdited(true);
-    setStatusText(restored.statusText || 'Ready to squad up');
-    setAvatarColor(restored.avatarColor || NT98_AVATAR_SWATCHES[0].hex);
-    setRestoreStatus({
-      kind: 'ok',
-      text: `Identity restored for ${restored.displayName} (@${restored.handle}). Review below or click Save Profile.`,
-    });
+  };
+
+  const copyPairText = async (text: string) => {
+    if (!text) return;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        setCopiedPairUri(true);
+        window.setTimeout(() => setCopiedPairUri(false), 2000);
+        return;
+      }
+    } catch {
+      /* fallback below */
+    }
+    if (typeof document !== 'undefined') {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        if (document.execCommand('copy')) {
+          setCopiedPairUri(true);
+          window.setTimeout(() => setCopiedPairUri(false), 2000);
+        }
+      } catch {
+        /* ignore */
+      }
+      ta.remove();
+    }
   };
 
   const handleRestoreFileChange = async (file: File | undefined) => {
@@ -276,13 +355,16 @@ export const ProfileSetupModal: Component = () => {
                   width:
                     'calc(100vw - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 12px)',
                   'max-width': '100%',
-                  'max-height':
-                    'calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px)',
+                  'max-height': SUPPORTS_DVH
+                    ? 'calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px)'
+                    : 'calc(100vh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px)',
                   outline: 'none',
                 }
               : {
                   width: 'min(95vw, calc(640px * var(--nt98-ui-scale, 1)))',
-                  'max-height': 'calc(100dvh - max(1.75rem, 28px) - 26px)',
+                  'max-height': SUPPORTS_DVH
+                    ? 'calc(100dvh - max(1.75rem, 28px) - 26px)'
+                    : 'calc(100vh - max(1.75rem, 28px) - 26px)',
                   outline: 'none',
                 }
           }
@@ -354,6 +436,216 @@ export const ProfileSetupModal: Component = () => {
                 flex: '1 1 auto',
               }}
             >
+              {/* Mode Switcher: Create Profile vs Add as Second Device */}
+              <div
+                style={{
+                  display: 'flex',
+                  gap: '6px',
+                  'flex-wrap': 'wrap',
+                }}
+                role="tablist"
+                aria-label="Profile Setup Mode"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={setupMode() === 'create'}
+                  class={`win98-btn ${setupMode() === 'create' ? 'win98-btn-primary is-active' : ''}`}
+                  style={
+                    isMobileViewport()
+                      ? { flex: '1 1 auto', 'min-height': '48px', 'font-size': '13px', 'font-weight': '700' }
+                      : { flex: '1 1 auto', 'font-weight': '700' }
+                  }
+                  onClick={() => setSetupMode('create')}
+                >
+                  Create / Restore Profile
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  data-testid="nt98-tab-add-second-device"
+                  aria-selected={setupMode() === 'pair-second-device'}
+                  class={`win98-btn ${setupMode() === 'pair-second-device' ? 'win98-btn-green is-active' : ''}`}
+                  style={
+                    isMobileViewport()
+                      ? { flex: '1 1 auto', 'min-height': '48px', 'font-size': '13px', 'font-weight': '700' }
+                      : { flex: '1 1 auto', 'font-weight': '700' }
+                  }
+                  onClick={() => {
+                    setSetupMode('pair-second-device');
+                    if (secondDevicePairingState().phase === 'idle') {
+                      void startAddSecondDevicePairing();
+                    }
+                  }}
+                >
+                  <Nt98Icon name="lock" /> Add as Second Device
+                </button>
+              </div>
+
+              <Show
+                when={setupMode() === 'create'}
+                fallback={
+                  <div
+                    class="nt98-fieldset"
+                    data-testid="nt98-second-device-receive-panel"
+                    style={{
+                      'background-color': 'var(--nt98-ui-panel)',
+                      'border-color': 'var(--nt98-ui-bevel-hi)',
+                      display: 'flex',
+                      'flex-direction': 'column',
+                      gap: '10px',
+                    }}
+                  >
+                    <div class="nt98-fieldset-title" style={{ color: 'var(--nt98-ui-text)', margin: 0 }}>
+                      Transfer Account From Your Existing Device ($0 Serverless E2EE)
+                    </div>
+                    <div
+                      style={{
+                        'font-size': isMobileViewport() ? '12px' : '0.76rem',
+                        color: 'var(--nt98-ui-muted)',
+                        'line-height': '1.4',
+                      }}
+                    >
+                      On your existing device, open <strong>Settings → Profile → Add Second Device</strong> and scan this QR code or paste the pairing code. Keys are end-to-end encrypted with an ephemeral X25519 keypair.
+                    </div>
+
+                    <Show when={secondDevicePairingState().pairUri}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          'flex-direction': isMobileViewport() ? 'column' : 'row',
+                          gap: '12px',
+                          'align-items': 'center',
+                        }}
+                      >
+                        <QrMatrixSvg
+                          value={secondDevicePairingState().pairUri}
+                          sizePx={isMobileViewport() ? 180 : 156}
+                          label="AGORA98 Second Device Pairing QR Code"
+                        />
+                        <div style={{ flex: '1 1 0', 'min-width': 0, width: '100%', display: 'flex', 'flex-direction': 'column', gap: '6px' }}>
+                          <label
+                            for="nt98-second-device-pair-uri"
+                            style={{ 'font-size': '11px', 'font-weight': '700', color: 'var(--nt98-ui-text)' }}
+                          >
+                            Pairing Code (<code>nt98-pair://v1</code>)
+                          </label>
+                          <input
+                            id="nt98-second-device-pair-uri"
+                            data-testid="nt98-second-device-pair-uri"
+                            type="text"
+                            readOnly
+                            class="nt98-text-input win98-inset"
+                            value={secondDevicePairingState().pairUri}
+                            onClick={(e) => e.currentTarget.select()}
+                            style={{
+                              width: '100%',
+                              color: 'var(--nt98-status-accent)',
+                              'font-size': isMobileViewport() ? '13px' : '0.72rem',
+                              padding: '6px',
+                            }}
+                          />
+                          <div style={{ display: 'flex', gap: '6px', 'flex-wrap': 'wrap' }}>
+                            <button
+                              type="button"
+                              class="win98-btn win98-btn-primary"
+                              style={isMobileViewport() ? { 'min-height': '48px', flex: 1 } : undefined}
+                              onClick={() => void copyPairText(secondDevicePairingState().pairUri)}
+                            >
+                              {copiedPairUri() ? 'Copied Pairing Code' : 'Copy Pairing Code'}
+                            </button>
+                            <button
+                              type="button"
+                              class="win98-btn"
+                              style={isMobileViewport() ? { 'min-height': '48px', flex: 1 } : undefined}
+                              onClick={() => void pollOrReceiveSecondDeviceTransfer()}
+                            >
+                              Check Relay Now
+                            </button>
+                            <button
+                              type="button"
+                              class="win98-btn"
+                              style={isMobileViewport() ? { 'min-height': '48px' } : undefined}
+                              onClick={() => void startAddSecondDevicePairing()}
+                            >
+                              Regenerate
+                            </button>
+                            <button
+                              type="button"
+                              class="win98-btn win98-btn-danger"
+                              style={isMobileViewport() ? { 'min-height': '48px' } : undefined}
+                              onClick={() => {
+                                cancelSecondDevicePairing();
+                                setSetupMode('create');
+                              }}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </Show>
+
+                    <Show when={!secondDevicePairingState().pairUri}>
+                      <button
+                        type="button"
+                        class="win98-btn win98-btn-green"
+                        style={isMobileViewport() ? { 'min-height': '48px', width: '100%' } : undefined}
+                        onClick={() => void startAddSecondDevicePairing()}
+                      >
+                        Generate Pairing QR &amp; Code
+                      </button>
+                    </Show>
+
+                    <Show when={secondDevicePairingState().statusText || secondDevicePairingState().error}>
+                      <div
+                        class={`nt98-rbac-verdict ${secondDevicePairingState().error ? 'is-denied' : 'is-ok'}`}
+                        role="status"
+                      >
+                        {secondDevicePairingState().error || secondDevicePairingState().statusText}
+                      </div>
+                    </Show>
+
+                    <div
+                      class="win98-inset"
+                      style={{
+                        padding: '8px',
+                        display: 'flex',
+                        'flex-direction': 'column',
+                        gap: '6px',
+                        'background-color': 'var(--nt98-ui-bg)',
+                      }}
+                    >
+                      <strong style={{ 'font-size': '11px', color: 'var(--nt98-ui-text)' }}>
+                        Offline / Air-Gapped Transfer Bundle (<code>nt98-xfer://v1</code>)
+                      </strong>
+                      <textarea
+                        class="nt98-text-input win98-inset"
+                        rows={2}
+                        spellcheck={false}
+                        data-testid="nt98-second-device-offline-input"
+                        value={offlineXferInput()}
+                        onInput={(e) => setOfflineXferInput(e.currentTarget.value)}
+                        placeholder="Paste nt98-xfer://v1?... bundle exported from your existing device..."
+                        style={{
+                          width: '100%',
+                          'font-size': isMobileViewport() ? '16px' : '0.72rem',
+                          color: 'var(--nt98-ui-text)',
+                        }}
+                      />
+                      <button
+                        type="button"
+                        class="win98-btn win98-btn-green"
+                        data-testid="nt98-second-device-import-offline"
+                        style={isMobileViewport() ? { 'min-height': '48px', width: '100%' } : undefined}
+                        onClick={() => void pollOrReceiveSecondDeviceTransfer(offlineXferInput())}
+                      >
+                        Import Encrypted Transfer Bundle
+                      </button>
+                    </div>
+                  </div>
+                }
+              >
               {/* Friendly Welcome Intro */}
               <div
                 class="win98-inset"
@@ -803,9 +1095,9 @@ export const ProfileSetupModal: Component = () => {
                   }}
                   onClick={() => setRestoreOpen((v) => !v)}
                   data-tip-title="Restore Identity Backup"
-                  data-tip="Expand to import an existing AGORA98 identity backup JSON file from another device."
+                  data-tip="Expand to import an existing AGORA98 .nt98key Recovery Kit or .json backup from another device."
                 >
-                  <span>Already have an Identity Backup JSON? Restore Here</span>
+                  <span>Already have a .nt98key Recovery Kit or .json Backup? Restore Here</span>
                   <span>
                     <Nt98Icon name={restoreOpen() ? 'chevron-up' : 'chevron-down'} />{' '}
                     {restoreOpen() ? 'Hide' : 'Expand'}
@@ -837,13 +1129,13 @@ export const ProfileSetupModal: Component = () => {
                             ? { 'min-height': '48px', width: '100%', 'font-size': '13px' }
                             : { 'font-size': '0.76rem' }
                         }
-                        data-tip-title="Load Backup File"
-                        data-tip="Pick an exported agora98-identity.json file from your device."
+                        data-tip-title="Load .nt98key or .json File"
+                        data-tip="Pick an exported agora98-recovery.nt98key or agora98-identity.json file from your device."
                       >
-                        <span>Load .json File</span>
+                        <span>Load .nt98key / .json File</span>
                         <input
                           type="file"
-                          accept=".json,application/json"
+                          accept=".nt98key,.json,application/json,application/octet-stream"
                           style={{ display: 'none' }}
                           onChange={(e) => void handleRestoreFileChange(e.currentTarget.files?.[0])}
                         />
@@ -854,13 +1146,39 @@ export const ProfileSetupModal: Component = () => {
                           color: 'var(--nt98-ui-muted)',
                         }}
                       >
-                        or paste your exported JSON below:
+                        or paste your .nt98key / JSON below:
                       </span>
+                    </div>
+
+                    <div style={{ display: 'flex', gap: '6px', 'align-items': 'center', 'flex-wrap': 'wrap' }}>
+                      <input
+                        type={showRestorePassphrase() ? 'text' : 'password'}
+                        class="nt98-text-input win98-inset"
+                        aria-label="Recovery Kit Passphrase or 24-Word Key"
+                        value={restorePassphrase()}
+                        onInput={(e) => setRestorePassphrase(e.currentTarget.value)}
+                        placeholder="Passphrase or 24-word key (if importing encrypted .nt98key)"
+                        style={{
+                          flex: '1 1 220px',
+                          color: 'var(--nt98-ui-text)',
+                          padding: isMobileViewport() ? '10px' : '0.35rem 0.55rem',
+                          'font-size': isMobileViewport() ? '16px' : '0.76rem',
+                          'min-height': isMobileViewport() ? '48px' : undefined,
+                        }}
+                      />
+                      <button
+                        type="button"
+                        class="win98-btn"
+                        style={isMobileViewport() ? { 'min-height': '48px' } : { 'font-size': '0.74rem' }}
+                        onClick={() => setShowRestorePassphrase((v) => !v)}
+                      >
+                        {showRestorePassphrase() ? 'Hide Key' : 'Show Key'}
+                      </button>
                     </div>
 
                     <textarea
                       class="nt98-text-input win98-inset"
-                      aria-label="Paste backup JSON to restore account"
+                      aria-label="Paste backup JSON or .nt98key to restore account"
                       rows={3}
                       spellcheck={false}
                       style={{
@@ -874,25 +1192,26 @@ export const ProfileSetupModal: Component = () => {
                       }}
                       value={restoreJson()}
                       onInput={(e) => setRestoreJson(e.currentTarget.value)}
-                      placeholder='{"displayName":"Alex","handle":"alex","publicKeyHex":"...","secretSeedHex":"..."}'
-                      data-tip-title="Identity Backup JSON"
-                      data-tip="Paste the full JSON contents exported from Settings → My Profile."
+                      placeholder='{"format":"agora98-recovery-kit-v1",...} or {"displayName":"Alex",...}'
+                      data-tip-title="Recovery Kit / Identity Backup"
+                      data-tip="Paste the contents of an exported .nt98key recovery kit or .json identity backup."
                     />
 
                     <div style={{ display: 'flex', gap: '6px', 'align-items': 'center' }}>
                       <button
                         type="button"
                         class="win98-btn"
+                        disabled={restoreBusy()}
                         style={
                           isMobileViewport()
                             ? { 'min-height': '48px', width: '100%', 'font-size': '13px' }
                             : { 'font-size': '0.76rem' }
                         }
-                        onClick={handleRestoreBackup}
+                        onClick={() => void handleRestoreBackup()}
                         data-tip-title="Apply Identity Backup"
-                        data-tip="Verify and restore your profile name, handle, and Ed25519 keys from the JSON above."
+                        data-tip="Decrypt (if .nt98key) and restore your profile name, handle, and Ed25519 keys."
                       >
-                        Restore Identity Backup
+                        {restoreBusy() ? 'Decrypting & Restoring...' : 'Restore Recovery Kit / Backup'}
                       </button>
                     </div>
 
@@ -908,83 +1227,86 @@ export const ProfileSetupModal: Component = () => {
                   </div>
                 </Show>
               </div>
+              </Show>
             </div>
 
             {/* Sticky Bottom Footer CTA Bar (Outside Scrollable .nt98-modal-body) */}
-            <div
-              class="win98-outset-thin"
-              style={{
-                display: 'flex',
-                'flex-direction': isMobileViewport() ? 'column' : 'row',
-                'justify-content': 'space-between',
-                'align-items': isMobileViewport() ? 'stretch' : 'center',
-                gap: '8px',
-                padding: isMobileViewport() ? '8px 10px' : '8px 12px',
-                'background-color': 'var(--nt98-ui-panel)',
-                'border-top': '1px solid var(--nt98-ui-bevel-hi)',
-                'flex-wrap': 'wrap',
-                'flex-shrink': '0',
-              }}
-            >
-              <span
-                style={{
-                  'font-size': isMobileViewport() ? '11px' : '0.74rem',
-                  color: 'var(--nt98-ui-muted)',
-                }}
-              >
-                You can change your name, handle, or color anytime in Settings.
-              </span>
+            <Show when={setupMode() === 'create'}>
               <div
+                class="win98-outset-thin"
                 style={{
                   display: 'flex',
-                  'flex-direction': isMobileViewport() ? 'column-reverse' : 'row',
-                  gap: isMobileViewport() ? 'var(--nt98-mobile-touch-gap, 8px)' : '6px',
-                  width: isMobileViewport() ? '100%' : undefined,
+                  'flex-direction': isMobileViewport() ? 'column' : 'row',
+                  'justify-content': 'space-between',
+                  'align-items': isMobileViewport() ? 'stretch' : 'center',
+                  gap: '8px',
+                  padding: isMobileViewport() ? '8px 10px' : '8px 12px',
+                  'background-color': 'var(--nt98-ui-panel)',
+                  'border-top': '1px solid var(--nt98-ui-bevel-hi)',
+                  'flex-wrap': 'wrap',
+                  'flex-shrink': '0',
                 }}
               >
-                <Show when={hasCompletedProfileSetup()}>
+                <span
+                  style={{
+                    'font-size': isMobileViewport() ? '11px' : '0.74rem',
+                    color: 'var(--nt98-ui-muted)',
+                  }}
+                >
+                  You can change your name, handle, or color anytime in Settings.
+                </span>
+                <div
+                  style={{
+                    display: 'flex',
+                    'flex-direction': isMobileViewport() ? 'column-reverse' : 'row',
+                    gap: isMobileViewport() ? 'var(--nt98-mobile-touch-gap, 8px)' : '6px',
+                    width: isMobileViewport() ? '100%' : undefined,
+                  }}
+                >
+                  <Show when={hasCompletedProfileSetup()}>
+                    <button
+                      type="button"
+                      class="win98-btn"
+                      style={
+                        isMobileViewport()
+                          ? { 'min-height': '48px', width: '100%', 'font-size': '13px' }
+                          : { padding: '0.35rem 0.75rem', 'font-size': '0.78rem' }
+                      }
+                      onClick={() => setProfileSetupModalOpen(false)}
+                      data-tip-title="Cancel"
+                      data-tip="Discard changes and return to the app."
+                    >
+                      Cancel
+                    </button>
+                  </Show>
                   <button
-                    type="button"
-                    class="win98-btn"
+                    type="submit"
+                    class="win98-btn win98-btn-green"
                     style={
                       isMobileViewport()
-                        ? { 'min-height': '48px', width: '100%', 'font-size': '13px' }
-                        : { padding: '0.35rem 0.75rem', 'font-size': '0.78rem' }
+                        ? {
+                            padding: '10px 14px',
+                            'min-height': '48px',
+                            width: '100%',
+                            'font-weight': '700',
+                            'font-size': '14px',
+                          }
+                        : {
+                            padding: '0.4rem 0.9rem',
+                            'font-weight': '700',
+                            'font-size': '0.78rem',
+                          }
                     }
-                    onClick={() => setProfileSetupModalOpen(false)}
-                    data-tip-title="Cancel"
-                    data-tip="Discard changes and return to the app."
+                    data-tip-title="Save Profile"
+                    data-tip="Save your display name, @handle, status, and color locally and continue."
                   >
-                    Cancel
+                    {hasCompletedProfileSetup()
+                      ? 'Save Profile Changes'
+                      : 'Save Profile & Continue →'}
                   </button>
-                </Show>
-                <button
-                  type="submit"
-                  class="win98-btn win98-btn-green"
-                  style={
-                    isMobileViewport()
-                      ? {
-                          padding: '10px 14px',
-                          'min-height': '48px',
-                          width: '100%',
-                          'font-weight': '700',
-                          'font-size': '14px',
-                        }
-                      : {
-                          padding: '0.4rem 0.9rem',
-                          'font-weight': '700',
-                          'font-size': '0.78rem',
-                        }
-                  }
-                  data-tip-title="Save Profile"
-                  data-tip="Save your display name, @handle, status, and color locally and continue."
-                >
-                  {hasCompletedProfileSetup()
-                    ? 'Save Profile Changes'
-                    : 'Save Profile & Continue →'}
-                </button>
+                </div>
               </div>
-            </div>
+            </Show>
           </form>
         </div>
       </div>

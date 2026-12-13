@@ -15,9 +15,11 @@ import {
 } from 'solid-js';
 import { installOrDownloadUpdate } from '../bridge/autoUpdater';
 import { deviceManager } from '../bridge/deviceManager';
+import { identityVaultApi } from '../bridge/identityVault';
 import { ipcOneClickSetupLocalRelay } from '../bridge/tauriIpc';
 import { DEFAULT_WEBRTC_STUN_SERVERS } from '../bridge/webrtcPeerMesh';
 import { MediaStreamVideo } from './MediaStreamVideo';
+import { QrMatrixSvg } from './QrMatrixSvg';
 import {
   RELAY_PRESET_URLS,
   activeChannel,
@@ -29,6 +31,7 @@ import {
   availableMics,
   availableSpeakers,
   callActive,
+  cancelSecondDevicePairing,
   clearNotificationMute,
   closeSettingsModal,
   closeToTrayEnabled,
@@ -42,12 +45,15 @@ import {
   lastRelayProbe,
   layoutConfig,
   localCameraStream,
+  mediaEncryptionMode,
   myFriendInviteUri,
   notificationPrefs,
   openSettingsModal,
+  parseSecondDevicePairUri,
   platformMediaCaps,
   profileSetupModalOpen,
   refreshHardwareDevices,
+  rehydrateStoreFromStorage,
   relayPoolStatuses,
   relayStatus,
   resetWorkspaceLayout,
@@ -56,6 +62,8 @@ import {
   saveUserProfile,
   scaledMinBounds,
   screenShareConfig,
+  secondDevicePairingState,
+  sendSecondDeviceTransferBundle,
   setCloseToTrayPreference,
   setCryptoModalOpen,
   setSidetoneEnabled,
@@ -337,64 +345,11 @@ function formatKeyCodeFriendly(code: string): string {
   return code.replace(/([a-z])([A-Z0-9])/g, '$1 $2');
 }
 
-const RECOVERY_PBKDF2_ITERATIONS = 310_000;
-
-interface EncryptedRecoveryKitV1 {
-  v: number;
-  kdf: string;
-  iter: number;
-  salt: string;
-  iv: string;
-  ct: string;
-  aad?: string;
-}
-
-interface IdentityVaultBridgeLike {
-  exportEncrypted?: (...args: unknown[]) => unknown | Promise<unknown>;
-  importEncrypted?: (...args: unknown[]) => unknown | Promise<unknown>;
-  generateRecoveryCode24Words?: () => string;
-}
-
 interface AndroidDownloadBridgeLike {
   saveRecoveryKitToDownloads?: (filename: string, base64: string) => unknown;
   shareRecoveryKit?: (filename: string, content: string) => unknown;
   installPendingApk?: () => unknown;
 }
-
-const FALLBACK_RECOVERY_WORDLIST_256: ReadonlyArray<string> = [
-  'able', 'acid', 'aged', 'also', 'amid', 'arch', 'army', 'atom',
-  'aunt', 'auto', 'away', 'axis', 'baby', 'back', 'bail', 'bake',
-  'ball', 'band', 'bank', 'barn', 'base', 'bath', 'beam', 'bean',
-  'bear', 'beat', 'beef', 'bell', 'belt', 'bend', 'best', 'bike',
-  'bird', 'bite', 'blue', 'boat', 'body', 'bold', 'bolt', 'bond',
-  'bone', 'book', 'boom', 'boot', 'born', 'boss', 'both', 'bowl',
-  'bulk', 'burn', 'bush', 'busy', 'byte', 'cafe', 'cage', 'cake',
-  'calm', 'camp', 'cane', 'cape', 'card', 'care', 'cart', 'case',
-  'cash', 'cast', 'cave', 'cell', 'chat', 'chef', 'chip', 'city',
-  'clad', 'clam', 'clan', 'clay', 'clip', 'club', 'coal', 'coat',
-  'code', 'coil', 'coin', 'cold', 'cone', 'cook', 'cool', 'copy',
-  'cord', 'core', 'cork', 'corn', 'cost', 'cozy', 'crew', 'crop',
-  'crow', 'cube', 'cure', 'curl', 'cyan', 'data', 'date', 'dawn',
-  'deal', 'dean', 'dear', 'debt', 'deck', 'deep', 'deer', 'demo',
-  'desk', 'dial', 'dice', 'diet', 'dime', 'dirt', 'disc', 'dish',
-  'dock', 'dome', 'door', 'dose', 'down', 'draw', 'drop', 'drum',
-  'dual', 'duck', 'duel', 'duke', 'dull', 'dune', 'dusk', 'duty',
-  'each', 'earn', 'ease', 'east', 'echo', 'edge', 'edit', 'else',
-  'emit', 'epic', 'even', 'ever', 'exam', 'exit', 'expo', 'face',
-  'fact', 'fade', 'fair', 'fall', 'fame', 'farm', 'fast', 'fate',
-  'fear', 'feat', 'feed', 'feel', 'fern', 'fest', 'file', 'fill',
-  'film', 'find', 'fine', 'fire', 'firm', 'fish', 'fist', 'flag',
-  'flat', 'flip', 'flow', 'flux', 'foam', 'foil', 'fold', 'folk',
-  'fond', 'font', 'food', 'foot', 'ford', 'fork', 'form', 'fort',
-  'four', 'free', 'frog', 'fuel', 'full', 'fund', 'fuse', 'gain',
-  'gale', 'game', 'gate', 'gear', 'gene', 'gift', 'glad', 'glow',
-  'goal', 'goat', 'gold', 'golf', 'good', 'grab', 'gray', 'grid',
-  'grin', 'grip', 'grow', 'gulf', 'halo', 'hand', 'hard', 'harm',
-  'harp', 'hash', 'hawk', 'haze', 'head', 'heal', 'heap', 'heat',
-  'helm', 'help', 'herb', 'herd', 'hero', 'high', 'hill', 'hint',
-  'hold', 'hole', 'home', 'hood', 'hook', 'hope', 'horn', 'host',
-  'hour', 'hull', 'hunt', 'icon', 'idea', 'idle', 'inch', 'info',
-] as const;
 
 type ApkUpdatePhase =
   | 'starting'
@@ -497,198 +452,6 @@ function formatApkPhaseText(p: ApkUpdateProgressDetail): string {
   }
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 1) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
-}
-
-function utf8ToBase64(text: string): string {
-  return bytesToBase64(new TextEncoder().encode(text));
-}
-
-function base64ToBytes(b64: string): Uint8Array {
-  const clean = b64.trim().replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '');
-  const padLen = (4 - (clean.length % 4)) % 4;
-  const padded = clean + '='.repeat(padLen);
-  const bin = atob(padded);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i += 1) {
-    out[i] = bin.charCodeAt(i);
-  }
-  return out;
-}
-
-async function encryptRecoveryKitWebCrypto(
-  plainJson: string,
-  passphrase: string,
-): Promise<string> {
-  if (typeof crypto === 'undefined' || !crypto.subtle) {
-    throw new Error('WebCrypto subtle API unavailable in this environment.');
-  }
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const enc = new TextEncoder();
-  const keyMaterial = await crypto.subtle.importKey(
-    'raw',
-    enc.encode(passphrase) as BufferSource,
-    'PBKDF2',
-    false,
-    ['deriveKey'],
-  );
-  const aesKey = await crypto.subtle.deriveKey(
-    {
-      name: 'PBKDF2',
-      salt: salt as BufferSource,
-      iterations: RECOVERY_PBKDF2_ITERATIONS,
-      hash: 'SHA-256',
-    },
-    keyMaterial,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt'],
-  );
-  const ctBuf = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: iv as BufferSource },
-    aesKey,
-    enc.encode(plainJson) as BufferSource,
-  );
-  const envelope: EncryptedRecoveryKitV1 = {
-    v: 1,
-    kdf: 'pbkdf2-sha256',
-    iter: RECOVERY_PBKDF2_ITERATIONS,
-    salt: bytesToBase64(salt),
-    iv: bytesToBase64(iv),
-    ct: bytesToBase64(new Uint8Array(ctBuf)),
-  };
-  return JSON.stringify(envelope);
-}
-
-function tryParseEncryptedKitEnvelope(raw: string): EncryptedRecoveryKitV1 | null {
-  const parseCandidate = (candidate: string): EncryptedRecoveryKitV1 | null => {
-    try {
-      const obj = JSON.parse(candidate) as Record<string, unknown> | null;
-      if (!obj || typeof obj !== 'object') return null;
-      const salt =
-        typeof obj.salt === 'string'
-          ? obj.salt
-          : typeof obj.saltB64 === 'string'
-            ? obj.saltB64
-            : null;
-      const iv =
-        typeof obj.iv === 'string'
-          ? obj.iv
-          : typeof obj.ivB64 === 'string'
-            ? obj.ivB64
-            : typeof obj.nonce === 'string'
-              ? obj.nonce
-              : null;
-      const ct =
-        typeof obj.ct === 'string'
-          ? obj.ct
-          : typeof obj.ciphertextB64 === 'string'
-            ? obj.ciphertextB64
-            : typeof obj.ciphertext === 'string'
-              ? obj.ciphertext
-              : null;
-      if (!salt || !iv || !ct) return null;
-      const iterRaw = Number(obj.iter ?? obj.iterations ?? RECOVERY_PBKDF2_ITERATIONS);
-      const iter =
-        Number.isFinite(iterRaw) && iterRaw >= 1_000 && iterRaw <= 5_000_000
-          ? Math.round(iterRaw)
-          : RECOVERY_PBKDF2_ITERATIONS;
-      return {
-        v: Number(obj.v ?? 1) || 1,
-        kdf: typeof obj.kdf === 'string' ? obj.kdf : 'pbkdf2-sha256',
-        iter,
-        salt,
-        iv,
-        ct,
-        ...(typeof obj.aad === 'string' ? { aad: obj.aad } : {}),
-      };
-    } catch {
-      return null;
-    }
-  };
-
-  const direct = parseCandidate(raw);
-  if (direct) return direct;
-  if (!raw.startsWith('{')) {
-    try {
-      const decoded = new TextDecoder().decode(base64ToBytes(raw));
-      return parseCandidate(decoded);
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-async function decryptRecoveryKitWebCrypto(
-  envelope: EncryptedRecoveryKitV1,
-  passphrase: string,
-): Promise<string> {
-  if (typeof crypto === 'undefined' || !crypto.subtle) {
-    throw new Error('WebCrypto subtle API unavailable in this environment.');
-  }
-  const salt = base64ToBytes(envelope.salt);
-  const iv = base64ToBytes(envelope.iv);
-  const ct = base64ToBytes(envelope.ct);
-  const enc = new TextEncoder();
-  const keyMaterial = await crypto.subtle.importKey(
-    'raw',
-    enc.encode(passphrase) as BufferSource,
-    'PBKDF2',
-    false,
-    ['deriveKey'],
-  );
-  const aesKey = await crypto.subtle.deriveKey(
-    {
-      name: 'PBKDF2',
-      salt: salt as BufferSource,
-      iterations: envelope.iter,
-      hash: 'SHA-256',
-    },
-    keyMaterial,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['decrypt'],
-  );
-  const gcmParams: AesGcmParams = envelope.aad
-    ? {
-        name: 'AES-GCM',
-        iv: iv as BufferSource,
-        additionalData: enc.encode(envelope.aad) as BufferSource,
-      }
-    : { name: 'AES-GCM', iv: iv as BufferSource };
-  const ptBuf = await crypto.subtle.decrypt(gcmParams, aesKey, ct as BufferSource);
-  const decoded = new TextDecoder().decode(ptBuf);
-  try {
-    const inner = JSON.parse(decoded) as Record<string, unknown> | null;
-    if (
-      inner &&
-      typeof inner === 'object' &&
-      typeof inner.legacyBackupJson === 'string' &&
-      inner.legacyBackupJson.trim().length > 0
-    ) {
-      return inner.legacyBackupJson;
-    }
-  } catch {
-    // Return raw decoded JSON
-  }
-  return decoded;
-}
-
-function getIdentityVaultBridge(): IdentityVaultBridgeLike | null {
-  if (typeof window === 'undefined') return null;
-  const w = window as unknown as { __NT98_IDENTITY_VAULT__?: IdentityVaultBridgeLike };
-  return w.__NT98_IDENTITY_VAULT__ && typeof w.__NT98_IDENTITY_VAULT__ === 'object'
-    ? w.__NT98_IDENTITY_VAULT__
-    : null;
-}
-
 function getAndroidDownloadBridge(): AndroidDownloadBridgeLike | null {
   if (typeof window === 'undefined') return null;
   const w = window as unknown as { __NT98_ANDROID__?: AndroidDownloadBridgeLike };
@@ -698,34 +461,12 @@ function getAndroidDownloadBridge(): AndroidDownloadBridgeLike | null {
 }
 
 function generateRecoveryKey24Words(): string {
-  const vault = getIdentityVaultBridge();
-  if (typeof vault?.generateRecoveryCode24Words === 'function') {
-    const generated = vault.generateRecoveryCode24Words();
-    if (typeof generated === 'string' && generated.trim().split(/[-\s]+/).length === 24) {
-      return generated.trim();
-    }
-  }
-  if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') {
-    throw new Error('CSPRNG (crypto.getRandomValues) unavailable in this environment.');
-  }
-  const bytes = new Uint8Array(24);
-  crypto.getRandomValues(bytes);
-  const words: string[] = [];
-  for (let i = 0; i < bytes.length; i += 1) {
-    words.push(FALLBACK_RECOVERY_WORDLIST_256[bytes[i]]);
-  }
-  return words.join('-');
+  return identityVaultApi.generateRecoveryCode24Words();
 }
 
 function saveFileAndroidOrBlob(filename: string, content: string, mimeType: string): void {
-  const androidBridge = getAndroidDownloadBridge();
-  if (typeof androidBridge?.saveRecoveryKitToDownloads === 'function') {
-    try {
-      const res = androidBridge.saveRecoveryKitToDownloads(filename, utf8ToBase64(content));
-      if (res !== false && res !== '') return;
-    } catch {
-      // Fall back to standard Blob download if Android bridge throws
-    }
+  if (identityVaultApi.saveRecoveryKitFile(filename, content)) {
+    return;
   }
   if (typeof document !== 'undefined') {
     const blob = new Blob([content], { type: mimeType });
@@ -796,6 +537,9 @@ export const SettingsModal: Component = () => {
   const [showRecoveryPassphrase, setShowRecoveryPassphrase] = createSignal<boolean>(false);
   const [recoveryBusy, setRecoveryBusy] = createSignal<boolean>(false);
   const [recoveryNotice, setRecoveryNotice] = createSignal<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [pairUriInput, setPairUriInput] = createSignal<string>('');
+  const [pairBusy, setPairBusy] = createSignal<boolean>(false);
+  const [copiedXferUri, setCopiedXferUri] = createSignal<boolean>(false);
 
   // Tab 2: Voice, Audio & Camera testbench + Voice UX state
   const [refreshingDevices, setRefreshingDevices] = createSignal<boolean>(false);
@@ -1249,28 +993,10 @@ export const SettingsModal: Component = () => {
     pass: string,
     plainJson: string,
   ): Promise<string> => {
-    let encryptedPayload: string | null = null;
-    const vault = getIdentityVaultBridge();
-    if (typeof vault?.exportEncrypted === 'function') {
-      try {
-        const vRes = await vault.exportEncrypted(pass, plainJson);
-        if (typeof vRes === 'string' && vRes.trim().length > 0) {
-          encryptedPayload = vRes;
-        } else if (vRes && typeof vRes === 'object') {
-          const rec = vRes as Record<string, unknown>;
-          const candidate = rec.payload ?? rec.kit ?? rec.data ?? rec.json;
-          if (typeof candidate === 'string' && candidate.trim().length > 0) {
-            encryptedPayload = candidate;
-          }
-        }
-      } catch {
-        encryptedPayload = null;
-      }
-    }
-    if (!encryptedPayload) {
-      encryptedPayload = await encryptRecoveryKitWebCrypto(plainJson, pass);
-    }
-    return encryptedPayload;
+    return identityVaultApi.exportRecoveryKit({
+      passphrase: pass,
+      legacyBackupJson: plainJson,
+    });
   };
 
   const handleGenerateRecovery24Words = () => {
@@ -1388,146 +1114,60 @@ export const SettingsModal: Component = () => {
       return;
     }
 
-    const rawPass = recoveryPassphrase();
-    const pass = rawPass.trim();
-    const envelope = tryParseEncryptedKitEnvelope(raw);
-    const vault = getIdentityVaultBridge();
-    const looksEncrypted = Boolean(envelope) || (!raw.startsWith('{') && pass.length > 0);
-
-    if (looksEncrypted) {
-      if (!pass) {
+    const pass = recoveryPassphrase().trim();
+    setRecoveryBusy(true);
+    try {
+      const rec = await identityVaultApi.importRecoveryKit(raw, pass);
+      if (rec.ok === false || rec.invalidPassphrase) {
         failRecoveryImport(
-          'This .nt98key recovery kit is encrypted — enter your passphrase above to unlock and restore.',
+          rec.error || 'Incorrect passphrase or tampered .nt98key recovery kit.',
         );
         return;
       }
-
-      setRecoveryBusy(true);
-      try {
-        let decryptedJson: string | null = null;
-        let vaultRestoredDirectly = false;
-
-        if (typeof vault?.importEncrypted === 'function') {
-          let vOut: unknown;
-          try {
-            vOut = await vault.importEncrypted(raw, pass);
-          } catch (vaultErr) {
-            failRecoveryImport(
-              vaultErr instanceof Error && vaultErr.message.trim().length > 0
-                ? vaultErr.message
-                : 'Incorrect passphrase or tampered .nt98key recovery kit.',
-            );
-            return;
-          }
-
-          if (typeof vOut === 'string' && vOut.trim().length > 0) {
-            decryptedJson = vOut;
-          } else if (vOut === true) {
-            vaultRestoredDirectly = true;
-          } else if (vOut === false) {
-            failRecoveryImport('Incorrect passphrase or tampered .nt98key recovery kit.');
-            return;
-          } else if (vOut && typeof vOut === 'object') {
-            const rec = vOut as Record<string, unknown>;
-            if (rec.ok === false || rec.invalidPassphrase) {
-              failRecoveryImport(
-                typeof rec.error === 'string' && rec.error.trim().length > 0
-                  ? rec.error
-                  : 'Incorrect passphrase or tampered .nt98key recovery kit.',
-              );
-              return;
-            }
-            const candidate =
-              rec.legacyBackupJson ??
-              rec.backupJson ??
-              rec.decryptedJson ??
-              rec.json ??
-              rec.payload ??
-              rec.data;
-            if (typeof candidate === 'string' && candidate.trim().length > 0) {
-              decryptedJson = candidate;
-            } else if (rec.ok === true) {
-              vaultRestoredDirectly = true;
-            }
-          }
+      const vaultRestoredDirectly = Boolean(rec.ok && !rec.legacyBackupJson);
+      if (vaultRestoredDirectly) {
+        const w = window as unknown as {
+          __NT98_REHYDRATE_STORE_FROM_STORAGE__?: () => Promise<void>;
+        };
+        if (typeof w.__NT98_REHYDRATE_STORE_FROM_STORAGE__ === 'function') {
+          await w.__NT98_REHYDRATE_STORE_FROM_STORAGE__();
+        } else {
+          await rehydrateStoreFromStorage();
         }
-
-        if (!decryptedJson && !vaultRestoredDirectly) {
-          if (!envelope) {
-            failRecoveryImport('Incorrect passphrase or unrecognized .nt98key recovery kit format.');
-            return;
-          }
-          try {
-            decryptedJson = await decryptRecoveryKitWebCrypto(envelope, pass);
-          } catch {
-            if (rawPass !== pass) {
-              try {
-                decryptedJson = await decryptRecoveryKitWebCrypto(envelope, rawPass);
-              } catch {
-                decryptedJson = null;
-              }
-            }
-            if (!decryptedJson) {
-              failRecoveryImport('Incorrect passphrase or corrupted .nt98key recovery kit.');
-              return;
-            }
-          }
+      } else if (rec.legacyBackupJson) {
+        const legacyRes = importIdentityBackupJson(rec.legacyBackupJson);
+        if (!legacyRes.ok) {
+          failRecoveryImport(
+            legacyRes.error || 'Decrypted recovery kit did not contain valid identity keys.',
+          );
+          return;
         }
-
-        if (decryptedJson) {
-          const res = importIdentityBackupJson(decryptedJson);
-          if (!res.ok) {
-            failRecoveryImport(
-              res.error || 'Decrypted recovery kit did not contain valid identity keys.',
-            );
-            return;
-          }
-        }
-
-        if (vaultRestoredDirectly) {
-          if (typeof window !== 'undefined') {
-            (
-              window as unknown as {
-                __NT98_REHYDRATE_STORE_FROM_STORAGE__?: () => unknown;
-              }
-            ).__NT98_REHYDRATE_STORE_FROM_STORAGE__?.();
-          }
-        }
-
-        const p = userProfile();
-        batch(() => {
-          setProfName(p.displayName);
-          setProfHandle(p.handle);
-          setProfStatus(p.statusText);
-          setProfBio(p.bio ?? '');
-          setProfPresence(p.presenceStatus ?? 'online');
-          setProfColor(p.avatarColor);
-        });
-        setImportJsonText('');
-        const okMsg = `Restored encrypted recovery kit for ${p.displayName} (@${p.handle}).`;
-        setRecoveryNotice({ kind: 'ok', text: okMsg });
-        setProfileNotice({ kind: 'ok', text: okMsg });
-      } finally {
-        setRecoveryBusy(false);
+      } else {
+        await rehydrateStoreFromStorage();
       }
-      return;
+      const p = syncDraftFromCurrentProfile();
+      setImportJsonText('');
+      const okMsg = `Restored ${rec.encrypted ? 'encrypted recovery kit' : 'identity backup'} for ${p.displayName} (@${p.handle}).`;
+      setRecoveryNotice({ kind: 'ok', text: okMsg });
+      setProfileNotice({ kind: 'ok', text: okMsg });
+    } catch (err) {
+      failRecoveryImport(
+        err instanceof Error ? err.message : 'Incorrect passphrase or corrupted .nt98key recovery kit.',
+      );
+    } finally {
+      setRecoveryBusy(false);
     }
+  };
 
-    let res: { ok: boolean; error?: string };
+  const handleSendToSecondDevice = async () => {
+    const uri = pairUriInput().trim();
+    if (!uri) return;
+    setPairBusy(true);
     try {
-      res = importIdentityBackupJson(raw);
-    } catch {
-      res = { ok: false, error: 'Invalid Identity Backup JSON.' };
+      await sendSecondDeviceTransferBundle(uri);
+    } finally {
+      setPairBusy(false);
     }
-    if (!res.ok) {
-      failRecoveryImport(res.error || 'Invalid Identity Backup JSON.');
-      return;
-    }
-    const p = syncDraftFromCurrentProfile();
-    setImportJsonText('');
-    const okMsg = `Restored identity backup for ${p.displayName} (@${p.handle}).`;
-    setRecoveryNotice({ kind: 'ok', text: okMsg });
-    setProfileNotice({ kind: 'ok', text: okMsg });
   };
 
   // --- Tab 2 handlers ---
@@ -2702,6 +2342,129 @@ export const SettingsModal: Component = () => {
                         </div>
                       </div>
                     </Show>
+
+                    {/* Add Second Device (DeltaChat-style $0 Serverless E2EE Pairing) */}
+                    <div
+                      class="nt98-fieldset"
+                      data-testid="nt98-settings-add-second-device"
+                      style={{
+                        'margin-top': '10px',
+                        padding: '8px 10px',
+                        'background-color': 'var(--nt98-ui-bg)',
+                        'border-color': 'var(--nt98-ui-bevel-hi)',
+                        display: 'flex',
+                        'flex-direction': 'column',
+                        gap: MOBILE_TOUCH_GAP,
+                      }}
+                    >
+                      <div class="nt98-fieldset-title" style={{ margin: 0, color: 'var(--nt98-ui-text)' }}>
+                        <Nt98Icon name="lock" /> Add Second Device (QR / Pairing Code)
+                      </div>
+                      <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted)', 'line-height': '1.35' }}>
+                        On your new device, open <strong>Profile Setup → Add as Second Device</strong> and paste its{' '}
+                        <code>nt98-pair://v1</code> pairing code here to transfer your profile, friends, and encrypted keys directly via X25519 + AES-256-GCM.
+                      </div>
+                      <textarea
+                        rows={2}
+                        spellcheck={false}
+                        data-testid="nt98-settings-pair-uri-input"
+                        class="nt98-text-input win98-inset"
+                        value={pairUriInput()}
+                        onInput={(e) => setPairUriInput(e.currentTarget.value)}
+                        placeholder="nt98-pair://v1?id=...&pk=...&relay=..."
+                        style={{
+                          width: '100%',
+                          color: 'var(--nt98-ui-text)',
+                          'font-size': isMobileViewport() ? '16px' : '11px',
+                        }}
+                      />
+                      <Show when={parseSecondDevicePairUri(pairUriInput())}>
+                        {(parsed) => (
+                          <div style={{ 'font-size': '11px', color: 'var(--nt98-status-accent)' }}>
+                            Verified pairing target: <code>{parsed().pairId.slice(0, 12)}…</code>
+                            {parsed().relayUrl ? ` · Relay: ${parsed().relayUrl}` : ' · Offline Bundle Mode'}
+                          </div>
+                        )}
+                      </Show>
+                      <div style={{ display: 'flex', gap: '6px', 'flex-wrap': 'wrap' }}>
+                        <button
+                          type="button"
+                          data-testid="nt98-settings-send-second-device"
+                          class="win98-btn win98-btn-green"
+                          style={mobileActionBtnStyle(true)}
+                          disabled={pairBusy() || !parseSecondDevicePairUri(pairUriInput())}
+                          onClick={() => void handleSendToSecondDevice()}
+                        >
+                          {pairBusy() ? 'Encrypting & Sending...' : 'Send Account to Second Device'}
+                        </button>
+                        <Show when={secondDevicePairingState().phase !== 'idle'}>
+                          <button
+                            type="button"
+                            class="win98-btn"
+                            style={mobileActionBtnStyle()}
+                            onClick={() => cancelSecondDevicePairing()}
+                          >
+                            Reset Pairing
+                          </button>
+                        </Show>
+                      </div>
+                      <Show when={secondDevicePairingState().statusText || secondDevicePairingState().error}>
+                        <div
+                          class={`nt98-rbac-verdict ${secondDevicePairingState().error ? 'is-denied' : 'is-ok'}`}
+                          role="status"
+                        >
+                          {secondDevicePairingState().error || secondDevicePairingState().statusText}
+                        </div>
+                      </Show>
+                      <Show when={secondDevicePairingState().xferUri}>
+                        {(xfer) => (
+                          <div
+                            class="win98-inset"
+                            style={{
+                              padding: '8px',
+                              display: 'flex',
+                              'flex-direction': isMobileViewport() ? 'column' : 'row',
+                              gap: '10px',
+                              'align-items': 'center',
+                            }}
+                          >
+                            <QrMatrixSvg
+                              value={xfer()}
+                              sizePx={136}
+                              label="AGORA98 Encrypted Transfer Bundle QR"
+                            />
+                            <div style={{ flex: '1 1 0', 'min-width': 0, width: '100%', display: 'flex', 'flex-direction': 'column', gap: '6px' }}>
+                              <strong style={{ 'font-size': '11px', color: 'var(--nt98-ui-text)' }}>
+                                Offline Encrypted Transfer Bundle (<code>nt98-xfer://v1</code>)
+                              </strong>
+                              <input
+                                type="text"
+                                readOnly
+                                class="nt98-text-input win98-inset"
+                                value={xfer()}
+                                onClick={(e) => e.currentTarget.select()}
+                                style={{ width: '100%', 'font-size': '11px', color: 'var(--nt98-status-accent)' }}
+                              />
+                              <button
+                                type="button"
+                                class="win98-btn win98-btn-primary"
+                                style={mobileActionBtnStyle()}
+                                onClick={() => {
+                                  void copyText(xfer()).then((ok) => {
+                                    if (ok) {
+                                      setCopiedXferUri(true);
+                                      window.setTimeout(() => setCopiedXferUri(false), 2000);
+                                    }
+                                  });
+                                }}
+                              >
+                                {copiedXferUri() ? 'Copied Transfer Bundle' : 'Copy Transfer Bundle'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </Show>
+                    </div>
                   </div>
                 </Match>
 
@@ -4602,11 +4365,21 @@ export const SettingsModal: Component = () => {
                               : 'IDLE (NO ACTIVE CALL)'}
                           </span>
                           <Show when={webrtcCallTelemetry().activePeers > 0}>
-                            <span class="nt98-badge nt98-badge-green">
+                            <span
+                              class={`nt98-badge ${
+                                mediaEncryptionMode() === 'sframe-e2ee'
+                                  ? 'nt98-badge-green'
+                                  : mediaEncryptionMode() === 'sframe-blocked'
+                                    ? 'nt98-badge-danger'
+                                    : 'nt98-badge-amber'
+                              }`}
+                            >
                               <Nt98Icon name="lock" />{' '}
-                              {webrtcCallTelemetry().sframeMediaEncrypted
+                              {mediaEncryptionMode() === 'sframe-e2ee'
                                 ? 'SFRAME E2EE'
-                                : 'DTLS-SRTP E2EE'}
+                                : mediaEncryptionMode() === 'sframe-blocked'
+                                  ? 'E2EE BLOCKED'
+                                  : 'DTLS-SRTP ONLY (NO SFRAME)'}
                             </span>
                             <span class="nt98-badge">
                               Avg RTT: {Math.round(webrtcCallTelemetry().avgRttMs)} ms

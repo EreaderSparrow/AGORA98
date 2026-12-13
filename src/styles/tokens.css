@@ -82,9 +82,9 @@
   --nt98-status-danger-bg: #220b0b;
   --nt98-live-glow: none;
 
-  /* Refined Gunmetal Charcoal Win98 Titlebar */
-  --nt98-titlebar-active: linear-gradient(90deg, #1c1c1c 0%, #101010 60%, #080808 100%);
-  --nt98-titlebar-inactive: linear-gradient(90deg, #141414 0%, #090909 100%);
+  /* Refined Gunmetal Charcoal Win98 Titlebar (Flat Zero-Compositor-Overhead) */
+  --nt98-titlebar-active: #161616;
+  --nt98-titlebar-inactive: #0e0e0e;
 
   /* Scale-Aware Typography Stack & User-Configurable Font Sizes */
   --nt98-font-stack: 'JetBrains Mono', 'Consolas', 'Terminus', 'Fixedsys Excelsior 3.01', 'PxPlus IBM VGA8', monospace;
@@ -103,7 +103,6 @@
   --nt98-z-floating-stage: 120;
   --nt98-z-popover: 180;
   --nt98-z-flight: 200;
-  --nt98-z-dropdown: 220;
   --nt98-z-magnetic: 260;
   --nt98-z-modal: 420;
   --nt98-z-dropdown: 425;
@@ -194,7 +193,7 @@
   --nt98-status-accent-bg: #002b12;
   --nt98-status-accent-hover: #0b361c;
   --nt98-magnetic-hover-bg: rgba(0, 255, 102, 0.24);
-  --nt98-live-glow: 0 0 6px rgba(0, 255, 102, 0.32);
+  --nt98-live-glow: none;
 }
 
 [data-theme='amber'][data-accent='classic'] {
@@ -203,7 +202,7 @@
   --nt98-status-accent-bg: #2a1c00;
   --nt98-status-accent-hover: #382605;
   --nt98-magnetic-hover-bg: rgba(255, 176, 0, 0.26);
-  --nt98-live-glow: 0 0 6px rgba(255, 176, 0, 0.32);
+  --nt98-live-glow: none;
 }
 
 [data-theme='cyan'][data-accent='classic'] {
@@ -212,7 +211,7 @@
   --nt98-status-accent-bg: #06252b;
   --nt98-status-accent-hover: #0e333a;
   --nt98-magnetic-hover-bg: rgba(88, 232, 255, 0.26);
-  --nt98-live-glow: 0 0 6px rgba(88, 232, 255, 0.32);
+  --nt98-live-glow: none;
 }
 
 [data-theme='monochrome'][data-accent='classic'] {
@@ -221,5 +220,5 @@
   --nt98-status-accent-bg: #222222;
   --nt98-status-accent-hover: #303030;
   --nt98-magnetic-hover-bg: rgba(255, 255, 255, 0.22);
-  --nt98-live-glow: 0 0 5px rgba(255, 255, 255, 0.22);
+  --nt98-live-glow: none;
 }

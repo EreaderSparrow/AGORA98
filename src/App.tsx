@@ -9,6 +9,7 @@ import {
   onMount,
 } from 'solid-js';
 import { parsePopoutQuery } from './bridge/popoutWindowManager';
+import { isMacOsPlatform, isTauriRuntime } from './bridge/tauriIpc';
 import { ConsoleViewport, RightDockPanel } from './components/ConsoleViewport';
 import { CryptoInspectorModal } from './components/CryptoInspectorModal';
 import { GettingStartedModal } from './components/GettingStartedModal';
@@ -36,6 +37,7 @@ import { TitleBar } from './components/TitleBar';
 import { UncappedScreenShareModal } from './components/UncappedScreenShareModal';
 import { UserProfileHardwareDock } from './components/UserProfileHardwareDock';
 import { Win98Tooltip } from './components/Win98Tooltip';
+import { WindowResizeGrips } from './components/WindowResizeGrips';
 import {
   computeDockedChatStyle,
   computeDockedStageStyle,
@@ -792,6 +794,7 @@ const MainConsoleApp: Component = () => {
         </div>
 
         <StatusBar />
+        <WindowResizeGrips enabled={isTauriRuntime() && !isMacOsPlatform()} />
       </Show>
 
       {/* Managed hidden <audio> sinks for incoming WebRTC voice (always mounted on desktop & mobile) */}

@@ -57,6 +57,7 @@ import { NotificationMuteButton } from './NotificationMuteMenu';
 import { Nt98Icon } from './Nt98Icons';
 import { P2pFileHubPanel } from './P2pFileHubPanel';
 import { restoreAllPopoutHudClicks } from './stageLayoutHelper';
+import { createViewportReceiptObserver } from './viewportReceiptHelper';
 
 function memberInitials(displayName: string, handle: string): string {
   const src = (displayName || handle || 'A9').trim();
@@ -69,53 +70,31 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
   let logScrollRef: HTMLDivElement | undefined;
   let inputRef: HTMLInputElement | undefined;
   let fileInputRef: HTMLInputElement | undefined;
-  let intersectionObserver: IntersectionObserver | null = null;
   const [dragHovering, setDragHovering] = createSignal(false);
 
+  const receiptObserver = createViewportReceiptObserver((channelId, messageId, ratioBp) => {
+    void notifyMessageViewportIntersected(channelId, messageId, false, ratioBp);
+  }, 0.85);
+
   const observeMessageRow = (el: HTMLDivElement, channelId: string, messageId: string) => {
-    if (!intersectionObserver) return;
-    el.dataset.channelId = channelId;
-    el.dataset.messageId = messageId;
-    intersectionObserver.observe(el);
+    receiptObserver.observeRow(el, channelId, messageId);
   };
 
   onMount(() => {
     const clearStaleDrag = () => setDragHovering(false);
     window.addEventListener('dragend', clearStaleDrag);
     window.addEventListener('drop', clearStaleDrag);
+
+    receiptObserver.attach(logScrollRef);
+
     onCleanup(() => {
       window.removeEventListener('dragend', clearStaleDrag);
       window.removeEventListener('drop', clearStaleDrag);
-    });
-
-    if (typeof IntersectionObserver !== 'undefined' && logScrollRef) {
-      intersectionObserver = new IntersectionObserver(
-        (entries) => {
-          for (const entry of entries) {
-            if (entry.isIntersecting && entry.intersectionRatio >= 0.85) {
-              const target = entry.target as HTMLElement;
-              const channelId = target.dataset.channelId;
-              const messageId = target.dataset.messageId;
-              if (channelId && messageId) {
-                void notifyMessageViewportIntersected(channelId, messageId);
-              }
-            }
-          }
-        },
-        {
-          root: logScrollRef,
-          threshold: [0.85],
-        },
-      );
-    }
-
-    onCleanup(() => {
-      intersectionObserver?.disconnect();
-      intersectionObserver = null;
+      receiptObserver.disconnect();
     });
   });
 
-  // Auto-scroll Historic Console Log when messages or ephemeral transfers update
+  // Auto-scroll Historic Console Log & re-observe rows when messages or ephemeral transfers update
   createEffect(() => {
     const count = activeChannelMessages().length;
     const transferCount = ephemeralTransfers().length;
@@ -124,11 +103,22 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
         if (logScrollRef) {
           logScrollRef.scrollTop = logScrollRef.scrollHeight;
         }
+        receiptObserver.reobserveAll();
       });
     }
   });
 
+  const isDm = () => activeDmId() !== null;
+  const dmPeerAccepted = createMemo(() => {
+    const dmId = activeDmId();
+    if (!dmId) return true;
+    const thread = dmThreadsAll().find((t) => t.id === dmId);
+    if (!thread) return false;
+    return isFriendAccepted(thread.peerHandle);
+  });
+
   const handleDragOver = (e: DragEvent) => {
+    if (!dmPeerAccepted()) return;
     if (e.dataTransfer?.types.includes('Files')) {
       e.preventDefault();
       if (!dragHovering()) setDragHovering(true);
@@ -145,20 +135,12 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
   const handleDrop = (e: DragEvent) => {
     e.preventDefault();
     setDragHovering(false);
+    if (!dmPeerAccepted()) return;
     const file = e.dataTransfer?.files?.[0];
     if (file) {
       void seedRealLocalFile(file);
     }
   };
-
-  const isDm = () => activeDmId() !== null;
-  const dmPeerAccepted = createMemo(() => {
-    const dmId = activeDmId();
-    if (!dmId) return true;
-    const thread = dmThreadsAll().find((t) => t.id === dmId);
-    if (!thread) return false;
-    return isFriendAccepted(thread.peerHandle);
-  });
 
   // Row-resize splitter above the Live Preview Deck (PointerEvent drag, rAF throttled)
   const startPreviewResize = (e: PointerEvent) => {
@@ -222,6 +204,10 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
         type="file"
         style={{ display: 'none' }}
         onChange={(e) => {
+          if (!dmPeerAccepted()) {
+            e.currentTarget.value = '';
+            return;
+          }
           const f = e.currentTarget.files?.[0];
           if (f) void seedRealLocalFile(f);
           e.currentTarget.value = '';
@@ -302,7 +288,7 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
                   : 'Chat is on Top, Voice & Video is on Bottom. Click to swap Voice & Video to Top.'
               }
             >
-              <Nt98Icon name={layoutConfig().mediaStageDock === 'top' ? 'chevron-up' : 'chevron-down'} size={10} />{' '}
+              <Nt98Icon name={layoutConfig().mediaStageDock === 'top' ? 'chevron-down' : 'chevron-up'} size={10} />{' '}
               <span class="nt98-btn-label-full">Swap 2A/2B</span>
             </button>
             <NotificationMuteButton
@@ -451,7 +437,9 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
         {(ghost) => (
           <div
             class="nt98-commit-flight-ghost"
-            style={{ bottom: `${Math.max(72, layoutConfig().previewDeckHeightPx) + 46}px` }}
+            style={{
+              bottom: `${Math.max(64, Math.min(340, layoutConfig().previewDeckHeightPx)) + 46}px`,
+            }}
             aria-hidden="true"
           >
             {ghost().senderHandle}: {ghost().text}
@@ -477,9 +465,9 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
       <div
         class="nt98-live-deck win98-inset"
         style={{
-          height: `${layoutConfig().previewDeckHeightPx}px`,
+          height: `${Math.max(64, Math.min(340, layoutConfig().previewDeckHeightPx))}px`,
           'min-height': '64px',
-          'max-height': '34%',
+          'max-height': '340px',
         }}
         aria-live="off"
         aria-label="Live Typing Preview Deck"

@@ -7,6 +7,7 @@ import {
   jumpTransferTo98Pct,
   userPrefs,
 } from '../state/consoleStore';
+import { isTauriRuntime } from '../bridge/tauriIpc';
 import type { EphemeralTransferDescriptor } from '../types/nt98';
 import { Nt98Icon } from './Nt98Icons';
 
@@ -118,7 +119,16 @@ export const EphemeralTransferWidget: Component<Props> = (props) => {
           >
             {props.transfer.chunks_done ?? 0}/{props.transfer.total_chunks} chunks
           </Show>
-          {' · BLAKE3 '}
+          {(() => {
+            const ext = props.transfer as EphemeralTransferDescriptor & { bao_verified?: boolean };
+            const isBao =
+              Boolean(ext.bao_verified) ||
+              (isTauriRuntime() &&
+                props.transfer.origin !== 'sim' &&
+                Boolean(props.transfer.direct_os_path) &&
+                !props.transfer.direct_os_path.startsWith('FileHandle://'));
+            return isBao ? ' · BLAKE3 BAO ' : ' · HMAC-SHA256 ';
+          })()}
           <code>{props.transfer.blake3_bao_root_hex.slice(0, 12)}…</code>
         </span>
       </div>

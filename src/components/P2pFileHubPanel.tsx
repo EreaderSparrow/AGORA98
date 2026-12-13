@@ -1,4 +1,4 @@
-import { type Component, For, Show, createSignal } from 'solid-js';
+import { type Component, For, Show, createMemo, createSignal } from 'solid-js';
 import {
   abortTransferAndVanish,
   acceptIncomingP2pTransfer,
@@ -6,6 +6,7 @@ import {
   activeDmId,
   dmThreadsAll,
   ephemeralTransfers,
+  isFriendAccepted,
   isMobileViewport,
   seedRealLocalFile,
 } from '../state/consoleStore';
@@ -52,8 +53,15 @@ export const P2pFileHubPanel: Component<{ compact?: boolean }> = (props) => {
     return `#${activeChannel().name}`;
   };
 
+  const dmPeerAccepted = createMemo(() => {
+    const dm = activeDmId();
+    if (!dm) return true;
+    const th = dmThreadsAll().find((t) => t.id === dm);
+    return th ? isFriendAccepted(th.peerHandle) : false;
+  });
+
   const pickFile = (file: File | undefined | null) => {
-    if (file) void seedRealLocalFile(file);
+    if (file && dmPeerAccepted()) void seedRealLocalFile(file);
   };
 
   const ratioPct = (t: EphemeralTransferDescriptor) =>
@@ -95,6 +103,7 @@ export const P2pFileHubPanel: Component<{ compact?: boolean }> = (props) => {
       <div
         class={`nt98-filehub-drop win98-inset ${hovering() ? 'is-hover' : ''}`}
         onDragOver={(e) => {
+          if (!dmPeerAccepted()) return;
           if (e.dataTransfer?.types.includes('Files')) {
             e.preventDefault();
             e.stopPropagation();
@@ -111,13 +120,18 @@ export const P2pFileHubPanel: Component<{ compact?: boolean }> = (props) => {
           e.preventDefault();
           e.stopPropagation();
           setHovering(false);
+          if (!dmPeerAccepted()) return;
           pickFile(e.dataTransfer?.files?.[0]);
         }}
         data-tip-title={isMobileViewport() ? 'Send a File Directly' : 'Drop a File Here'}
         data-tip="Send any file directly to the people here — end-to-end encrypted, with zero cloud storage."
       >
         <div class="nt98-filehub-drop-title">
-          {isMobileViewport() ? 'Tap below to send any file directly' : 'Drag & drop a file here'}
+          {!dmPeerAccepted()
+            ? 'Accept friend request before sharing files'
+            : isMobileViewport()
+              ? 'Tap below to send any file directly'
+              : 'Drag & drop a file here'}
         </div>
         <div class="nt98-filehub-drop-sub">
           Direct peer-to-peer · encrypted · nothing is stored on any server
@@ -125,12 +139,15 @@ export const P2pFileHubPanel: Component<{ compact?: boolean }> = (props) => {
         <button
           type="button"
           class="win98-btn win98-btn-primary"
+          disabled={!dmPeerAccepted()}
           style={
             isMobileViewport()
               ? { width: '100%', 'min-height': '48px', 'font-size': '14px', 'font-weight': '700' }
               : undefined
           }
-          onClick={() => fileInputRef?.click()}
+          onClick={() => {
+            if (dmPeerAccepted()) fileInputRef?.click();
+          }}
           data-tip-title="Select File to Send"
           data-tip="Pick a file on your device. It streams straight to the other person (Direct P2P) and vanishes from this list the moment it finishes."
         >

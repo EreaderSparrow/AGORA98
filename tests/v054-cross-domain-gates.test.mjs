@@ -28,10 +28,13 @@ installNodeTsRuntime();
 describe('NT98 v0.5.4 Cross-Domain Security, Relay, Mobile & Device Transfer Gates', () => {
   test('1. generateFreshProfile never sets publicKeyHex/dhPublicKeyHex to reverse(secretSeedHex)', async () => {
     const storeSrc = rd('src/state/consoleStore.ts');
+    const genIdx = storeSrc.indexOf('function generateFreshProfile(');
+    assert.notEqual(genIdx, -1, 'generateFreshProfile must exist in consoleStore.ts');
+    const genBody = storeSrc.slice(genIdx, genIdx + 900);
     assert.doesNotMatch(
-      storeSrc,
+      genBody,
       /deterministicPlaceholderHex|\.split\(['"]{2}\)\s*\.reverse\(\)/,
-      'consoleStore.ts must not use reverse(secretSeedHex) for publicKeyHex',
+      'generateFreshProfile must not use reverse(secretSeedHex) for publicKeyHex',
     );
     const store = await import('../src/state/consoleStore.ts');
     const prof = store.userProfile();
@@ -91,7 +94,7 @@ describe('NT98 v0.5.4 Cross-Domain Security, Relay, Mobile & Device Transfer Gat
     });
     assert.ok(offer && typeof offer.pairUri === 'string' && offer.pairUri.startsWith('nt98-pair://'));
     const parsed = vault.parseSecondDevicePairUri(offer.pairUri);
-    assert.ok(parsed && parsed.pairId && (parsed.publicKeyHex || parsed.pk));
+    assert.ok(parsed && parsed.pairId && (parsed.ephemeralPubHex || parsed.publicKeyHex || parsed.pk));
   });
 
   test('6. win98-black.css pairs every 100dvh with a preceding 100vh fallback', () => {

@@ -355,9 +355,13 @@ export class SframeRfc9605Ring {
     }
   }
   _keys(base, kid) {
-    const kb = Buffer.alloc(8); kb.writeBigUInt64BE(BigInt(kid), 0);
-    const m = Buffer.from(hkdfSync('sha256', base, Buffer.alloc(0), Buffer.concat([Buffer.from('nt98-sframe-v1'), kb]), 28));
-    return { key: m.subarray(0, 16), salt: m.subarray(16, 28) };
+    const saltInput = Buffer.alloc(20);
+    Buffer.from('SFrame 1.0', 'utf8').copy(saltInput, 0);
+    saltInput.writeUInt16BE(0x0003, 10);
+    saltInput.writeBigUInt64BE(BigInt(kid), 12);
+    const key = Buffer.from(hkdfSync('sha256', base, saltInput, Buffer.from('SFrame 1.0 Secret key', 'utf8'), 16));
+    const salt = Buffer.from(hkdfSync('sha256', base, saltInput, Buffer.from('SFrame 1.0 Secret salt', 'utf8'), 12));
+    return { key, salt };
   }
   static encodeHeader(kid, ctr) {
     const kf = encodeRfc9605Field(kid); const cf = encodeRfc9605Field(ctr);

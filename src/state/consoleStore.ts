@@ -2133,7 +2133,7 @@ type ExtendedPopoutSyncSnapshot = PopoutSyncSnapshot & {
   sframeMediaEncrypted?: boolean;
 };
 
-function buildPopoutSnapshot(): ExtendedPopoutSyncSnapshot {
+function buildPopoutSnapshot(screenActiveOverride?: boolean): ExtendedPopoutSyncSnapshot {
   const ch = activeChannel();
   const srv = activeServer();
   const prof = userProfile();
@@ -2192,7 +2192,7 @@ function buildPopoutSnapshot(): ExtendedPopoutSyncSnapshot {
     micMuted: dev.micMuted,
     speakerDeafened: dev.speakerDeafened,
     cameraActive: localCameraStream() !== null,
-    screenActive: liveScreenStats().active,
+    screenActive: screenActiveOverride ?? liveScreenStats().active,
     uiScale: uiScale(),
     themePreset: p.themePreset,
     accentIntensity: p.accentIntensity,
@@ -7474,6 +7474,13 @@ export async function startLiveUncappedScreenShare(
 
   setLiveScreenStream(started.stream);
   syncLocalMediaToMesh();
+  const wantSystemAudio = nextConfig.audio_loopback !== 'Disabled';
+  const capturedAudioTracks = started.stream.getAudioTracks?.() ?? [];
+  if (wantSystemAudio && started.source === 'DISPLAY' && capturedAudioTracks.length === 0) {
+    setHoverStatusHint(
+      'Screen share live without system audio — enable "Also share system audio" in the OS picker or share Entire Screen for desktop/game sound.',
+    );
+  }
   setLiveScreenStats({
     active: true,
     source: started.source,
@@ -9612,31 +9619,69 @@ export function initConsoleRuntime(): () => void {
   });
 
   // Phase 10: auto-expand video stage when camera/screen/remote video activates + sync OS pop-outs
-  const streamedPopoutTileIds = new Set<string>();
+  const streamedPopoutTiles = new Map<string, { stream: MediaStream; trackSig: string }>();
+  const popoutVideoTrackSig = (stream: MediaStream): string => {
+    const vTracks =
+      typeof stream.getVideoTracks === 'function'
+        ? stream.getVideoTracks()
+        : typeof stream.getTracks === 'function'
+          ? stream.getTracks().filter((t) => !t.kind || t.kind === 'video')
+          : [];
+    return vTracks
+      .filter((t) => t && t.readyState !== 'ended')
+      .map((t) => t.id)
+      .join(',');
+  };
+
   const disposePhase10Root = createRoot((dispose) => {
+    // Boolean memo isolates stage & popout effects from 1Hz `liveScreenStats()` FPS/bitrate object replacements!
+    const isLiveScreenActive = createMemo(() => liveScreenStats().active);
+
     createEffect(() => {
-      // Touch reactive media signals
+      // Touch reactive media signals (boolean screen-active memo avoids 1Hz layout recalculation)
       localCameraStream();
       liveScreenStream();
-      liveScreenStats().active;
+      isLiveScreenActive();
       remoteMediaStreams();
       remoteScreenPeers();
       ensureVideoStageHeight();
     });
 
+    let snapshotRafId: number | null = null;
+    let lastSnapshotPushAt = 0;
+    let pendingSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
+    const flushPopoutSnapshot = () => {
+      snapshotRafId = null;
+      pendingSnapshotTimer = null;
+      if (poppedOutWindows().length === 0) return;
+      lastSnapshotPushAt = Date.now();
+      popoutManager.broadcastSnapshot(buildPopoutSnapshot(isLiveScreenActive()));
+    };
+
     createEffect(() => {
       if (poppedOutWindows().length === 0) return;
-      popoutManager.broadcastSnapshot(buildPopoutSnapshot());
+      // Subscribe to snapshot dependencies; coalesce 20Hz VU / 1Hz telemetry bursts to <= ~8 Hz so BroadcastChannel
+      // JSON cloning never causes frame jitter in a 60fps Windows WebView2 popout window.
+      const snap = buildPopoutSnapshot(isLiveScreenActive());
+      const elapsed = Date.now() - lastSnapshotPushAt;
+      if (elapsed >= 120 && snapshotRafId === null && pendingSnapshotTimer === null) {
+        lastSnapshotPushAt = Date.now();
+        popoutManager.broadcastSnapshot(snap);
+        return;
+      }
+      if (pendingSnapshotTimer === null) {
+        pendingSnapshotTimer = setTimeout(flushPopoutSnapshot, Math.max(16, 120 - elapsed));
+      }
     });
 
     createEffect(() => {
       const activeWindows = poppedOutWindows();
       if (activeWindows.length === 0) {
-        if (streamedPopoutTileIds.size > 0) {
-          for (const id of streamedPopoutTileIds) {
+        if (streamedPopoutTiles.size > 0) {
+          for (const id of streamedPopoutTiles.keys()) {
             popoutManager.streamMediaToPopouts(id, null);
           }
-          streamedPopoutTileIds.clear();
+          streamedPopoutTiles.clear();
         }
         return;
       }
@@ -9645,26 +9690,39 @@ export function initConsoleRuntime(): () => void {
       const cam = localCameraStream();
       if (cam) nextMap.set('self:camera', cam);
       const scr = liveScreenStream();
-      if (scr && liveScreenStats().active) nextMap.set('self:screen', scr);
+      if (scr && isLiveScreenActive()) nextMap.set('self:screen', scr);
       for (const entry of remoteMediaStreams()) {
         if (entry.kind !== 'voice') {
           nextMap.set(entry.tileId, entry.stream);
         }
       }
 
-      for (const prevId of [...streamedPopoutTileIds]) {
+      for (const prevId of [...streamedPopoutTiles.keys()]) {
         if (!nextMap.has(prevId)) {
           popoutManager.streamMediaToPopouts(prevId, null);
-          streamedPopoutTileIds.delete(prevId);
+          streamedPopoutTiles.delete(prevId);
         }
       }
       for (const [tileId, stream] of nextMap.entries()) {
-        streamedPopoutTileIds.add(tileId);
+        const trackSig = popoutVideoTrackSig(stream);
+        const prev = streamedPopoutTiles.get(tileId);
+        if (prev && prev.stream === stream && prev.trackSig === trackSig) {
+          continue;
+        }
+        streamedPopoutTiles.set(tileId, { stream, trackSig });
         popoutManager.streamMediaToPopouts(tileId, stream);
       }
     });
 
-    return dispose;
+    return () => {
+      if (snapshotRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(snapshotRafId);
+      }
+      if (pendingSnapshotTimer !== null) {
+        clearTimeout(pendingSnapshotTimer);
+      }
+      dispose();
+    };
   });
 
   const resolvePopoutTargetChannelId = (windowLabel: string, payload: unknown): string => {

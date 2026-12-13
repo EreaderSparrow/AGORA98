@@ -319,7 +319,7 @@ describe('Phase-10 ITEM 1: Cloudflare Realtime TURN, Smooth High-FPS Video & Enc
     assert.match(meshSrc, /iceCandidatePoolSize\s*:\s*4/);
     assert.match(meshSrc, /degradationPreference\s*=\s*'maintain-framerate'/);
     assert.match(meshSrc, /3_000_000/);
-    assert.match(meshSrc, /20_000_000/);
+    assert.match(meshSrc, /35_000_000/);
     assert.match(meshSrc, /\.restartIce\(\)/);
 
     // Encrypted track_meta & track_meta_request AES-256-GCM seal/open round-trip
@@ -1009,7 +1009,7 @@ describe('UI Lead Fixes 1–6: Desktop Min Window Lock, macOS Chrome, Desktop-On
     );
     assert.match(
       storeSrc,
-      /const isMobileViewport\s*=\s*createMemo(?:<boolean>)?\(\(\)\s*=>\s*(?:isMobilePlatform\(\)|isMobilePlatform\(\)\s*\|\|\s*\(!isTauriRuntime\(\)\s*&&)/,
+      /const isMobileViewport\s*=\s*createMemo(?:<boolean>)?\(\s*\(\)\s*=>\s*(?:isMobilePlatform\(\)|isMobilePlatform\(\)\s*\|\|\s*\(!isTauriRuntime\(\)\s*&&)/,
     );
   });
 

@@ -519,7 +519,7 @@ export const ProfileSetupModal: Component = () => {
                         }}
                       >
                         <QrMatrixSvg
-                          value={secondDevicePairingState().pairUri}
+                          value={secondDevicePairingState().pairUri ?? ''}
                           sizePx={isMobileViewport() ? 180 : 156}
                           label="AGORA98 Second Device Pairing QR Code"
                         />
@@ -536,7 +536,7 @@ export const ProfileSetupModal: Component = () => {
                             type="text"
                             readOnly
                             class="nt98-text-input win98-inset"
-                            value={secondDevicePairingState().pairUri}
+                            value={secondDevicePairingState().pairUri ?? ''}
                             onClick={(e) => e.currentTarget.select()}
                             style={{
                               width: '100%',
@@ -550,7 +550,7 @@ export const ProfileSetupModal: Component = () => {
                               type="button"
                               class="win98-btn win98-btn-primary"
                               style={isMobileViewport() ? { 'min-height': '48px', flex: 1 } : undefined}
-                              onClick={() => void copyPairText(secondDevicePairingState().pairUri)}
+                              onClick={() => void copyPairText(secondDevicePairingState().pairUri ?? '')}
                             >
                               {copiedPairUri() ? 'Copied Pairing Code' : 'Copy Pairing Code'}
                             </button>

@@ -1457,16 +1457,16 @@ describe('Zero-Dep Node 25 WebRTC Signaling, Glare, Renegotiation, Pairwise DM/C
       'pendingNegotiation drained and delivered both camera + 1440p60 detail screen share',
     );
 
-    // Verify 60fps screen share sets detail contentHint & maintain-resolution degradationPreference
+    // Verify 60fps screen share prioritizes fluid 60fps motion & Discord-style balanced degradation
     const screenTrack = detailScreen.getVideoTracks()[0];
-    assert.equal(screenTrack.contentHint, 'detail', '60fps screen share track must use contentHint="detail"');
+    assert.equal(screenTrack.contentHint, 'motion', '60fps screen share track must use contentHint="motion"');
     const screenSenderEntry = aliceSession.localSenders.get('screen');
     assert.ok(screenSenderEntry, 'Screen sender entry must be registered');
     const screenParams = screenSenderEntry.senders[0].getParameters();
     assert.equal(
       screenParams.degradationPreference,
-      'maintain-resolution',
-      '60fps screen share sender must prioritize crisp text resolution (maintain-resolution)',
+      'balanced',
+      '60fps screen share sender must use balanced degradation so 4K60 never drops to 15fps',
     );
 
     // Capture camera mid & streamId BEFORE camera flip

@@ -4126,6 +4126,30 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
         for (const [k, want] of Object.entries(seededEntries)) {
           if (k === vault.VAULT_SAVED_AT_STORAGE_KEY) continue;
           const got = localStorage.getItem(k);
+          if (k === 'nt98.profile.v3' && vault.isAndroidInMemorySeedMode() && got !== null) {
+            try {
+              const wantObj = JSON.parse(want) as Record<string, unknown>;
+              const gotObj = JSON.parse(got) as Record<string, unknown>;
+              const wantSeed = typeof wantObj.secretSeedHex === 'string' ? wantObj.secretSeedHex : null;
+              const gotSeed = vault.getInMemoryVaultSeedHex(
+                typeof gotObj.userId === 'string' ? gotObj.userId : null,
+                typeof gotObj.handle === 'string' ? gotObj.handle : null,
+              );
+              const { secretSeedHex: _ws, ...wantRest } = wantObj;
+              const { secretSeedHex: _gs, secretSeedRedacted, ...gotRest } = gotObj;
+              if (
+                'secretSeedHex' in gotObj ||
+                secretSeedRedacted !== true ||
+                (wantSeed && gotSeed !== wantSeed) ||
+                JSON.stringify(gotRest) !== JSON.stringify(wantRest)
+              ) {
+                failures.push(`self-heal mismatch on Android redacted key "${k}"`);
+              }
+              continue;
+            } catch {
+              /* fall through to literal mismatch */
+            }
+          }
           if (got !== want) {
             failures.push(`self-heal mismatch on key "${k}" (got=${got === null ? 'null' : 'diff'})`);
           }

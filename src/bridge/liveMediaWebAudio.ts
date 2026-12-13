@@ -43,11 +43,11 @@ export type WebRtcRelayMeshHandle = Pick<
 > & {
   getLastTelemetrySnapshot?: () => {
     totalTxKbps?: number;
-    peers?: Record<string, { txVideoBitrateKbps?: number }>;
+    peers?: Record<string, { txVideoBitrateKbps?: number; txFps?: number; txWidth?: number; txHeight?: number }>;
   } | null;
   collectMediaStats?: () => Promise<{
     totalTxKbps?: number;
-    peers?: Record<string, { txVideoBitrateKbps?: number }>;
+    peers?: Record<string, { txVideoBitrateKbps?: number; txFps?: number; txWidth?: number; txHeight?: number }>;
   }>;
 };
 
@@ -1736,14 +1736,32 @@ export class VoiceEngine {
     this.syncWorkletFallbackGate();
   }
 
+  private isBypassSystemAudioProcessing(): boolean {
+    return !this.aecEnabled && !this.rnnoiseEnabled && !this.agcEnabled;
+  }
+
+  private applyMicTrackContentHint(stream: MediaStream | null): void {
+    const tr = stream?.getAudioTracks?.()[0];
+    if (!tr || !('contentHint' in tr)) return;
+    try {
+      (tr as MediaStreamTrack & { contentHint: string }).contentHint = this.isBypassSystemAudioProcessing()
+        ? 'music'
+        : 'speech';
+    } catch {
+      /* ignore read-only track stub */
+    }
+  }
+
   private buildMicAudioConstraints(exactDeviceId: boolean): MediaTrackConstraints {
+    const bypassRawStudio = this.isBypassSystemAudioProcessing();
     return {
       deviceId: exactDeviceId && this.deviceId && this.deviceId !== 'default' ? { exact: this.deviceId } : undefined,
-      channelCount: 1,
+      channelCount: bypassRawStudio ? { ideal: 2 } : 1,
       echoCancellation: this.aecEnabled,
       noiseSuppression: this.rnnoiseEnabled,
       autoGainControl: this.agcEnabled,
       sampleRate: 48000,
+      ...(bypassRawStudio ? ({ latency: { ideal: 0.01 } } as Partial<MediaTrackConstraints>) : {}),
     };
   }
 
@@ -1800,6 +1818,7 @@ export class VoiceEngine {
     const nextSource = this.ctx.createMediaStreamSource(nextStream);
     nextSource.connect(this.inputGainNode);
     this.stream = nextStream;
+    this.applyMicTrackContentHint(nextStream);
     this.sourceNode = nextSource;
     this.nodes = [nextSource, this.inputGainNode];
     this.source = 'MIC';
@@ -1918,6 +1937,7 @@ export class VoiceEngine {
         }
       }
       src = ctx.createMediaStreamSource(this.stream);
+      this.applyMicTrackContentHint(this.stream);
       this.source = 'MIC';
       // WebKit/WKWebView permits AudioContext.resume() once active getUserMedia capture is granted
       if (ctx.state !== 'running') {
@@ -2271,6 +2291,7 @@ interface AttachedRemoteVoiceEntry {
 
 export class RemoteVoicePlayer {
   private nextAt = new Map<string, number>();
+  private lastPacketAt = new Map<string, number>();
   private scheduled = new Map<string, Set<AudioBufferSourceNode>>();
   private remoteStreams = new Map<string, AttachedRemoteVoiceEntry>();
   private peerGains = new Map<string, GainNode>();
@@ -2538,7 +2559,14 @@ export class RemoteVoicePlayer {
     const peerGain = this.ensurePeerGainNode(key);
     src.connect(peerGain);
     const now = this.ctx.currentTime;
+    const prevArrival = this.lastPacketAt.get(key) ?? 0;
+    this.lastPacketAt.set(key, now);
     let nextPlayTime = this.nextAt.get(key) ?? 0;
+    // Discord-style idleJitterBufferFlush: after >= 650ms of silence, flush any stale queued drift to real-time lead
+    if (prevArrival > 0 && now - prevArrival >= 0.65 && nextPlayTime > now + REMOTE_VOICE_PRIME_LEAD_S) {
+      this.stopScheduled(key);
+      nextPlayTime = now + REMOTE_VOICE_PRIME_LEAD_S;
+    }
     if (nextPlayTime < now + 0.02) nextPlayTime = now + REMOTE_VOICE_PRIME_LEAD_S;
     if (nextPlayTime - now > REMOTE_VOICE_MAX_LEAD_S) {
       this.stopScheduled(key);
@@ -2860,6 +2888,11 @@ export class ScreenShareEngine {
     return isAnyWebRtcPeerMeshActive();
   }
 
+  private isChromiumWebRtcZeroCopyEligible(): boolean {
+    if (typeof navigator === 'undefined' || typeof navigator.userAgent !== 'string') return false;
+    return /\b(Chrome|Chromium|Edg)\//i.test(navigator.userAgent);
+  }
+
   private syncThumbLoopState(): void {
     if (this.stopped) return;
     if (this.isThumbFallbackDisabled()) {
@@ -2867,8 +2900,17 @@ export class ScreenShareEngine {
         globalThis.clearInterval(this.thumbTimer);
         this.thumbTimer = null;
       }
-    } else if (this.thumbTimer === null) {
-      this.thumbTimer = globalThis.setInterval(() => this.captureThumb(), 500);
+      // On Windows WebView2 / Chromium, tear down any redundant 4K60 offscreen counter <video> once WebRTC RTP owns capture!
+      if (this.isChromiumWebRtcZeroCopyEligible() && this.video !== null) {
+        this.teardownCounterVideo();
+      }
+    } else {
+      if (this.video === null && this.stream && this.source === 'DISPLAY') {
+        this.attachVideoCounter(this.stream);
+      }
+      if (this.thumbTimer === null) {
+        this.thumbTimer = globalThis.setInterval(() => this.captureThumb(), 500);
+      }
     }
   }
 
@@ -2903,31 +2945,56 @@ export class ScreenShareEngine {
         height: { ideal: cfg.height },
         frameRate: cfg.fps >= 60 ? { ideal: cfg.fps } : { ideal: cfg.fps, max: cfg.fps },
       };
+      const wantAudio = Boolean(cfg.shareSystemAudio);
       try {
         stream = await navigator.mediaDevices.getDisplayMedia({
           video: videoConstraints,
-          audio: cfg.shareSystemAudio
-            ? {
+          audio: wantAudio
+            ? ({
                 echoCancellation: false,
                 noiseSuppression: false,
                 autoGainControl: false,
-              }
+                suppressLocalAudioPlayback: false,
+                channelCount: { ideal: 2 },
+                sampleRate: { ideal: 48000 },
+              } as MediaTrackConstraints)
             : false,
+          ...(wantAudio
+            ? {
+                systemAudio: 'include',
+                windowAudio: 'system',
+                surfaceSwitching: 'include',
+                selfBrowserSurface: 'exclude',
+                monitorTypeSurfaces: 'include',
+              }
+            : {
+                surfaceSwitching: 'include',
+                selfBrowserSurface: 'exclude',
+              }),
         } as MediaStreamConstraints);
       } catch (displayErr) {
         const errName = (displayErr as Error)?.name ?? '';
-        // If user explicitly cancelled the OS picker, do not re-prompt; if WebView rejected display audio constraints, retry video-only
-        if (
-          !cfg.shareSystemAudio ||
-          errName === 'NotAllowedError' ||
-          errName === 'AbortError'
-        ) {
+        // If user explicitly cancelled the OS picker, never re-prompt!
+        if (!wantAudio || errName === 'NotAllowedError' || errName === 'AbortError') {
           throw displayErr;
         }
-        stream = await navigator.mediaDevices.getDisplayMedia({
-          video: videoConstraints,
-          audio: false,
-        } as MediaStreamConstraints);
+        // Tier 2 fallback: some WebViews reject extended audio constraint dictionaries in getDisplayMedia — retry with `audio: true`
+        try {
+          stream = await navigator.mediaDevices.getDisplayMedia({
+            video: videoConstraints,
+            audio: true,
+          } as MediaStreamConstraints);
+        } catch (audioTrueErr) {
+          const secondName = (audioTrueErr as Error)?.name ?? '';
+          if (secondName === 'NotAllowedError' || secondName === 'AbortError') {
+            throw audioTrueErr;
+          }
+          // Tier 3 fallback: OS/WebView does not support display audio capture at all -> fall back to video-only
+          stream = await navigator.mediaDevices.getDisplayMedia({
+            video: videoConstraints,
+            audio: false,
+          } as MediaStreamConstraints);
+        }
       }
       this.source = 'DISPLAY';
       const t = stream.getVideoTracks()[0];
@@ -2941,14 +3008,36 @@ export class ScreenShareEngine {
       } catch {
         /* OS capture surface kept native dimensions/refresh */
       }
+      // Configure captured system/window audio tracks for raw stereo fullband game/music soundshare (zero AEC/NS/AGC ducking!)
+      const audioTracks = stream.getAudioTracks?.() ?? [];
+      for (const aTrack of audioTracks) {
+        if ('contentHint' in aTrack) {
+          try {
+            (aTrack as MediaStreamTrack & { contentHint: string }).contentHint = 'music';
+          } catch {
+            /* ignore */
+          }
+        }
+        if (typeof aTrack.applyConstraints === 'function') {
+          await aTrack
+            .applyConstraints({
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+            })
+            .catch(() => undefined);
+        }
+      }
       t.addEventListener('ended', () => {
         if (!this.stopped) this.ev.onEnded();
       });
       const s = t.getSettings();
-      const hasAudioTrack = stream.getAudioTracks().length > 0;
-      note = `OS capture ${s.width ?? '?'}x${s.height ?? '?'} @ ${Math.round(s.frameRate ?? 0)} fps${hasAudioTrack ? ' + System Audio' : ''} (requested ${cfg.width}x${cfg.height} @ ${cfg.fps})`;
+      const hasAudioTrack = audioTracks.length > 0;
+      note = `OS capture ${s.width ?? '?'}x${s.height ?? '?'} @ ${Math.round(s.frameRate ?? 0)} fps${hasAudioTrack ? ' + System Audio' : wantAudio ? ' (OS surface returned video-only)' : ''} (requested ${cfg.width}x${cfg.height} @ ${cfg.fps})`;
       this.stream = stream;
-      this.attachVideoCounter(stream);
+      if (!(this.isChromiumWebRtcZeroCopyEligible() && this.isThumbFallbackDisabled())) {
+        this.attachVideoCounter(stream);
+      }
     } catch (e) {
       const name = (e as Error)?.name ?? 'Error';
       if (!cfg.allowSyntheticFallback || (hasNativeDisplayMedia && (name === 'NotAllowedError' || name === 'AbortError'))) {
@@ -3175,12 +3264,34 @@ export class ScreenShareEngine {
     const frames = this.frameIndex - this.framesAtLastStat;
     this.framesAtLastStat = this.frameIndex;
     this.lastStatAt = now;
-    const width = (this.video && this.video.videoWidth > 0 ? this.video.videoWidth : this.canvas?.width) ?? fallbackWidth;
+    const snap = this.webrtcMesh?.getLastTelemetrySnapshot?.();
+    let meshTxFps = 0;
+    let meshTxW = 0;
+    let meshTxH = 0;
+    if (snap?.peers) {
+      for (const p of Object.values(snap.peers)) {
+        if (typeof p?.txFps === 'number' && p.txFps > meshTxFps) meshTxFps = p.txFps;
+        if ((p?.txWidth ?? 0) * (p?.txHeight ?? 0) > meshTxW * meshTxH) {
+          meshTxW = p.txWidth ?? 0;
+          meshTxH = p.txHeight ?? 0;
+        }
+      }
+    }
+    const trackSettings = this.stream?.getVideoTracks?.()?.[0]?.getSettings?.();
+    const width =
+      (this.video && this.video.videoWidth > 0
+        ? this.video.videoWidth
+        : meshTxW > 0
+          ? meshTxW
+          : this.canvas?.width ?? trackSettings?.width) ?? fallbackWidth;
     const height =
-      (this.video && this.video.videoHeight > 0 ? this.video.videoHeight : this.canvas?.height) ?? fallbackHeight;
+      (this.video && this.video.videoHeight > 0
+        ? this.video.videoHeight
+        : meshTxH > 0
+          ? meshTxH
+          : this.canvas?.height ?? trackSettings?.height) ?? fallbackHeight;
 
     const readCachedKbps = (): number => {
-      const snap = this.webrtcMesh?.getLastTelemetrySnapshot?.();
       if (!snap) return this.lastMeasuredBitrateKbps;
       let videoTx = 0;
       if (snap.peers) {
@@ -3224,7 +3335,13 @@ export class ScreenShareEngine {
         });
     }
 
-    this.ev.onStats({ measuredFps: frames / dt, bitrateKbps: this.lastMeasuredBitrateKbps, width, height });
+    const measuredFps =
+      this.video !== null || this.canvas !== null
+        ? frames / dt
+        : meshTxFps > 0
+          ? meshTxFps
+          : Number(trackSettings?.frameRate ?? this.cfg?.fps ?? 0);
+    this.ev.onStats({ measuredFps, bitrateKbps: this.lastMeasuredBitrateKbps, width, height });
   }
 
   private captureThumb(): void {

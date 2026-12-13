@@ -584,6 +584,7 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
   const [audioEl, setAudioEl] = createSignal<HTMLAudioElement | undefined>(undefined);
   const [pumpTick, setPumpTick] = createSignal(0);
   const [peerAudioTick, setPeerAudioTick] = createSignal(0);
+  const [trackMutationTick, setTrackMutationTick] = createSignal(0);
   const [localGraphRunning, setLocalGraphRunning] = createSignal(false);
   const [needsGestureUnlock, setNeedsGestureUnlock] = createSignal(false);
 
@@ -592,12 +593,75 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
   let localSourceNode: MediaStreamAudioSourceNode | null = null;
   let localGainNode: GainNode | null = null;
   let boundGraphStream: MediaStream | null = null;
+  let cachedAudioOnlySource: MediaStream | null = null;
+  let cachedAudioOnlyTrackSig = '';
+  let cachedAudioOnlyStream: MediaStream | null = null;
 
   const entry = createMemo(() =>
     remoteMediaStreams().find(
       (e) => e.tileId === props.tileId && (e.kind === 'voice' || e.kind === 'screen'),
     ),
   );
+
+  // Extract a pure audio-only MediaStream so composite 4K60 screen-share streams never feed a video
+  // track into a hidden <audio> element or starve WebAudio when `screenComposite.addTrack` runs in place.
+  const audioPlaybackStream = createMemo<MediaStream | null>(() => {
+    void trackMutationTick();
+    const st = entry()?.stream ?? null;
+    if (!st) {
+      cachedAudioOnlySource = null;
+      cachedAudioOnlyTrackSig = '';
+      cachedAudioOnlyStream = null;
+      return null;
+    }
+    const audioTracks = (st.getAudioTracks?.() ?? []).filter((t) => t && t.readyState !== 'ended');
+    if (audioTracks.length === 0) {
+      cachedAudioOnlySource = null;
+      cachedAudioOnlyTrackSig = '';
+      cachedAudioOnlyStream = null;
+      return null;
+    }
+    const videoTracks = st.getVideoTracks?.() ?? [];
+    const sig = audioTracks.map((t) => t.id).join(',');
+    if (videoTracks.length === 0) {
+      cachedAudioOnlySource = st;
+      cachedAudioOnlyTrackSig = sig;
+      cachedAudioOnlyStream = st;
+      return st;
+    }
+    if (
+      cachedAudioOnlySource === st &&
+      cachedAudioOnlyTrackSig === sig &&
+      cachedAudioOnlyStream !== null
+    ) {
+      return cachedAudioOnlyStream;
+    }
+    cachedAudioOnlySource = st;
+    cachedAudioOnlyTrackSig = sig;
+    cachedAudioOnlyStream = typeof MediaStream !== 'undefined' ? new MediaStream(audioTracks) : st;
+    return cachedAudioOnlyStream;
+  });
+
+  createEffect(() => {
+    const st = entry()?.stream ?? null;
+    if (!st || typeof st.addEventListener !== 'function') return;
+    const bump = () => setTrackMutationTick((n) => n + 1);
+    st.addEventListener('addtrack', bump);
+    st.addEventListener('removetrack', bump);
+    const audioTracks = st.getAudioTracks?.() ?? [];
+    for (const tr of audioTracks) {
+      tr.addEventListener?.('unmute', bump);
+      tr.addEventListener?.('ended', bump);
+    }
+    onCleanup(() => {
+      st.removeEventListener?.('addtrack', bump);
+      st.removeEventListener?.('removetrack', bump);
+      for (const tr of audioTracks) {
+        tr.removeEventListener?.('unmute', bump);
+        tr.removeEventListener?.('ended', bump);
+      }
+    });
+  });
 
   const externallyPumped = createMemo(() => {
     void pumpTick();
@@ -649,13 +713,23 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
     };
   };
 
+  const needsWebAudioBoost = (linearGain: number): boolean => linearGain > 1.001;
+
   const syncGainAndMute = () => {
     const { deafOrPeerMuted, linearGain } = computeEffectiveLinearGain();
     const extRunning = externallyPumped();
+    const wantBoost = !deafOrPeerMuted && !extRunning && needsWebAudioBoost(linearGain);
 
-    // Single-owner guarantee (B1): if RemoteVoicePlayer is actively pumping this stream, tear down sink graph immediately!
-    if (extRunning && (localSourceNode || localGainNode)) {
+    // Single-owner guarantee (B1) + native <audio> direct path for <= 100% gain:
+    // At <= 100% gain, play directly via native <audio> (avoids Chromium Issue 933677 silent WebAudio on remote RTP tracks!).
+    if (!wantBoost && (localSourceNode || localGainNode)) {
       teardownLocalWebAudio();
+    } else if (wantBoost && !localGainNode) {
+      const st = audioPlaybackStream();
+      if (st) {
+        ensureLocalSinkBoostGraph(st);
+        return;
+      }
     }
 
     if (localGainNode && sinkCtxRef) {
@@ -668,19 +742,27 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
     const el = audioEl();
     if (!el) return;
     const pumpedByRunningWebAudio = extRunning || (Boolean(localGainNode) && sinkCtxRef?.state === 'running');
-    // Keep <audio> muted ONLY while a running WebAudio graph is delivering audio (or user/peer is muted).
-    // If AudioContext is suspended/interrupted (B2), <audio> stays unmuted at 0..100% so voice is never silent!
+    // Keep <audio> muted ONLY while a running WebAudio boost graph is delivering >100% audio (or user/peer is muted).
+    // At 0..100% volume (or if AudioContext is suspended/interrupted), <audio> plays directly so soundshare & voice are never silent!
     el.muted = deafOrPeerMuted || pumpedByRunningWebAudio;
     el.volume = Math.max(0, Math.min(1, linearGain));
   };
 
   const ensureLocalSinkBoostGraph = (st: MediaStream | null) => {
-    if (!st || (st.getAudioTracks?.().length ?? 0) === 0 || externallyPumped()) {
+    const { deafOrPeerMuted, linearGain } = computeEffectiveLinearGain();
+    if (
+      !st ||
+      (st.getAudioTracks?.().length ?? 0) === 0 ||
+      externallyPumped() ||
+      deafOrPeerMuted ||
+      !needsWebAudioBoost(linearGain)
+    ) {
       teardownLocalWebAudio();
       return;
     }
     if (boundGraphStream === st && localSourceNode && localGainNode && sinkCtxRef && sinkCtxRef.state !== 'closed') {
-      syncGainAndMute();
+      localGainNode.gain.value = linearGain;
+      setLocalGraphRunning(sinkCtxRef.state === 'running');
       return;
     }
     detachLocalNodesOnly();
@@ -700,7 +782,6 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
     try {
       const src = ctx.createMediaStreamSource(st);
       const gain = ctx.createGain();
-      const { linearGain } = computeEffectiveLinearGain();
       gain.gain.value = linearGain;
       src.connect(gain);
       gain.connect(ctx.destination);
@@ -740,7 +821,8 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
   const tryPlay = () => {
     const el = audioEl();
     if (!el || !el.srcObject) return;
-    if (!externallyPumped() && !localGainNode) {
+    const { deafOrPeerMuted, linearGain } = computeEffectiveLinearGain();
+    if (!externallyPumped() && !deafOrPeerMuted && needsWebAudioBoost(linearGain) && !localGainNode) {
       ensureLocalSinkBoostGraph(el.srcObject as MediaStream);
     }
     if (sinkCtxRef && sinkCtxRef.state !== 'running' && sinkCtxRef.state !== 'closed') {
@@ -760,16 +842,17 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
     });
   };
 
-  // Bind srcObject & reconcile ownership whenever stream or RemoteVoicePlayer pump status changes
+  // Bind pure audio-only srcObject & reconcile ownership whenever stream or RemoteVoicePlayer pump status changes
   createEffect(() => {
     const el = audioEl();
-    const st = entry()?.stream ?? null;
+    const st = audioPlaybackStream();
     const extPumped = externallyPumped();
     if (!el) return;
     if (el.srcObject !== st) {
       el.srcObject = st;
     }
-    if (extPumped) {
+    const { deafOrPeerMuted, linearGain } = computeEffectiveLinearGain();
+    if (extPumped || deafOrPeerMuted || !needsWebAudioBoost(linearGain)) {
       teardownLocalWebAudio();
       syncGainAndMute();
     } else {

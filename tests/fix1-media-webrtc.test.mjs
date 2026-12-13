@@ -830,14 +830,25 @@ describe('Fix #1 — WebRtcPeerMesh Codec Ranking, H.264 pm=1, Zero-Frame Watchd
     assert.ok(hwCamera.some((c) => c.mimeType === 'video/rtx'), 'rtx preserved');
     assert.ok(hwCamera.some((c) => c.mimeType === 'video/ulpfec'), 'ulpfec preserved');
 
-    // SFrame Encoded Transform active (A2): VP8 first so 32B/8B clear header never corrupts H.264 IDR NAL parsing!
+    // SFrame Encoded Transform active: codec-aware Annex-B clear-header parser preserves SPS/PPS/SEI + VCL headers
+    // so hardware H.264 packetization-mode=1 remains ranked #1 (matching Discord libdave), while watchdog forcedCodec
+    // and Android emulators still prioritize VP8!
     const sframeRanked = meshMod.rankVideoCodecsForPeer(sampleCodecs, {
       kind: 'camera',
       sframeActive: true,
       androidNoHwH264: false,
     });
-    assert.equal(sframeRanked[0].mimeType, 'video/VP8');
-    assert.equal(sframeRanked[1].mimeType, 'video/VP9');
+    assert.equal(sframeRanked[0].mimeType, 'video/H264');
+    assert.match(sframeRanked[0].sdpFmtpLine, /packetization-mode=1/);
+
+    const watchdogFallbackRanked = meshMod.rankVideoCodecsForPeer(sampleCodecs, {
+      kind: 'camera',
+      sframeActive: true,
+      androidNoHwH264: false,
+      forcedCodec: 'video/vp8',
+    });
+    assert.equal(watchdogFallbackRanked[0].mimeType, 'video/VP8');
+    assert.equal(watchdogFallbackRanked[1].mimeType, 'video/VP9');
 
     // Android goldfish/emulator without hardware H.264 (A3): VP8 first so software VP9 1080p60 never starves
     assert.equal(
@@ -1128,6 +1139,259 @@ describe('Fix #2 — Voice UX Schema, PTT Fallback Gate, Peer Gain Reset, Popout
       else Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
       if (prevCE === undefined) delete globalThis.CustomEvent;
       else Object.defineProperty(globalThis, 'CustomEvent', { configurable: true, value: prevCE });
+    }
+  });
+});
+
+/* ==========================================================================
+   6. REA Competitive Streaming & Popout Hardening (4K60 SFrame, Popout Idempotency, Soundshare & Virtual Cams)
+   ========================================================================== */
+describe('REA Competitive Hardening — Codec-Aware SFrame, Windows Popout Zero-Flash, Soundshare & Virtual Cams', () => {
+  test('computeVideoUnencryptedHeaderLength preserves H.264/HEVC Annex-B parameter NALUs + VCL prefix with 100% sender/receiver symmetry', () => {
+    // H.264 Annex-B: [00 00 00 01 67 SPS(8B)] [00 00 00 01 68 PPS(4B)] [00 00 00 01 65 IDR(4B hdr + 64B payload)]
+    const sps = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x33, 0xac, 0x72, 0x84, 0x40]);
+    const pps = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x68, 0xee, 0x3c, 0x80]);
+    const idr = new Uint8Array(4 + 4 + 64);
+    idr.set([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00], 0);
+    for (let i = 8; i < idr.length; i++) idr[i] = (i * 17) & 0xff;
+
+    const h264Frame = new Uint8Array(sps.length + pps.length + idr.length);
+    h264Frame.set(sps, 0);
+    h264Frame.set(pps, sps.length);
+    h264Frame.set(idr, sps.length + pps.length);
+
+    const expectedH264Hdr = sps.length + pps.length + 4 + 4; // SPS + PPS + 4B startCode + 4B VCL prefix
+    const txHdrLen = meshMod.computeVideoUnencryptedHeaderLength(h264Frame, true);
+    assert.equal(txHdrLen, expectedH264Hdr, 'H.264 SPS + PPS + IDR header preserved in cleartext');
+
+    // Simulate encrypted wire frame: unencryptedHdr || fakeRfc9605Hdr(4B) || fakeCiphertext+Tag(80B)
+    const wireH264 = new Uint8Array(txHdrLen + 4 + 80);
+    wireH264.set(h264Frame.subarray(0, txHdrLen), 0);
+    wireH264.fill(0xaa, txHdrLen);
+    const rxHdrLen = meshMod.computeVideoUnencryptedHeaderLength(wireH264, true);
+    assert.equal(rxHdrLen, txHdrLen, 'Receiver computes exact same H.264 hdrLen from encrypted wire bytes');
+
+    // H.265/HEVC Annex-B: [00 00 00 01 40 01 VPS(6B)] [00 00 00 01 42 01 SPS(6B)] [00 00 00 01 26 01 IDR_W_RADL(40B)]
+    const hevcFrame = new Uint8Array([
+      0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff,
+      0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00,
+      0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xaf, 0x08,
+      ...new Array(32).fill(0x5a),
+    ]);
+    const txHevcHdr = meshMod.computeVideoUnencryptedHeaderLength(hevcFrame, true);
+    assert.equal(txHevcHdr, 10 + 10 + 4 + 4, 'HEVC VPS + SPS + IDR start code + 4B VCL prefix preserved');
+    const wireHevc = new Uint8Array(txHevcHdr + 20);
+    wireHevc.set(hevcFrame.subarray(0, txHevcHdr), 0);
+    wireHevc.fill(0x00, txHevcHdr); // Even all-zero ciphertext must never alter prefix-stopped hdrLen!
+    assert.equal(meshMod.computeVideoUnencryptedHeaderLength(wireHevc, true), txHevcHdr);
+
+    // VP8 explicit MIME: 10B keyframe, 1B interframe
+    const vp8Key = new Uint8Array([0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x07, 0x38, 0x04, 0xde, 0xad, 0xbe, 0xef]);
+    const vp8Delta = new Uint8Array([0x31, 0xaa, 0xbb, 0xcc, 0xdd]);
+    assert.equal(meshMod.computeVideoUnencryptedHeaderLength(vp8Key, true, 'video/vp8'), 10);
+    assert.equal(meshMod.computeVideoUnencryptedHeaderLength(vp8Delta, false, 'video/vp8'), 1);
+  });
+
+  test('PopoutWindowManager.streamMediaToPopouts is strictly idempotent (zero periodic removeTrack/re-offer flashes) and uses replaceTrack on swap', async () => {
+    const popMod = await import('../src/bridge/popoutWindowManager.ts');
+    const prevRtc = globalThis.RTCPeerConnection;
+    const prevBc = globalThis.BroadcastChannel;
+
+    const busPeers = new Set();
+    class FakeLoopbackBc {
+      constructor(name) {
+        this.name = name;
+        this.onmessage = null;
+        busPeers.add(this);
+      }
+      postMessage(data) {
+        for (const peer of busPeers) {
+          if (peer !== this && peer.name === this.name && typeof peer.onmessage === 'function') {
+            peer.onmessage({ data });
+          }
+        }
+      }
+      close() {
+        busPeers.delete(this);
+      }
+    }
+
+    let addTrackCount = 0;
+    let removeTrackCount = 0;
+    let createOfferCount = 0;
+    let replaceTrackCount = 0;
+
+    class FakeLoopbackPc {
+      constructor() {
+        this.signalingState = 'stable';
+        this.localDescription = null;
+        this.onicecandidate = null;
+        this.ontrack = null;
+        this._senders = [];
+      }
+      addTrack(track) {
+        addTrackCount++;
+        const sender = {
+          track,
+          getParameters: () => ({ encodings: [{}] }),
+          setParameters: async () => {},
+          replaceTrack: async (next) => {
+            replaceTrackCount++;
+            sender.track = next;
+          },
+        };
+        this._senders.push(sender);
+        return sender;
+      }
+      removeTrack(sender) {
+        removeTrackCount++;
+        this._senders = this._senders.filter((s) => s !== sender);
+      }
+      getTransceivers() {
+        return this._senders.map((s) => ({ sender: s }));
+      }
+      async createOffer() {
+        createOfferCount++;
+        return { type: 'offer', sdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\n' };
+      }
+      async setLocalDescription(desc) {
+        this.localDescription = desc;
+      }
+      async setRemoteDescription() {
+        this.signalingState = 'stable';
+      }
+      async createAnswer() {
+        return { type: 'answer', sdp: 'v=0\r\n' };
+      }
+      async addIceCandidate() {}
+      close() {
+        this.signalingState = 'closed';
+      }
+    }
+
+    Object.defineProperty(globalThis, 'BroadcastChannel', { configurable: true, value: FakeLoopbackBc });
+    Object.defineProperty(globalThis, 'RTCPeerConnection', { configurable: true, value: FakeLoopbackPc });
+
+    const mgr = new popMod.PopoutWindowManager();
+    let childConn = null;
+    try {
+      const videoTrack1 = new FakeTrack('video', { id: 'scr-v1', width: 3840, height: 2160, frameRate: 60 });
+      const audioTrack1 = new FakeTrack('audio', { id: 'scr-a1' });
+      const screenStream = new FakeStream([videoTrack1, audioTrack1], 'scr-stream');
+
+      mgr.streamMediaToPopouts('self:screen', screenStream);
+      childConn = mgr.connectAsPopoutChild('nt98-pop-tile-self-screen', {
+        onSnapshot: () => {},
+        onRemoteStream: () => {},
+        onForceClose: () => {},
+      });
+      await new Promise((r) => setTimeout(r, 25));
+
+      assert.equal(addTrackCount, 1, 'Only video track (never redundant audio track) added to loopback PC');
+      assert.equal(removeTrackCount, 0);
+      const offersAfterConnect = createOfferCount;
+      assert.equal(offersAfterConnect, 1);
+
+      // Simulate 8 consecutive 1Hz stats ticks pushing the exact same stream
+      for (let i = 0; i < 8; i++) {
+        mgr.streamMediaToPopouts('self:screen', screenStream);
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(addTrackCount, 1, 'Zero duplicate addTrack calls across 1Hz telemetry ticks');
+      assert.equal(removeTrackCount, 0, 'Zero destructive removeTrack flashes across 1Hz telemetry ticks');
+      assert.equal(createOfferCount, offersAfterConnect, 'Zero redundant loopback SDP renegotiations');
+
+      // Swap video track (e.g. resolution/camera switch) -> uses replaceTrack with zero SDP renegotiation!
+      const videoTrack2 = new FakeTrack('video', { id: 'scr-v2', width: 3840, height: 2160, frameRate: 60 });
+      const swappedStream = new FakeStream([videoTrack2], 'scr-stream-2');
+      mgr.streamMediaToPopouts('self:screen', swappedStream);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(replaceTrackCount, 1, 'Track swap uses zero-glitch sender.replaceTrack');
+      assert.equal(removeTrackCount, 0, 'Zero removeTrack during in-place swap');
+      assert.equal(createOfferCount, offersAfterConnect, 'Zero SDP renegotiation during replaceTrack swap');
+    } finally {
+      childConn?.dispose();
+      mgr.dispose();
+      if (prevRtc === undefined) delete globalThis.RTCPeerConnection;
+      else Object.defineProperty(globalThis, 'RTCPeerConnection', { configurable: true, value: prevRtc });
+      if (prevBc === undefined) delete globalThis.BroadcastChannel;
+      else Object.defineProperty(globalThis, 'BroadcastChannel', { configurable: true, value: prevBc });
+    }
+  });
+
+  test('classifyUntaggedRemoteTrack, mungeVideoStartBitrateSdp, virtual camera detection & bounded camera-init timeout', async () => {
+    // 1. Screen-share audio classification never clobbers voice
+    assert.equal(
+      meshMod.classifyUntaggedRemoteTrack({
+        mediaKind: 'audio',
+        streamId: 'scr-1',
+        hasVideoSibling: true,
+      }),
+      'screen',
+    );
+    assert.equal(
+      meshMod.classifyUntaggedRemoteTrack({
+        mediaKind: 'audio',
+        streamId: 'scr-audio-2',
+        existingVoiceStreamId: 'mic-voice-1',
+      }),
+      'screen',
+    );
+    assert.equal(
+      meshMod.classifyUntaggedRemoteTrack({
+        mediaKind: 'audio',
+        streamId: 'mic-voice-1',
+        existingVoiceStreamId: 'mic-voice-1',
+      }),
+      'voice',
+    );
+
+    // 2. High start/min/max BWE SDP munging for 4K60
+    const rawSdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1\r\n';
+    const munged = meshMod.mungeVideoStartBitrateSdp(rawSdp, 16000, 2500, 35000);
+    assert.match(munged, /x-google-start-bitrate=16000/);
+    assert.match(munged, /x-google-min-bitrate=2500/);
+    assert.match(munged, /x-google-max-bitrate=35000/);
+
+    // 3. Virtual camera detection & non-mirroring
+    assert.equal(deviceMod.isVirtualOrCaptureCameraLabel('NVIDIA Broadcast'), true);
+    assert.equal(deviceMod.isVirtualOrCaptureCameraLabel('Elgato Cam Link 4K'), true);
+    assert.equal(deviceMod.isVirtualOrCaptureCameraLabel('OBS Virtual Camera'), true);
+    assert.equal(
+      deviceMod.shouldMirrorCameraStream(
+        new FakeStream([new FakeTrack('video', { label: 'NVIDIA Broadcast' })]),
+      ),
+      false,
+    );
+
+    // 4. Bounded async camera-init timeout recovers when a virtual camera driver hangs on 60fps tier
+    const prevNav = globalThis.navigator;
+    let calls = 0;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        mediaDevices: {
+          async getUserMedia(constraints) {
+            calls++;
+            const fpsIdeal = typeof constraints.video === 'object' ? constraints.video?.frameRate?.ideal : 0;
+            if (fpsIdeal === 60) {
+              // Simulate hung DirectShow virtual camera driver on 60 FPS request
+              return new Promise(() => {});
+            }
+            return new FakeStream([new FakeTrack('video', { id: 'recovered-30fps', label: 'OBS Virtual Camera' })]);
+          },
+        },
+      },
+    });
+    try {
+      const dm = new deviceMod.HardwareDeviceManager();
+      const recovered = await dm.startCameraPreview('obs-vcam', '1080p', 60, { tierInitTimeoutMs: 35 });
+      assert.equal(recovered.getVideoTracks()[0].id, 'recovered-30fps');
+      assert.ok(calls >= 2, 'fell through hung 60fps tier to responsive 30fps tier');
+    } finally {
+      if (prevNav === undefined) delete globalThis.navigator;
+      else Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNav });
     }
   });
 });

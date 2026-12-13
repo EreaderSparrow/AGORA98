@@ -300,6 +300,8 @@ describe('Phase 7 Public Relay Security, 256-Bit Invites & Encrypted WebRTC Sign
     const relay = createBlindRelayServer({
       rateLimit: { burst: 4, refillPerSec: 1 },
       keepaliveMs: 40,
+      trustProxy: true,
+      trustCfHeaders: true,
     });
     const { url: base } = await relay.start(0);
     try {

@@ -40,9 +40,13 @@ export const DEFAULT_DEVICE_STATE: DeviceSelectionState = {
   sidetoneEnabled: false,
 };
 
+export const CAMERA_DRIVER_INIT_TIMEOUT_MS = 6500;
+
 export interface CameraCaptureOptions {
   allowFallback?: boolean;
   currentStream?: MediaStream | null;
+  /** Optional per-tier driver-init timeout override (defaults to `CAMERA_DRIVER_INIT_TIMEOUT_MS` once permission is granted). */
+  tierInitTimeoutMs?: number;
 }
 
 export interface MicTestOptions {
@@ -211,6 +215,15 @@ export function normalizeDeviceState(raw: Partial<DeviceSelectionState> | null |
   };
 }
 
+const VIRTUAL_OR_CAPTURE_CAMERA_RE =
+  /\b(rear|back|environment|world|capture card|hdmi|obs|virtual|nvidia broadcast|elgato|cam link|droidcam|iriun|ndi|manycam|xsplit|snap camera|camo|mmhmm)\b/i;
+
+export function isVirtualOrCaptureCameraLabel(label: string | null | undefined): boolean {
+  return /\b(capture card|hdmi|obs|virtual|nvidia broadcast|elgato|cam link|droidcam|iriun|ndi|manycam|xsplit|snap camera|camo|mmhmm)\b/i.test(
+    String(label ?? ''),
+  );
+}
+
 export function shouldMirrorCameraStream(
   stream: MediaStream | null | undefined,
   fallbackLabel = '',
@@ -222,7 +235,7 @@ export function shouldMirrorCameraStream(
       : undefined;
   if (facing === 'environment') return false;
   const label = `${track?.label ?? ''} ${fallbackLabel}`.trim();
-  if (/\b(rear|back|environment|world|capture card|hdmi|obs|virtual)\b/i.test(label)) {
+  if (VIRTUAL_OR_CAPTURE_CAMERA_RE.test(label)) {
     return false;
   }
   return true;
@@ -444,6 +457,7 @@ export class HardwareDeviceManager {
   private gumRequestSeq = 0;
   private cameraRequestSeq = 0;
   private lastActiveCameraStream: MediaStream | null = null;
+  private hasGrantedVideoPermission = false;
 
   /** Latest monotonic `getUserMedia` request ID issued through this device manager. */
   get latestRequestId(): number {
@@ -488,6 +502,7 @@ export class HardwareDeviceManager {
 
   private rememberActiveCameraStream(stream: MediaStream): void {
     this.lastActiveCameraStream = stream;
+    this.hasGrantedVideoPermission = true;
     for (const tr of stream.getTracks()) {
       tr.addEventListener?.(
         'ended',
@@ -572,6 +587,7 @@ export class HardwareDeviceManager {
             label: cleanLabel || `Speakers #${idx} (Grant permission to view model)`,
           });
         } else if (dev.kind === 'videoinput') {
+          if (cleanLabel.length > 0) this.hasGrantedVideoPermission = true;
           if (seenCam.has(id)) continue;
           seenCam.add(id);
           const idx = cameras.length + 1;
@@ -946,15 +962,51 @@ export class HardwareDeviceManager {
 
       if (typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getUserMedia === 'function') {
         const tiers = buildCameraConstraintTiers(cameraDeviceId, width, height, initialFps, platform);
+        const explicitTimeout =
+          typeof opts?.tierInitTimeoutMs === 'number' && opts.tierInitTimeoutMs > 0
+            ? opts.tierInitTimeoutMs
+            : this.hasGrantedVideoPermission
+              ? CAMERA_DRIVER_INIT_TIMEOUT_MS
+              : 0;
+
+        const acquireTierBounded = async (videoConstraint: MediaTrackConstraints | true): Promise<MediaStream> => {
+          const gumPromise = navigator.mediaDevices.getUserMedia({
+            video: videoConstraint,
+            audio: false,
+          });
+          if (explicitTimeout <= 0) {
+            return gumPromise;
+          }
+          let timedOut = false;
+          let timerId: ReturnType<typeof globalThis.setTimeout> | null = null;
+          try {
+            return await Promise.race([
+              gumPromise.then((st) => {
+                if (timedOut) {
+                  stopStreamTracks(st);
+                  throw new Error('Camera driver init timed out');
+                }
+                return st;
+              }),
+              new Promise<MediaStream>((_, reject) => {
+                timerId = globalThis.setTimeout(() => {
+                  timedOut = true;
+                  reject(new Error(`Camera driver initialization timed out after ${explicitTimeout}ms`));
+                }, explicitTimeout);
+                (timerId as unknown as { unref?: () => void })?.unref?.();
+              }),
+            ]);
+          } finally {
+            if (timerId !== null) globalThis.clearTimeout(timerId);
+          }
+        };
+
         for (const tier of tiers) {
           if (myCamSeq !== this.cameraRequestSeq) {
             throw makeAbortError('Camera preview request superseded by a newer request');
           }
           try {
-            const acquired = await navigator.mediaDevices.getUserMedia({
-              video: tier.video,
-              audio: false,
-            });
+            const acquired = await acquireTierBounded(tier.video);
             if (myCamSeq !== this.cameraRequestSeq) {
               stopStreamTracks(acquired);
               throw makeAbortError('Camera preview request superseded by a newer request');

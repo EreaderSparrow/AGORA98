@@ -80,7 +80,7 @@ export const ZERO_FRAME_WATCHDOG_INTERVAL_MS = 2000;
 export const ZERO_FRAME_WATCHDOG_STRIKE_LIMIT = 3;
 
 export const DEFAULT_CAMERA_MAX_BITRATE_BPS = 3_000_000;
-export const DEFAULT_SCREEN_MAX_BITRATE_BPS = 20_000_000;
+export const DEFAULT_SCREEN_MAX_BITRATE_BPS = 35_000_000;
 
 export const SWARM_FRAME_KIND = {
   SFRAME_BUNDLE: 0x01,
@@ -359,10 +359,19 @@ export function classifyUntaggedRemoteTrack(params: {
   mediaKind: string;
   trackLabel?: string;
   existingCameraStreamId?: string | null;
+  existingVoiceStreamId?: string | null;
+  hasVideoSibling?: boolean;
   streamId: string;
 }): MediaTrackKind {
-  if (params.mediaKind === 'audio') return 'voice';
   const label = String(params.trackLabel ?? '').trim();
+  if (params.mediaKind === 'audio') {
+    if (params.hasVideoSibling) return 'screen';
+    if (label && SCREEN_LABEL_HINT_RE.test(label)) return 'screen';
+    if (params.existingVoiceStreamId && params.existingVoiceStreamId !== params.streamId) {
+      return 'screen';
+    }
+    return 'voice';
+  }
   if (label && SCREEN_LABEL_HINT_RE.test(label)) {
     return 'screen';
   }
@@ -436,10 +445,16 @@ export function mungeOpusSdp(sdp: string, bitrateBps: number = OPUS_HD_BITRATE_B
 }
 
 /**
- * Injects `x-google-start-bitrate=<kbps>` on primary video codecs (VP8/VP9/H264/AV1)
- * in outbound wire SDP so WebRTC BWE starts crisp instead of ramping from 300 kbps.
+ * Injects `x-google-start-bitrate=<kbps>` (plus optional `x-google-min-bitrate` and
+ * `x-google-max-bitrate`) on primary video codecs (VP8/VP9/H264/H265/HEVC/AV1)
+ * in outbound wire SDP so WebRTC GCC BWE starts crisp for 4K60 instead of ramping from 300 kbps.
  */
-export function mungeVideoStartBitrateSdp(sdp: string, startBitrateKbps = 2500): string {
+export function mungeVideoStartBitrateSdp(
+  sdp: string,
+  startBitrateKbps = 2500,
+  minBitrateKbps?: number,
+  maxBitrateKbps?: number,
+): string {
   if (typeof sdp !== 'string' || sdp.length === 0) return sdp;
   const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
   const lines = sdp.split(/\r?\n/);
@@ -449,7 +464,15 @@ export function mungeVideoStartBitrateSdp(sdp: string, startBitrateKbps = 2500):
     if (m) videoPts.add(m[1]);
   }
   if (videoPts.size === 0) return sdp;
-  const startKbps = Math.max(400, Math.min(25_000, Math.round(startBitrateKbps)));
+  const startKbps = Math.max(400, Math.min(35_000, Math.round(startBitrateKbps)));
+  const extraParts: string[] = [`x-google-start-bitrate=${startKbps}`];
+  if (typeof minBitrateKbps === 'number' && Number.isFinite(minBitrateKbps) && minBitrateKbps > 0) {
+    extraParts.push(`x-google-min-bitrate=${Math.max(300, Math.min(startKbps, Math.round(minBitrateKbps)))}`);
+  }
+  if (typeof maxBitrateKbps === 'number' && Number.isFinite(maxBitrateKbps) && maxBitrateKbps > 0) {
+    extraParts.push(`x-google-max-bitrate=${Math.max(startKbps, Math.min(60_000, Math.round(maxBitrateKbps)))}`);
+  }
+  const extraStr = extraParts.join(';');
   const seenFmtp = new Set<string>();
   const out: string[] = [];
 
@@ -461,7 +484,7 @@ export function mungeVideoStartBitrateSdp(sdp: string, startBitrateKbps = 2500):
         out.push(l);
       } else {
         const sep = f[2].trim().length > 0 ? ';' : '';
-        out.push(`a=fmtp:${f[1]} ${f[2].trim()}${sep}x-google-start-bitrate=${startKbps}`);
+        out.push(`a=fmtp:${f[1]} ${f[2].trim()}${sep}${extraStr}`);
       }
       continue;
     }
@@ -471,10 +494,132 @@ export function mungeVideoStartBitrateSdp(sdp: string, startBitrateKbps = 2500):
     if (seenFmtp.has(pt)) continue;
     const idx = out.findIndex((l) => new RegExp(`^a=rtpmap:${pt}\\s+`, 'i').test(l));
     if (idx >= 0) {
-      out.splice(idx + 1, 0, `a=fmtp:${pt} x-google-start-bitrate=${startKbps}`);
+      out.splice(idx + 1, 0, `a=fmtp:${pt} ${extraStr}`);
     }
   }
   return out.join(eol);
+}
+
+/* --------------------------------------------------------------------------
+   Codec-Aware SFrame Clear-Header Parser (Discord libdave / RFC 9605 Design)
+   -------------------------------------------------------------------------- */
+
+function findAnnexBStartCode(buf: Uint8Array, fromOffset: number): { offset: number; length: 3 | 4 } | null {
+  const limit = buf.byteLength - 3;
+  for (let i = Math.max(0, fromOffset); i <= limit; i++) {
+    if (buf[i] !== 0 || buf[i + 1] !== 0) continue;
+    if (buf[i + 2] === 1) {
+      return { offset: i, length: 3 };
+    }
+    if (buf[i + 2] === 0 && i + 3 < buf.byteLength && buf[i + 3] === 1) {
+      return { offset: i, length: 4 };
+    }
+  }
+  return null;
+}
+
+function isLikelyHevcAnnexBNalHeader(b0: number, b1: number): boolean {
+  if ((b0 & 0x80) !== 0) return false; // forbidden_zero_bit
+  const layerId = ((b0 & 0x01) << 5) | ((b1 >> 3) & 0x1f);
+  const tidPlus1 = b1 & 0x07;
+  if (layerId !== 0 || tidPlus1 < 1 || tidPlus1 > 7) return false;
+  const hevcNalType = (b0 >> 1) & 0x3f;
+  const h264NalType = b0 & 0x1f;
+  // HEVC VPS/SPS/PPS/AUD/SEI (types 32..40) or HEVC TRAIL_R (0x02, H.264 type 2 partition never used in WebRTC)
+  // or H.264 unspecified type 0 (e.g. HEVC VPS 0x40 has h264NalType === 0).
+  return h264NalType === 0 || h264NalType === 2 || (hevcNalType >= 32 && hevcNalType <= 40 && (b0 & 0x60) === 0x40 && b1 === 0x01);
+}
+
+/**
+ * Computes the exact byte length of the unencrypted codec bitstream prefix (authenticated via
+ * AES-128-GCM AAD) so hardware H.264, H.265/HEVC, AV1, VP9, and VP8 RTP packetizers & decoders
+ * work seamlessly with SFrame E2EE at 4K60 without forcing software VP8.
+ *
+ * Crucially, this parser is 100% prefix-determined (depends exclusively on `raw[0..hdrLen-1]` and
+ * `isKeyFrame`), guaranteeing identical `hdrLen` computation on sender and receiver across
+ * Windows WebView2, macOS WKWebView, Linux, and Android without out-of-band codec state drift.
+ */
+export function computeVideoUnencryptedHeaderLength(
+  raw: Uint8Array,
+  isKeyFrame: boolean,
+  codecMime?: string | null,
+): number {
+  const len = raw.byteLength;
+  if (len <= 1) return len;
+  const mime = String(codecMime ?? '').trim().toLowerCase();
+
+  if (mime === 'video/vp8') {
+    const vp8Key = (raw[0] & 0x01) === 0;
+    return Math.min(len, vp8Key ? 10 : 1);
+  }
+
+  if (mime === 'video/av1') {
+    let pos = 0;
+    while (pos < len) {
+      const obuHdr = raw[pos];
+      const obuType = (obuHdr >> 3) & 0x0f;
+      const hasExt = (obuHdr & 0x04) !== 0;
+      const hasSize = (obuHdr & 0x02) !== 0;
+      const hdrBytes = 1 + (hasExt ? 1 : 0);
+      if (pos + hdrBytes > len) break;
+      let lebBytes = 0;
+      let obuPayloadSize = 0;
+      if (hasSize) {
+        for (let i = 0; i < 8 && pos + hdrBytes + i < len; i++) {
+          const b = raw[pos + hdrBytes + i];
+          obuPayloadSize |= (b & 0x7f) << (7 * i);
+          lebBytes++;
+          if ((b & 0x80) === 0) break;
+        }
+      }
+      // Stop at first Frame (6), TileGroup (4), FrameHeader (3), or RedundantFrameHeader (7) OBU
+      if (obuType === 6 || obuType === 4 || obuType === 3 || obuType === 7 || !hasSize) {
+        return Math.min(len, pos + hdrBytes + lebBytes + 2);
+      }
+      const nextPos = pos + hdrBytes + lebBytes + obuPayloadSize;
+      if (nextPos <= pos || nextPos >= len) break;
+      pos = nextPos;
+    }
+    return Math.min(len, isKeyFrame ? 32 : 8);
+  }
+
+  // Detect Annex-B byte stream (`00 00 01` or `00 00 00 01` at offset 0, excluding VP8 `9d 01 2a` keyframe magic)
+  const isVp8KeyMagic = len >= 6 && (raw[0] & 0x01) === 0 && raw[3] === 0x9d && raw[4] === 0x01 && raw[5] === 0x2a;
+  const firstSc = !isVp8KeyMagic && raw[0] === 0 && raw[1] === 0 ? findAnnexBStartCode(raw, 0) : null;
+  if (
+    firstSc &&
+    firstSc.offset === 0 &&
+    (mime === '' || mime === 'video/h264' || mime === 'video/hevc' || mime === 'video/h265')
+  ) {
+    const firstNalIdx = firstSc.length;
+    const treatAsHevc =
+      mime === 'video/hevc' ||
+      mime === 'video/h265' ||
+      (mime === '' && firstNalIdx + 1 < len && isLikelyHevcAnnexBNalHeader(raw[firstNalIdx], raw[firstNalIdx + 1]));
+
+    let sc: { offset: number; length: 3 | 4 } | null = firstSc;
+    while (sc) {
+      const nalIdx = sc.offset + sc.length;
+      if (nalIdx >= len) break;
+      if (treatAsHevc) {
+        const hevcType = (raw[nalIdx] >> 1) & 0x3f;
+        // VCL slices in H.265 have nal_unit_type in 0..31; non-VCL (VPS=32, SPS=33, PPS=34, AUD=35, SEI=39) >= 32
+        if (hevcType < 32) {
+          return Math.min(len, nalIdx + 4);
+        }
+      } else {
+        const h264Type = raw[nalIdx] & 0x1f;
+        // VCL slices in H.264 have nal_unit_type in 1..5; non-VCL (SEI=6, SPS=7, PPS=8, AUD=9) stay unencrypted
+        if (h264Type >= 1 && h264Type <= 5) {
+          return Math.min(len, nalIdx + 4);
+        }
+      }
+      sc = findAnnexBStartCode(raw, nalIdx + 1);
+    }
+    return len;
+  }
+
+  return Math.min(len, isKeyFrame ? 32 : 8);
 }
 
 /* --------------------------------------------------------------------------
@@ -530,7 +675,9 @@ export function intersectVideoCodecCapabilities<T extends VideoCodecCapabilityLi
  * Pure codec ranking helper for peer video transceivers:
  *  - Ranks only H.264 `packetization-mode=1` (or empty `sdpFmtpLine`), moving `pm=0` entries to the end (never dropped)
  *  - Preserves `rtx`/`red`/`ulpfec`/`flexfec` and unranked codecs in `rest`
- *  - Places VP8 first (`VP8, VP9, H264`) when SFrame encoded transform is active, when `forcedCodec === 'video/vp8'`,
+ *  - Keeps hardware H.264 / HEVC / AV1 primary EVEN when SFrame E2EE is active (paired with
+ *    `computeVideoUnencryptedHeaderLength` Annex-B NAL preservation, matching Discord `libdave`)
+ *  - Places VP8 first (`VP8, VP9, H264`) only when `forcedCodec === 'video/vp8'` (watchdog fallback)
  *    or on Android without hardware H.264 / Android emulator (`goldfish`/`ranchu`/`sdk_gphone`)
  */
 export function rankVideoCodecsForPeer<T extends VideoCodecCapabilityLike>(
@@ -541,16 +688,15 @@ export function rankVideoCodecsForPeer<T extends VideoCodecCapabilityLike>(
   const kind: MediaTrackKind = opts.kind ?? 'camera';
   const preferred = opts.preferredCodec;
 
-  // Cross-platform hardware decode safety (macOS WKWebView VideoToolbox + Android MediaCodec + Windows/Linux):
-  // Camera streams prefer hardware H.264 / VP9 / VP8 unless SFrame or Android-without-HW-H264 elevates VP8 first.
+  // Cross-platform hardware encode/decode priority (NVENC / AMF / QSV / VideoToolbox / MediaCodec):
   let wantedTokens =
     kind === 'camera'
       ? ['video/h264', 'video/vp9', 'video/vp8']
       : preferred === 'Av1Hw'
-        ? ['video/av1', 'video/h264', 'video/vp9']
+        ? ['video/av1', 'video/h264', 'video/hevc', 'video/h265', 'video/vp9']
         : preferred === 'Vp9Hw'
           ? ['video/vp9', 'video/h264', 'video/vp8']
-          : ['video/h264', 'video/hevc', 'video/h265', 'video/vp9'];
+          : ['video/h264', 'video/hevc', 'video/h265', 'video/av1', 'video/vp9'];
 
   const hasAnyH264 = codecs.some((c) => String(c?.mimeType ?? '').trim().toLowerCase() === 'video/h264');
   const androidNoHw =
@@ -560,7 +706,7 @@ export function rankVideoCodecsForPeer<T extends VideoCodecCapabilityLike>(
       ? opts.forcedCodec.trim().toLowerCase()
       : null;
 
-  if (forced === 'video/vp8' || opts.sframeActive || androidNoHw) {
+  if (forced === 'video/vp8' || androidNoHw) {
     const vp8First = ['video/vp8', 'video/vp9', 'video/h264'];
     wantedTokens = [...vp8First, ...wantedTokens.filter((t) => !vp8First.includes(t))];
   } else if (forced) {
@@ -1625,11 +1771,23 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
   }
 
   private applyVideoContentHint(track: MediaStreamTrack, kind: MediaTrackKind): void {
-    if (track.kind !== 'video' || !('contentHint' in track)) return;
+    if (!('contentHint' in track)) return;
     const hintTrack = track as MediaStreamTrack & { contentHint: string };
+    if (track.kind === 'audio') {
+      if (kind === 'screen') {
+        try {
+          hintTrack.contentHint = 'music';
+        } catch {
+          /* ignore read-only track stub */
+        }
+      }
+      return;
+    }
+    if (track.kind !== 'video') return;
     if (kind === 'screen') {
       const targetFps = this.resolveTargetVideoFps('screen', track);
-      hintTrack.contentHint = targetFps >= 120 ? 'motion' : 'detail';
+      // 60+ FPS screen shares prioritize fluid motion (`'motion'`); <= 30 FPS prioritizes static text (`'detail'`).
+      hintTrack.contentHint = targetFps >= 60 ? 'motion' : 'detail';
     } else if (!hintTrack.contentHint) {
       hintTrack.contentHint = 'motion';
     }
@@ -1821,7 +1979,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     if (mediaKind === 'video' && pc) {
       this.applyCodecPreferencesToTransceiver(pc, sender, kind, session);
     }
-    if (sender.track && mediaKind === 'video') {
+    if (sender.track) {
       this.applyVideoContentHint(sender.track, kind);
     }
     if (typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') return;
@@ -1842,14 +2000,18 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
       let targetMaxFramerate: number | undefined;
       let targetScaleDown: number | undefined;
       if (mediaKind === 'audio') {
-        targetMaxBitrate = this.opusBitrateBps;
+        // Soundshare (screen system/game audio) gets full 256+ kbps stereo Opus independent of voice bitrate
+        targetMaxBitrate =
+          kind === 'screen' ? Math.max(this.opusBitrateBps, OPUS_HD_BITRATE_BPS) : this.opusBitrateBps;
         enc.maxBitrate = targetMaxBitrate;
         enc.networkPriority = 'high';
         enc.priority = 'high';
       } else {
         const targetFps = this.resolveTargetVideoFps(kind, sender.track);
         if (kind === 'screen') {
-          params.degradationPreference = targetFps >= 120 ? 'balanced' : 'maintain-resolution';
+          // Discord Go-Live style BALANCED degradation at 60 FPS prevents WebRTC from dropping 4K60 down to 15 FPS
+          params.degradationPreference =
+            targetFps >= 120 ? 'maintain-framerate' : targetFps >= 60 ? 'balanced' : 'maintain-resolution';
         } else {
           params.degradationPreference = 'maintain-framerate';
         }
@@ -2396,6 +2558,31 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     }
 
     if (knownByStream) {
+      // If screen-share system audio arrived on the shared MediaStream before its video track, upgrade provisional
+      // 'voice' classification to 'screen' and restore any separate mic 'voice' stream!
+      if (
+        knownByStream === 'voice' &&
+        !session.authoritativeRemoteStreams.has(s.id) &&
+        ev.track.kind === 'video'
+      ) {
+        session.remoteKinds.set(s.id, 'screen');
+        if (session.remoteTiles.get('voice') === s.id) {
+          this.endRemoteTile(session, 'voice');
+          for (const [otherId, otherStream] of session.remoteStreams.entries()) {
+            if (
+              otherId !== s.id &&
+              session.remoteKinds.get(otherId) === 'voice' &&
+              otherStream.getTracks().some((t) => t.readyState !== 'ended')
+            ) {
+              this.bindRemoteTile(session, 'voice', otherStream);
+              break;
+            }
+          }
+        }
+        this.bindRemoteTile(session, 'screen', s);
+        void this.sendTrackMetaRequest(session);
+        return;
+      }
       this.bindRemoteTile(session, knownByStream, s);
       void this.sendTrackMetaRequest(session);
       return;
@@ -2403,16 +2590,21 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
 
     const existingCamId = session.remoteTiles.get('camera');
     const activeCamId = existingCamId && session.remoteStreams.has(existingCamId) ? existingCamId : null;
+    const existingVoiceId = session.remoteTiles.get('voice');
+    const activeVoiceId = existingVoiceId && session.remoteStreams.has(existingVoiceId) ? existingVoiceId : null;
+    const hasVideoSibling = s.getVideoTracks().some((t) => t.readyState !== 'ended');
     const provisionalKind = classifyUntaggedRemoteTrack({
       mediaKind: ev.track.kind,
       trackLabel: ev.track.label,
       existingCameraStreamId: activeCamId,
+      existingVoiceStreamId: activeVoiceId,
+      hasVideoSibling,
       streamId: s.id,
     });
 
     session.remoteKinds.set(s.id, provisionalKind);
     this.bindRemoteTile(session, provisionalKind, s);
-    if (ev.track.kind === 'video') {
+    if (ev.track.kind === 'video' || provisionalKind === 'screen') {
       void this.sendTrackMetaRequest(session);
     }
   }
@@ -2541,7 +2733,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
             }
 
             const raw = new Uint8Array(frame.data);
-            const hdrLen = isVideo ? Math.min(raw.byteLength, frame.type === 'key' ? 32 : 8) : 0;
+            const hdrLen = isVideo ? computeVideoUnencryptedHeaderLength(raw, frame.type === 'key') : 0;
             if (raw.byteLength <= hdrLen) {
               return; // Fail closed: never emit unencrypted short/header-only payload
             }
@@ -2616,7 +2808,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
             }
 
             const raw = new Uint8Array(frame.data);
-            const hdrLen = isVideo ? Math.min(raw.byteLength, frame.type === 'key' ? 32 : 8) : 0;
+            const hdrLen = isVideo ? computeVideoUnencryptedHeaderLength(raw, frame.type === 'key') : 0;
             if (raw.byteLength < hdrLen + 2 + 16) {
               return; // Fail closed: drop unencrypted/truncated frame
             }
@@ -2687,15 +2879,20 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
   /* ----- WKWebView-Safe SDP Tuning + Outbound Wire Munging ----- */
 
   private tuneOutboundWireSdp(rawSdp: string): string {
-    const startKbps = Math.round(
-      Math.max(
-        (this.videoQuality.cameraMaxBitrateBps ?? DEFAULT_CAMERA_MAX_BITRATE_BPS) / 1000,
-        this.localStreams.has('screen')
-          ? Math.min(10_000, (this.videoQuality.screenMaxBitrateBps ?? DEFAULT_SCREEN_MAX_BITRATE_BPS) / 2000)
-          : 2500,
-      ),
+    const hasScreen = this.localStreams.has('screen');
+    const maxScreenKbps = Math.round(
+      (this.videoQuality.screenMaxBitrateBps ?? DEFAULT_SCREEN_MAX_BITRATE_BPS) / 1000,
     );
-    return mungeVideoStartBitrateSdp(mungeOpusSdp(rawSdp, this.opusBitrateBps), startKbps);
+    const camMaxKbps = Math.round(
+      (this.videoQuality.cameraMaxBitrateBps ?? DEFAULT_CAMERA_MAX_BITRATE_BPS) / 1000,
+    );
+    const startKbps = Math.round(
+      Math.max(camMaxKbps, hasScreen ? Math.min(18_000, Math.max(6000, Math.round(maxScreenKbps * 0.45))) : 2500),
+    );
+    const minKbps = hasScreen ? 2500 : undefined;
+    const maxKbps = hasScreen ? Math.max(maxScreenKbps, camMaxKbps) : undefined;
+    const targetOpusBps = hasScreen ? Math.max(this.opusBitrateBps, OPUS_HD_BITRATE_BPS) : this.opusBitrateBps;
+    return mungeVideoStartBitrateSdp(mungeOpusSdp(rawSdp, targetOpusBps), startKbps, minKbps, maxKbps);
   }
 
   private async setLocalDescriptionTuned(session: PeerSession, desc: RTCSessionDescriptionInit): Promise<void> {

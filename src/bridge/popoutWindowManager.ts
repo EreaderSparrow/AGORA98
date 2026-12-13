@@ -470,14 +470,163 @@ export class PopoutWindowManager {
     };
   }
 
+  private extractLoopbackVideoTracks(stream: MediaStream | null): MediaStreamTrack[] {
+    if (!stream) return [];
+    const rawTracks =
+      typeof stream.getVideoTracks === 'function'
+        ? stream.getVideoTracks()
+        : typeof stream.getTracks === 'function'
+          ? stream.getTracks().filter((t) => !t.kind || t.kind === 'video')
+          : [];
+    return rawTracks.filter((t) => t && t.readyState !== 'ended');
+  }
+
+  private applyLoopbackHardwareCodecPreferences(pc: RTCPeerConnection, sender: RTCRtpSender): void {
+    if (
+      typeof RTCRtpSender === 'undefined' ||
+      typeof RTCRtpSender.getCapabilities !== 'function' ||
+      typeof pc.getTransceivers !== 'function'
+    ) {
+      return;
+    }
+    const ua = typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string' ? navigator.userAgent : '';
+    if (/Android/i.test(ua) && /sdk_gphone|Emulator|Android SDK built for|goldfish|ranchu/i.test(ua)) {
+      return;
+    }
+    try {
+      const tr = pc.getTransceivers().find((item) => item && item.sender === sender);
+      if (!tr || typeof tr.setCodecPreferences !== 'function') return;
+      const caps = RTCRtpSender.getCapabilities('video');
+      if (!caps || !Array.isArray(caps.codecs) || caps.codecs.length === 0) return;
+
+      const wanted = ['video/h264', 'video/hevc', 'video/h265', 'video/av1', 'video/vp9', 'video/vp8'];
+      const pm1 = (fmtp?: string): boolean =>
+        !fmtp || /(?:^|;)\s*packetization-mode\s*=\s*1(?:\s*;|$)/i.test(fmtp);
+
+      const eligible: RTCRtpCodec[] = [];
+      const tailPm0: RTCRtpCodec[] = [];
+      for (const c of caps.codecs) {
+        const mime = String(c?.mimeType ?? '').trim().toLowerCase();
+        if (mime === 'video/h264' && !pm1(c.sdpFmtpLine)) {
+          tailPm0.push(c);
+        } else {
+          eligible.push(c);
+        }
+      }
+      const ranked: RTCRtpCodec[] = [];
+      const seen = new Set<RTCRtpCodec>();
+      for (const token of wanted) {
+        for (const c of eligible) {
+          if (!seen.has(c) && String(c?.mimeType ?? '').trim().toLowerCase() === token) {
+            ranked.push(c);
+            seen.add(c);
+          }
+        }
+      }
+      const rest = eligible.filter((c) => !seen.has(c));
+      const ordered = [...ranked, ...rest, ...tailPm0];
+      if (ordered.length > 0) {
+        tr.setCodecPreferences(ordered);
+      }
+    } catch {
+      /* engine may restrict setCodecPreferences on certain platforms */
+    }
+  }
+
+  private mungeLoopbackVideoSdp(sdp: string): string {
+    if (typeof sdp !== 'string' || sdp.length === 0) return sdp;
+    const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
+    const lines = sdp.split(/\r?\n/);
+    const videoPts = new Set<string>();
+    for (const l of lines) {
+      const m = /^a=rtpmap:(\d+)\s+(VP8|VP9|H264|H265|HEVC|AV1)\/90000/i.exec(l);
+      if (m) videoPts.add(m[1]);
+    }
+    if (videoPts.size === 0) return sdp;
+    const bweParams = 'x-google-start-bitrate=20000;x-google-min-bitrate=5000;x-google-max-bitrate=40000';
+    const seenFmtp = new Set<string>();
+    const out: string[] = [];
+    for (const l of lines) {
+      const f = /^a=fmtp:(\d+)\s+(.*)$/.exec(l);
+      if (f && videoPts.has(f[1])) {
+        seenFmtp.add(f[1]);
+        if (/x-google-start-bitrate=/i.test(f[2])) {
+          out.push(l);
+        } else {
+          const sep = f[2].trim().length > 0 ? ';' : '';
+          out.push(`a=fmtp:${f[1]} ${f[2].trim()}${sep}${bweParams}`);
+        }
+        continue;
+      }
+      out.push(l);
+    }
+    for (const pt of videoPts) {
+      if (seenFmtp.has(pt)) continue;
+      const idx = out.findIndex((l) => new RegExp(`^a=rtpmap:${pt}\\s+`, 'i').test(l));
+      if (idx >= 0) {
+        out.splice(idx + 1, 0, `a=fmtp:${pt} ${bweParams}`);
+      }
+    }
+    return out.join(eol);
+  }
+
   private syncTileStreamOnHostPeer(
     peer: HostChildLoopbackPeer,
     tileId: string,
     stream: MediaStream | null,
     triggerNegotiate = true,
-  ): void {
-    if (peer.pc.signalingState === 'closed') return;
+  ): boolean {
+    if (peer.pc.signalingState === 'closed') return false;
+    const tracks = this.extractLoopbackVideoTracks(stream);
     const prevSenders = peer.sendersByTile.get(tileId);
+
+    // 1. Strict idempotency guard: if the exact same live video tracks are already attached, do NOTHING.
+    //    Eliminates periodic removeTrack -> addTrack -> SDP renegotiation flashes on Windows WebView2!
+    if (
+      prevSenders &&
+      prevSenders.length === tracks.length &&
+      tracks.length > 0 &&
+      prevSenders.every((s, idx) => s.track === tracks[idx] && s.track?.readyState !== 'ended')
+    ) {
+      return false;
+    }
+    if ((!prevSenders || prevSenders.length === 0) && tracks.length === 0) {
+      return false;
+    }
+
+    // 2. Zero-renegotiation in-place track swap (e.g. camera flip or resolution change with identical track arity).
+    if (
+      stream &&
+      prevSenders &&
+      prevSenders.length === tracks.length &&
+      tracks.length > 0 &&
+      prevSenders.every((s) => typeof s.replaceTrack === 'function')
+    ) {
+      for (let i = 0; i < tracks.length; i++) {
+        const nextTrack = tracks[i];
+        const sender = prevSenders[i];
+        if ('contentHint' in nextTrack && !(nextTrack as MediaStreamTrack & { contentHint: string }).contentHint) {
+          try {
+            (nextTrack as MediaStreamTrack & { contentHint: string }).contentHint = 'motion';
+          } catch {
+            /* ignore read-only track stub */
+          }
+        }
+        if (sender.track !== nextTrack) {
+          void sender
+            .replaceTrack(nextTrack)
+            .then(() => this.tuneLoopbackVideoSender(sender))
+            .catch(() => undefined);
+        }
+      }
+      this.postHostMessage({
+        msgType: 'loopback-track-meta',
+        toChildId: peer.childId,
+        trackMap: this.buildTrackMapForPeer(peer),
+      });
+      return false;
+    }
+
     if (prevSenders) {
       for (const s of prevSenders) {
         try {
@@ -489,14 +638,21 @@ export class PopoutWindowManager {
       peer.sendersByTile.delete(tileId);
     }
 
-    const tracks = stream ? stream.getTracks().filter((t) => t.readyState !== 'ended') : [];
     if (stream && tracks.length > 0) {
       const added: RTCRtpSender[] = [];
       for (const track of tracks) {
         try {
+          if ('contentHint' in track && !(track as MediaStreamTrack & { contentHint: string }).contentHint) {
+            try {
+              (track as MediaStreamTrack & { contentHint: string }).contentHint = 'motion';
+            } catch {
+              /* ignore */
+            }
+          }
           const sender = peer.pc.addTrack(track, stream);
           added.push(sender);
-          if (track.kind === 'video') {
+          if (!track.kind || track.kind === 'video') {
+            this.applyLoopbackHardwareCodecPreferences(peer.pc, sender);
             void this.tuneLoopbackVideoSender(sender);
           }
         } catch {
@@ -511,6 +667,7 @@ export class PopoutWindowManager {
     if (triggerNegotiate) {
       void this.negotiateHostLoopback(peer);
     }
+    return true;
   }
 
   /**
@@ -530,7 +687,8 @@ export class PopoutWindowManager {
       const origEncKeys = new Set(Object.keys(enc));
       params.degradationPreference = 'maintain-framerate';
       enc.maxFramerate = 120;
-      enc.maxBitrate = 25_000_000;
+      enc.maxBitrate = 40_000_000;
+      enc.scaleResolutionDownBy = 1.0;
       try {
         await sender.setParameters(params);
       } catch {
@@ -542,12 +700,13 @@ export class PopoutWindowManager {
         }
         delete retryParams.degradationPreference;
         const retryEnc = retryParams.encodings[0] as unknown as Record<string, unknown>;
-        const allowedKeys = new Set([...origEncKeys, 'maxBitrate', 'maxFramerate']);
+        const allowedKeys = new Set([...origEncKeys, 'maxBitrate', 'maxFramerate', 'scaleResolutionDownBy']);
         for (const k of Object.keys(retryEnc)) {
           if (!allowedKeys.has(k)) delete retryEnc[k];
         }
         retryEnc.maxFramerate = 120;
-        retryEnc.maxBitrate = 25_000_000;
+        retryEnc.maxBitrate = 40_000_000;
+        retryEnc.scaleResolutionDownBy = 1.0;
         await sender.setParameters(retryParams);
       }
     } catch {
@@ -587,7 +746,7 @@ export class PopoutWindowManager {
         this.postHostMessage({
           msgType: 'loopback-sdp-offer',
           toChildId: peer.childId,
-          sdp: peer.pc.localDescription.sdp,
+          sdp: this.mungeLoopbackVideoSdp(peer.pc.localDescription.sdp),
           trackMap,
         });
       }
@@ -819,12 +978,20 @@ export class PopoutWindowManager {
   streamMediaToPopouts(tileId: string, stream: MediaStream | null): void {
     const cleanTileId = String(tileId ?? '').trim();
     if (!cleanTileId) return;
-    const live = stream && stream.getTracks().some((t) => t.readyState !== 'ended') ? stream : null;
+    const liveTracks = this.extractLoopbackVideoTracks(stream);
+    const live = stream && liveTracks.length > 0 ? stream : null;
+    const prev = this.activeStreams.get(cleanTileId) ?? null;
     if (live) {
       this.activeStreams.set(cleanTileId, live);
     } else {
       this.activeStreams.delete(cleanTileId);
     }
+
+    // Fast-path skip when stream + live video tracks are unchanged and every connected host peer is already synced
+    if (prev === live && this.hostPeers.size === 0) {
+      return;
+    }
+
     this.ensureHostChannel();
     for (const peer of this.hostPeers.values()) {
       this.syncTileStreamOnHostPeer(peer, cleanTileId, live, true);
@@ -962,7 +1129,26 @@ export class PopoutWindowManager {
     const streamToTile = new Map<string, string>();
     const trackToTile = new Map<string, string>();
     const receivedStreams = new Map<string, MediaStream>();
+    const deliveredStreamsByTile = new Map<string, { stream: MediaStream; trackSig: string }>();
     let disposed = false;
+
+    const emitTileStreamOnce = (tileId: string, stream: MediaStream): void => {
+      const trackSig = stream
+        .getTracks()
+        .filter((t) => t.readyState !== 'ended')
+        .map((t) => t.id)
+        .join(',');
+      const prev = deliveredStreamsByTile.get(tileId);
+      if (prev && prev.stream === stream && prev.trackSig === trackSig) {
+        return;
+      }
+      deliveredStreamsByTile.set(tileId, { stream, trackSig });
+      try {
+        handlers.onRemoteStream(tileId, stream);
+      } catch {
+        /* ignore */
+      }
+    };
 
     const applyTrackMap = (trackMap: LoopbackTrackBinding[]): void => {
       for (const item of trackMap) {
@@ -979,11 +1165,7 @@ export class PopoutWindowManager {
             .find((v): v is string => Boolean(v)) ??
           (trackMap.length === 1 ? trackMap[0].tileId : undefined);
         if (matchedTile) {
-          try {
-            handlers.onRemoteStream(matchedTile, stream);
-          } catch {
-            /* ignore */
-          }
+          emitTileStreamOnce(matchedTile, stream);
         }
       }
     };
@@ -1020,11 +1202,7 @@ export class PopoutWindowManager {
           trackToTile.get(ev.track.id) ??
           (streamToTile.size === 1 ? [...streamToTile.values()][0] : undefined);
         if (tileId) {
-          try {
-            handlers.onRemoteStream(tileId, stream);
-          } catch {
-            /* ignore */
-          }
+          emitTileStreamOnce(tileId, stream);
         }
       };
       childPc = pc;

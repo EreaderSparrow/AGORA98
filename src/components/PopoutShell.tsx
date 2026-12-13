@@ -317,8 +317,11 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
         }
       },
       onRemoteStream: (tileId: string, stream: MediaStream) => {
-        watchStreamLifecycle(tileId, stream);
-        setStreams((prev) => ({ ...prev, [tileId]: stream }));
+        setStreams((prev) => {
+          if (prev[tileId] === stream) return prev;
+          watchStreamLifecycle(tileId, stream);
+          return { ...prev, [tileId]: stream };
+        });
       },
       onForceClose: () => {
         closeSelfWindow();

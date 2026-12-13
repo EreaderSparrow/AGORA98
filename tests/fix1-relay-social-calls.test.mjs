@@ -538,9 +538,9 @@ describe('Fix #1 — Blind Relay Replay, Friend Gate, DM Calls, Notifications, H
     assert.match(cmdSrc, /const LOCAL_RELAY_ENDPOINT: &str = "http:\/\/127\.0\.0\.1:4198"/);
     assert.match(cmdSrc, /#\[cfg\(not\(target_os = "android"\)\)\][\s\S]*?curl/);
     assert.match(cmdSrc, /ANDROID_OTA_DELEGATE_NATIVE_BRIDGE/);
-    assert.match(cmdSrc, /pub fn read_native_identity_vault\(/);
-    assert.match(cmdSrc, /pub fn write_native_identity_vault\(/);
-    assert.match(cmdSrc, /pub fn set_window_click_through\(/);
+    assert.match(cmdSrc, /pub (?:async )?fn read_native_identity_vault\(/);
+    assert.match(cmdSrc, /pub (?:async )?fn write_native_identity_vault\(/);
+    assert.match(cmdSrc, /pub (?:async )?fn set_window_click_through\(/);
     assert.match(cmdSrc, /set_ignore_cursor_events\(ignore\)/);
 
     assert.match(libSrc, /RunEvent::Reopen/);

@@ -299,13 +299,20 @@ export const UncappedScreenShareModal: Component = () => {
                         class={`win98-btn ${active() ? 'win98-btn-green is-active' : ''}`}
                         aria-pressed={active()}
                         style={mobileChipBtnStyle()}
-                        onClick={() =>
+                        onClick={() => {
+                          const cur = screenShareConfig();
+                          const pixels = preset.w * preset.h;
+                          // Auto-scale target/max bitrate ladder for 4K / 1440p so 4K60 never starves at 1080p bitrates
+                          const minTargetKbps = pixels >= 3840 * 2160 ? 30000 : pixels >= 2560 * 1440 ? 20000 : 12000;
+                          const minMaxKbps = pixels >= 3840 * 2160 ? 45000 : pixels >= 2560 * 1440 ? 35000 : 25000;
                           void applyUncappedScreenShare({
-                            ...screenShareConfig(),
+                            ...cur,
                             width: preset.w,
                             height: preset.h,
-                          })
-                        }
+                            target_bitrate_kbps: Math.max(cur.target_bitrate_kbps, minTargetKbps),
+                            max_bitrate_kbps: Math.max(cur.max_bitrate_kbps, minMaxKbps),
+                          });
+                        }}
                       >
                         {preset.label} ({preset.sub})
                       </button>

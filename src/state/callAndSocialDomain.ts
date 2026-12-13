@@ -589,9 +589,9 @@ async function fallbackDeriveIdentityBundle(secretSeedHex: string): Promise<Dete
       );
     }
     const peerPubBytes = fromHex(cleanPeerHex);
-    const sortedPubPair = [dhPublicKeyHex, cleanPeerHex].sort().join('|');
+    const orderedPeerPair = [dhPublicKeyHex, cleanPeerHex].sort().join('|');
     const salt = utf8(contextLabel);
-    const info = utf8(`${contextLabel}|${sortedPubPair}`);
+    const info = utf8(`${contextLabel}|${orderedPeerPair}`);
 
     let sharedBytes: Uint8Array | null = null;
     if (x25519PrivateKey) {

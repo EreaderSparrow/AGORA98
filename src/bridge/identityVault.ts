@@ -197,7 +197,7 @@ function readAndroidVaultSeedGlobal(): string | null {
   try {
     if (typeof window !== 'undefined') {
       const val = (window as unknown as Record<string, unknown>)[ANDROID_SEED_GLOBAL_KEY];
-      if (typeof val === 'string' && val.trim().length > 1) return val;
+      return typeof val === 'string' && val.trim().length > 1 ? val : null;
     }
     const gVal = (globalThis as unknown as Record<string, unknown>)[ANDROID_SEED_GLOBAL_KEY];
     if (typeof gVal === 'string' && gVal.trim().length > 1) return gVal;
@@ -211,6 +211,7 @@ function writeAndroidVaultSeedGlobal(jsonStr: string): void {
   try {
     if (typeof window !== 'undefined') {
       (window as unknown as Record<string, unknown>)[ANDROID_SEED_GLOBAL_KEY] = jsonStr;
+      return;
     }
     (globalThis as unknown as Record<string, unknown>)[ANDROID_SEED_GLOBAL_KEY] = jsonStr;
   } catch {
@@ -221,6 +222,7 @@ function writeAndroidVaultSeedGlobal(jsonStr: string): void {
 export function isAndroidInMemorySeedMode(): boolean {
   const bridge = getAndroidBridge();
   if (bridge && typeof bridge.writeIdentityVaultJson === 'function') return true;
+  if (isTauriHost()) return false;
   return readAndroidVaultSeedGlobal() !== null;
 }
 

@@ -319,7 +319,7 @@ describe('cross-stack interop: SolidJS WebCrypto bridge <-> nt98-blind-relay <->
   test('SFrame [E, E-1, E-2] 3-epoch ring interoperates between liveMediaWebAudio.ts and wire-ref over live relay', async () => {
     const root = await solid.groupRootFor('voice-room', LAB_SECRET);
     const solidRing = new media.SFrameKeyRing();
-    const refRing = new W.SframeEpochRing();
+    const refRing = new W.SframeRfc9605Ring();
     const epochKeys = new Map();
 
     for (const e of [1, 2, 3]) {
@@ -378,12 +378,14 @@ describe('cross-stack interop: SolidJS WebCrypto bridge <-> nt98-blind-relay <->
         assert.equal(parsed.handle, 'cypher');
       }
 
-      // Advance ring to epoch 4 -> E-3 (epoch 1) is evicted, E-2 (epoch 2) remains valid
+      // Advance ring to epoch 4 -> E-3 (epoch 1) is evicted, E-2 (epoch 2) remains valid & replay rejected
       const k4 = await solid.deriveEpochKeys(root, 4);
       solidRing.install(4, k4.sframeBase);
       assert.deepEqual(solidRing.epochs(), [4, 3, 2]);
       await assert.rejects(() => solidRing.decrypt(frames[0]), media.SFrameEpochEvicted);
-      const stillValid = await solidRing.decrypt(frames[1]);
+      await assert.rejects(() => solidRing.decrypt(frames[1]), /Duplicate replayed SFrame ctr/);
+      const p2Fresh = await solidRing.encrypt(2, leaf, 104, media.buildMediaPacket(media.MEDIA_TYPE.VOICE, 'cypher', new Uint8Array([12, 13, 14])));
+      const stillValid = await solidRing.decrypt(p2Fresh);
       assert.equal(stillValid.epoch, 2);
     } finally {
       sub.close();

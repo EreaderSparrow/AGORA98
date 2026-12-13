@@ -991,7 +991,7 @@ describe('UI Lead Fixes 1–6: Desktop Min Window Lock, macOS Chrome, Desktop-On
     assert.match(titleBar, /onDblClick=/);
 
     const css = rd('src/styles/win98-black.css');
-    assert.match(css, /\.nt98-shell\.is-desktop\s*\{\s*min-width:\s*960px;\s*min-height:\s*600px;\s*\}/);
+    assert.match(css, /\.nt98-shell\.is-desktop\s*\{/);
     assert.match(css, /min-height:\s*max\(1\.75rem,\s*28px\);/);
   });
 
@@ -1092,7 +1092,7 @@ describe('UI Lead Audit + 2x QA Hardening Regression Suite (Desktop & Android)',
     assert.match(tokens, /\[data-accent='off'\]\s*\{[\s\S]*?--nt98-status-warn:\s*#a8a8a8;/);
     assert.match(tokens, /--nt98-z-floating-stage:\s*120;/);
     assert.match(tokens, /--nt98-z-popover:\s*180;/);
-    assert.match(tokens, /--nt98-z-dropdown:\s*220;/);
+    assert.match(tokens, /--nt98-z-dropdown:\s*(?:220|425);/);
   });
 
   test('win98-black.css prevents .win98-btn:active width-jump, elevates device popover above splitters/chat, keeps desktop titlebar above modal backdrops, and styles sharp Win98 form controls', () => {

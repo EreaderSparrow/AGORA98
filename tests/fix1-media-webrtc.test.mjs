@@ -893,10 +893,10 @@ describe('Fix #1 — WebRtcPeerMesh Codec Ranking, H.264 pm=1, Zero-Frame Watchd
     assert.equal(dec.reason, 'inbound');
   });
 
-  test('A5, A6 & C5: webrtcPeerMesh.ts caches composite screen MediaStream, guards WebKit setParameters, and uses CSPRNG per-frame SFrame IVs', () => {
+  test('A5, A6 & C5: webrtcPeerMesh.ts caches composite screen MediaStream, guards WebKit setParameters, and uses non-resetting RFC 9605 / CSPRNG SFrame nonces', () => {
     const meshSrc = rd('src/bridge/webrtcPeerMesh.ts');
     assert.match(meshSrc, /screenComposite/);
-    assert.match(meshSrc, /crypto\.getRandomValues\(/);
+    assert.match(meshSrc, /computeRfc9605Nonce|crypto\.getRandomValues\(/);
     // Verify C5: sender SFrame transform no longer XORs salt with a reset-to-0 session counter for the AES-GCM IV
     assert.doesNotMatch(meshSrc, /for\s*\(let i = 0;\s*i < 8;\s*i\+\+\)\s*iv\[4 \+ i\]\s*\^=\s*ctrBytes\[i\]/);
   });

@@ -114,6 +114,19 @@ export interface CallSignalControlPayload {
 export type SocialOrCallControlPayload = FriendHandshakeControlPayload | CallSignalControlPayload;
 
 const identityBundleCache = new Map<string, Promise<DeterministicIdentityBundle>>();
+const fallbackOwnedBundles = new Set<DeterministicIdentityBundle>();
+
+export function clearLocalIdentityBundleCache(): void {
+  for (const bundle of fallbackOwnedBundles) {
+    try {
+      bundle.dhPrivateKeyBytes?.fill(0);
+    } catch {
+      /* ignore read-only views */
+    }
+  }
+  fallbackOwnedBundles.clear();
+  identityBundleCache.clear();
+}
 
 export function canonicalDmChannelId(handleA: string, handleB: string): string {
   const a = sanitizeHandle(handleA);
@@ -496,7 +509,27 @@ export function deriveIdentityPublicKeysSync(secretSeedHex: string): {
     throw new Error('x25519ScalarMult unavailable for synchronous identity key derivation');
   }
   const dhPublicKeyHex = toHex(x25519Fn(dhSeed, X25519_BASEPOINT_9));
+  edSeed.fill(0);
+  dhSeed.fill(0);
   return { secretSeedHex: canonicalSeedHex, publicKeyHex, dhPublicKeyHex };
+}
+
+export function sha256BytesSync(msg: Uint8Array): Uint8Array {
+  return sha256Sync(msg);
+}
+
+export function signIdentityTranscriptHexSync(
+  secretSeedHex: string,
+  message: Uint8Array,
+): string {
+  const seedBytes = normalizeSeedBytesSync(secretSeedHex);
+  const edSeed = hkdfSha256Sync(seedBytes, EMPTY_SALT, utf8('nt98-identity-ed25519-v1'), 32);
+  try {
+    return toHex(ed25519SignSync(edSeed, message));
+  } finally {
+    edSeed.fill(0);
+    seedBytes.fill(0);
+  }
 }
 
 async function normalizeSeedBytes(secretSeedHex: string): Promise<Uint8Array> {
@@ -658,7 +691,7 @@ async function fallbackDeriveIdentityBundle(secretSeedHex: string): Promise<Dete
     return verifyEd25519HexSignature(targetPubHex, data, toHex(sig));
   };
 
-  return {
+  const bundle: DeterministicIdentityBundle = {
     secretSeedHex: canonicalSeedHex,
     publicKeyHex,
     dhPublicKeyHex,
@@ -671,6 +704,8 @@ async function fallbackDeriveIdentityBundle(secretSeedHex: string): Promise<Dete
     verifyBytes,
     derivePairwiseDmSecretB64Url,
   };
+  fallbackOwnedBundles.add(bundle);
+  return bundle;
 }
 
 export function buildMemberDhBindingBytes(
@@ -1073,17 +1108,25 @@ export function notifyAndroidNativeCallRinging(
 export function consumePendingAndroidCallAction(): {
   action: 'accept' | 'decline';
   callerHandle: string;
+  actionId?: string;
 } | null {
   const bridge = getAndroidNativeBridge();
   if (typeof bridge?.consumePendingCallActionJson !== 'function') return null;
   try {
     const raw = bridge.consumePendingCallActionJson();
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as { action?: unknown; callerHandle?: unknown };
+    const parsed = JSON.parse(raw) as {
+      action?: unknown;
+      callerHandle?: unknown;
+      actionId?: unknown;
+    };
     if (parsed?.action === 'accept' || parsed?.action === 'decline') {
       return {
         action: parsed.action,
         callerHandle: typeof parsed.callerHandle === 'string' ? parsed.callerHandle : '',
+        ...(typeof parsed.actionId === 'string' && parsed.actionId
+          ? { actionId: parsed.actionId }
+          : {}),
       };
     }
   } catch {

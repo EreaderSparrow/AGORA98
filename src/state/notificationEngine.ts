@@ -560,6 +560,14 @@ export async function requestAndroidRuntimePermission(
       /* continue to request */
     }
   }
+  if (permission === 'BLUETOOTH_CONNECT' && typeof android.requestBluetoothPermission !== 'function') {
+    return false;
+  }
+  if (permission === 'POST_NOTIFICATIONS' && typeof android.requestNotificationPermission !== 'function') {
+    return typeof android.areNotificationsEnabled === 'function'
+      ? Boolean(android.areNotificationsEnabled())
+      : false;
+  }
 
   const canListen =
     typeof window !== 'undefined' &&
@@ -622,15 +630,21 @@ export async function requestAndroidRuntimePermission(
         permission === 'POST_NOTIFICATIONS'
           ? android.requestNotificationPermission?.()
           : android.requestBluetoothPermission?.();
-      // On Android < 13 or already-granted states, `requestNotificationPermission()` returns true synchronously.
+      // On Android < 13 / < 12 or already-granted states, the bridge returns true synchronously.
       if (
         permission === 'POST_NOTIFICATIONS' &&
         typeof android.areNotificationsEnabled === 'function' &&
         android.areNotificationsEnabled()
       ) {
         finish(true);
-      } else if (reqRes === true && permission === 'POST_NOTIFICATIONS') {
-        // Wait briefly for system dialog result unless areNotificationsEnabled already true
+      } else if (reqRes === true && permission === 'BLUETOOTH_CONNECT') {
+        finish(true);
+      } else if (
+        reqRes === true &&
+        permission === 'POST_NOTIFICATIONS' &&
+        typeof android.areNotificationsEnabled !== 'function'
+      ) {
+        finish(true);
       }
     } catch {
       finish(false);

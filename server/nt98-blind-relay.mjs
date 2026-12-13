@@ -28,7 +28,9 @@ export const ENVELOPE_KINDS = Object.freeze([
   'p2p_offer', 'p2p_vanish', 'rbac_proposal', 'webrtc_signal', 'p2p_chunk_ready', 'sealed_welcome',
 ]);
 export const MAX_P2P_WINDOW = 32;
+export const P2P_BUDGET_BYTES = 16 * 1024 * 1024; // 16 MiB ephemeral RAM cap
 export const MAX_SSE_TAGS = 64;
+export const MAX_SUBSCRIBERS = 1024;
 export const TURN_CREDENTIALS_CACHE_TTL_MS = 5 * 60 * 1000;
 export const MAX_HTTP_BODY_BYTES = 131_072; // 128 KiB raw JSON cap (allows 64 KiB Base64 P2P chunks ~88 KiB)
 export const MAX_PAYLOAD_BYTES = 65_536; // 64 KiB decoded publish payload_b64 cap
@@ -62,7 +64,7 @@ function securityHeaders(req, extra = {}) {
   const hdrs = {
     'access-control-allow-origin': allowOrigin,
     'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
-    'access-control-allow-headers': 'content-type, authorization, last-event-id',
+    'access-control-allow-headers': 'content-type, authorization, last-event-id, x-nt98-routing-tag',
     'access-control-max-age': '600',
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
@@ -95,6 +97,8 @@ export function createBlindRelayServer(opts = {}) {
   const keepaliveMs = Math.max(5, Number(opts.keepaliveMs ?? process.env.NT98_KEEPALIVE_MS ?? DEFAULT_KEEPALIVE_MS));
   const replayTtlMs = Math.max(1, Number(opts.replayTtlMs ?? process.env.NT98_REPLAY_TTL_MS ?? DEFAULT_REPLAY_TTL_MS));
   const trustProxy = opts.trustProxy === true || process.env.NT98_TRUST_PROXY === '1';
+  const p2pBudgetBytes = Math.max(65_536, Number(opts.p2pBudgetBytes ?? process.env.NT98_P2P_BUDGET_BYTES ?? P2P_BUDGET_BYTES));
+  const authToken = String(opts.authToken ?? process.env.NT98_RELAY_AUTH_TOKEN ?? '').trim();
 
   // Per-process random 32-byte salt: bucket keys are SHA-256(bootSalt || ephemeral_key); raw client IPs are NEVER stored.
   const bootSalt = randomBytes(32);
@@ -108,6 +112,7 @@ export function createBlindRelayServer(opts = {}) {
     seenTags: new Map(), // routing tag -> last seq (opaque pseudonymous tags only)
     tagReplay: new Map(), // routing tag -> bounded array of recent opaque ciphertext envelopes (RAM only)
     transfers: new Map(), // transfer_id -> { tag, total, chunks: Map<idx,{bao,ct:Buffer}>, createdAt }
+    p2pBytesUsed: 0,
     counters: {
       routed_envelopes: 0, routed_datagrams: 0, routed_sframe_packets: 0, routed_p2p_chunks: 0,
       cas_epoch_conflicts_rejected: 0, plaintext_rejections: 0, p2p_purges: 0, rate_limited_drops: 0,
@@ -249,6 +254,7 @@ export function createBlindRelayServer(opts = {}) {
     const t = state.transfers.get(id);
     if (!t) return null;
     let bytes = 0; for (const c of t.chunks.values()) { bytes += c.ct.length; c.ct.fill(0); }
+    state.p2pBytesUsed = Math.max(0, state.p2pBytesUsed - bytes);
     const out = { tag: t.tag, chunks: t.chunks.size, bytes };
     t.chunks.clear(); state.transfers.delete(id); state.counters.p2p_purges++;
     return out;
@@ -284,7 +290,11 @@ export function createBlindRelayServer(opts = {}) {
         state.counters.cas_epoch_conflicts_rejected++;
         return bad(req, res, 409, 'CAS_EPOCH_CONFLICT', { current_epoch: cur });
       }
+      state.highestCommitted.delete(b.routing_tag_hex);
       state.highestCommitted.set(b.routing_tag_hex, b.epoch);
+      while (state.highestCommitted.size > 4096) {
+        state.highestCommitted.delete(state.highestCommitted.keys().next().value);
+      }
     }
     const env = { routing_tag_hex: b.routing_tag_hex, sender_nonce: b.sender_nonce, kind: b.kind, epoch: b.epoch, payload_b64: b.payload_b64, seq: ++state.seq };
     if (b.kind === 'p2p_vanish') {
@@ -332,9 +342,23 @@ export function createBlindRelayServer(opts = {}) {
       state.transfers.set(b.transfer_id, t);
     } else if (t.tag !== b.routing_tag_hex) return bad(req, res, 409, 'TRANSFER_TAG_MISMATCH');
     const ct = Buffer.from(b.ciphertext_b64, 'base64');
+    const prevChunk = t.chunks.get(b.chunk_index);
+    const prevBytes = prevChunk ? prevChunk.ct.length : 0;
+    if (state.p2pBytesUsed - prevBytes + ct.length > p2pBudgetBytes) {
+      return bad(req, res, 429, 'P2P_RAM_BUDGET_EXCEEDED', {}, { 'retry-after': '1' });
+    }
+    if (prevChunk) {
+      prevChunk.ct.fill(0);
+      state.p2pBytesUsed = Math.max(0, state.p2pBytesUsed - prevBytes);
+    }
     t.chunks.set(b.chunk_index, { bao: b.bao_hash_hex, ct });
+    state.p2pBytesUsed += ct.length;
     while (t.chunks.size > MAX_P2P_WINDOW) { // bounded sliding window: evict lowest index
-      const lowest = Math.min(...t.chunks.keys()); t.chunks.get(lowest).ct.fill(0); t.chunks.delete(lowest);
+      const lowest = Math.min(...t.chunks.keys());
+      const old = t.chunks.get(lowest);
+      state.p2pBytesUsed = Math.max(0, state.p2pBytesUsed - old.ct.length);
+      old.ct.fill(0);
+      t.chunks.delete(lowest);
     }
     state.counters.routed_p2p_chunks++;
     const meta = { transfer_id: b.transfer_id, chunk_index: b.chunk_index, total_chunks: b.total_chunks, bao_hash_hex: b.bao_hash_hex };
@@ -348,6 +372,10 @@ export function createBlindRelayServer(opts = {}) {
   }
 
   function handleStream(req, res, url) {
+    if (!allowRequest(req)) return rejectRateLimited(req, res);
+    if (state.subscribers.size >= MAX_SUBSCRIBERS) {
+      return bad(req, res, 503, 'TOO_MANY_SUBSCRIBERS', {}, { 'retry-after': '1' });
+    }
     const tagsParam = url.searchParams.get('tags') ?? '';
     const tags = tagsParam.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
     if (!tags.length || tags.length > MAX_SSE_TAGS || !tags.every((t) => TAG_RE.test(t))) return bad(req, res, 400, 'INVALID_TAGS');
@@ -362,7 +390,7 @@ export function createBlindRelayServer(opts = {}) {
     );
     req.socket.setNoDelay(true); req.socket.setTimeout(0);
     res.writeHead(200, securityHeaders(req, { 'content-type': 'text/event-stream', connection: 'keep-alive', 'x-accel-buffering': 'no' }));
-    const sub = { res, tags: new Set(tags), client, drainingSince: 0, closed: false, cleanup: () => {} };
+    const sub = { res, tags: new Set(tags), client: excludeClient, drainingSince: 0, closed: false, cleanup: () => {} };
     state.subscribers.add(sub);
     let hb = null;
     const cleanup = (dropSlow = false) => {
@@ -519,7 +547,12 @@ export function createBlindRelayServer(opts = {}) {
   }
   async function serveStatic(req, res, pathname) {
     const head = req.method === 'HEAD';
-    const rel = decodeURIComponent(pathname === '/' ? '/index.html' : pathname);
+    let rel;
+    try {
+      rel = decodeURIComponent(pathname === '/' ? '/index.html' : pathname);
+    } catch {
+      return bad(req, res, 400, 'BAD_URL');
+    }
     const target = path.resolve(distDir, '.' + rel);
     if (target !== distDir && !target.startsWith(distDir + path.sep)) return bad(req, res, 403, 'FORBIDDEN');
     try {
@@ -566,6 +599,16 @@ export function createBlindRelayServer(opts = {}) {
     }
     if (m === 'DELETE' && (mm = /^\/v1\/blind\/p2p-transfer\/([^/]+)$/.exec(p))) {
       if (!allowRequest(req)) return rejectRateLimited(req, res);
+      if (authToken) {
+        const authHdr = String(req.headers?.authorization ?? '');
+        if (authHdr !== `Bearer ${authToken}`) return bad(req, res, 403, 'FORBIDDEN');
+      }
+      const existing = state.transfers.get(mm[1]);
+      if (!existing) return bad(req, res, 404, 'TRANSFER_NOT_FOUND');
+      const suppliedTag = String(req.headers?.['x-nt98-routing-tag'] ?? url.searchParams.get('tag') ?? '').trim().toLowerCase();
+      if (suppliedTag && suppliedTag !== existing.tag) {
+        return bad(req, res, 403, 'FORBIDDEN');
+      }
       const purged = purgeTransfer(mm[1]);
       if (!purged) return bad(req, res, 404, 'TRANSFER_NOT_FOUND');
       const env = { routing_tag_hex: purged.tag, sender_nonce: 'relay', kind: 'p2p_vanish', epoch: 0, payload_b64: '', transfer_id: mm[1], seq: ++state.seq };

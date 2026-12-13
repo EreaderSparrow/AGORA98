@@ -1094,9 +1094,9 @@ impl SfuRoom {
                     }
                 }
                 let audio_tracks = self.tracks.values().filter(|t| t.kind == TrackKind::Audio).count();
-                if audio_tracks > 4 && outcome.audio_level.is_some() {
+                if audio_tracks > 4 {
                     let top4 = self.speakers.top(4);
-                    if !top4.is_empty() && !top4.contains(&sender) {
+                    if !top4.is_empty() && !top4.contains(&sender) && (outcome.audio_level.is_some() || top4.len() >= 4) {
                         return Ok(outcome);
                     }
                 }
@@ -1596,7 +1596,45 @@ pub struct LiteServer {
     sfu: Sfu,
     addrs: HashMap<(u16, u32), SocketAddr>,
     tokens: HashMap<(u16, u32), [u8; 16]>,
-    token_seq: u64,
+    last_speaker_tick: std::time::Instant,
+}
+
+fn os_csprng_16() -> [u8; 16] {
+    let mut out = [0u8; 16];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut out).is_ok() {
+                return out;
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let status = unsafe {
+            BCryptGenRandom(
+                core::ptr::null_mut(),
+                out.as_mut_ptr(),
+                out.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            return out;
+        }
+    }
+    panic!("OS CSPRNG unavailable for nt98-sfud session token generation");
 }
 
 pub const LITE_JOIN: u8 = 0x01;
@@ -1632,31 +1670,31 @@ impl LiteServer {
             sfu,
             addrs: HashMap::new(),
             tokens: HashMap::new(),
-            token_seq: 0x9854_0001_u64,
+            last_speaker_tick: std::time::Instant::now(),
         }
     }
     pub fn sfu(&self) -> &Sfu {
         &self.sfu
     }
+    /// Decay speaker scores across all rooms if at least 20 ms have elapsed.
+    pub fn tick_speakers(&mut self) {
+        if self.last_speaker_tick.elapsed() >= std::time::Duration::from_millis(20) {
+            for r in self.sfu.rooms.values_mut() {
+                r.tick_speakers();
+            }
+            self.last_speaker_tick = std::time::Instant::now();
+        }
+    }
     fn room_name(room: u16) -> String {
         format!("room-{room}")
     }
-    fn mint_session_token(&mut self, room: u16, pid: u32, from: SocketAddr) -> [u8; 16] {
-        self.token_seq = self.token_seq.wrapping_add(1);
-        let mut r1 = XorShift64::new(
-            self.token_seq
-                ^ ((room as u64) << 32)
-                ^ (pid as u64)
-                ^ ((from.port() as u64) << 16),
-        );
-        let mut out = [0u8; 16];
-        out[..8].copy_from_slice(&r1.next_u64().to_le_bytes());
-        out[8..16].copy_from_slice(&r1.next_u64().to_le_bytes());
-        out
+    fn mint_session_token(&mut self, _room: u16, _pid: u32, _from: SocketAddr) -> [u8; 16] {
+        os_csprng_16()
     }
 
     /// Process one datagram; returns datagrams to send.
     pub fn handle_datagram(&mut self, from: SocketAddr, buf: &[u8]) -> Vec<(SocketAddr, Vec<u8>)> {
+        self.tick_speakers();
         let Some(&ty) = buf.first() else { return Vec::new() };
         let err = |code: u8| vec![(from, vec![LITE_ERR, ty, code])];
         let rd16 = |o: usize| buf.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));

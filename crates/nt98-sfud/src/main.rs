@@ -77,10 +77,12 @@ fn listen(addr: &str, max: Option<u64>) -> ExitCode {
         cfg.e2ee_required,
         E2EE_ENV
     );
+    let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(20)));
     let mut server = LiteServer::new(Sfu::new(cfg));
     let mut buf = vec![0u8; 65_535];
     let mut n = 0u64;
     while max.map_or(true, |m| n < m) {
+        server.tick_speakers();
         match sock.recv_from(&mut buf) {
             Ok((len, from)) => {
                 n += 1;
@@ -89,6 +91,12 @@ fn listen(addr: &str, max: Option<u64>) -> ExitCode {
                         eprintln!("send to {to} failed: {e}");
                     }
                 }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
             }
             Err(e) => eprintln!("recv error: {e}"),
         }

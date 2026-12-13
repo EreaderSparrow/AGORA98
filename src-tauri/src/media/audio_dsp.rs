@@ -1206,63 +1206,12 @@ pub mod opus_framing {
             self.packetizer.packetize_into(&frame[..n], out)
         }
     }
-
-    /// Optional libopus (`audiopus`) backend; requires a C toolchain (`cmake`) at build time.
-    #[cfg(feature = "native-libopus")]
-    pub struct NativeLibopusBackend {
-        encoder: audiopus::coder::Encoder,
-        expected_samples: usize,
-    }
-
-    #[cfg(feature = "native-libopus")]
-    impl NativeLibopusBackend {
-        pub fn new(config: &OpusProConfig) -> Nt98Result<Self> {
-            let packetizer = OpusPacketizer::new(config)?;
-            let channels = if config.stereo_fullband {
-                audiopus::Channels::Stereo
-            } else {
-                audiopus::Channels::Mono
-            };
-            let mut encoder = audiopus::coder::Encoder::new(
-                audiopus::SampleRate::Hz48000,
-                channels,
-                audiopus::Application::LowDelay,
-            )
-            .map_err(|e| Nt98Error::MediaPipeline(format!("libopus encoder init: {e}")))?;
-            encoder
-                .set_bitrate(audiopus::Bitrate::BitsPerSecond(config.bitrate_bps as i32))
-                .map_err(|e| Nt98Error::MediaPipeline(format!("libopus set_bitrate: {e}")))?;
-            Ok(Self { encoder, expected_samples: packetizer.interleaved_samples_per_frame() })
-        }
-    }
-
-    #[cfg(feature = "native-libopus")]
-    impl OpusFrameBackend for NativeLibopusBackend {
-        fn name(&self) -> &'static str {
-            "libopus-audiopus"
-        }
-
-        fn encode_packet(&mut self, pcm: &[f32], out: &mut [u8]) -> Nt98Result<usize> {
-            if pcm.len() != self.expected_samples {
-                return Err(Nt98Error::MediaPipeline(format!(
-                    "expected {} PCM samples, got {}",
-                    self.expected_samples,
-                    pcm.len()
-                )));
-            }
-            self.encoder
-                .encode_float(pcm, out)
-                .map_err(|e| Nt98Error::MediaPipeline(format!("libopus encode: {e}")))
-        }
-    }
 }
 
 pub use opus_framing::{
     cbr_frame_bytes, parse_opus_packet, OpusBandwidth, OpusFrameBackend, OpusFrameDuration, OpusMode,
     OpusPacketizer, OpusToc, ParsedOpusPacket, SizedPcmPlaceholderBackend, OPUS_MAX_FRAME_BYTES,
 };
-#[cfg(feature = "native-libopus")]
-pub use opus_framing::NativeLibopusBackend;
 
 #[cfg(test)]
 mod tests {

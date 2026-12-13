@@ -943,14 +943,25 @@ pub mod direct {
             }
             let ps_url = url.replace('\'', "''");
             let hdrs = hdr_entries.join(";");
+            let tmp_seq = VAULT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = std::env::temp_dir().join(format!(
+                "nt98-http-get-{}-{tmp_seq}.bin",
+                std::process::id()
+            ));
+            let ps_dest = tmp_path.display().to_string().replace('\'', "''");
             let ps_script = format!(
-                "$ProgressPreference='SilentlyContinue'; $h=@{{{hdrs}}}; (Invoke-WebRequest -UseBasicParsing -TimeoutSec {max_secs} -Headers $h -Uri '{ps_url}').Content"
+                "$ProgressPreference='SilentlyContinue'; $h=@{{{hdrs}}}; Invoke-WebRequest -UseBasicParsing -TimeoutSec {max_secs} -Headers $h -Uri '{ps_url}' -OutFile '{ps_dest}'"
             );
             let mut ps = Command::new("powershell.exe");
             ps.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
             match configure_hidden_cmd(&mut ps).output() {
-                Ok(out) if out.status.success() => return Ok(out.stdout),
+                Ok(out) if out.status.success() => {
+                    let bytes = std::fs::read(&tmp_path);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return bytes.map_err(|e| format!("Failed reading downloaded payload: {e}"));
+                }
                 Ok(out) => {
+                    let _ = std::fs::remove_file(&tmp_path);
                     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                     return Err(if stderr.is_empty() {
                         format!("PowerShell HTTP fetch exited with status {}", out.status)
@@ -959,6 +970,7 @@ pub mod direct {
                     });
                 }
                 Err(err) => {
+                    let _ = std::fs::remove_file(&tmp_path);
                     return Err(format!("Unable to invoke Windows HTTP client: {err}"));
                 }
             }
@@ -1406,17 +1418,19 @@ pub mod direct {
                 .stderr(Stdio::null());
             (configure_hidden_cmd(&mut cmd).spawn(), "nt98-relayd")
         } else if let Some(script_path) = locate_relay_script() {
-            let existing_path = std::env::var("PATH").unwrap_or_default();
-            let node_prefix = "/opt/homebrew/opt/node@24/bin:/usr/local/opt/node@24/bin:/opt/homebrew/bin:/usr/local/bin";
-            let augmented_path = if existing_path.is_empty() {
-                format!("{node_prefix}:/usr/bin:/bin")
-            } else {
-                format!("{node_prefix}:{existing_path}")
-            };
-
             let mut cmd = Command::new(resolve_node_binary());
+            #[cfg(target_os = "macos")]
+            {
+                let existing_path = std::env::var("PATH").unwrap_or_default();
+                let node_prefix = "/opt/homebrew/opt/node@24/bin:/usr/local/opt/node@24/bin:/opt/homebrew/bin:/usr/local/bin";
+                let augmented_path = if existing_path.is_empty() {
+                    format!("{node_prefix}:/usr/bin:/bin")
+                } else {
+                    format!("{node_prefix}:{existing_path}")
+                };
+                cmd.env("PATH", augmented_path);
+            }
             cmd.arg(&script_path)
-                .env("PATH", augmented_path)
                 .env("NT98_HOST", "0.0.0.0")
                 .env("NT98_PORT", "4198")
                 .env("HOST", "0.0.0.0")
@@ -1724,18 +1738,211 @@ pub mod direct {
         Some(slice)
     }
 
+    #[cfg(not(target_os = "windows"))]
+    fn vault_dir_account_tag(vault_dir: &Path) -> String {
+        use sha2::{Digest, Sha256};
+        let canon = std::fs::canonicalize(vault_dir).unwrap_or_else(|_| vault_dir.to_path_buf());
+        let digest = Sha256::digest(canon.to_string_lossy().as_bytes());
+        let mut s = String::with_capacity(32);
+        for b in &digest[..16] {
+            use std::fmt::Write;
+            let _ = write!(s, "{b:02x}");
+        }
+        s
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn hkdf_machine_wrap_key(vault_dir: &Path) -> [u8; 32] {
+        use hkdf::Hkdf;
+        use sha2::Sha256;
+        let canon = std::fs::canonicalize(vault_dir).unwrap_or_else(|_| vault_dir.to_path_buf());
+        let mut ikm = Vec::new();
+        #[cfg(target_os = "linux")]
+        if let Ok(mid) = std::fs::read("/etc/machine-id") {
+            ikm.extend_from_slice(&mid);
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(user) = std::env::var("USER") {
+            ikm.extend_from_slice(user.as_bytes());
+        }
+        ikm.extend_from_slice(canon.to_string_lossy().as_bytes());
+        let hk = Hkdf::<Sha256>::new(Some(b"nt98-vault-wrap-v1"), &ikm);
+        let mut out = [0u8; 32];
+        let _ = hk.expand(b"nt98-vault-master-wrap", &mut out);
+        ikm.zeroize();
+        out
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
+        let trimmed = s.trim();
+        if trimmed.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for (i, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+            let hi = (chunk[0] as char).to_digit(16)? as u8;
+            let lo = (chunk[1] as char).to_digit(16)? as u8;
+            out[i] = (hi << 4) | lo;
+        }
+        Some(out)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn get_or_create_os_wrap_key(vault_dir: &Path, create_if_missing: bool) -> [u8; 32] {
+        let account = vault_dir_account_tag(vault_dir);
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = Command::new("/usr/bin/security")
+                .args(["find-generic-password", "-a", &account, "-s", "io.nt98.console.vault", "-w"])
+                .output()
+            {
+                if out.status.success() {
+                    let mut txt = String::from_utf8_lossy(&out.stdout).to_string();
+                    let parsed = decode_hex_32(&txt);
+                    unsafe { txt.as_bytes_mut().zeroize(); }
+                    if let Some(k) = parsed {
+                        return k;
+                    }
+                }
+            }
+            if create_if_missing {
+                let mut k = [0u8; 32];
+                use rand::RngCore as _;
+                rand::rngs::OsRng.fill_bytes(&mut k);
+                let mut hex = String::with_capacity(64);
+                for b in &k {
+                    use std::fmt::Write;
+                    let _ = write!(hex, "{b:02x}");
+                }
+                let ok = Command::new("/usr/bin/security")
+                    .args(["add-generic-password", "-U", "-a", &account, "-s", "io.nt98.console.vault", "-w", &hex])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                unsafe { hex.as_bytes_mut().zeroize(); }
+                if ok {
+                    return k;
+                }
+                k.zeroize();
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(out) = Command::new("secret-tool")
+                .args(["lookup", "application", "io.nt98.console.vault", "account", &account])
+                .output()
+            {
+                if out.status.success() {
+                    let mut txt = String::from_utf8_lossy(&out.stdout).to_string();
+                    let parsed = decode_hex_32(&txt);
+                    unsafe { txt.as_bytes_mut().zeroize(); }
+                    if let Some(k) = parsed {
+                        return k;
+                    }
+                }
+            }
+            if create_if_missing {
+                let mut k = [0u8; 32];
+                use rand::RngCore as _;
+                rand::rngs::OsRng.fill_bytes(&mut k);
+                let mut hex = String::with_capacity(64);
+                for b in &k {
+                    use std::fmt::Write;
+                    let _ = write!(hex, "{b:02x}");
+                }
+                if let Ok(mut child) = Command::new("secret-tool")
+                    .args(["store", "--label=NT98 Vault Key", "application", "io.nt98.console.vault", "account", &account])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(hex.as_bytes());
+                    }
+                    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+                    unsafe { hex.as_bytes_mut().zeroize(); }
+                    if ok {
+                        return k;
+                    }
+                } else {
+                    unsafe { hex.as_bytes_mut().zeroize(); }
+                }
+                k.zeroize();
+            }
+        }
+        let _ = account;
+        hkdf_machine_wrap_key(vault_dir)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn wrap_master_for_disk(vault_dir: &Path, raw_key: &[u8; 32]) -> Nt98Result<Vec<u8>> {
+        use aes_gcm::{aead::{Aead, KeyInit, Payload}, Aes256Gcm, Nonce};
+        use rand::RngCore as _;
+        let mut wrap_key = get_or_create_os_wrap_key(vault_dir, true);
+        let cipher = Aes256Gcm::new_from_slice(&wrap_key)
+            .map_err(|e| crate::error::Nt98Error::Crypto(format!("Vault wrap key init: {e}")))?;
+        wrap_key.zeroize();
+        let mut nonce_bytes = [0u8; 12];
+        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload { msg: raw_key, aad: b"nt98-vault-master-v1" },
+            )
+            .map_err(|e| crate::error::Nt98Error::Crypto(format!("Vault master wrap failed: {e}")))?;
+        let mut out = Vec::with_capacity(8 + 12 + ct.len());
+        out.extend_from_slice(b"NT98VW01");
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn unwrap_master_from_disk(vault_dir: &Path, raw: &[u8]) -> Option<[u8; 32]> {
+        use aes_gcm::{aead::{Aead, KeyInit, Payload}, Aes256Gcm, Nonce};
+        if !raw.starts_with(b"NT98VW01") || raw.len() != 8 + 12 + 48 {
+            return None;
+        }
+        let mut wrap_key = get_or_create_os_wrap_key(vault_dir, false);
+        let cipher = Aes256Gcm::new_from_slice(&wrap_key).ok()?;
+        wrap_key.zeroize();
+        let mut pt = cipher
+            .decrypt(
+                Nonce::from_slice(&raw[8..20]),
+                Payload { msg: &raw[20..], aad: b"nt98-vault-master-v1" },
+            )
+            .ok()?;
+        if pt.len() != 32 {
+            pt.zeroize();
+            return None;
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&pt);
+        pt.zeroize();
+        Some(arr)
+    }
+
     fn load_or_create_vault_master(vault_dir: &Path, create_if_missing: bool) -> Nt98Result<Option<MasterSecret>> {
         let key_path = vault_dir.join(NATIVE_VAULT_KEY_FILENAME);
         if key_path.is_file() {
             let mut raw = std::fs::read(&key_path)?;
             #[cfg(target_os = "windows")]
-            if let Some(unwrapped) = dpapi_unprotect(&raw) {
+            if let Some(mut unwrapped) = dpapi_unprotect(&raw) {
                 raw.zeroize();
                 if unwrapped.len() == 32 {
                     let mut arr = [0u8; 32];
                     arr.copy_from_slice(&unwrapped);
+                    unwrapped.zeroize();
                     return Ok(Some(MasterSecret::from_bytes(arr)));
                 }
+                unwrapped.zeroize();
+            }
+            #[cfg(not(target_os = "windows"))]
+            if let Some(arr) = unwrap_master_from_disk(vault_dir, &raw) {
+                raw.zeroize();
+                return Ok(Some(MasterSecret::from_bytes(arr)));
             }
             if raw.len() == 32 {
                 let mut arr = [0u8; 32];
@@ -1754,9 +1961,12 @@ pub mod direct {
         rand::rngs::OsRng.fill_bytes(&mut raw_key);
 
         #[cfg(target_os = "windows")]
-        let to_store: Vec<u8> = dpapi_protect(&raw_key).unwrap_or_else(|| raw_key.to_vec());
+        let mut to_store: Vec<u8> = dpapi_protect(&raw_key).ok_or_else(|| {
+            raw_key.zeroize();
+            crate::error::Nt98Error::Crypto("Windows DPAPI CryptProtectData failed".to_string())
+        })?;
         #[cfg(not(target_os = "windows"))]
-        let to_store: Vec<u8> = raw_key.to_vec();
+        let mut to_store: Vec<u8> = wrap_master_for_disk(vault_dir, &raw_key)?;
 
         let seq = VAULT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let key_tmp = vault_dir.join(format!("{NATIVE_VAULT_KEY_FILENAME}.tmp.{}.{seq}", std::process::id()));
@@ -1773,12 +1983,15 @@ pub mod direct {
             f.flush()?;
             f.sync_all()?;
         }
+        to_store.zeroize();
         #[cfg(target_os = "windows")]
         if key_path.exists() {
             let _ = std::fs::remove_file(&key_path);
         }
         std::fs::rename(&key_tmp, &key_path)?;
-        Ok(Some(MasterSecret::from_bytes(raw_key)))
+        let secret = MasterSecret::from_bytes(raw_key);
+        raw_key.zeroize();
+        Ok(Some(secret))
     }
 
     fn try_open_vault_content(
@@ -1956,6 +2169,17 @@ pub mod tauri_adapters {
     use crate::net::keystroke_datagram::KeystrokeTransportStats;
     use crate::state::{CommittedMessageDto, Nt98AppState, RuntimeTelemetryDto};
 
+    #[inline]
+    fn ensure_main_window(window: &tauri::WebviewWindow) -> Nt98Result<()> {
+        if window.label() != "main" {
+            return Err(crate::error::Nt98Error::PermissionDenied(format!(
+                "Command restricted to main window (called from '{}')",
+                window.label()
+            )));
+        }
+        Ok(())
+    }
+
     #[tauri::command]
     pub async fn get_runtime_telemetry(app_handle: AppHandle) -> Nt98Result<RuntimeTelemetryDto> {
         tauri::async_runtime::spawn_blocking(move || {
@@ -1968,9 +2192,11 @@ pub mod tauri_adapters {
 
     #[tauri::command]
     pub async fn set_tray_suspension_mode(
+        window: tauri::WebviewWindow,
         app: AppHandle,
         suspended: bool,
     ) -> Nt98Result<RuntimeTelemetryDto> {
+        ensure_main_window(&window)?;
         tauri::async_runtime::spawn_blocking(move || {
             let state = app.state::<Nt98AppState>();
             let snapshot = direct::set_tray_suspension_mode(&state, suspended)?;
@@ -1983,6 +2209,7 @@ pub mod tauri_adapters {
 
     #[tauri::command]
     pub fn send_keystroke_datagram(
+        window: tauri::WebviewWindow,
         state: State<'_, Nt98AppState>,
         channel_id: String,
         live_text: String,
@@ -1990,26 +2217,31 @@ pub mod tauri_adapters {
         is_backspace: bool,
         is_committed: bool,
     ) -> Nt98Result<KeystrokeTransportStats> {
+        ensure_main_window(&window)?;
         direct::send_keystroke_datagram(&state, channel_id, live_text, cursor_pos, is_backspace, is_committed)
     }
 
     #[tauri::command]
     pub fn commit_encrypted_message(
+        window: tauri::WebviewWindow,
         state: State<'_, Nt98AppState>,
         channel_id: String,
         plaintext: String,
     ) -> Nt98Result<CommittedMessageDto> {
+        ensure_main_window(&window)?;
         direct::commit_encrypted_message(&state, channel_id, plaintext)
     }
 
     #[tauri::command]
     pub fn acknowledge_viewport_render(
+        window: tauri::WebviewWindow,
         state: State<'_, Nt98AppState>,
         channel_id: String,
         message_id: String,
         rendered_at_ms: u64,
         intersection_ratio_bp: Option<u16>,
     ) -> Nt98Result<ViewportRenderReceipt> {
+        ensure_main_window(&window)?;
         direct::acknowledge_viewport_render(
             &state,
             channel_id,
@@ -2021,9 +2253,11 @@ pub mod tauri_adapters {
 
     #[tauri::command]
     pub fn rotate_channel_mls_epoch(
+        window: tauri::WebviewWindow,
         state: State<'_, Nt98AppState>,
         channel_id: String,
     ) -> Nt98Result<u64> {
+        ensure_main_window(&window)?;
         direct::rotate_channel_mls_epoch(&state, channel_id)
     }
 
@@ -2036,23 +2270,31 @@ pub mod tauri_adapters {
 
     #[tauri::command]
     pub fn configure_uncapped_screenshare(
+        window: tauri::WebviewWindow,
         state: State<'_, Nt98AppState>,
         config: UncappedScreenShareConfig,
     ) -> Nt98Result<MediaTelemetrySnapshot> {
+        ensure_main_window(&window)?;
         direct::configure_uncapped_screenshare(&state, config)
     }
 
     #[tauri::command]
-    pub fn stop_uncapped_screenshare(state: State<'_, Nt98AppState>) -> Nt98Result<MediaTelemetrySnapshot> {
+    pub fn stop_uncapped_screenshare(
+        window: tauri::WebviewWindow,
+        state: State<'_, Nt98AppState>,
+    ) -> Nt98Result<MediaTelemetrySnapshot> {
+        ensure_main_window(&window)?;
         direct::stop_uncapped_screenshare(&state)
     }
 
     #[tauri::command]
     pub async fn start_ephemeral_p2p_offer(
+        window: tauri::WebviewWindow,
         app_handle: AppHandle,
         channel_id: String,
         os_source_path: String,
     ) -> Nt98Result<EphemeralTransferDescriptor> {
+        ensure_main_window(&window)?;
         tauri::async_runtime::spawn_blocking(move || {
             let state = app_handle.state::<Nt98AppState>();
             direct::start_ephemeral_p2p_offer(&state, channel_id, os_source_path)
@@ -2063,9 +2305,11 @@ pub mod tauri_adapters {
 
     #[tauri::command]
     pub fn abort_ephemeral_p2p_transfer(
+        window: tauri::WebviewWindow,
         state: State<'_, Nt98AppState>,
         transfer_id: String,
     ) -> Nt98Result<()> {
+        ensure_main_window(&window)?;
         direct::abort_ephemeral_p2p_transfer(&state, transfer_id)
     }
 
@@ -2078,7 +2322,11 @@ pub mod tauri_adapters {
     }
 
     #[tauri::command]
-    pub async fn check_app_update(current_version: Option<String>) -> Nt98Result<AppUpdateCheckResult> {
+    pub async fn check_app_update(
+        window: tauri::WebviewWindow,
+        current_version: Option<String>,
+    ) -> Nt98Result<AppUpdateCheckResult> {
+        ensure_main_window(&window)?;
         tauri::async_runtime::spawn_blocking(move || direct::check_app_update(current_version))
             .await
             .map_err(|e| crate::error::Nt98Error::Io(format!("Update check task panicked: {e}")))?
@@ -2086,11 +2334,13 @@ pub mod tauri_adapters {
 
     #[tauri::command]
     pub async fn download_and_install_update(
+        window: tauri::WebviewWindow,
         app_handle: AppHandle,
         asset_url: String,
         asset_name: String,
         expected_sha256: Option<String>,
     ) -> Nt98Result<UpdateInstallResult> {
+        ensure_main_window(&window)?;
         let cache_dir = app_handle.path().app_cache_dir().ok();
         tauri::async_runtime::spawn_blocking(move || {
             direct::download_and_install_update_in_dir(
@@ -2106,8 +2356,10 @@ pub mod tauri_adapters {
 
     #[tauri::command]
     pub async fn one_click_setup_local_relay(
+        window: tauri::WebviewWindow,
         app_handle: AppHandle,
     ) -> Nt98Result<LocalRelaySetupStatus> {
+        ensure_main_window(&window)?;
         tauri::async_runtime::spawn_blocking(move || {
             let state = app_handle.state::<Nt98AppState>();
             direct::one_click_setup_local_relay(&state)
@@ -2117,8 +2369,13 @@ pub mod tauri_adapters {
     }
 
     #[tauri::command]
-    pub fn set_close_to_tray_enabled(state: State<'_, Nt98AppState>, enabled: bool) -> bool {
-        direct::set_close_to_tray_enabled(&state, enabled)
+    pub fn set_close_to_tray_enabled(
+        window: tauri::WebviewWindow,
+        state: State<'_, Nt98AppState>,
+        enabled: bool,
+    ) -> Nt98Result<bool> {
+        ensure_main_window(&window)?;
+        Ok(direct::set_close_to_tray_enabled(&state, enabled))
     }
 
     #[tauri::command]
@@ -2127,17 +2384,25 @@ pub mod tauri_adapters {
     }
 
     #[tauri::command]
-    pub fn quit_application(state: State<'_, Nt98AppState>, app_handle: AppHandle) {
+    pub fn quit_application(
+        window: tauri::WebviewWindow,
+        state: State<'_, Nt98AppState>,
+        app_handle: AppHandle,
+    ) -> Nt98Result<()> {
+        ensure_main_window(&window)?;
         direct::quit_application();
         state.terminate_local_relay_child();
         app_handle.exit(0);
+        Ok(())
     }
 
     #[tauri::command]
     pub async fn set_relay_connection_state(
+        window: tauri::WebviewWindow,
         app_handle: AppHandle,
         connected: bool,
     ) -> Nt98Result<RuntimeTelemetryDto> {
+        ensure_main_window(&window)?;
         tauri::async_runtime::spawn_blocking(move || {
             let state = app_handle.state::<Nt98AppState>();
             direct::set_relay_connection_state(&state, connected)
@@ -2148,12 +2413,14 @@ pub mod tauri_adapters {
 
     #[tauri::command]
     pub async fn p2p_open_download_target(
+        window: tauri::WebviewWindow,
         app_handle: AppHandle,
         transfer_id: String,
         file_name: String,
         total_bytes: Option<u64>,
         dest_path: Option<String>,
     ) -> Nt98Result<P2pDownloadTargetDto> {
+        ensure_main_window(&window)?;
         tauri::async_runtime::spawn_blocking(move || {
             let state = app_handle.state::<Nt98AppState>();
             direct::p2p_open_download_target(&state, transfer_id, file_name, total_bytes, dest_path)
@@ -2164,12 +2431,14 @@ pub mod tauri_adapters {
 
     #[tauri::command]
     pub async fn p2p_write_download_chunk(
+        window: tauri::WebviewWindow,
         app_handle: AppHandle,
         transfer_id: String,
         offset: u64,
         chunk_b64: Option<String>,
         chunk_bytes: Option<Vec<u8>>,
     ) -> Nt98Result<P2pDownloadChunkResultDto> {
+        ensure_main_window(&window)?;
         tauri::async_runtime::spawn_blocking(move || {
             let state = app_handle.state::<Nt98AppState>();
             direct::p2p_write_download_chunk(&state, transfer_id, offset, chunk_b64, chunk_bytes)
@@ -2180,10 +2449,12 @@ pub mod tauri_adapters {
 
     #[tauri::command]
     pub async fn p2p_finish_download(
+        window: tauri::WebviewWindow,
         app_handle: AppHandle,
         transfer_id: String,
         abort: Option<bool>,
     ) -> Nt98Result<P2pDownloadFinishDto> {
+        ensure_main_window(&window)?;
         tauri::async_runtime::spawn_blocking(move || {
             let state = app_handle.state::<Nt98AppState>();
             direct::p2p_finish_download(&state, transfer_id, abort)
@@ -2193,21 +2464,16 @@ pub mod tauri_adapters {
     }
 
     #[tauri::command]
-    pub async fn read_native_identity_vault(app_handle: AppHandle) -> Nt98Result<Option<String>> {
+    pub async fn read_native_identity_vault(
+        window: tauri::WebviewWindow,
+        app_handle: AppHandle,
+    ) -> Nt98Result<Option<String>> {
+        ensure_main_window(&window)?;
         tauri::async_runtime::spawn_blocking(move || {
             let Ok(app_dir) = app_handle.path().app_data_dir() else {
                 return Ok(None);
             };
-            let vault_opt = direct::read_native_identity_vault_from_dir(&app_dir.join("vault"))?;
-            if let Some(ref plain) = vault_opt {
-                if let Some(state) = app_handle.try_state::<Nt98AppState>() {
-                    let _ = state
-                        .keystore
-                        .lock()
-                        .seal_blob("native-identity-vault-v1", plain.as_bytes());
-                }
-            }
-            Ok(vault_opt)
+            direct::read_native_identity_vault_from_dir(&app_dir.join("vault"))
         })
         .await
         .map_err(|e| crate::error::Nt98Error::Io(format!("Vault read task panicked: {e}")))?
@@ -2215,19 +2481,15 @@ pub mod tauri_adapters {
 
     #[tauri::command]
     pub async fn write_native_identity_vault(
+        window: tauri::WebviewWindow,
         app_handle: AppHandle,
         payload_json: String,
     ) -> Nt98Result<bool> {
+        ensure_main_window(&window)?;
         tauri::async_runtime::spawn_blocking(move || {
             let app_dir = app_handle.path().app_data_dir().map_err(|e| {
                 crate::error::Nt98Error::Io(format!("app_data_dir unavailable: {e}"))
             })?;
-            if let Some(state) = app_handle.try_state::<Nt98AppState>() {
-                let _ = state
-                    .keystore
-                    .lock()
-                    .seal_blob("native-identity-vault-v1", payload_json.as_bytes());
-            }
             direct::write_native_identity_vault_to_dir(&app_dir.join("vault"), &payload_json)
         })
         .await
@@ -2236,6 +2498,7 @@ pub mod tauri_adapters {
 
     #[tauri::command]
     pub fn set_window_click_through(
+        window: tauri::WebviewWindow,
         app_handle: AppHandle,
         window_label: Option<String>,
         ignore: bool,
@@ -2248,6 +2511,13 @@ pub mod tauri_adapters {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("main");
+            if window.label() != "main" && window.label() != label {
+                return Err(crate::error::Nt98Error::PermissionDenied(format!(
+                    "Window '{}' cannot modify click-through state for '{}'",
+                    window.label(),
+                    label
+                )));
+            }
             let Some(win) = app_handle.get_webview_window(label) else {
                 return Ok(false);
             };

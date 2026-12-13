@@ -157,6 +157,11 @@ pub fn run() {
         .setup(|app| {
             #[cfg(not(target_os = "android"))]
             {
+                #[cfg(target_os = "linux")]
+                if let Err(err) = setup_desktop_gaming_tray(app) {
+                    eprintln!("[nt98] non-fatal Linux tray init failure: {err}");
+                }
+                #[cfg(not(target_os = "linux"))]
                 setup_desktop_gaming_tray(app)?;
                 if let Some(main_win) = app.get_webview_window("main") {
                     const DESKTOP_MIN_W: f64 = 960.0;

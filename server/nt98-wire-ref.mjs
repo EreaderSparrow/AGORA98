@@ -13,7 +13,7 @@
 //   * Tree math is RFC 9420 Appendix C (left-balanced array tree); the HPKE-style path
 //     encryption is X25519 + HKDF + ChaCha20-Poly1305 (same O(log N) cost shape as MLS).
 
-import crypto, { createCipheriv, createDecipheriv, hkdfSync, randomBytes, createHash } from 'node:crypto';
+import crypto, { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
 
@@ -458,6 +458,12 @@ export function openP2pChunk(key, index, sealed) {
 }
 export const p2pChunkKeyV2 = (swarmSecret, transferId) =>
   Buffer.from(hkdfSync('sha256', swarmSecret, Buffer.from(transferId), Buffer.from('nt98-p2p-chunk-v2'), 32));
+export const p2pHmacKeyV2 = (swarmSecret) =>
+  Buffer.from(hkdfSync('sha256', swarmSecret, Buffer.alloc(0), Buffer.from('nt98-p2p-bao-hmac'), 32));
+export const swarmLeafHashBytesV2 = (swarmSecret, index, plain) =>
+  createHmac('sha256', p2pHmacKeyV2(swarmSecret))
+    .update(Buffer.concat([be64(index), sha256(plain)]))
+    .digest();
 function buildP2pChunkAadV2(transferId, index, leafHashBytes) {
   const idxBuf = Buffer.alloc(8);
   idxBuf.writeBigUInt64LE(BigInt(index), 0);
@@ -465,20 +471,27 @@ function buildP2pChunkAadV2(transferId, index, leafHashBytes) {
 }
 export function sealP2pChunkV2(swarmSecret, transferId, index, plain, sliceHashBytes = null) {
   const key = p2pChunkKeyV2(swarmSecret, transferId);
-  const hashBytes = sliceHashBytes ?? sha256(plain);
+  const hashBytes = sliceHashBytes ?? swarmLeafHashBytesV2(swarmSecret, index, plain);
   const aad = buildP2pChunkAadV2(transferId, index, hashBytes);
   const c = createCipheriv('aes-256-gcm', key, chunkNonce(index), { authTagLength: 16 });
   c.setAAD(aad);
   return Buffer.concat([hashBytes, c.update(plain), c.final(), c.getAuthTag()]);
 }
-export function openP2pChunkV2(swarmSecret, transferId, index, wire) {
+export function openP2pChunkV2(swarmSecret, transferId, index, wire, verifyLeafHash = true) {
   const hashBytes = wire.subarray(0, 32);
   const key = p2pChunkKeyV2(swarmSecret, transferId);
   const aad = buildP2pChunkAadV2(transferId, index, hashBytes);
   const d = createDecipheriv('aes-256-gcm', key, chunkNonce(index), { authTagLength: 16 });
   d.setAAD(aad);
   d.setAuthTag(wire.subarray(wire.length - 16));
-  return { hashBytes, plaintext: Buffer.concat([d.update(wire.subarray(32, wire.length - 16)), d.final()]) };
+  const plaintext = Buffer.concat([d.update(wire.subarray(32, wire.length - 16)), d.final()]);
+  if (verifyLeafHash) {
+    const expected = swarmLeafHashBytesV2(swarmSecret, index, plaintext);
+    if (hashBytes.length !== expected.length || !timingSafeEqual(hashBytes, expected)) {
+      throw new Error(`P2P v2 leafHash verification failed for chunk ${index}`);
+    }
+  }
+  return { hashBytes, plaintext };
 }
 
 // ───────────────────── HTTP + SSE live test client ─────────────────────

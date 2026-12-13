@@ -95,6 +95,8 @@ struct ActiveSwarmSession {
     bao_slice_hashes: Vec<[u8; 32]>,
     /// Deduplicated set of verified `chunk_index` slices written to disk.
     verified_chunks: HashSet<u64>,
+    /// Verified 32-byte Bao subtree hashes keyed by `chunk_index` for final Merkle root check.
+    received_slice_hashes: HashMap<u64, [u8; 32]>,
     /// Monotonic start instant for real-time `throughput_mbps` calculation.
     started_at: Instant,
     /// Optional multi-peer rarest-first piece scheduler (dropped with the session on vanish).
@@ -243,6 +245,7 @@ impl EphemeralP2pManager {
             dest_file: None,
             bao_slice_hashes,
             verified_chunks: HashSet::new(),
+            received_slice_hashes: HashMap::new(),
             started_at: Instant::now(),
             scheduler: None,
         };
@@ -263,6 +266,17 @@ impl EphemeralP2pManager {
                 "Invalid inbound ephemeral offer geometry".to_string(),
             ));
         }
+        if !expected_slice_hashes.is_empty() && descriptor.blake3_bao_root_hex.len() == 64 {
+            let mut layer = expected_slice_hashes.clone();
+            let computed_root = blake3::Hash::from_bytes(fold_merkle_nodes(&mut layer))
+                .to_hex()
+                .to_string();
+            if computed_root != descriptor.blake3_bao_root_hex {
+                return Err(Nt98Error::P2pTransfer(
+                    "Inbound ephemeral offer Bao Merkle root mismatch".to_string(),
+                ));
+            }
+        }
         descriptor.zero_app_cache = true;
         descriptor.phase = TransferPhase::ActiveSwarm;
         descriptor.transferred_bytes = 0;
@@ -274,6 +288,7 @@ impl EphemeralP2pManager {
             dest_file: None,
             bao_slice_hashes: expected_slice_hashes,
             verified_chunks: HashSet::new(),
+            received_slice_hashes: HashMap::new(),
             started_at: Instant::now(),
             scheduler: None,
         };
@@ -494,6 +509,7 @@ impl EphemeralP2pManager {
         };
 
         if session.verified_chunks.insert(chunk_index) {
+            session.received_slice_hashes.insert(chunk_index, computed_bao_hash);
             session.descriptor.transferred_bytes = session
                 .descriptor
                 .transferred_bytes
@@ -506,6 +522,33 @@ impl EphemeralP2pManager {
             ((session.descriptor.transferred_bytes as f64) * 8.0) / (elapsed_secs * 1_000_000.0);
 
         if session.descriptor.transferred_bytes >= session.descriptor.total_bytes {
+            let expected_chunks = if session.descriptor.chunk_size_bytes > 0 {
+                session.descriptor.total_bytes.div_ceil(session.descriptor.chunk_size_bytes as u64)
+            } else {
+                0
+            };
+            if session.descriptor.blake3_bao_root_hex.len() == 64
+                && expected_chunks > 0
+                && session.received_slice_hashes.len() as u64 == expected_chunks
+            {
+                let mut layer = Vec::with_capacity(expected_chunks as usize);
+                for idx in 0..expected_chunks {
+                    let Some(&h) = session.received_slice_hashes.get(&idx) else {
+                        return Err(Nt98Error::P2pTransfer(format!(
+                            "Missing Bao slice hash for chunk {idx} during final root check"
+                        )));
+                    };
+                    layer.push(h);
+                }
+                let root_hex = blake3::Hash::from_bytes(fold_merkle_nodes(&mut layer))
+                    .to_hex()
+                    .to_string();
+                if root_hex != session.descriptor.blake3_bao_root_hex {
+                    return Err(Nt98Error::P2pTransfer(
+                        "Final BLAKE3 Bao Merkle root verification failed".to_string(),
+                    ));
+                }
+            }
             let _ = dest_file.sync_data();
             // INSTANT AUTO-VANISH: purge all swarm state & file descriptors immediately!
             let purge_started = Instant::now();

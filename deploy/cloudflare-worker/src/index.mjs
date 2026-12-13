@@ -26,6 +26,7 @@ export const ENVELOPE_KINDS = Object.freeze([
 export const MAX_BODY_BYTES = 131_072; // 128 KiB raw HTTP JSON body cap
 export const MAX_PAYLOAD_BYTES = 65_536; // 64 KiB decoded payload_b64 cap
 export const MAX_P2P_WINDOW = 32;
+export const P2P_BUDGET_BYTES = 16 * 1024 * 1024; // 16 MiB ephemeral RAM cap
 export const MAX_SSE_TAGS = 64;
 export const MAX_TRANSFERS = 256;
 export const TRANSFER_TTL_MS = 10 * 60 * 1000;
@@ -52,7 +53,7 @@ const textDecoder = new TextDecoder();
 const SECURITY_HEADERS = Object.freeze({
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
-  'access-control-allow-headers': 'content-type, authorization, last-event-id',
+  'access-control-allow-headers': 'content-type, authorization, last-event-id, x-nt98-routing-tag',
   'access-control-max-age': '600',
   'cache-control': 'no-store',
   'x-content-type-options': 'nosniff',
@@ -255,6 +256,8 @@ export class Agora98BlindRelayDO {
     this.seenTags = new Map(); // routing_tag_hex -> last seq
     this.tagReplay = new Map(); // routing_tag_hex -> bounded opaque ciphertext envelopes in RAM
     this.transfers = new Map(); // transfer_id -> { tag, total, chunks: Map<idx,{bao,ct:Uint8Array}>, createdAt }
+    this.p2pBytesUsed = 0;
+    this.p2pBudgetBytes = Math.max(65_536, Number(env?.NT98_P2P_BUDGET_BYTES ?? P2P_BUDGET_BYTES));
     this.rateBuckets = new Map(); // sha256(salt || ip) -> { tokens, lastMs }
     this.counters = {
       routed_envelopes: 0,
@@ -373,6 +376,7 @@ export class Agora98BlindRelayDO {
       bytes += c.ct.byteLength;
       c.ct.fill(0);
     }
+    this.p2pBytesUsed = Math.max(0, this.p2pBytesUsed - bytes);
     const out = { tag: t.tag, chunks: t.chunks.size, bytes };
     t.chunks.clear();
     this.transfers.delete(id);
@@ -643,12 +647,22 @@ export class Agora98BlindRelayDO {
     }
 
     const prev = t.chunks.get(b.chunk_index);
-    if (prev) prev.ct.fill(0);
+    const prevBytes = prev ? prev.ct.byteLength : 0;
+    if (this.p2pBytesUsed - prevBytes + ct.byteLength > this.p2pBudgetBytes) {
+      return errorResponse(429, 'P2P_RAM_BUDGET_EXCEEDED', {}, { 'retry-after': '1' });
+    }
+    if (prev) {
+      prev.ct.fill(0);
+      this.p2pBytesUsed = Math.max(0, this.p2pBytesUsed - prevBytes);
+    }
     t.chunks.set(b.chunk_index, { bao: b.bao_hash_hex, ct });
+    this.p2pBytesUsed += ct.byteLength;
 
     while (t.chunks.size > MAX_P2P_WINDOW) {
       const lowest = Math.min(...t.chunks.keys());
-      t.chunks.get(lowest).ct.fill(0);
+      const old = t.chunks.get(lowest);
+      this.p2pBytesUsed = Math.max(0, this.p2pBytesUsed - old.ct.byteLength);
+      old.ct.fill(0);
       t.chunks.delete(lowest);
     }
 
@@ -700,7 +714,7 @@ export class Agora98BlindRelayDO {
 
     const sub = {
       tags: new Set(tags),
-      client,
+      client: excludeClient,
       closed: false,
       timer: null,
       pendingWrites: 0,
@@ -822,13 +836,13 @@ export class Agora98BlindRelayDO {
       });
     }
 
-    const attachment = { client, tags, rateId };
+    const attachment = { client: excludeClient, tags, rateId };
     if (typeof serverWs.serializeAttachment === 'function') {
       serverWs.serializeAttachment(attachment);
     }
     this.wsSubscribers.set(serverWs, {
       tags: new Set(tags),
-      client,
+      client: excludeClient,
       rateId,
     });
 
@@ -1005,9 +1019,22 @@ export class Agora98BlindRelayDO {
     }
   }
 
-  async handleDeleteTransfer(transferId) {
+  async handleDeleteTransfer(transferId, request = null, url = null) {
     this.sweepExpiredTransfers();
+    const authToken = String(this.env?.NT98_RELAY_AUTH_TOKEN ?? '').trim();
+    if (authToken) {
+      const authHdr = String(request?.headers?.get?.('authorization') ?? '');
+      if (authHdr !== `Bearer ${authToken}`) return errorResponse(403, 'FORBIDDEN');
+    }
     if (!ID_RE.test(transferId)) return errorResponse(404, 'TRANSFER_NOT_FOUND');
+    const existing = this.transfers.get(transferId);
+    if (!existing) return errorResponse(404, 'TRANSFER_NOT_FOUND');
+    const suppliedTag = String(
+      request?.headers?.get?.('x-nt98-routing-tag') ?? url?.searchParams?.get?.('tag') ?? '',
+    ).trim().toLowerCase();
+    if (suppliedTag && suppliedTag !== existing.tag) {
+      return errorResponse(403, 'FORBIDDEN');
+    }
     const purged = this.purgeTransfer(transferId);
     if (!purged) return errorResponse(404, 'TRANSFER_NOT_FOUND');
 
@@ -1100,7 +1127,7 @@ export class Agora98BlindRelayDO {
     }
 
     if (method === 'DELETE' && (match = /^\/v1\/blind\/p2p-transfer\/([^/]+)$/.exec(pathname))) {
-      return this.handleDeleteTransfer(match[1]);
+      return this.handleDeleteTransfer(match[1], request, url);
     }
 
     if (method !== 'GET' && method !== 'POST' && method !== 'DELETE') {

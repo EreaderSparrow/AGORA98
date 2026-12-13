@@ -728,8 +728,11 @@ struct StoredChunk {
 
 struct TransferBucket {
     last_touched: Instant,
+    routing_tag: Option<RouteTag>,
     chunks: VecDeque<StoredChunk>,
 }
+
+const MAX_P2P_TRANSFERS: usize = 2048;
 
 #[derive(Default)]
 struct P2pInner {
@@ -809,14 +812,38 @@ impl P2pStore {
         if g.bytes_used + bytes.len() > self.budget {
             return Err(RelayError::CapacityExceeded("P2P_RAM_BUDGET_EXCEEDED"));
         }
+        if !g.transfers.contains_key(tid) && g.transfers.len() >= MAX_P2P_TRANSFERS {
+            if let Some(oldest_k) = g
+                .transfers
+                .iter()
+                .min_by_key(|(_, b)| b.last_touched)
+                .map(|(k, _)| k.clone())
+            {
+                if let Some(old_b) = g.transfers.remove(&oldest_k) {
+                    let old_bytes: usize = old_b.chunks.iter().map(|c| c.bytes.len()).sum();
+                    g.bytes_used = g.bytes_used.saturating_sub(old_bytes);
+                }
+            }
+        }
         g.bytes_used += bytes.len();
         let b = g.transfers.entry(tid.to_string()).or_insert_with(|| TransferBucket {
             last_touched: now,
+            routing_tag: None,
             chunks: VecDeque::new(),
         });
         b.last_touched = now;
         b.chunks.push_back(StoredChunk { index, total, bao_hash_hex: bao_hash_hex.to_string(), bytes });
         Ok(b.chunks.len())
+    }
+
+    pub fn set_transfer_tag(&self, tid: &str, tag: RouteTag) {
+        if let Some(b) = self.inner.lock().transfers.get_mut(tid) {
+            b.routing_tag = Some(tag);
+        }
+    }
+
+    pub fn transfer_tag(&self, tid: &str) -> Option<RouteTag> {
+        self.inner.lock().transfers.get(tid).and_then(|b| b.routing_tag)
     }
 
     pub fn get(&self, tid: &str, index: u64) -> Option<(u64, String, Vec<u8>)> {
@@ -1314,6 +1341,7 @@ impl Relay {
             return Err(RelayError::BadRequest("BAD_BAO_HASH"));
         }
         let stored = self.p2p.put(&req.transfer_id, req.chunk_index, req.total_chunks, &req.bao_hash_hex, bytes)?;
+        self.p2p.set_transfer_tag(&req.transfer_id, tag);
         self.stats.routed_p2p_chunks.fetch_add(1, Ordering::Relaxed);
         let meta = serde_json::json!({
             "transfer_id": req.transfer_id,
@@ -1598,6 +1626,7 @@ struct Request {
     origin: Option<String>,
     forwarded_ip: Option<String>,
     last_event_id: Option<u64>,
+    routing_tag_hdr: Option<String>,
     keep_alive: bool,
     body: Vec<u8>,
 }
@@ -1679,8 +1708,7 @@ fn status_text(code: u16) -> &'static str {
     }
 }
 
-async fn read_request(stream: &mut TcpStream) -> Result<Request, RelayError> {
-    let mut buf: Vec<u8> = Vec::with_capacity(2048);
+async fn read_request(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<Request, RelayError> {
     let mut tmp = [0u8; 2048];
     let head_end = loop {
         if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -1709,6 +1737,7 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, RelayError> {
     let mut xff_ip: Option<String> = None;
     let mut xri_ip: Option<String> = None;
     let mut last_event_id: Option<u64> = None;
+    let mut routing_tag_hdr: Option<String> = None;
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
             let v = v.trim();
@@ -1726,6 +1755,8 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, RelayError> {
                 origin = Some(v.to_string());
             } else if k.eq_ignore_ascii_case("last-event-id") && !v.is_empty() {
                 last_event_id = v.parse::<u64>().ok();
+            } else if k.eq_ignore_ascii_case("x-nt98-routing-tag") && !v.is_empty() {
+                routing_tag_hdr = Some(v.to_string());
             } else if k.eq_ignore_ascii_case("cf-connecting-ip") && !v.is_empty() {
                 cf_ip = Some(v.to_string());
             } else if k.eq_ignore_ascii_case("x-forwarded-for") && !v.is_empty() {
@@ -1737,6 +1768,9 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, RelayError> {
             }
         }
     }
+    let method = method.to_string();
+    let path = path.to_string();
+    let query = query.to_string();
     if content_length > MAX_HTTP_BODY_BYTES {
         let already = buf.len().saturating_sub(head_end + 4);
         let remaining = content_length.saturating_sub(already);
@@ -1751,19 +1785,22 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, RelayError> {
                 }
             }
         }
+        buf.clear();
         return Err(RelayError::PayloadTooLarge);
     }
-    let mut body: Vec<u8> = buf[head_end + 4..].to_vec();
-    while body.len() < content_length {
+    let body_start = head_end + 4;
+    let total_len = body_start + content_length;
+    while buf.len() < total_len {
         let n = stream.read(&mut tmp).await.map_err(|_| RelayError::BadRequest("IO"))?;
         if n == 0 {
             return Err(RelayError::BadRequest("EOF"));
         }
-        body.extend_from_slice(&tmp[..n]);
+        buf.extend_from_slice(&tmp[..n]);
     }
-    body.truncate(content_length);
+    let body = buf[body_start..total_len].to_vec();
+    buf.drain(..total_len);
     let forwarded_ip = cf_ip.or(xff_ip).or(xri_ip);
-    Ok(Request { method, path: path.to_string(), query: query.to_string(), origin, forwarded_ip, last_event_id, keep_alive, body })
+    Ok(Request { method, path, query, origin, forwarded_ip, last_event_id, routing_tag_hdr, keep_alive, body })
 }
 
 async fn write_response(w: &mut (impl AsyncWriteExt + Unpin), code: u16, ctype: &str, origin: Option<&str>, keep_alive: bool, body: &[u8]) -> std::io::Result<()> {
@@ -1850,8 +1887,9 @@ async fn handle_conn(
     mut http_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     sse_sem: Arc<Semaphore>,
 ) {
+    let mut rx_buf: Vec<u8> = Vec::with_capacity(2048);
     loop {
-        let req = match tokio::time::timeout(Duration::from_secs(30), read_request(&mut stream)).await {
+        let req = match tokio::time::timeout(Duration::from_secs(30), read_request(&mut stream, &mut rx_buf)).await {
             Ok(Ok(r)) => r,
             Ok(Err(RelayError::BadRequest("EOF"))) => {
                 let _ = stream.shutdown().await;
@@ -1953,7 +1991,26 @@ async fn handle_conn(
                 if !P2pStore::valid_transfer_id(tid) {
                     Err(RelayError::BadRequest("BAD_TRANSFER_ID"))
                 } else {
-                    let freed = relay.p2p.purge(tid);
+                    let supplied_tag = req
+                        .routing_tag_hdr
+                        .as_deref()
+                        .map(str::to_string)
+                        .or_else(|| query_param(&req.query, "tag"));
+                    let tag_mismatch = if let Some(ref tag_hex) = supplied_tag {
+                        match parse_tag(tag_hex) {
+                            None => Some(RelayError::BadRequest("BAD_ROUTING_TAG")),
+                            Some(parsed) => match relay.p2p.transfer_tag(tid) {
+                                Some(expected) if expected != parsed => Some(RelayError::CapabilityInvalid),
+                                _ => None,
+                            },
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(err) = tag_mismatch {
+                        Err(err)
+                    } else {
+                        let freed = relay.p2p.purge(tid);
                     // Optional: announce the vanish to peers on `?tag=<hex>&client=<nonce>`.
                     if let Some(tag) = query_param(&req.query, "tag").and_then(|t| parse_tag(&t)) {
                         let client = query_param(&req.query, "client").unwrap_or_default();
@@ -1978,6 +2035,7 @@ async fn handle_conn(
                         relay.count_route("p2p_vanish", &outcome);
                     }
                     Ok((200, serde_json::json!({"ok": true, "purged_bytes": freed})))
+                    }
                 }
             }
             (
@@ -2079,6 +2137,9 @@ async fn udp_loop(relay: Arc<Relay>, sock: Arc<UdpSocket>, mut shutdown: watch::
         tokio::select! {
             r = sock.recv_from(&mut buf) => {
                 let Ok((n, from)) = r else { continue };
+                if check_rate_limit(&relay, from.ip(), None).is_err() {
+                    continue;
+                }
                 let (ack, fwd) = relay.handle_udp(from, &buf[..n.min(MAX_UDP_DATAGRAM)]);
                 if let Some(a) = ack { let _ = sock.send_to(&a, from).await; }
                 for (to, d) in fwd { let _ = sock.send_to(&d, to).await; }

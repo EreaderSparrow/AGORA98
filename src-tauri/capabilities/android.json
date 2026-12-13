@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/android-schema.json",
+  "identifier": "nt98-android-main",
+  "description": "Least-privilege Tauri v2 capability for the NT98 Android WebView (no desktop tray, window creation, or cursor-ignore permissions; iOS explicitly excluded).",
+  "windows": ["main"],
+  "platforms": ["android"],
+  "permissions": [
+    "core:default",
+    "core:event:default"
+  ]
+}

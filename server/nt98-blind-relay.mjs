@@ -42,6 +42,8 @@ const TRANSFER_TTL_MS = 10 * 60 * 1000;
 const INSPECT_RING = 64;
 const MAX_REPLAY_TAGS = 256;
 const MAX_REPLAY_PER_TAG = 48;
+export const DEFAULT_REPLAY_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_SSE_BACKPRESSURE_MS = 5_000;
 const REPLAYABLE_KINDS = new Set(['mls_app_msg', 'mls_commit']);
 const TAG_RE = /^[0-9a-f]{32}$/;
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -91,6 +93,8 @@ export function createBlindRelayServer(opts = {}) {
   const rateBurst = Math.max(1, Number(opts.rateLimit?.burst ?? process.env.NT98_RATE_BURST ?? DEFAULT_RATE_BURST));
   const ratePerSec = Math.max(0, Number(opts.rateLimit?.refillPerSec ?? opts.rateLimit?.refill_per_sec ?? process.env.NT98_RATE_PER_SEC ?? DEFAULT_RATE_PER_SEC));
   const keepaliveMs = Math.max(5, Number(opts.keepaliveMs ?? process.env.NT98_KEEPALIVE_MS ?? DEFAULT_KEEPALIVE_MS));
+  const replayTtlMs = Math.max(1, Number(opts.replayTtlMs ?? process.env.NT98_REPLAY_TTL_MS ?? DEFAULT_REPLAY_TTL_MS));
+  const trustProxy = opts.trustProxy === true || process.env.NT98_TRUST_PROXY === '1';
 
   // Per-process random 32-byte salt: bucket keys are SHA-256(bootSalt || ephemeral_key); raw client IPs are NEVER stored.
   const bootSalt = randomBytes(32);
@@ -119,10 +123,10 @@ export function createBlindRelayServer(opts = {}) {
     const isLoopback = sockIp === '127.0.0.1' || sockIp === '::1' || sockIp === 'unknown';
     const trustCf = opts.trustCfHeaders === true || process.env.NT98_TRUST_CF_HEADERS === '1';
     let rawKey = sockIp;
-    if (isLoopback) {
+    if (isLoopback && (trustProxy || trustCf)) {
       const cf = trustCf ? req.headers['cf-connecting-ip'] : undefined;
-      const xff = req.headers['x-forwarded-for'];
-      const xri = req.headers['x-real-ip'];
+      const xff = trustProxy ? req.headers['x-forwarded-for'] : undefined;
+      const xri = trustProxy ? req.headers['x-real-ip'] : undefined;
       const forwarded = typeof cf === 'string' && cf.trim() ? cf.trim()
         : typeof xff === 'string' && xff.trim() ? xff.split(',')[0].trim()
         : typeof xri === 'string' && xri.trim() ? xri.trim()
@@ -197,11 +201,46 @@ export function createBlindRelayServer(opts = {}) {
     });
   }
 
+  function sweepExpiredReplay(now = Date.now()) {
+    for (const [tag, bucket] of state.tagReplay) {
+      while (bucket.items.length > 0 && now - bucket.items[0].storedAt > replayTtlMs) {
+        bucket.items.shift();
+      }
+      if (bucket.items.length === 0 && now - bucket.lastActive > replayTtlMs) {
+        state.tagReplay.delete(tag);
+        state.seenTags.delete(tag);
+      }
+    }
+  }
+
+  function writeSseSafe(sub, chunk) {
+    if (sub.closed || sub.res.writableEnded || sub.res.destroyed) {
+      sub.cleanup();
+      return false;
+    }
+    const now = Date.now();
+    if (sub.res.writableNeedDrain || sub.drainingSince !== 0) {
+      if (sub.drainingSince !== 0 && now - sub.drainingSince > MAX_SSE_BACKPRESSURE_MS) {
+        sub.cleanup(true);
+        return false;
+      }
+      return false;
+    }
+    const ok = sub.res.write(chunk);
+    if (!ok) {
+      sub.drainingSince = now;
+      sub.res.once('drain', () => { sub.drainingSince = 0; });
+    }
+    return true;
+  }
+
   function fanout(env) {
     const line = `id: ${env.seq}\nevent: envelope\ndata: ${JSON.stringify(env)}\n\n`;
     let delivered = 0;
-    for (const s of state.subscribers) {
-      if (s.tags.has(env.routing_tag_hex) && s.client !== env.sender_nonce) { s.res.write(line); delivered++; }
+    for (const s of [...state.subscribers]) {
+      if (s.tags.has(env.routing_tag_hex) && s.client !== env.sender_nonce) {
+        if (writeSseSafe(s, line)) delivered++;
+      }
     }
     return delivered;
   }
@@ -257,18 +296,21 @@ export function createBlindRelayServer(opts = {}) {
     if (b.kind === 'keystroke_dg') state.counters.routed_datagrams++;
     if (b.kind === 'sframe_media') state.counters.routed_sframe_packets++;
     if (REPLAYABLE_KINDS.has(b.kind) && b.no_replay !== true) {
-      let arr = state.tagReplay.get(b.routing_tag_hex);
-      if (arr) {
+      const now = Date.now();
+      sweepExpiredReplay(now);
+      let bucket = state.tagReplay.get(b.routing_tag_hex);
+      if (bucket) {
         state.tagReplay.delete(b.routing_tag_hex);
       } else {
-        arr = [];
+        bucket = { lastActive: now, items: [] };
         while (state.tagReplay.size >= MAX_REPLAY_TAGS) {
           state.tagReplay.delete(state.tagReplay.keys().next().value);
         }
       }
-      arr.push(env);
-      if (arr.length > MAX_REPLAY_PER_TAG) arr.shift();
-      state.tagReplay.set(b.routing_tag_hex, arr);
+      bucket.lastActive = now;
+      bucket.items.push({ storedAt: now, env });
+      if (bucket.items.length > MAX_REPLAY_PER_TAG) bucket.items.shift();
+      state.tagReplay.set(b.routing_tag_hex, bucket);
     }
     recordAudit(env, payload.length, payload);
     json(req, res, 200, { ok: true, seq: env.seq, delivered_to: fanout(env) });
@@ -320,38 +362,49 @@ export function createBlindRelayServer(opts = {}) {
     );
     req.socket.setNoDelay(true); req.socket.setTimeout(0);
     res.writeHead(200, securityHeaders(req, { 'content-type': 'text/event-stream', connection: 'keep-alive', 'x-accel-buffering': 'no' }));
-    const sub = { res, tags: new Set(tags), client };
+    const sub = { res, tags: new Set(tags), client, drainingSince: 0, closed: false, cleanup: () => {} };
     state.subscribers.add(sub);
-    res.write('event: ready\ndata: {"ok":true}\n\n');
+    let hb = null;
+    const cleanup = (dropSlow = false) => {
+      if (sub.closed) return;
+      sub.closed = true;
+      if (hb !== null) {
+        clearInterval(hb);
+        timers.delete(hb);
+      }
+      state.subscribers.delete(sub);
+      if (dropSlow && !res.destroyed) {
+        res.destroy();
+      }
+    };
+    sub.cleanup = cleanup;
+    writeSseSafe(sub, 'event: ready\ndata: {"ok":true}\n\n');
     if (url.searchParams.get('replay') === '1') {
+      const now = Date.now();
+      sweepExpiredReplay(now);
       const backlog = [];
       for (const tag of tags) {
-        const list = state.tagReplay.get(tag);
-        if (!list) continue;
-        for (const env of list) {
+        const bucket = state.tagReplay.get(tag);
+        if (!bucket) continue;
+        bucket.lastActive = now;
+        for (const entry of bucket.items) {
+          if (now - entry.storedAt > replayTtlMs) continue;
+          const env = entry.env;
           if (env.sender_nonce !== excludeClient && env.seq > sinceSeq) backlog.push(env);
         }
       }
       backlog.sort((a, b) => a.seq - b.seq);
       for (const env of backlog) {
-        if (!res.writableEnded) {
-          res.write(`id: ${env.seq}\nevent: envelope\ndata: ${JSON.stringify({ ...env, replayed: true })}\n\n`);
+        if (!res.writableEnded && !sub.closed) {
+          writeSseSafe(sub, `id: ${env.seq}\nevent: envelope\ndata: ${JSON.stringify({ ...env, replayed: true })}\n\n`);
         }
       }
     }
-    const hb = setInterval(() => { if (!res.writableEnded) res.write(': keepalive\n\n'); }, keepaliveMs);
+    hb = setInterval(() => { writeSseSafe(sub, ': keepalive\n\n'); }, keepaliveMs);
     hb.unref();
     timers.add(hb);
-    let closed = false;
-    const cleanup = () => {
-      if (closed) return;
-      closed = true;
-      clearInterval(hb);
-      timers.delete(hb);
-      state.subscribers.delete(sub);
-    };
-    req.on('close', cleanup);
-    res.on('close', cleanup);
+    req.on('close', () => cleanup(false));
+    res.on('close', () => cleanup(false));
   }
 
   function health() {
@@ -531,7 +584,11 @@ export function createBlindRelayServer(opts = {}) {
   });
   server.keepAliveTimeout = 5000;
 
-  const sweep = setInterval(() => { const now = Date.now(); for (const [id, t] of state.transfers) if (now - t.createdAt > TRANSFER_TTL_MS) purgeTransfer(id); }, 30000);
+  const sweep = setInterval(() => {
+    const now = Date.now();
+    for (const [id, t] of state.transfers) if (now - t.createdAt > TRANSFER_TTL_MS) purgeTransfer(id);
+    sweepExpiredReplay(now);
+  }, 30000);
   sweep.unref(); timers.add(sweep);
 
   return {

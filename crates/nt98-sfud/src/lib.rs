@@ -1093,6 +1093,13 @@ impl SfuRoom {
                         outcome.audio_level = Some(lvl);
                     }
                 }
+                let audio_tracks = self.tracks.values().filter(|t| t.kind == TrackKind::Audio).count();
+                if audio_tracks > 4 && outcome.audio_level.is_some() {
+                    let top4 = self.speakers.top(4);
+                    if !top4.is_empty() && !top4.contains(&sender) {
+                        return Ok(outcome);
+                    }
+                }
             }
             TrackKind::Video => {
                 let mut hint = None;
@@ -1578,19 +1585,24 @@ impl LiveKitRoomAdapter {
 /// | 0x01 JOIN    | `01 room:u16`                                                       | `81 room:u16 pid:u32` |
 /// | 0x02 PUBLISH | `02 room:u16 pid:u32 kind:u8(0=audio,1=video) ssrc:u32 spatial:u8 temporal:u8 e2ee:u8` | `82 room:u16 pid:u32 ssrc:u32` |
 /// | 0x03 LEAVE   | `03 room:u16 pid:u32`                                               | `83 room:u16 pid:u32` |
+/// | 0x04 REBIND  | `04 room:u16 pid:u32 token:[u8;16]`                                 | `84 room:u16 pid:u32` |
 /// | 0x10 RTP     | `10 room:u16 pid:u32 <RTP packet>` → fanned out as `10 room pid <RTP packet>` | none |
 ///
 /// Errors reply `FF <type> <code>` (1 malformed, 2 room full, 3 unknown room/participant/track,
 /// 4 E2EE required, 5 denied/other, 6 source address mismatch). RTP errors are dropped silently.
-/// The sender's source address is bound at JOIN; later datagrams from another address are rejected.
+/// The sender's source address is bound at JOIN and may rebind across NAT transitions via `0x04`
+/// using the 16-byte `session_token` issued in the `0x81` JOIN reply.
 pub struct LiteServer {
     sfu: Sfu,
     addrs: HashMap<(u16, u32), SocketAddr>,
+    tokens: HashMap<(u16, u32), [u8; 16]>,
+    token_seq: u64,
 }
 
 pub const LITE_JOIN: u8 = 0x01;
 pub const LITE_PUBLISH: u8 = 0x02;
 pub const LITE_LEAVE: u8 = 0x03;
+pub const LITE_REBIND: u8 = 0x04;
 pub const LITE_RTP: u8 = 0x10;
 pub const LITE_ERR: u8 = 0xFF;
 
@@ -1603,15 +1615,44 @@ fn lite_err_code(e: &SfuError) -> u8 {
     }
 }
 
+fn ct_eq_16(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != 16 || b.len() != 16 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 impl LiteServer {
     pub fn new(sfu: Sfu) -> Self {
-        LiteServer { sfu, addrs: HashMap::new() }
+        LiteServer {
+            sfu,
+            addrs: HashMap::new(),
+            tokens: HashMap::new(),
+            token_seq: 0x9854_0001_u64,
+        }
     }
     pub fn sfu(&self) -> &Sfu {
         &self.sfu
     }
     fn room_name(room: u16) -> String {
         format!("room-{room}")
+    }
+    fn mint_session_token(&mut self, room: u16, pid: u32, from: SocketAddr) -> [u8; 16] {
+        self.token_seq = self.token_seq.wrapping_add(1);
+        let mut r1 = XorShift64::new(
+            self.token_seq
+                ^ ((room as u64) << 32)
+                ^ (pid as u64)
+                ^ ((from.port() as u64) << 16),
+        );
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&r1.next_u64().to_le_bytes());
+        out[8..16].copy_from_slice(&r1.next_u64().to_le_bytes());
+        out
     }
 
     /// Process one datagram; returns datagrams to send.
@@ -1629,14 +1670,34 @@ impl LiteServer {
                         if let Some(r) = self.sfu.room_mut(&name) {
                             let _ = r.subscribe_all_tracks(pid);
                         }
+                        let token = self.mint_session_token(room, pid.0, from);
                         self.addrs.insert((room, pid.0), from);
-                        let mut out = vec![0x81];
+                        self.tokens.insert((room, pid.0), token);
+                        let mut out = Vec::with_capacity(23);
+                        out.push(0x81);
                         out.extend_from_slice(&room.to_be_bytes());
                         out.extend_from_slice(&pid.0.to_be_bytes());
+                        out.extend_from_slice(&token);
                         vec![(from, out)]
                     }
                     Err(e) => err(lite_err_code(&e)),
                 }
+            }
+            LITE_REBIND => {
+                if buf.len() != 23 {
+                    return err(1);
+                }
+                let (room, pid) = (rd16(1).unwrap(), rd32(3).unwrap());
+                let Some(expected) = self.tokens.get(&(room, pid)) else {
+                    return err(3);
+                };
+                if !ct_eq_16(&buf[7..23], expected) {
+                    return err(6);
+                }
+                self.addrs.insert((room, pid), from);
+                let mut out = vec![0x84];
+                out.extend_from_slice(&buf[1..7]);
+                vec![(from, out)]
             }
             LITE_PUBLISH => {
                 if buf.len() != 15 {
@@ -1681,6 +1742,7 @@ impl LiteServer {
                 match self.sfu.leave(&Self::room_name(room), ParticipantId(pid)) {
                     Ok(()) => {
                         self.addrs.remove(&(room, pid));
+                        self.tokens.remove(&(room, pid));
                         let mut out = vec![0x83];
                         out.extend_from_slice(&buf[1..7]);
                         vec![(from, out)]
@@ -1898,7 +1960,11 @@ pub fn run_self_test() -> SelfTestReport {
                 rep.packets_accepted += 1;
                 identity_ok &= std::ptr::eq(o.packet.as_ptr(), pkt.as_ptr()) && o.packet == &orig[..] && o.packet[o.payload_range.clone()] == payload[..];
                 identity_ok &= o.sframe.map_or(false, |h| h.sender_leaf() == sender as u64 && h.epoch_tag() == 1);
-                layer_ok &= o.recipients.len() == N - 1 && !o.recipients.contains(&ids[sender]);
+                if speakers.contains(&sender) {
+                    layer_ok &= o.recipients.len() == N - 1 && !o.recipients.contains(&ids[sender]);
+                } else {
+                    layer_ok &= o.recipients.is_empty();
+                }
                 rep.recipient_copies += o.recipients.len() as u64;
             }
             Err(e) => rep.failures.push(format!("audio forward: {e}")),
@@ -2638,6 +2704,74 @@ mod tests {
         assert!(rep.packets_accepted >= 20_000);
         assert!(text.contains("PASS"));
         assert_eq!(rep.active_speakers.len(), 3);
+    }
+
+    #[test]
+    fn audio_top4_speaker_gating_and_lite_rebind() {
+        let mut sfu = Sfu::new(SfuConfig::default());
+        let room = "audio-gate";
+        let mut ids = Vec::new();
+        for i in 0..6 {
+            let p = sfu.join(room).unwrap();
+            sfu.publish_track(
+                room,
+                p,
+                TrackSpec {
+                    ssrc: 100 + i as u32,
+                    kind: TrackKind::Audio,
+                    svc: None,
+                    e2ee: true,
+                },
+            )
+            .unwrap();
+            ids.push(p);
+        }
+        for i in 0..6 {
+            sfu.room_mut(room).unwrap().subscribe_everyone(100 + i as u32).unwrap();
+        }
+        // Top 4 active speakers (0..=3) forward to all 5 peers; silent tracks (4, 5) are gated.
+        for i in 0..4 {
+            let pkt = RtpPacketBuilder::new(111, 1, 960, 100 + i as u32)
+                .ext(1, &[AudioLevel { voice: true, level_dbov: 15 + i as u8 * 5 }.encode()])
+                .build(&sframe_payload(i as u64, 1, 20));
+            let o = sfu.forward_rtp(room, ids[i], &pkt).unwrap();
+            assert_eq!(o.recipients.len(), 5);
+        }
+        let silent = RtpPacketBuilder::new(111, 1, 960, 105)
+            .ext(1, &[AudioLevel { voice: false, level_dbov: 127 }.encode()])
+            .build(&sframe_payload(5, 1, 20));
+        let o_silent = sfu.forward_rtp(room, ids[5], &silent).unwrap();
+        assert!(o_silent.recipients.is_empty());
+
+        // LiteServer authenticated NAT rebind via 16-byte session_token from JOIN reply.
+        let mut srv = LiteServer::new(Sfu::new(SfuConfig::default()));
+        let a1: SocketAddr = "127.0.0.1:6001".parse().unwrap();
+        let a2: SocketAddr = "127.0.0.1:6002".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:6003".parse().unwrap();
+        let ra = srv.handle_datagram(a1, &[LITE_JOIN, 0, 9]);
+        assert_eq!(ra[0].1.len(), 23);
+        let pa = u32::from_be_bytes(ra[0].1[3..7].try_into().unwrap());
+        let token = &ra[0].1[7..23];
+        let _rb = srv.handle_datagram(b, &[LITE_JOIN, 0, 9]);
+
+        // Bad token rebind from a2 is rejected (err 6).
+        let mut bad_rebind = vec![LITE_REBIND, 0, 9];
+        bad_rebind.extend_from_slice(&pa.to_be_bytes());
+        bad_rebind.extend_from_slice(&[0u8; 16]);
+        assert_eq!(srv.handle_datagram(a2, &bad_rebind)[0].1, vec![LITE_ERR, LITE_REBIND, 6]);
+
+        // Valid token rebind succeeds (0x84) and allows publishing from new address a2.
+        let mut ok_rebind = vec![LITE_REBIND, 0, 9];
+        ok_rebind.extend_from_slice(&pa.to_be_bytes());
+        ok_rebind.extend_from_slice(token);
+        assert_eq!(srv.handle_datagram(a2, &ok_rebind)[0].1[0], 0x84);
+
+        let mut publish = vec![LITE_PUBLISH, 0, 9];
+        publish.extend_from_slice(&pa.to_be_bytes());
+        publish.extend_from_slice(&[0]);
+        publish.extend_from_slice(&5u32.to_be_bytes());
+        publish.extend_from_slice(&[0, 0, 1]);
+        assert_eq!(srv.handle_datagram(a2, &publish)[0].1[0], 0x82);
     }
 
     #[test]

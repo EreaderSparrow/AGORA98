@@ -82,10 +82,14 @@ pub struct P2pDownloadFinishDto {
 
 pub mod direct {
     use std::collections::HashMap;
+    #[cfg(not(target_os = "android"))]
+    use std::io::BufReader;
     use std::io::{Read, Write};
     use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
     use std::path::{Component, Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[cfg(not(target_os = "android"))]
@@ -96,6 +100,7 @@ pub mod direct {
         AppUpdateCheckResult, LocalRelaySetupStatus, P2pDownloadChunkResultDto,
         P2pDownloadFinishDto, P2pDownloadTargetDto, UpdateInstallResult,
     };
+    use crate::crypto::keystore::{MasterSecret, SealedPage};
     use crate::crypto::mls_engine::{MIN_VIEWPORT_INTERSECTION_BP, ViewportRenderReceipt};
     use crate::error::{Nt98Error, Nt98Result};
     use crate::media::uncapped_pipeline::{
@@ -152,13 +157,49 @@ pub mod direct {
         )
     }
 
+    fn split_semver_prerelease(v: &str) -> ((u64, u64, u64), Option<Vec<String>>) {
+        let no_build = v.trim().trim_start_matches(['v', 'V']).split('+').next().unwrap_or("");
+        let (core_str, pre_str) = match no_build.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (no_build, None),
+        };
+        let core = normalize_semver(core_str);
+        let pre = pre_str
+            .map(|p| p.split('.').map(|s| s.trim().to_string()).collect::<Vec<_>>())
+            .filter(|parts| !parts.is_empty() && parts.iter().any(|s| !s.is_empty()));
+        (core, pre)
+    }
+
     pub fn compare_semver(a: &str, b: &str) -> i8 {
-        let va = normalize_semver(a);
-        let vb = normalize_semver(b);
+        let (va, pre_a) = split_semver_prerelease(a);
+        let (vb, pre_b) = split_semver_prerelease(b);
         match va.cmp(&vb) {
-            std::cmp::Ordering::Greater => 1,
-            std::cmp::Ordering::Less => -1,
-            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => return 1,
+            std::cmp::Ordering::Less => return -1,
+            std::cmp::Ordering::Equal => {}
+        }
+        match (pre_a, pre_b) {
+            (None, None) => 0,
+            (None, Some(_)) => 1,
+            (Some(_), None) => -1,
+            (Some(pa), Some(pb)) => {
+                for (ia, ib) in pa.iter().zip(pb.iter()) {
+                    let ord = match (ia.parse::<u64>(), ib.parse::<u64>()) {
+                        (Ok(na), Ok(nb)) => na.cmp(&nb),
+                        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                        (Err(_), Err(_)) => ia.cmp(ib),
+                    };
+                    if ord != std::cmp::Ordering::Equal {
+                        return if ord == std::cmp::Ordering::Greater { 1 } else { -1 };
+                    }
+                }
+                match pa.len().cmp(&pb.len()) {
+                    std::cmp::Ordering::Greater => 1,
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                }
+            }
         }
     }
 
@@ -300,8 +341,46 @@ pub mod direct {
         std::env::temp_dir().join("AGORA98-Downloads")
     }
 
+    fn unique_download_path(target: PathBuf) -> PathBuf {
+        if !target.exists() {
+            return target;
+        }
+        let parent = target.parent().map(Path::to_path_buf).unwrap_or_default();
+        let file_name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("agora98-transfer.bin");
+        let (stem, ext) = match file_name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+            _ => (file_name, None),
+        };
+        for idx in 1..10_000u32 {
+            let candidate_name = match ext {
+                Some(e) => format!("{stem} ({idx}).{e}"),
+                None => format!("{stem} ({idx})"),
+            };
+            let candidate = parent.join(candidate_name);
+            if !candidate.exists() {
+                return candidate;
+            }
+        }
+        let seq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let fallback_name = match ext {
+            Some(e) => format!("{stem} ({seq}).{e}"),
+            None => format!("{stem} ({seq})"),
+        };
+        parent.join(fallback_name)
+    }
+
     fn resolve_download_dest_path(safe_name: &str, explicit_dest: Option<&str>) -> Nt98Result<PathBuf> {
-        if let Some(raw) = explicit_dest.map(str::trim).filter(|s| !s.is_empty()) {
+        let base_dir = default_agora98_downloads_dir();
+        std::fs::create_dir_all(&base_dir)?;
+        let canonical_base = base_dir.canonicalize().unwrap_or_else(|_| base_dir.clone());
+
+        let chosen = if let Some(raw) = explicit_dest.map(str::trim).filter(|s| !s.is_empty()) {
             let candidate = PathBuf::from(raw);
             if candidate
                 .components()
@@ -311,12 +390,92 @@ pub mod direct {
                     "Rejected download path containing parent traversal ('..')".to_string(),
                 ));
             }
-            if candidate.is_dir() {
-                return Ok(candidate.join(safe_name));
+            if candidate.is_absolute() {
+                let parent = candidate.parent().ok_or_else(|| {
+                    Nt98Error::P2pTransfer("Rejected download path without parent directory".to_string())
+                })?;
+                if !parent.exists() {
+                    return Err(Nt98Error::P2pTransfer(format!(
+                        "Rejected download path outside AGORA98 downloads directory: {}",
+                        candidate.display()
+                    )));
+                }
+                let canonical_parent = parent.canonicalize().map_err(|e| {
+                    Nt98Error::P2pTransfer(format!("Failed to verify download parent directory: {e}"))
+                })?;
+                if !canonical_parent.starts_with(&canonical_base) {
+                    return Err(Nt98Error::P2pTransfer(format!(
+                        "Rejected download path escaping downloads directory: {}",
+                        candidate.display()
+                    )));
+                }
+                if candidate.is_dir() {
+                    let canonical_dir = candidate.canonicalize().unwrap_or(candidate);
+                    if !canonical_dir.starts_with(&canonical_base) {
+                        return Err(Nt98Error::P2pTransfer(
+                            "Rejected download directory escaping downloads directory".to_string(),
+                        ));
+                    }
+                    canonical_dir.join(safe_name)
+                } else {
+                    let fname = candidate
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(sanitize_download_filename)
+                        .unwrap_or_else(|| safe_name.to_string());
+                    canonical_parent.join(fname)
+                }
+            } else {
+                let joined = canonical_base.join(&candidate);
+                if let Some(parent) = joined.parent() {
+                    std::fs::create_dir_all(parent)?;
+                    let canonical_parent = parent.canonicalize().map_err(|e| {
+                        Nt98Error::P2pTransfer(format!("Failed to verify download subdirectory: {e}"))
+                    })?;
+                    if !canonical_parent.starts_with(&canonical_base) {
+                        return Err(Nt98Error::P2pTransfer(
+                            "Rejected download path escaping downloads directory".to_string(),
+                        ));
+                    }
+                }
+                if joined.is_dir() {
+                    joined.join(safe_name)
+                } else {
+                    joined
+                }
             }
-            return Ok(candidate);
+        } else {
+            canonical_base.join(safe_name)
+        };
+
+        Ok(unique_download_path(chosen))
+    }
+
+    pub(crate) fn encode_base64_standard(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+        let mut i = 0;
+        while i < bytes.len() {
+            let b0 = bytes[i] as u32;
+            let b1 = if i + 1 < bytes.len() { bytes[i + 1] as u32 } else { 0 };
+            let b2 = if i + 2 < bytes.len() { bytes[i + 2] as u32 } else { 0 };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            out.push(if i + 1 < bytes.len() {
+                TABLE[((triple >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if i + 2 < bytes.len() {
+                TABLE[(triple & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            i += 3;
         }
-        Ok(default_agora98_downloads_dir().join(safe_name))
+        out
     }
 
     pub(crate) fn decode_base64_flexible(input: &str) -> Nt98Result<Vec<u8>> {
@@ -358,6 +517,22 @@ pub mod direct {
             let _ = write!(&mut out, "{b:02x}");
         }
         out
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn sha256_file_streaming(path: &Path) -> std::io::Result<String> {
+        let file = std::fs::File::open(path)?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(bytes_to_hex_lower(&hasher.finalize()))
     }
 
     fn is_relay_port_healthy(port: u16) -> bool {
@@ -545,9 +720,11 @@ pub mod direct {
             is_committed,
         );
         dg_key.zeroize();
-        let _wire_datagram = encode_res?;
+        let wire_datagram = encode_res?;
 
-        Ok(state.keystroke.stats())
+        let mut stats = state.keystroke.stats();
+        stats.wire_datagram_b64 = Some(encode_base64_standard(&wire_datagram));
+        Ok(stats)
     }
 
     /// 4. Seals and Ed25519-signs a committed message inside an MLS `PrivateMessage`
@@ -580,6 +757,9 @@ pub mod direct {
         );
         dg_key.zeroize();
 
+        let sealed_frame_bytes = serde_json::to_vec(&frame)?;
+        let sealed_frame_b64 = encode_base64_standard(&sealed_frame_bytes);
+
         Ok(CommittedMessageDto {
             message_id: frame.message_id,
             channel_id: frame.channel_id,
@@ -589,6 +769,11 @@ pub mod direct {
             plaintext,
             ciphertext_len: frame.ciphertext_hex.len() / 2,
             committed_at_ms,
+            sealed_frame_b64: Some(sealed_frame_b64),
+            aad_hex: Some(frame.aad_hex),
+            ciphertext_hex: Some(frame.ciphertext_hex),
+            signature_hex: Some(frame.signature_hex),
+            generation: Some(frame.generation),
         })
     }
 
@@ -600,7 +785,14 @@ pub mod direct {
         channel_id: String,
         message_id: String,
         rendered_at_ms: u64,
+        intersection_ratio_bp: Option<u16>,
     ) -> Nt98Result<ViewportRenderReceipt> {
+        let ratio_bp = intersection_ratio_bp.unwrap_or(0);
+        if ratio_bp < MIN_VIEWPORT_INTERSECTION_BP {
+            return Err(Nt98Error::Crypto(format!(
+                "Viewport intersection ratio {ratio_bp}bp below minimum {MIN_VIEWPORT_INTERSECTION_BP}bp"
+            )));
+        }
         let suspended = state.is_tray_suspended();
         let mut mls = state.mls.lock();
         mls.ensure_channel_group(&channel_id)?;
@@ -610,7 +802,7 @@ pub mod direct {
             rendered_at_ms,
             true,
             suspended,
-            MIN_VIEWPORT_INTERSECTION_BP,
+            ratio_bp,
         )
     }
 
@@ -960,6 +1152,21 @@ pub mod direct {
                 }
             }
         }
+        if sha256_expected.is_none() {
+            if let Some(asset_name) = recommended_asset_name.as_deref() {
+                let parsed_notes = parse_sha256_sums(&release_notes);
+                sha256_expected = parsed_notes.get(asset_name).cloned().or_else(|| {
+                    release_notes.lines().find_map(|line| {
+                        if !line.contains(asset_name) {
+                            return None;
+                        }
+                        line.split(|c: char| !c.is_ascii_hexdigit())
+                            .find(|tok| tok.len() == 64)
+                            .map(|h| h.to_ascii_lowercase())
+                    })
+                });
+            }
+        }
 
         let update_available = compare_semver(&latest_version, &current) > 0;
 
@@ -979,12 +1186,54 @@ pub mod direct {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
+    static UPDATE_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    #[cfg(not(target_os = "android"))]
+    fn default_private_updates_dir() -> PathBuf {
+        #[cfg(not(target_os = "windows"))]
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+            let p = PathBuf::from(xdg);
+            if !p.as_os_str().is_empty() {
+                return p.join("nt98").join("updates");
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let p = PathBuf::from(local);
+            if !p.as_os_str().is_empty() {
+                return p.join("NT98").join("Cache").join("updates");
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let p = PathBuf::from(home);
+            if !p.as_os_str().is_empty() {
+                return p.join(".cache").join("nt98").join("updates");
+            }
+        }
+        std::env::temp_dir().join(format!("agora98-updates-{}", std::process::id()))
+    }
+
+    fn is_valid_sha256_hex(s: &str) -> bool {
+        s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
     /// 14. Downloads a release installer asset from the allowlisted GitHub repository,
-    /// verifies its SHA-256 digest when provided, and hands it off to the OS installer.
+    /// requires and stream-verifies a mandatory 64-hex SHA-256 digest inside a private
+    /// `0700` staging directory, and hands it off to the OS installer.
     pub fn download_and_install_update(
         asset_url: String,
         asset_name: String,
         expected_sha256: Option<String>,
+    ) -> Nt98Result<UpdateInstallResult> {
+        download_and_install_update_in_dir(asset_url, asset_name, expected_sha256, None)
+    }
+
+    pub fn download_and_install_update_in_dir(
+        asset_url: String,
+        asset_name: String,
+        expected_sha256: Option<String>,
+        app_cache_dir: Option<PathBuf>,
     ) -> Nt98Result<UpdateInstallResult> {
         let trimmed_url = asset_url.trim();
         if !is_allowed_release_url(trimmed_url) {
@@ -1001,9 +1250,19 @@ pub mod direct {
             });
         };
 
+        let Some(expected) = expected_sha256
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| is_valid_sha256_hex(s))
+        else {
+            return Ok(UpdateInstallResult {
+                ok: false,
+                path_or_action: "Rejected update: mandatory 64-hex SHA-256 checksum missing or malformed".to_string(),
+            });
+        };
+
         #[cfg(target_os = "android")]
         {
-            let _ = (trimmed_url, safe_name, expected_sha256);
+            let _ = (trimmed_url, safe_name, expected, app_cache_dir);
             return Ok(UpdateInstallResult {
                 ok: false,
                 path_or_action: "ANDROID_OTA_DELEGATE_NATIVE_BRIDGE: use window.__NT98_ANDROID__.downloadAndInstallApk".to_string(),
@@ -1012,68 +1271,93 @@ pub mod direct {
 
         #[cfg(not(target_os = "android"))]
         {
-        let update_dir = std::env::temp_dir().join("agora98-updates");
-        std::fs::create_dir_all(&update_dir)?;
-        let dest_path = update_dir.join(&safe_name);
+            let update_dir = match app_cache_dir {
+                Some(dir) if !dir.as_os_str().is_empty() => dir.join("updates"),
+                _ => default_private_updates_dir(),
+            };
+            std::fs::create_dir_all(&update_dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&update_dir, std::fs::Permissions::from_mode(0o700));
+            }
+            let seq = UPDATE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let stage_path = update_dir.join(format!("{safe_name}.part.{}.{seq}", std::process::id()));
+            let dest_path = update_dir.join(&safe_name);
 
-        if let Err(err_msg) = http_download_to_file(trimmed_url, &dest_path, 120) {
-            let _ = std::fs::remove_file(&dest_path);
-            return Ok(UpdateInstallResult {
-                ok: false,
-                path_or_action: err_msg,
-            });
-        }
+            if let Err(err_msg) = http_download_to_file(trimmed_url, &stage_path, 120) {
+                let _ = std::fs::remove_file(&stage_path);
+                return Ok(UpdateInstallResult {
+                    ok: false,
+                    path_or_action: err_msg,
+                });
+            }
 
-        if let Some(expected) = expected_sha256
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-        {
-            let bytes = std::fs::read(&dest_path)?;
-            let actual = bytes_to_hex_lower(&Sha256::digest(&bytes));
+            let actual = sha256_file_streaming(&stage_path)?;
             if actual != expected {
-                let _ = std::fs::remove_file(&dest_path);
+                let _ = std::fs::remove_file(&stage_path);
                 return Ok(UpdateInstallResult {
                     ok: false,
                     path_or_action: format!(
-                        "SHA-256 verification failed for {safe_name}; downloaded file removed"
+                        "SHA-256 verification failed for {safe_name}; staged download removed"
                     ),
                 });
             }
-        }
 
-        #[cfg(target_os = "macos")]
-        {
-            let _ = Command::new("open")
-                .arg(&dest_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let mut cmd = Command::new("cmd");
-            cmd.args(["/C", "start", ""])
-                .arg(&dest_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let _ = configure_hidden_cmd(&mut cmd).spawn();
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = std::fs::metadata(&dest_path) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o755);
-                let _ = std::fs::set_permissions(&dest_path, perms);
+            #[cfg(target_os = "windows")]
+            if dest_path.exists() {
+                let _ = std::fs::remove_file(&dest_path);
             }
-        }
+            std::fs::rename(&stage_path, &dest_path)?;
 
-        Ok(UpdateInstallResult {
-            ok: true,
-            path_or_action: dest_path.display().to_string(),
-        })
+            #[cfg(target_os = "macos")]
+            {
+                let _ = Command::new("open")
+                    .arg(&dest_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let mut cmd = Command::new("cmd");
+                cmd.args(["/C", "start", ""])
+                    .arg(&dest_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let _ = configure_hidden_cmd(&mut cmd).spawn();
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&dest_path) {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(0o755);
+                    let _ = std::fs::set_permissions(&dest_path, perms);
+                }
+                let lower = safe_name.to_ascii_lowercase();
+                if lower.ends_with(".appimage") {
+                    let _ = Command::new(&dest_path)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                } else {
+                    let _ = Command::new("xdg-open")
+                        .arg(&dest_path)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                }
+            }
+
+            Ok(UpdateInstallResult {
+                ok: true,
+                path_or_action: dest_path.display().to_string(),
+            })
         }
     }
 
@@ -1156,6 +1440,18 @@ pub mod direct {
             Ok(child) => {
                 state.store_local_relay_child(child);
                 for _ in 0..25 {
+                    if let Some(exit_code) = state.local_relay_child_exited() {
+                        state.set_blind_relay_connected(false);
+                        return Ok(LocalRelaySetupStatus {
+                            supported_in_tauri: true,
+                            running: false,
+                            local_endpoint: LOCAL_RELAY_ENDPOINT.to_string(),
+                            lan_endpoint: detected_lan,
+                            detail: format!(
+                                "{daemon_label} exited prematurely during startup (code {exit_code})"
+                            ),
+                        });
+                    }
                     if is_relay_port_healthy(4198) {
                         state.set_blind_relay_connected(true);
                         let lan_suffix = detected_lan
@@ -1294,6 +1590,19 @@ pub mod direct {
 
     const NATIVE_VAULT_FILENAME: &str = "nt98-identity-vault.v1.json";
     const NATIVE_VAULT_BAK_FILENAME: &str = "nt98-identity-vault.v1.json.bak";
+    const NATIVE_VAULT_KEY_FILENAME: &str = ".nt98-vault.master";
+    const SEALED_VAULT_FORMAT: &str = "agora98-sealed-vault-v1";
+    const SEALED_VAULT_PAGE_ID: &str = "native-identity-vault-v1";
+
+    static VAULT_IO_LOCK: Mutex<()> = Mutex::new(());
+    static VAULT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct SealedVaultEnvelope {
+        format: String,
+        kdf: String,
+        page: SealedPage,
+    }
 
     fn valid_vault_json_bytes(raw: &str) -> bool {
         let trimmed = raw.trim();
@@ -1305,53 +1614,249 @@ pub mod direct {
             .unwrap_or(false)
     }
 
-    /// Reads persisted identity vault JSON from `vault_dir`, automatically falling back
-    /// to `.bak` when the primary file is absent or corrupt.
-    pub fn read_native_identity_vault_from_dir(vault_dir: &Path) -> Nt98Result<Option<String>> {
-        let primary = vault_dir.join(NATIVE_VAULT_FILENAME);
-        if let Ok(raw) = std::fs::read_to_string(&primary) {
-            if valid_vault_json_bytes(&raw) {
-                return Ok(Some(raw));
-            }
+    #[cfg(target_os = "windows")]
+    fn dpapi_protect(raw: &[u8]) -> Option<Vec<u8>> {
+        #[repr(C)]
+        struct DataBlob {
+            cb_data: u32,
+            pb_data: *mut u8,
         }
-        let bak = vault_dir.join(NATIVE_VAULT_BAK_FILENAME);
-        if let Ok(raw_bak) = std::fs::read_to_string(&bak) {
-            if valid_vault_json_bytes(&raw_bak) {
-                return Ok(Some(raw_bak));
-            }
+        #[link(name = "crypt32")]
+        extern "system" {
+            fn CryptProtectData(
+                p_data_in: *const DataBlob,
+                sz_data_descr: *const u16,
+                p_optional_entropy: *const DataBlob,
+                pv_reserved: *mut core::ffi::c_void,
+                p_prompt_struct: *mut core::ffi::c_void,
+                dw_flags: u32,
+                p_data_out: *mut DataBlob,
+            ) -> i32;
         }
-        Ok(None)
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        }
+        const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+        let in_blob = DataBlob {
+            cb_data: raw.len() as u32,
+            pb_data: raw.as_ptr() as *mut u8,
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: core::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() || out_blob.cb_data == 0 {
+            return None;
+        }
+        let slice = unsafe {
+            core::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+        };
+        unsafe {
+            LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
+        }
+        Some(slice)
     }
 
-    /// Atomically writes `payload_json` into `vault_dir/nt98-identity-vault.v1.json` via
-    /// `.tmp` + `sync_all()` + `.bak` rotation so updates never lose user credentials mid-crash.
-    pub fn write_native_identity_vault_to_dir(
-        vault_dir: &Path,
-        payload_json: &str,
-    ) -> Nt98Result<bool> {
-        if !valid_vault_json_bytes(payload_json) {
-            return Ok(false);
+    #[cfg(target_os = "windows")]
+    fn dpapi_unprotect(protected: &[u8]) -> Option<Vec<u8>> {
+        #[repr(C)]
+        struct DataBlob {
+            cb_data: u32,
+            pb_data: *mut u8,
         }
+        #[link(name = "crypt32")]
+        extern "system" {
+            fn CryptUnprotectData(
+                p_data_in: *const DataBlob,
+                ppsz_data_descr: *mut *mut u16,
+                p_optional_entropy: *const DataBlob,
+                pv_reserved: *mut core::ffi::c_void,
+                p_prompt_struct: *mut core::ffi::c_void,
+                dw_flags: u32,
+                p_data_out: *mut DataBlob,
+            ) -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        }
+        const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+        let in_blob = DataBlob {
+            cb_data: protected.len() as u32,
+            pb_data: protected.as_ptr() as *mut u8,
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: core::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                core::ptr::null_mut(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() || out_blob.cb_data == 0 {
+            return None;
+        }
+        let slice = unsafe {
+            core::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+        };
+        unsafe {
+            LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
+        }
+        Some(slice)
+    }
+
+    fn load_or_create_vault_master(vault_dir: &Path, create_if_missing: bool) -> Nt98Result<Option<MasterSecret>> {
+        let key_path = vault_dir.join(NATIVE_VAULT_KEY_FILENAME);
+        if key_path.is_file() {
+            let mut raw = std::fs::read(&key_path)?;
+            #[cfg(target_os = "windows")]
+            if let Some(unwrapped) = dpapi_unprotect(&raw) {
+                raw.zeroize();
+                if unwrapped.len() == 32 {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&unwrapped);
+                    return Ok(Some(MasterSecret::from_bytes(arr)));
+                }
+            }
+            if raw.len() == 32 {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&raw);
+                raw.zeroize();
+                return Ok(Some(MasterSecret::from_bytes(arr)));
+            }
+            raw.zeroize();
+        }
+        if !create_if_missing {
+            return Ok(None);
+        }
+        std::fs::create_dir_all(vault_dir)?;
+        let mut raw_key = [0u8; 32];
+        use rand::RngCore as _;
+        rand::rngs::OsRng.fill_bytes(&mut raw_key);
+
+        #[cfg(target_os = "windows")]
+        let to_store: Vec<u8> = dpapi_protect(&raw_key).unwrap_or_else(|| raw_key.to_vec());
+        #[cfg(not(target_os = "windows"))]
+        let to_store: Vec<u8> = raw_key.to_vec();
+
+        let seq = VAULT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let key_tmp = vault_dir.join(format!("{NATIVE_VAULT_KEY_FILENAME}.tmp.{}.{seq}", std::process::id()));
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).truncate(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&key_tmp)?;
+            f.write_all(&to_store)?;
+            f.flush()?;
+            f.sync_all()?;
+        }
+        #[cfg(target_os = "windows")]
+        if key_path.exists() {
+            let _ = std::fs::remove_file(&key_path);
+        }
+        std::fs::rename(&key_tmp, &key_path)?;
+        Ok(Some(MasterSecret::from_bytes(raw_key)))
+    }
+
+    fn try_open_vault_content(
+        raw: &str,
+        master: Option<&MasterSecret>,
+    ) -> Option<(String, bool)> {
+        if !valid_vault_json_bytes(raw) {
+            return None;
+        }
+        if let Ok(env) = serde_json::from_str::<SealedVaultEnvelope>(raw.trim()) {
+            if env.format == SEALED_VAULT_FORMAT {
+                let m = master?;
+                let plain = m.open_vault_blob(SEALED_VAULT_PAGE_ID, &env.page).ok()?;
+                let text = String::from_utf8(plain.to_vec()).ok()?;
+                if valid_vault_json_bytes(&text) {
+                    return Some((text, false));
+                }
+                return None;
+            }
+        }
+        // Legacy plaintext vault JSON -> migrate to sealed AEAD on disk.
+        Some((raw.to_string(), true))
+    }
+
+    fn write_vault_bytes_atomic(vault_dir: &Path, sealed_bytes: &[u8]) -> Nt98Result<()> {
         std::fs::create_dir_all(vault_dir)?;
         let primary = vault_dir.join(NATIVE_VAULT_FILENAME);
         let bak = vault_dir.join(NATIVE_VAULT_BAK_FILENAME);
-        let tmp = vault_dir.join(format!("{NATIVE_VAULT_FILENAME}.tmp"));
+        let seq = VAULT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = vault_dir.join(format!(
+            "{NATIVE_VAULT_FILENAME}.tmp.{}.{seq}",
+            std::process::id()
+        ));
 
         {
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&tmp)?;
-            file.write_all(payload_json.as_bytes())?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).truncate(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
+            file.write_all(sealed_bytes)?;
             file.flush()?;
             file.sync_all()?;
         }
 
         if primary.is_file() {
-            if let Ok(existing) = std::fs::read_to_string(&primary) {
-                if valid_vault_json_bytes(&existing) {
-                    let _ = std::fs::write(&bak, existing.as_bytes());
+            if let Ok(existing) = std::fs::read(&primary) {
+                let bak_seq = VAULT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let bak_tmp = vault_dir.join(format!(
+                    "{NATIVE_VAULT_BAK_FILENAME}.tmp.{}.{bak_seq}",
+                    std::process::id()
+                ));
+                let mut wrote_bak = false;
+                if let Ok(mut bf) = {
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.create(true).truncate(true).write(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    opts.open(&bak_tmp)
+                } {
+                    if bf.write_all(&existing).is_ok() && bf.flush().is_ok() && bf.sync_all().is_ok() {
+                        wrote_bak = true;
+                    }
+                }
+                if wrote_bak {
+                    #[cfg(target_os = "windows")]
+                    if bak.exists() {
+                        let _ = std::fs::remove_file(&bak);
+                    }
+                    let _ = std::fs::rename(&bak_tmp, &bak);
+                } else {
+                    let _ = std::fs::remove_file(&bak_tmp);
                 }
             }
         }
@@ -1360,6 +1865,73 @@ pub mod direct {
             let _ = std::fs::remove_file(&primary);
         }
         std::fs::rename(&tmp, &primary)?;
+        Ok(())
+    }
+
+    /// Reads persisted identity vault JSON from `vault_dir`, decrypting `agora98-sealed-vault-v1`
+    /// envelopes via `MasterSecret`, falling back to `.bak` on corruption, and automatically
+    /// migrating legacy plaintext vaults to encrypted at-rest storage.
+    pub fn read_native_identity_vault_from_dir(vault_dir: &Path) -> Nt98Result<Option<String>> {
+        let _guard = VAULT_IO_LOCK
+            .lock()
+            .map_err(|_| Nt98Error::Io("Vault I/O lock poisoned".to_string()))?;
+        let master = load_or_create_vault_master(vault_dir, false)?;
+
+        let primary = vault_dir.join(NATIVE_VAULT_FILENAME);
+        let mut found: Option<(String, bool)> = None;
+        if let Ok(raw) = std::fs::read_to_string(&primary) {
+            found = try_open_vault_content(&raw, master.as_ref());
+        }
+        if found.is_none() {
+            let bak = vault_dir.join(NATIVE_VAULT_BAK_FILENAME);
+            if let Ok(raw_bak) = std::fs::read_to_string(&bak) {
+                found = try_open_vault_content(&raw_bak, master.as_ref());
+            }
+        }
+
+        let Some((plaintext, needs_migration)) = found else {
+            return Ok(None);
+        };
+        if needs_migration {
+            if let Some(m) = load_or_create_vault_master(vault_dir, true)? {
+                let page = m.seal_vault_blob(SEALED_VAULT_PAGE_ID, plaintext.as_bytes())?;
+                let env = SealedVaultEnvelope {
+                    format: SEALED_VAULT_FORMAT.to_string(),
+                    kdf: "nt98-keystore-v1".to_string(),
+                    page,
+                };
+                if let Ok(sealed) = serde_json::to_vec(&env) {
+                    let _ = write_vault_bytes_atomic(vault_dir, &sealed);
+                }
+            }
+        }
+        Ok(Some(plaintext))
+    }
+
+    /// Atomically encrypts (`MasterSecret` AEAD) and writes `payload_json` into
+    /// `vault_dir/nt98-identity-vault.v1.json` via unique `.tmp` + `sync_all()` + `.bak` rotation
+    /// so plaintext `secretSeedHex` never touches disk unencrypted.
+    pub fn write_native_identity_vault_to_dir(
+        vault_dir: &Path,
+        payload_json: &str,
+    ) -> Nt98Result<bool> {
+        if !valid_vault_json_bytes(payload_json) {
+            return Ok(false);
+        }
+        let _guard = VAULT_IO_LOCK
+            .lock()
+            .map_err(|_| Nt98Error::Io("Vault I/O lock poisoned".to_string()))?;
+        let master = load_or_create_vault_master(vault_dir, true)?.ok_or_else(|| {
+            Nt98Error::Crypto("Failed to initialize vault MasterSecret".to_string())
+        })?;
+        let page = master.seal_vault_blob(SEALED_VAULT_PAGE_ID, payload_json.as_bytes())?;
+        let env = SealedVaultEnvelope {
+            format: SEALED_VAULT_FORMAT.to_string(),
+            kdf: "nt98-keystore-v1".to_string(),
+            page,
+        };
+        let sealed_bytes = serde_json::to_vec(&env)?;
+        write_vault_bytes_atomic(vault_dir, &sealed_bytes)?;
         Ok(true)
     }
 }
@@ -1385,19 +1957,28 @@ pub mod tauri_adapters {
     use crate::state::{CommittedMessageDto, Nt98AppState, RuntimeTelemetryDto};
 
     #[tauri::command]
-    pub fn get_runtime_telemetry(state: State<'_, Nt98AppState>) -> Nt98Result<RuntimeTelemetryDto> {
-        direct::get_runtime_telemetry(&state)
+    pub async fn get_runtime_telemetry(app_handle: AppHandle) -> Nt98Result<RuntimeTelemetryDto> {
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app_handle.state::<Nt98AppState>();
+            direct::get_runtime_telemetry(&state)
+        })
+        .await
+        .map_err(|e| crate::error::Nt98Error::Io(format!("Telemetry task panicked: {e}")))?
     }
 
     #[tauri::command]
-    pub fn set_tray_suspension_mode(
+    pub async fn set_tray_suspension_mode(
         app: AppHandle,
-        state: State<'_, Nt98AppState>,
         suspended: bool,
     ) -> Nt98Result<RuntimeTelemetryDto> {
-        let snapshot = direct::set_tray_suspension_mode(&state, suspended)?;
-        let _ = app.emit("nt98://tray-suspension-changed", suspended);
-        Ok(snapshot)
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app.state::<Nt98AppState>();
+            let snapshot = direct::set_tray_suspension_mode(&state, suspended)?;
+            let _ = app.emit("nt98://tray-suspension-changed", suspended);
+            Ok(snapshot)
+        })
+        .await
+        .map_err(|e| crate::error::Nt98Error::Io(format!("Tray suspension task panicked: {e}")))?
     }
 
     #[tauri::command]
@@ -1427,8 +2008,15 @@ pub mod tauri_adapters {
         channel_id: String,
         message_id: String,
         rendered_at_ms: u64,
+        intersection_ratio_bp: Option<u16>,
     ) -> Nt98Result<ViewportRenderReceipt> {
-        direct::acknowledge_viewport_render(&state, channel_id, message_id, rendered_at_ms)
+        direct::acknowledge_viewport_render(
+            &state,
+            channel_id,
+            message_id,
+            rendered_at_ms,
+            intersection_ratio_bp,
+        )
     }
 
     #[tauri::command]
@@ -1440,8 +2028,10 @@ pub mod tauri_adapters {
     }
 
     #[tauri::command]
-    pub fn get_platform_media_capabilities() -> Nt98Result<PlatformMediaCapabilities> {
-        direct::get_platform_media_capabilities()
+    pub async fn get_platform_media_capabilities() -> Nt98Result<PlatformMediaCapabilities> {
+        tauri::async_runtime::spawn_blocking(direct::get_platform_media_capabilities)
+            .await
+            .map_err(|e| crate::error::Nt98Error::Io(format!("Media probe task panicked: {e}")))?
     }
 
     #[tauri::command]
@@ -1458,12 +2048,17 @@ pub mod tauri_adapters {
     }
 
     #[tauri::command]
-    pub fn start_ephemeral_p2p_offer(
-        state: State<'_, Nt98AppState>,
+    pub async fn start_ephemeral_p2p_offer(
+        app_handle: AppHandle,
         channel_id: String,
         os_source_path: String,
     ) -> Nt98Result<EphemeralTransferDescriptor> {
-        direct::start_ephemeral_p2p_offer(&state, channel_id, os_source_path)
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app_handle.state::<Nt98AppState>();
+            direct::start_ephemeral_p2p_offer(&state, channel_id, os_source_path)
+        })
+        .await
+        .map_err(|e| crate::error::Nt98Error::P2pTransfer(format!("P2P offer task panicked: {e}")))?
     }
 
     #[tauri::command]
@@ -1483,24 +2078,42 @@ pub mod tauri_adapters {
     }
 
     #[tauri::command]
-    pub fn check_app_update(current_version: Option<String>) -> Nt98Result<AppUpdateCheckResult> {
-        direct::check_app_update(current_version)
+    pub async fn check_app_update(current_version: Option<String>) -> Nt98Result<AppUpdateCheckResult> {
+        tauri::async_runtime::spawn_blocking(move || direct::check_app_update(current_version))
+            .await
+            .map_err(|e| crate::error::Nt98Error::Io(format!("Update check task panicked: {e}")))?
     }
 
     #[tauri::command]
-    pub fn download_and_install_update(
+    pub async fn download_and_install_update(
+        app_handle: AppHandle,
         asset_url: String,
         asset_name: String,
         expected_sha256: Option<String>,
     ) -> Nt98Result<UpdateInstallResult> {
-        direct::download_and_install_update(asset_url, asset_name, expected_sha256)
+        let cache_dir = app_handle.path().app_cache_dir().ok();
+        tauri::async_runtime::spawn_blocking(move || {
+            direct::download_and_install_update_in_dir(
+                asset_url,
+                asset_name,
+                expected_sha256,
+                cache_dir,
+            )
+        })
+        .await
+        .map_err(|e| crate::error::Nt98Error::Io(format!("Updater download task panicked: {e}")))?
     }
 
     #[tauri::command]
-    pub fn one_click_setup_local_relay(
-        state: State<'_, Nt98AppState>,
+    pub async fn one_click_setup_local_relay(
+        app_handle: AppHandle,
     ) -> Nt98Result<LocalRelaySetupStatus> {
-        direct::one_click_setup_local_relay(&state)
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app_handle.state::<Nt98AppState>();
+            direct::one_click_setup_local_relay(&state)
+        })
+        .await
+        .map_err(|e| crate::error::Nt98Error::Io(format!("Local relay setup task panicked: {e}")))?
     }
 
     #[tauri::command]
@@ -1521,61 +2134,104 @@ pub mod tauri_adapters {
     }
 
     #[tauri::command]
-    pub fn set_relay_connection_state(
-        state: State<'_, Nt98AppState>,
+    pub async fn set_relay_connection_state(
+        app_handle: AppHandle,
         connected: bool,
     ) -> Nt98Result<RuntimeTelemetryDto> {
-        direct::set_relay_connection_state(&state, connected)
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app_handle.state::<Nt98AppState>();
+            direct::set_relay_connection_state(&state, connected)
+        })
+        .await
+        .map_err(|e| crate::error::Nt98Error::Io(format!("Relay state task panicked: {e}")))?
     }
 
     #[tauri::command]
-    pub fn p2p_open_download_target(
-        state: State<'_, Nt98AppState>,
+    pub async fn p2p_open_download_target(
+        app_handle: AppHandle,
         transfer_id: String,
         file_name: String,
         total_bytes: Option<u64>,
         dest_path: Option<String>,
     ) -> Nt98Result<P2pDownloadTargetDto> {
-        direct::p2p_open_download_target(&state, transfer_id, file_name, total_bytes, dest_path)
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app_handle.state::<Nt98AppState>();
+            direct::p2p_open_download_target(&state, transfer_id, file_name, total_bytes, dest_path)
+        })
+        .await
+        .map_err(|e| crate::error::Nt98Error::P2pTransfer(format!("P2P open task panicked: {e}")))?
     }
 
     #[tauri::command]
-    pub fn p2p_write_download_chunk(
-        state: State<'_, Nt98AppState>,
+    pub async fn p2p_write_download_chunk(
+        app_handle: AppHandle,
         transfer_id: String,
         offset: u64,
         chunk_b64: Option<String>,
         chunk_bytes: Option<Vec<u8>>,
     ) -> Nt98Result<P2pDownloadChunkResultDto> {
-        direct::p2p_write_download_chunk(&state, transfer_id, offset, chunk_b64, chunk_bytes)
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app_handle.state::<Nt98AppState>();
+            direct::p2p_write_download_chunk(&state, transfer_id, offset, chunk_b64, chunk_bytes)
+        })
+        .await
+        .map_err(|e| crate::error::Nt98Error::P2pTransfer(format!("P2P write task panicked: {e}")))?
     }
 
     #[tauri::command]
-    pub fn p2p_finish_download(
-        state: State<'_, Nt98AppState>,
+    pub async fn p2p_finish_download(
+        app_handle: AppHandle,
         transfer_id: String,
         abort: Option<bool>,
     ) -> Nt98Result<P2pDownloadFinishDto> {
-        direct::p2p_finish_download(&state, transfer_id, abort)
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app_handle.state::<Nt98AppState>();
+            direct::p2p_finish_download(&state, transfer_id, abort)
+        })
+        .await
+        .map_err(|e| crate::error::Nt98Error::P2pTransfer(format!("P2P finish task panicked: {e}")))?
     }
 
     #[tauri::command]
-    pub fn read_native_identity_vault(app_handle: AppHandle) -> Nt98Result<Option<String>> {
-        let Ok(app_dir) = app_handle.path().app_data_dir() else {
-            return Ok(None);
-        };
-        direct::read_native_identity_vault_from_dir(&app_dir.join("vault"))
+    pub async fn read_native_identity_vault(app_handle: AppHandle) -> Nt98Result<Option<String>> {
+        tauri::async_runtime::spawn_blocking(move || {
+            let Ok(app_dir) = app_handle.path().app_data_dir() else {
+                return Ok(None);
+            };
+            let vault_opt = direct::read_native_identity_vault_from_dir(&app_dir.join("vault"))?;
+            if let Some(ref plain) = vault_opt {
+                if let Some(state) = app_handle.try_state::<Nt98AppState>() {
+                    let _ = state
+                        .keystore
+                        .lock()
+                        .seal_blob("native-identity-vault-v1", plain.as_bytes());
+                }
+            }
+            Ok(vault_opt)
+        })
+        .await
+        .map_err(|e| crate::error::Nt98Error::Io(format!("Vault read task panicked: {e}")))?
     }
 
     #[tauri::command]
-    pub fn write_native_identity_vault(
+    pub async fn write_native_identity_vault(
         app_handle: AppHandle,
         payload_json: String,
     ) -> Nt98Result<bool> {
-        let app_dir = app_handle.path().app_data_dir().map_err(|e| {
-            crate::error::Nt98Error::Io(format!("app_data_dir unavailable: {e}"))
-        })?;
-        direct::write_native_identity_vault_to_dir(&app_dir.join("vault"), &payload_json)
+        tauri::async_runtime::spawn_blocking(move || {
+            let app_dir = app_handle.path().app_data_dir().map_err(|e| {
+                crate::error::Nt98Error::Io(format!("app_data_dir unavailable: {e}"))
+            })?;
+            if let Some(state) = app_handle.try_state::<Nt98AppState>() {
+                let _ = state
+                    .keystore
+                    .lock()
+                    .seal_blob("native-identity-vault-v1", payload_json.as_bytes());
+            }
+            direct::write_native_identity_vault_to_dir(&app_dir.join("vault"), &payload_json)
+        })
+        .await
+        .map_err(|e| crate::error::Nt98Error::Io(format!("Vault write task panicked: {e}")))?
     }
 
     #[tauri::command]
@@ -1595,10 +2251,16 @@ pub mod tauri_adapters {
             let Some(win) = app_handle.get_webview_window(label) else {
                 return Ok(false);
             };
-            let _ = win.set_ignore_cursor_events(ignore);
-            let _ = win.set_always_on_top(always_on_top.unwrap_or(ignore));
+            win.set_ignore_cursor_events(ignore).map_err(|e| {
+                crate::error::Nt98Error::Io(format!("set_ignore_cursor_events failed: {e}"))
+            })?;
+            win.set_always_on_top(always_on_top.unwrap_or(ignore)).map_err(|e| {
+                crate::error::Nt98Error::Io(format!("set_always_on_top failed: {e}"))
+            })?;
             #[cfg(target_os = "macos")]
-            let _ = win.set_visible_on_all_workspaces(ignore);
+            win.set_visible_on_all_workspaces(ignore).map_err(|e| {
+                crate::error::Nt98Error::Io(format!("set_visible_on_all_workspaces failed: {e}"))
+            })?;
             return Ok(true);
         }
         #[cfg(target_os = "android")]
@@ -1641,12 +2303,20 @@ mod tests {
     fn message_epoch_keystroke_receipt_flow() {
         let st = Nt98AppState::new().unwrap();
         let ch = "general-console".to_string();
-        send_keystroke_datagram(&st, ch.clone(), "hel".into(), 3, false, false).unwrap();
+        let dg = send_keystroke_datagram(&st, ch.clone(), "hel".into(), 3, false, false).unwrap();
+        assert!(dg.wire_datagram_b64.as_deref().map(|s| !s.is_empty()).unwrap_or(false));
         let m = commit_encrypted_message(&st, ch.clone(), "hello".into()).unwrap();
         assert_eq!(m.plaintext, "hello");
+        assert!(m.sealed_frame_b64.as_deref().map(|s| !s.is_empty()).unwrap_or(false));
+        assert!(m.ciphertext_hex.as_deref().map(|s| !s.is_empty()).unwrap_or(false));
+        assert!(m.signature_hex.as_deref().map(|s| !s.is_empty()).unwrap_or(false));
         let e = rotate_channel_mls_epoch(&st, ch.clone()).unwrap();
         assert!(e >= m.mls_epoch);
-        let _ = acknowledge_viewport_render(&st, ch, m.message_id, 1);
+        // Fail closed when visibility ratio is absent or < 8500bp.
+        assert!(acknowledge_viewport_render(&st, ch.clone(), m.message_id.clone(), 1, None).is_err());
+        assert!(acknowledge_viewport_render(&st, ch.clone(), m.message_id.clone(), 1, Some(8499)).is_err());
+        let receipt = acknowledge_viewport_render(&st, ch, m.message_id, 1, Some(8500)).unwrap();
+        assert!(receipt.display_badge.starts_with("✓ "));
     }
 
     #[test]
@@ -1663,10 +2333,33 @@ mod tests {
         let _ = abort_ephemeral_p2p_transfer(&st, "nonexistent".into());
         let _ = start_ephemeral_p2p_offer(&st, "general-console".into(), "/nonexistent/nt98".into());
 
-        // Test zero-Blob direct positional P2P download commands with out-of-order byte offsets.
+        // Test zero-Blob direct positional P2P download commands confined strictly to AGORA98 downloads dir.
         let tmp_dir = std::env::temp_dir().join(format!("nt98-p2p-dl-test-{}", std::process::id()));
+        let outside_dir = std::env::temp_dir().join(format!("nt98-p2p-outside-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::env::set_var("AGORA98_DOWNLOAD_DIR", &tmp_dir);
+
+        // Paths escaping the confined downloads dir MUST be rejected.
+        let escaped = outside_dir.join("arbitrary_overwrite.txt");
+        assert!(p2p_open_download_target(
+            &st,
+            "xfer-escape".into(),
+            "safe.bin".into(),
+            Some(10),
+            Some(escaped.display().to_string()),
+        )
+        .is_err());
+        assert!(p2p_open_download_target(
+            &st,
+            "xfer-trav".into(),
+            "safe.bin".into(),
+            Some(10),
+            Some("../escape.bin".into()),
+        )
+        .is_err());
 
         let explicit_file = tmp_dir.join("out_of_order_capture.bin");
         let target = p2p_open_download_target(
@@ -1701,14 +2394,38 @@ mod tests {
         .unwrap();
         assert_eq!(w1.written_bytes, 10);
 
+        // Retry chunk 0: unique written_bytes MUST stay 10 (never inflated by retries).
+        let w1_retry = p2p_write_download_chunk(
+            &st,
+            "xfer-pos-1".into(),
+            0,
+            None,
+            Some(b"HELLO".to_vec()),
+        )
+        .unwrap();
+        assert_eq!(w1_retry.written_bytes, 10);
+
         let done = p2p_finish_download(&st, "xfer-pos-1".into(), Some(false)).unwrap();
         assert!(!done.aborted);
         assert_eq!(done.total_written_bytes, 10);
-        assert_eq!(std::fs::read(&explicit_file).unwrap(), b"HELLOWORLD");
+        assert_eq!(std::fs::read(&target.dest_path).unwrap(), b"HELLOWORLD");
+
+        // Collision-safe naming: opening same target name chooses a non-overwriting sibling path.
+        let target_dup = p2p_open_download_target(
+            &st,
+            "xfer-pos-dup".into(),
+            "out_of_order_capture.bin".into(),
+            Some(4),
+            Some(explicit_file.display().to_string()),
+        )
+        .unwrap();
+        assert_ne!(target_dup.dest_path, target.dest_path);
+        assert!(target_dup.dest_path.contains("out_of_order_capture (1).bin"));
+        let _ = p2p_finish_download(&st, "xfer-pos-dup".into(), Some(true)).unwrap();
 
         // Verify abort unlinks partial file cleanly.
         let aborted_file = tmp_dir.join("partial_abort.bin");
-        p2p_open_download_target(
+        let ab_target = p2p_open_download_target(
             &st,
             "xfer-abort-2".into(),
             "partial_abort.bin".into(),
@@ -1716,12 +2433,14 @@ mod tests {
             Some(aborted_file.display().to_string()),
         )
         .unwrap();
-        assert!(aborted_file.exists());
+        assert!(std::path::Path::new(&ab_target.dest_path).exists());
         let ab = p2p_finish_download(&st, "xfer-abort-2".into(), Some(true)).unwrap();
         assert!(ab.aborted);
-        assert!(!aborted_file.exists());
+        assert!(!std::path::Path::new(&ab_target.dest_path).exists());
 
+        std::env::remove_var("AGORA98_DOWNLOAD_DIR");
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
     }
 
     #[test]
@@ -1731,6 +2450,10 @@ mod tests {
         assert_eq!(compare_semver("0.3.1", "0.3.0"), 1);
         assert_eq!(compare_semver("v0.3.0", "0.3.0"), 0);
         assert_eq!(compare_semver("0.2.9", "0.3.0"), -1);
+        assert_eq!(compare_semver("0.5.4-rc.1", "0.5.4"), -1);
+        assert_eq!(compare_semver("0.5.4", "0.5.4-rc.1"), 1);
+        assert_eq!(compare_semver("0.5.4-rc.2", "0.5.4-rc.1"), 1);
+        assert_eq!(compare_semver("0.5.4-alpha", "0.5.4-beta"), -1);
 
         let hash = "a".repeat(64);
         let text = format!("# checksums\n{hash}  AGORA98_0.3.0_macos_aarch64.dmg\n{hash} *./dist/AGORA98_0.3.0_windows_x64-setup.exe\n");
@@ -1754,10 +2477,11 @@ mod tests {
         assert!(json.get("updateAvailable").is_some());
         assert!(json.get("platformLabel").is_some());
 
+        let valid_sha = "b".repeat(64);
         let bad_url = download_and_install_update(
             "https://evil.example.com/payload.exe".into(),
             "payload.exe".into(),
-            None,
+            Some(valid_sha.clone()),
         )
         .unwrap();
         assert!(!bad_url.ok);
@@ -1767,10 +2491,28 @@ mod tests {
         let bad_name = download_and_install_update(
             "https://github.com/EreaderSparrow/AGORA98/releases/download/v0.3.0/app.dmg".into(),
             "..".into(),
-            None,
+            Some(valid_sha),
         )
         .unwrap();
         assert!(!bad_name.ok);
+
+        // Missing or malformed SHA-256 fails closed even for official URL + valid asset name.
+        let missing_sha = download_and_install_update(
+            "https://github.com/EreaderSparrow/AGORA98/releases/download/v0.3.0/app.dmg".into(),
+            "app.dmg".into(),
+            None,
+        )
+        .unwrap();
+        assert!(!missing_sha.ok);
+        assert!(missing_sha.path_or_action.contains("SHA-256"));
+
+        let short_sha = download_and_install_update(
+            "https://github.com/EreaderSparrow/AGORA98/releases/download/v0.3.0/app.dmg".into(),
+            "app.dmg".into(),
+            Some("deadbeef".into()),
+        )
+        .unwrap();
+        assert!(!short_sha.ok);
     }
 
     #[test]
@@ -1799,14 +2541,20 @@ mod tests {
         assert!(read_native_identity_vault_from_dir(&vault_dir).unwrap().is_none());
 
         assert!(!write_native_identity_vault_to_dir(&vault_dir, "not-json").unwrap());
-        let v1 = r#"{"format":"agora98-identity-backup-v4","profile":{"handle":"alice"}}"#;
+        let v1 = r#"{"format":"agora98-identity-backup-v4","profile":{"handle":"alice","secretSeedHex":"deadbeef0123"}}"#;
         assert!(write_native_identity_vault_to_dir(&vault_dir, v1).unwrap());
+        // Disk file MUST be AEAD-sealed and never contain plaintext secrets.
+        let on_disk = std::fs::read_to_string(vault_dir.join("nt98-identity-vault.v1.json")).unwrap();
+        assert!(on_disk.contains("agora98-sealed-vault-v1"));
+        assert!(!on_disk.contains("deadbeef0123"));
+        assert!(!on_disk.contains("alice"));
+
         assert_eq!(
             read_native_identity_vault_from_dir(&vault_dir).unwrap().as_deref(),
             Some(v1)
         );
 
-        let v2 = r#"{"format":"agora98-identity-backup-v4","profile":{"handle":"alice2"}}"#;
+        let v2 = r#"{"format":"agora98-identity-backup-v4","profile":{"handle":"alice2","secretSeedHex":"cafebabe4567"}}"#;
         assert!(write_native_identity_vault_to_dir(&vault_dir, v2).unwrap());
         assert_eq!(
             read_native_identity_vault_from_dir(&vault_dir).unwrap().as_deref(),
@@ -1819,6 +2567,18 @@ mod tests {
             read_native_identity_vault_from_dir(&vault_dir).unwrap().as_deref(),
             Some(v1)
         );
+
+        // Verify legacy plaintext vault auto-migrates to sealed AEAD on first read.
+        let legacy = r#"{"format":"agora98-identity-backup-v3","secretSeedHex":"legacyplaintext"}"#;
+        std::fs::write(vault_dir.join("nt98-identity-vault.v1.json"), legacy).unwrap();
+        assert_eq!(
+            read_native_identity_vault_from_dir(&vault_dir).unwrap().as_deref(),
+            Some(legacy)
+        );
+        let migrated_disk = std::fs::read_to_string(vault_dir.join("nt98-identity-vault.v1.json")).unwrap();
+        assert!(migrated_disk.contains("agora98-sealed-vault-v1"));
+        assert!(!migrated_disk.contains("legacyplaintext"));
+
         let _ = std::fs::remove_dir_all(&vault_dir);
     }
 

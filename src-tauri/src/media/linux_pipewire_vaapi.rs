@@ -613,11 +613,32 @@ pub struct LinuxHostProbe {
 mod native {
     use super::*;
 
-    /// Linux: presence of a DRM render node implies a VAAPI/Vulkan capable GPU.
+    /// Linux: enumerates `/dev/dri/renderD*` + `/sys/class/drm/renderD*/device/vendor`
+    /// to detect Intel (`0x8086`), AMD (`0x1002`), and NVIDIA (`0x10de`) hardware encoders.
     #[cfg(target_os = "linux")]
     pub fn probe_host() -> LinuxHostProbe {
-        let _has_render_node = std::path::Path::new("/dev/dri/renderD128").exists();
-        default_probe()
+        let mut probe = default_probe();
+        let mut vendors = Vec::new();
+        for idx in 128..136 {
+            let drm_path = format!("/dev/dri/renderD{idx}");
+            if std::path::Path::new(&drm_path).exists() {
+                let vendor_path = format!("/sys/class/drm/renderD{idx}/device/vendor");
+                if let Ok(raw) = std::fs::read_to_string(&vendor_path) {
+                    let v = raw.trim().to_ascii_lowercase();
+                    if v == "0x8086" && !vendors.contains(&LinuxGpuVendor::Intel) {
+                        vendors.push(LinuxGpuVendor::Intel);
+                    } else if v == "0x1002" && !vendors.contains(&LinuxGpuVendor::Amd) {
+                        vendors.push(LinuxGpuVendor::Amd);
+                    } else if v == "0x10de" && !vendors.contains(&LinuxGpuVendor::Nvidia) {
+                        vendors.push(LinuxGpuVendor::Nvidia);
+                    }
+                }
+            }
+        }
+        if !vendors.is_empty() {
+            probe.inventory = vendors;
+        }
+        probe
     }
 
     #[cfg(not(target_os = "linux"))]

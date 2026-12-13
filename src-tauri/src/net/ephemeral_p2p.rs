@@ -31,9 +31,9 @@ use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 
-use chacha20poly1305::{
+use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
-    ChaCha20Poly1305, Key, Nonce,
+    Aes256Gcm, Key, Nonce,
 };
 use hkdf::Hkdf;
 use parking_lot::Mutex;
@@ -148,6 +148,24 @@ impl EphemeralP2pManager {
             swarm_secret,
             DEFAULT_SWARM_SLICE_BYTES,
         )
+    }
+
+    /// Non-blocking wrapper around [`Self::offer_file_zero_copy`] that moves multi-gigabyte
+    /// BLAKE3 Bao manifest hashing onto Tauri's blocking thread pool.
+    #[cfg(feature = "tauri-shell")]
+    pub async fn offer_file_zero_copy_async(
+        self: &Arc<Self>,
+        channel_id: String,
+        os_source_path: String,
+        mls_epoch: u64,
+        swarm_secret: [u8; 32],
+    ) -> crate::error::Nt98Result<EphemeralTransferDescriptor> {
+        let mgr = Arc::clone(self);
+        tauri::async_runtime::spawn_blocking(move || {
+            mgr.offer_file_zero_copy(&channel_id, &os_source_path, mls_epoch, &swarm_secret)
+        })
+        .await
+        .map_err(|e| Nt98Error::P2pTransfer(format!("P2P Bao manifest worker panicked: {e}")))?
     }
 
     /// Variant of [`Self::offer_file_zero_copy`] allowing explicit slice geometry (used by
@@ -313,7 +331,7 @@ impl EphemeralP2pManager {
         let nonce_bytes = chunk_index_nonce_le(chunk_index);
         let aad = build_chunk_aad(transfer_id, chunk_index, &bao_slice_hash);
 
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&chunk_key));
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&chunk_key));
         chunk_key.zeroize();
 
         let ciphertext_and_tag = cipher
@@ -325,7 +343,7 @@ impl EphemeralP2pManager {
                 },
             )
             .map_err(|_| {
-                Nt98Error::Crypto("ChaCha20-Poly1305 P2P chunk encryption failed".to_string())
+                Nt98Error::Crypto("AES-256-GCM P2P chunk encryption failed".to_string())
             })?;
 
         let mut wire_chunk = Vec::with_capacity(BAO_SLICE_HASH_LEN + ciphertext_and_tag.len());
@@ -410,7 +428,7 @@ impl EphemeralP2pManager {
         let nonce_bytes = chunk_index_nonce_le(chunk_index);
         let aad = build_chunk_aad(transfer_id, chunk_index, &wire_bao_hash);
 
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&chunk_key));
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&chunk_key));
         chunk_key.zeroize();
 
         let plaintext = cipher
@@ -423,7 +441,7 @@ impl EphemeralP2pManager {
             )
             .map_err(|_| {
                 Nt98Error::Crypto(format!(
-                    "ChaCha20-Poly1305 P2P chunk authentication failed at chunk {chunk_index}"
+                    "AES-256-GCM P2P chunk authentication failed at chunk {chunk_index}"
                 ))
             })?;
 
@@ -751,7 +769,7 @@ fn derive_transfer_id(
 fn derive_chunk_aead_key(swarm_secret: &[u8; 32], transfer_id: &str) -> Nt98Result<[u8; 32]> {
     let hk = Hkdf::<Sha256>::new(Some(transfer_id.as_bytes()), swarm_secret);
     let mut okm = [0u8; 32];
-    hk.expand(MLS_EXPORTER_P2P_SWARM_V1.as_bytes(), &mut okm)
+    hk.expand(b"nt98-p2p-chunk-v2", &mut okm)
         .map_err(|_| Nt98Error::Crypto("HKDF chunk key derivation failed".to_string()))?;
     Ok(okm)
 }
@@ -769,7 +787,9 @@ fn build_chunk_aad(
     chunk_index: u64,
     bao_slice_hash: &[u8; 32],
 ) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(transfer_id.len() + 8 + 32);
+    const P2P_AAD_PREFIX_V2: &[u8] = b"nt98-p2p-swarm-v2|";
+    let mut aad = Vec::with_capacity(P2P_AAD_PREFIX_V2.len() + transfer_id.len() + 8 + 32);
+    aad.extend_from_slice(P2P_AAD_PREFIX_V2);
     aad.extend_from_slice(transfer_id.as_bytes());
     aad.extend_from_slice(&chunk_index.to_le_bytes());
     aad.extend_from_slice(bao_slice_hash);
@@ -1395,8 +1415,8 @@ pub fn locate_corrupt_bao_group(
         .position(|(a, b)| !constant_time_eq_32(a, b))
 }
 
-/// Seals one swarm slice: `bao_slice_hash (32B) || ChaCha20-Poly1305(ct || tag)` keyed by
-/// `HKDF(nt98-p2p-swarm-v1 secret, transfer_id)` with a `chunk_index` LE nonce.
+/// Seals one swarm slice: `bao_slice_hash (32B) || AES-256-GCM(ct || tag)` keyed by
+/// `HKDF-SHA256(swarm_secret, transfer_id, "nt98-p2p-chunk-v2")` with a `chunk_index` LE nonce.
 pub fn seal_swarm_slice(
     swarm_secret: &[u8; 32],
     transfer_id: &str,
@@ -1407,7 +1427,7 @@ pub fn seal_swarm_slice(
     let mut chunk_key = derive_chunk_aead_key(swarm_secret, transfer_id)?;
     let nonce_bytes = chunk_index_nonce_le(chunk_index);
     let aad = build_chunk_aad(transfer_id, chunk_index, &bao_slice_hash);
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&chunk_key));
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&chunk_key));
     chunk_key.zeroize();
     let sealed = cipher
         .encrypt(
@@ -1417,7 +1437,7 @@ pub fn seal_swarm_slice(
                 aad: &aad,
             },
         )
-        .map_err(|_| Nt98Error::Crypto("ChaCha20-Poly1305 swarm slice seal failed".to_string()))?;
+        .map_err(|_| Nt98Error::Crypto("AES-256-GCM swarm slice seal failed".to_string()))?;
     let mut wire = Vec::with_capacity(BAO_SLICE_HASH_LEN + sealed.len());
     wire.extend_from_slice(&bao_slice_hash);
     wire.extend_from_slice(&sealed);
@@ -1451,7 +1471,7 @@ pub fn open_swarm_slice(
     let mut chunk_key = derive_chunk_aead_key(swarm_secret, transfer_id)?;
     let nonce_bytes = chunk_index_nonce_le(chunk_index);
     let aad = build_chunk_aad(transfer_id, chunk_index, &wire_hash);
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&chunk_key));
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&chunk_key));
     chunk_key.zeroize();
     let plaintext = cipher
         .decrypt(
@@ -1463,7 +1483,7 @@ pub fn open_swarm_slice(
         )
         .map_err(|_| {
             Nt98Error::Crypto(format!(
-                "ChaCha20-Poly1305 P2P chunk authentication failed at chunk {chunk_index}"
+                "AES-256-GCM P2P chunk authentication failed at chunk {chunk_index}"
             ))
         })?;
     if !verify_slice_bao_subtree(&plaintext, &wire_hash) {

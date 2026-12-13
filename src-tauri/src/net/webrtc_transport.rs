@@ -1049,6 +1049,7 @@ pub struct IterationReport {
 
 struct PeerState {
     remote: SocketAddr,
+    session_token: [u8; 16],
     is_sfu: bool,
     ice: IceState,
     dtls_seen: bool,
@@ -1056,6 +1057,11 @@ struct PeerState {
     next_tsn: u32,
     migration: Option<NetworkMigration>,
 }
+
+/// Magic 4-byte prefix (`"NRB1" || token[16]`) for authenticated NAT-rebind datagrams.
+pub const NAT_REBIND_MAGIC: [u8; 4] = *b"NRB1";
+/// STUN vendor attribute (`0x8098`, length `16`) carrying a peer's 16-byte `session_token`.
+pub const STUN_ATTR_NT98_SESSION_TOKEN: [u8; 4] = [0x80, 0x98, 0x00, 0x10];
 
 /// Single-thread, Sans-I/O WebRTC transport driver.
 ///
@@ -1065,6 +1071,7 @@ pub struct Str0mSansIoTransport {
     topology: TopologyController,
     peers: HashMap<PeerId, PeerState>,
     addr_index: HashMap<SocketAddr, PeerId>,
+    token_index: HashMap<[u8; 16], PeerId>,
     rx: UdpBatchQueue,
     tx: UdpBatchQueue,
     events: VecDeque<TransportEvent>,
@@ -1083,6 +1090,7 @@ impl Str0mSansIoTransport {
             topology: TopologyController::new(),
             peers: HashMap::new(),
             addr_index: HashMap::new(),
+            token_index: HashMap::new(),
             rx: UdpBatchQueue::new(),
             tx: UdpBatchQueue::new(),
             events: VecDeque::new(),
@@ -1128,11 +1136,17 @@ impl Str0mSansIoTransport {
     }
 
     pub fn add_peer(&mut self, id: PeerId, remote: SocketAddr, is_sfu: bool, now_ms: u64, path: NetworkPath) {
+        let mut session_token = [0u8; 16];
+        session_token[..4].copy_from_slice(&id.0.to_be_bytes());
+        session_token[8..16].copy_from_slice(&self.probe_seed.wrapping_add(now_ms).to_be_bytes());
+        self.probe_seed = self.probe_seed.wrapping_add(1);
         self.addr_index.insert(remote, id);
+        self.token_index.insert(session_token, id);
         self.peers.insert(
             id,
             PeerState {
                 remote,
+                session_token,
                 is_sfu,
                 ice: IceState::New,
                 dtls_seen: false,
@@ -1143,9 +1157,23 @@ impl Str0mSansIoTransport {
         );
     }
 
+    /// Assigns an authenticated 16-byte NAT-rebind session token to `id`.
+    pub fn set_peer_session_token(&mut self, id: PeerId, token: [u8; 16]) {
+        if let Some(peer) = self.peers.get_mut(&id) {
+            self.token_index.remove(&peer.session_token);
+            peer.session_token = token;
+            self.token_index.insert(token, id);
+        }
+    }
+
+    pub fn peer_session_token(&self, id: PeerId) -> Option<[u8; 16]> {
+        self.peers.get(&id).map(|p| p.session_token)
+    }
+
     pub fn remove_peer(&mut self, id: PeerId) {
         if let Some(p) = self.peers.remove(&id) {
             self.addr_index.remove(&p.remote);
+            self.token_index.remove(&p.session_token);
         }
     }
 
@@ -1284,12 +1312,48 @@ impl Str0mSansIoTransport {
         Ok(sent)
     }
 
+    fn resolve_or_rebind_peer(&mut self, src: SocketAddr, bytes: &[u8]) -> Option<(PeerId, bool)> {
+        if let Some(&peer_id) = self.addr_index.get(&src) {
+            return Some((peer_id, false));
+        }
+        let token: Option<[u8; 16]> = if bytes.len() == 20 && bytes[..4] == NAT_REBIND_MAGIC {
+            let mut t = [0u8; 16];
+            t.copy_from_slice(&bytes[4..20]);
+            Some(t)
+        } else if bytes.len() >= 40
+            && parse_stun_binding(bytes).is_some()
+            && bytes[20..24] == STUN_ATTR_NT98_SESSION_TOKEN
+        {
+            let mut t = [0u8; 16];
+            t.copy_from_slice(&bytes[24..40]);
+            Some(t)
+        } else {
+            None
+        };
+        let tok = token?;
+        let peer_id = *self.token_index.get(&tok)?;
+        if let Some(peer) = self.peers.get_mut(&peer_id) {
+            self.addr_index.remove(&peer.remote);
+            peer.remote = src;
+            self.addr_index.insert(src, peer_id);
+            Some((peer_id, bytes.len() == 20 && bytes[..4] == NAT_REBIND_MAGIC))
+        } else {
+            None
+        }
+    }
+
     fn handle_datagram(&mut self, now_ms: u64, src: SocketAddr, bytes: &mut [u8]) {
-        let Some(&peer_id) = self.addr_index.get(&src) else {
-            // After a remote NAT rebind the source is unknown until ICE re-validates: drop.
+        let Some((peer_id, pure_rebind_control)) = self.resolve_or_rebind_peer(src, bytes) else {
+            // Unauthenticated source IP/port without valid session token: drop.
             self.stats.unknown_source_drops += 1;
             return;
         };
+        if pure_rebind_control {
+            if let Some(peer) = self.peers.get_mut(&peer_id) {
+                peer.last_rx_ms = now_ms;
+            }
+            return;
+        }
         let Some(first) = bytes.first().copied() else { return };
         let class = classify_packet(first);
         let mut new_ice: Option<IceState> = None;
@@ -1716,5 +1780,38 @@ mod tests {
         assert_eq!(b_io.recv_batch(&mut rq).unwrap(), 64);
         assert_eq!(b_io.syscalls(), 1);
         assert_eq!(rq.get(63).unwrap().bytes(), &[63u8; 100]);
+    }
+
+    #[test]
+    fn nat_rebind_via_authenticated_session_token_succeeds_while_spoofed_drops() {
+        let mut tr = Str0mSansIoTransport::new(None);
+        let old_addr: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+        let new_addr: SocketAddr = "203.0.113.77:51234".parse().unwrap();
+        let path = NetworkPath {
+            kind: PathKind::WiFi,
+            local: "192.168.1.5:50000".parse().unwrap(),
+        };
+        let pid = PeerId(1);
+        tr.add_peer(pid, old_addr, false, 100, path);
+        let token = [0x98u8; 16];
+        tr.set_peer_session_token(pid, token);
+
+        // Unauthenticated packet from new_addr drops.
+        tr.handle_datagram(110, new_addr, &mut [0x80, 0x60, 0, 1]);
+        assert_eq!(tr.stats().unknown_source_drops, 1);
+
+        // Authenticated STUN Binding Request carrying NT98 session token rebinds peer 1.
+        let mut stun_rebind = Vec::with_capacity(40);
+        stun_rebind.extend_from_slice(&encode_stun_binding(STUN_BINDING_REQUEST, &[7u8; 12]));
+        stun_rebind.extend_from_slice(&STUN_ATTR_NT98_SESSION_TOKEN);
+        stun_rebind.extend_from_slice(&token);
+        tr.handle_datagram(120, new_addr, &mut stun_rebind);
+        assert_eq!(tr.stats().unknown_source_drops, 1);
+        assert_eq!(tr.peer_ice_state(pid), Some(IceState::Connected));
+
+        // Subsequent RTP from new_addr now arrives cleanly without unknown_source_drops.
+        tr.handle_datagram(130, new_addr, &mut [0x80, 0x60, 0, 2, 0, 0, 0, 1]);
+        assert_eq!(tr.stats().rtp_rx, 1);
+        assert_eq!(tr.stats().unknown_source_drops, 1);
     }
 }

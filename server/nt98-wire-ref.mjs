@@ -306,6 +306,90 @@ export class SframeEpochRing {
   }
 }
 
+export const SFRAME_OLD_EPOCH_TTL_MS = 2500;
+function encodeRfc9605Field(val) {
+  let n = BigInt(val);
+  if (n < 8n) return { ext: false, small: Number(n), bytes: Buffer.alloc(0) };
+  const out = [];
+  while (n > 0n) { out.unshift(Number(n & 0xffn)); n >>= 8n; }
+  return { ext: true, small: out.length - 1, bytes: Buffer.from(out) };
+}
+function decodeRfc9605Header(buf) {
+  if (!buf.length) throw new Error('SFrame header empty');
+  const cfg = buf[0];
+  const x = (cfg & 0x80) !== 0; const k = (cfg >> 4) & 0x07;
+  const y = (cfg & 0x08) !== 0; const c = cfg & 0x07;
+  let off = 1;
+  let kid = BigInt(k);
+  if (x) {
+    const len = k + 1; if (buf.length < off + len) throw new Error('SFrame KID truncated');
+    kid = 0n; for (let i = 0; i < len; i++) kid = (kid << 8n) | BigInt(buf[off + i]);
+    off += len;
+  }
+  let ctr = BigInt(c);
+  if (y) {
+    const len = c + 1; if (buf.length < off + len) throw new Error('SFrame CTR truncated');
+    ctr = 0n; for (let i = 0; i < len; i++) ctr = (ctr << 8n) | BigInt(buf[off + i]);
+    off += len;
+  }
+  return { kid, ctr, headerLen: off };
+}
+export class SframeRfc9605Ring {
+  constructor(ttlMs = SFRAME_OLD_EPOCH_TTL_MS) { this.slots = []; this.ttlMs = ttlMs; }
+  evictExpired(now = Date.now()) {
+    for (let i = 1; i < this.slots.length; i++) {
+      const s = this.slots[i];
+      if (s && s.supersededAt !== null && now - s.supersededAt > this.ttlMs) { s.base.fill(0); this.slots[i] = null; }
+    }
+    this.slots = this.slots.filter(Boolean);
+  }
+  install(epoch, base, now = Date.now()) {
+    this.evictExpired(now);
+    const existing = this.slots.find((s) => s.epoch === epoch);
+    if (existing) { existing.base = Buffer.from(base); return; }
+    if (this.slots[0] && this.slots[0].supersededAt === null) this.slots[0].supersededAt = now;
+    this.slots.unshift({ epoch, base: Buffer.from(base), supersededAt: null });
+    while (this.slots.length > SFRAME_RING_SIZE) {
+      const dropped = this.slots.pop();
+      dropped?.base?.fill(0);
+    }
+  }
+  _keys(base, kid) {
+    const kb = Buffer.alloc(8); kb.writeBigUInt64BE(BigInt(kid), 0);
+    const m = Buffer.from(hkdfSync('sha256', base, Buffer.alloc(0), Buffer.concat([Buffer.from('nt98-sframe-v1'), kb]), 28));
+    return { key: m.subarray(0, 16), salt: m.subarray(16, 28) };
+  }
+  static encodeHeader(kid, ctr) {
+    const kf = encodeRfc9605Field(kid); const cf = encodeRfc9605Field(ctr);
+    const cfg = ((kf.ext ? 1 : 0) << 7) | (kf.small << 4) | ((cf.ext ? 1 : 0) << 3) | cf.small;
+    return Buffer.concat([Buffer.from([cfg]), kf.bytes, cf.bytes]);
+  }
+  encrypt(epoch, leaf, ctr, payload, metadataAad = Buffer.alloc(0)) {
+    const slot = this.slots.find((s) => s.epoch === epoch);
+    if (!slot) throw new SframeEpochEvicted(epoch);
+    const kid = (BigInt(leaf) << 8n) | BigInt(epoch & 0xff);
+    const hdr = SframeRfc9605Ring.encodeHeader(kid, ctr);
+    const { key, salt } = this._keys(slot.base, kid);
+    const nonce = Buffer.from(salt); const c8 = be64(ctr); for (let i = 0; i < 8; i++) nonce[4 + i] ^= c8[i];
+    const c = createCipheriv('aes-128-gcm', key, nonce, { authTagLength: 16 });
+    c.setAAD(Buffer.concat([metadataAad, hdr]));
+    return Buffer.concat([hdr, c.update(payload), c.final(), c.getAuthTag()]);
+  }
+  decrypt(frame, metadataAad = Buffer.alloc(0), now = Date.now()) {
+    this.evictExpired(now);
+    const { kid, ctr, headerLen } = decodeRfc9605Header(frame);
+    const epochTag = Number(kid & 0xffn);
+    const slot = this.slots.find((s) => (s.epoch & 0xff) === epochTag);
+    if (!slot) throw new SframeEpochEvicted(epochTag);
+    const { key, salt } = this._keys(slot.base, kid);
+    const nonce = Buffer.from(salt); const c8 = be64(ctr); for (let i = 0; i < 8; i++) nonce[4 + i] ^= c8[i];
+    const d = createDecipheriv('aes-128-gcm', key, nonce, { authTagLength: 16 });
+    d.setAAD(Buffer.concat([metadataAad, frame.subarray(0, headerLen)]));
+    d.setAuthTag(frame.subarray(frame.length - 16));
+    return Buffer.concat([d.update(frame.subarray(headerLen, frame.length - 16)), d.final()]);
+  }
+}
+
 // ───────────────── ViewportRenderReceiptV1 (single ✓) ─────────────────
 export const MIN_VIEWPORT_INTERSECTION = 0.85;
 /** 3 predicates: (1) plaintext_ready, (2) !tray/webview suspended && visible, (3) IntersectionObserver ratio >= 0.85. */
@@ -367,6 +451,30 @@ export function openP2pChunk(key, index, sealed) {
   const d = createDecipheriv('chacha20-poly1305', key, chunkNonce(index), { authTagLength: 16 });
   d.setAuthTag(sealed.subarray(sealed.length - 16));
   return Buffer.concat([d.update(sealed.subarray(0, sealed.length - 16)), d.final()]);
+}
+export const p2pChunkKeyV2 = (swarmSecret, transferId) =>
+  Buffer.from(hkdfSync('sha256', swarmSecret, Buffer.from(transferId), Buffer.from('nt98-p2p-chunk-v2'), 32));
+function buildP2pChunkAadV2(transferId, index, leafHashBytes) {
+  const idxBuf = Buffer.alloc(8);
+  idxBuf.writeBigUInt64LE(BigInt(index), 0);
+  return Buffer.concat([Buffer.from('nt98-p2p-swarm-v2|'), Buffer.from(transferId), idxBuf, leafHashBytes]);
+}
+export function sealP2pChunkV2(swarmSecret, transferId, index, plain, sliceHashBytes = null) {
+  const key = p2pChunkKeyV2(swarmSecret, transferId);
+  const hashBytes = sliceHashBytes ?? sha256(plain);
+  const aad = buildP2pChunkAadV2(transferId, index, hashBytes);
+  const c = createCipheriv('aes-256-gcm', key, chunkNonce(index), { authTagLength: 16 });
+  c.setAAD(aad);
+  return Buffer.concat([hashBytes, c.update(plain), c.final(), c.getAuthTag()]);
+}
+export function openP2pChunkV2(swarmSecret, transferId, index, wire) {
+  const hashBytes = wire.subarray(0, 32);
+  const key = p2pChunkKeyV2(swarmSecret, transferId);
+  const aad = buildP2pChunkAadV2(transferId, index, hashBytes);
+  const d = createDecipheriv('aes-256-gcm', key, chunkNonce(index), { authTagLength: 16 });
+  d.setAAD(aad);
+  d.setAuthTag(wire.subarray(wire.length - 16));
+  return { hashBytes, plaintext: Buffer.concat([d.update(wire.subarray(32, wire.length - 16)), d.final()]) };
 }
 
 // ───────────────────── HTTP + SSE live test client ─────────────────────

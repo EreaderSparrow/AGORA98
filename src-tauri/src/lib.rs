@@ -182,6 +182,8 @@ pub fn run() {
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = main_win.set_decorations(true);
                 let _ = main_win.set_title_bar_style(tauri::TitleBarStyle::Overlay);
+                let _ = main_win.set_title("");
+                let _ = main_win.set_shadow(true);
             }
             #[cfg(target_os = "android")]
             let _ = app;

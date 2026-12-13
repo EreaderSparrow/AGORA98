@@ -583,8 +583,37 @@ mod native {
 
     #[cfg(target_os = "windows")]
     pub fn probe_host() -> WindowsHostProbe {
+        #[repr(C)]
+        #[allow(non_snake_case)]
+        struct OsVersionInfoW {
+            dwOSVersionInfoSize: u32,
+            dwMajorVersion: u32,
+            dwMinorVersion: u32,
+            dwBuildNumber: u32,
+            dwPlatformId: u32,
+            szCSDVersion: [u16; 128],
+        }
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn RtlGetVersion(lp_version_information: *mut OsVersionInfoW) -> i32;
+        }
+        let mut info = OsVersionInfoW {
+            dwOSVersionInfoSize: std::mem::size_of::<OsVersionInfoW>() as u32,
+            dwMajorVersion: 0,
+            dwMinorVersion: 0,
+            dwBuildNumber: 0,
+            dwPlatformId: 0,
+            szCSDVersion: [0u16; 128],
+        };
+        let build = unsafe {
+            if RtlGetVersion(&mut info) == 0 && info.dwBuildNumber > 0 {
+                info.dwBuildNumber
+            } else {
+                ASSUMED_WINDOWS_BUILD
+            }
+        };
         WindowsHostProbe {
-            windows_build: ASSUMED_WINDOWS_BUILD,
+            windows_build: build,
             own_pid: std::process::id(),
         }
     }

@@ -38,6 +38,10 @@ pub const MLS_EXPORTER_BLIND_ROUTING_V1: &str = "nt98-blind-route-v1";
 /// required before a recipient client is permitted to sign a [`ViewportRenderReceipt`].
 pub const MIN_VIEWPORT_INTERSECTION_BP: u16 = 8_500;
 
+/// Maximum forward ratchet steps permitted in a single [`decrypt_application_frame_with_epoch_secret`]
+/// call to prevent CPU-exhaustion DoS from crafted `generation` fields.
+pub const MAX_SKIPPED_GENERATIONS: u32 = 64;
+
 /// Supported RFC 9420 MLS CipherSuites in NT98.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(u16)]
@@ -549,15 +553,37 @@ impl MlsEngine {
             Nt98Error::PermissionDenied("GroupContextExtensions Role ACL signature invalid".into())
         })?;
 
-        // 1b. Authenticate the signed `nt98_acl_tree` (0xF998) extension bound in GroupContext.
-        group.acl.verify_signature(&signer_member.verifying_key_bytes)?;
+        // 1b. Authenticate the signed `nt98_acl_tree` (0xF998) extension bound in GroupContext
+        //     against `group.acl.signer_leaf` and enforce monotonic policy versioning.
+        let acl_signer_member = group.leaves.get(&group.acl.signer_leaf).ok_or_else(|| {
+            Nt98Error::PermissionDenied("ACL signer leaf is not in the Ratchet Tree".into())
+        })?;
+        group.acl.verify_signature(&acl_signer_member.verifying_key_bytes)?;
+        if group.acl.policy_version < group.role_policy.policy_version
+            || group.acl.policy_version == 0
+        {
+            return Err(Nt98Error::PermissionDenied(
+                "ACL policy_version regressed behind GroupContext role policy".into(),
+            ));
+        }
 
-        // 2. Check the leaf's capability bitmask.
+        // 2. Check the leaf's capability bitmask and ACL membership binding.
         let member = group.leaves.get(&leaf_index).ok_or_else(|| {
             Nt98Error::PermissionDenied(format!(
                 "Leaf {leaf_index} is not an active member of `{channel_id}`"
             ))
         })?;
+        if let Some(acl_entry) = group.acl.entry(leaf_index) {
+            if acl_entry.role != Self::server_role_of(member.role) {
+                return Err(Nt98Error::PermissionDenied(format!(
+                    "Leaf {leaf_index} role mismatch between RatchetTree and signed ACL"
+                )));
+            }
+        } else {
+            return Err(Nt98Error::PermissionDenied(format!(
+                "Leaf {leaf_index} is absent from signed ACL `{channel_id}`"
+            )));
+        }
         let perms = PermissionFlags::for_role(member.role);
         if !perms.contains(required_flag) {
             return Err(Nt98Error::PermissionDenied(format!(
@@ -949,6 +975,13 @@ impl MlsEngine {
             .verify(&sig_input, &signature)
             .map_err(|_| Nt98Error::Crypto("MLS sender Ed25519 signature verification failed".into()))?;
 
+        if frame.generation > MAX_SKIPPED_GENERATIONS {
+            return Err(Nt98Error::Crypto(format!(
+                "MLS application generation {} exceeds MAX_SKIPPED_GENERATIONS ({MAX_SKIPPED_GENERATIONS})",
+                frame.generation
+            )));
+        }
+
         let mut ratchet = Self::derive_leaf_secret_ratchet(encryption_secret, frame.sender_leaf)?;
         let mut target_key = [0u8; 32];
         let mut target_nonce = [0u8; 12];
@@ -1187,6 +1220,7 @@ impl MlsEngine {
         for idx in sorted_indices {
             if let Some(leaf) = leaves.get(&idx) {
                 hasher.update(&leaf.leaf_index.to_be_bytes());
+                hasher.update(&[leaf.role as u8]);
                 hasher.update(&(leaf.handle.len() as u16).to_be_bytes());
                 hasher.update(leaf.handle.as_bytes());
                 hasher.update(&leaf.verifying_key_bytes);
@@ -1488,5 +1522,52 @@ mod tests {
         let (_, after) = engine.export_keystroke_datagram_key("general").unwrap();
         assert_ne!(before, after);
         assert!(!engine.groups.get("general").unwrap().sender_ratchets.contains_key(&9));
+    }
+
+    #[test]
+    fn test_decrypt_rejects_excessive_generation_skip() {
+        let mut engine = MlsEngine::new(0, "owner").expect("engine init");
+        let mut frame = engine
+            .encrypt_application_message("general", "hello", 1_000)
+            .unwrap();
+        let (epoch_secret, group_ctx, vk) = {
+            let g = engine.groups.get("general").unwrap();
+            (
+                g.schedule.encryption_secret,
+                g.group_context_hash,
+                engine.signing_key.verifying_key(),
+            )
+        };
+        frame.generation = MAX_SKIPPED_GENERATIONS + 1;
+        let err = MlsEngine::decrypt_application_frame_with_epoch_secret(
+            &epoch_secret,
+            &group_ctx,
+            &vk,
+            frame.mls_epoch,
+            &frame,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Nt98Error::Crypto(_)));
+    }
+
+    #[test]
+    fn test_tree_hash_commits_to_leaf_role_and_acl_version_monotonicity() {
+        let mut engine = MlsEngine::new(0, "owner").expect("engine init");
+        engine
+            .add_or_update_member("general", 4, "alice", ChannelRole::Member, [4u8; 32])
+            .unwrap();
+        let before = engine.groups.get("general").unwrap().tree_hash;
+        engine
+            .set_member_role_as("general", 0, 4, ChannelRole::Moderator)
+            .unwrap();
+        let after = engine.groups.get("general").unwrap().tree_hash;
+        assert_ne!(before, after);
+
+        // Regressing ACL policy_version below role_policy.policy_version fails closed.
+        engine.groups.get_mut("general").unwrap().acl.policy_version = 0;
+        assert!(matches!(
+            engine.verify_leaf_permission("general", 0, PermissionFlags::SEND_MESSAGE),
+            Err(Nt98Error::PermissionDenied(_))
+        ));
     }
 }

@@ -55,6 +55,16 @@ impl MasterSecret {
         Self(bytes)
     }
 
+    /// Seals an arbitrary vault payload under a page-scoped HKDF key + fresh 96-bit nonce.
+    pub fn seal_vault_blob(&self, page_id: &str, plaintext: &[u8]) -> Nt98Result<SealedPage> {
+        seal_page(self, page_id, plaintext)
+    }
+
+    /// Authenticates and opens a vault payload sealed with [`MasterSecret::seal_vault_blob`].
+    pub fn open_vault_blob(&self, page_id: &str, page: &SealedPage) -> Nt98Result<Zeroizing<Vec<u8>>> {
+        open_page(self, page_id, page)
+    }
+
     fn page_key(&self, page_id: &str) -> Zeroizing<[u8; 32]> {
         let hk = Hkdf::<Sha256>::new(Some(b"NT98-KEYSTORE-V1"), &self.0);
         let mut out = Zeroizing::new([0u8; 32]);
@@ -359,6 +369,14 @@ impl EncryptedMlsKeystore {
 
     pub fn generate() -> Self {
         Self::new(MasterSecret::generate())
+    }
+
+    pub fn seal_blob(&self, page_id: &str, plaintext: &[u8]) -> Nt98Result<SealedPage> {
+        self.master.seal_vault_blob(page_id, plaintext)
+    }
+
+    pub fn open_blob(&self, page_id: &str, page: &SealedPage) -> Nt98Result<Zeroizing<Vec<u8>>> {
+        self.master.open_vault_blob(page_id, page)
     }
 
     // ---- hierarchy ----------------------------------------------------------

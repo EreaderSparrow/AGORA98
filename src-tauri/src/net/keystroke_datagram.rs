@@ -215,6 +215,8 @@ pub struct KeystrokeTransportStats {
     pub dropped_stale_datagrams: u64,
     pub ordered: bool,
     pub max_retransmits: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_datagram_b64: Option<String>,
 }
 
 /// Composite key `(channel_id, mls_epoch, sender_leaf)` for O(1) monotonic watermark lookup.
@@ -502,6 +504,7 @@ impl KeystrokeDatagramEngine {
             dropped_stale_datagrams: self.dropped_stale_datagrams.load(Ordering::Relaxed),
             ordered: self.transport_config.ordered,
             max_retransmits: self.transport_config.max_retransmits,
+            wire_datagram_b64: None,
         }
     }
 }

@@ -19,6 +19,7 @@
 //! ```
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
@@ -34,6 +35,10 @@ use crate::error::{Nt98Error, Nt98Result};
 /// Number of concurrent MLS epochs retained in the SFrame key ring (`[E, E-1, E-2]`)
 /// to guarantee glitch-free audio/video transitions while an MLS `Commit` propagates.
 pub const SFRAME_EPOCH_RING_SIZE: usize = 3;
+
+/// Maximum retention duration for superseded SFrame epoch slots (`E-1` / `E-2`)
+/// before forward-secrecy zeroization (`2,500 ms`).
+pub const SFRAME_OLD_EPOCH_TTL_MS: u64 = 2_500;
 
 /// Maximum encoded byte length of an RFC 9605 SFrame header (`1 + 8 + 8`).
 pub const MAX_SFRAME_HEADER_LEN: usize = 17;
@@ -288,6 +293,16 @@ struct EpochKeySlot {
     mls_epoch: u64,
     sframe_base_secret: [u8; 32],
     senders: HashMap<u32, SenderKeyState>,
+    installed_at: Instant,
+    superseded_at: Option<Instant>,
+}
+
+impl EpochKeySlot {
+    fn is_expired(&self, now: Instant, ttl: Duration) -> bool {
+        self.superseded_at
+            .map(|ts| now.saturating_duration_since(ts) > ttl)
+            .unwrap_or(false)
+    }
 }
 
 impl Drop for EpochKeySlot {
@@ -342,9 +357,37 @@ impl SFrameContext {
             .collect()
     }
 
+    /// Evicts any superseded (`E-1` / `E-2`) SFrame epoch slots whose `2,500 ms` TTL elapsed.
+    pub fn evict_expired_slots(&mut self) {
+        self.evict_expired_slots_at(Instant::now());
+    }
+
+    fn evict_expired_slots_at(&mut self, now: Instant) {
+        let ttl = Duration::from_millis(SFRAME_OLD_EPOCH_TTL_MS);
+        for slot_opt in self.epoch_ring.iter_mut().skip(1) {
+            if let Some(slot) = slot_opt.as_ref() {
+                if slot.is_expired(now, ttl) {
+                    // Dropping `EpochKeySlot` runs `Zeroize` on `sframe_base_secret` and sender keys.
+                    *slot_opt = None;
+                }
+            }
+        }
+    }
+
     /// Installs an `MLS-Exporter("nt98-sframe-v1", group_context_hash, 32)` base secret
-    /// into `[E, E-1, E-2]`, evicting and zeroizing `E-3` for Forward Secrecy.
+    /// into `[E, E-1, E-2]`, evicting and zeroizing `E-3` (and expired slots) for Forward Secrecy.
     pub fn install_epoch_secret(&mut self, mls_epoch: u64, sframe_base_secret: [u8; 32]) {
+        self.install_epoch_secret_at(mls_epoch, sframe_base_secret, Instant::now());
+    }
+
+    fn install_epoch_secret_at(
+        &mut self,
+        mls_epoch: u64,
+        sframe_base_secret: [u8; 32],
+        now: Instant,
+    ) {
+        self.evict_expired_slots_at(now);
+
         if let Some(existing) = self
             .epoch_ring
             .iter_mut()
@@ -354,18 +397,26 @@ impl SFrameContext {
             existing.sframe_base_secret.zeroize();
             existing.sframe_base_secret = sframe_base_secret;
             existing.senders.clear();
+            existing.installed_at = now;
             return;
         }
 
         // Shift `[E, E-1, E-2]` -> `[new_E, E, E-1]`; dropped `E-2` zeroizes automatically.
         let prev_1 = self.epoch_ring[1].take();
-        let prev_0 = self.epoch_ring[0].take();
+        let mut prev_0 = self.epoch_ring[0].take();
+        if let Some(ref mut slot) = prev_0 {
+            if slot.superseded_at.is_none() {
+                slot.superseded_at = Some(now);
+            }
+        }
         self.epoch_ring[2] = prev_1;
         self.epoch_ring[1] = prev_0;
         self.epoch_ring[0] = Some(EpochKeySlot {
             mls_epoch,
             sframe_base_secret,
             senders: HashMap::new(),
+            installed_at: now,
+            superseded_at: None,
         });
     }
 
@@ -424,6 +475,17 @@ impl SFrameContext {
         metadata_aad: &[u8],
         sframe_packet: &[u8],
     ) -> Nt98Result<(u32, u64, Vec<u8>)> {
+        self.decrypt_frame_at(metadata_aad, sframe_packet, Instant::now())
+    }
+
+    fn decrypt_frame_at(
+        &mut self,
+        metadata_aad: &[u8],
+        sframe_packet: &[u8],
+        now: Instant,
+    ) -> Nt98Result<(u32, u64, Vec<u8>)> {
+        self.evict_expired_slots_at(now);
+
         let (header, hdr_len) = SFrameHeader::decode(sframe_packet)?;
         if sframe_packet.len() < hdr_len + SFRAME_TAG_LEN {
             return Err(Nt98Error::SFrameAuthFailed(
@@ -1075,5 +1137,33 @@ mod soak_and_blindness_tests {
         let stale = late.encrypt_frame(b"x", b"opus").unwrap();
         assert!(rx.decrypt_frame(b"x", &stale).is_err());
         assert!(rx.decrypt_frame(b"x", &frames[3].1).is_ok());
+    }
+
+    #[test]
+    fn test_superseded_epoch_slots_evict_after_2500ms_ttl() {
+        let suite = SFrameCipherSuite::ChaCha20Poly1305Sha256;
+        let mut tx = SFrameContext::new(0, suite);
+        let mut rx = SFrameContext::new(1, suite);
+
+        let t0 = Instant::now();
+        tx.install_epoch_secret_at(1, epoch_secret(1), t0);
+        let pkt_old = tx.encrypt_frame(b"x", b"old-epoch-media").unwrap();
+        tx.install_epoch_secret_at(2, epoch_secret(2), t0 + Duration::from_millis(10));
+        let pkt_new = tx.encrypt_frame(b"x", b"new-epoch-media").unwrap();
+
+        rx.install_epoch_secret_at(1, epoch_secret(1), t0);
+        rx.install_epoch_secret_at(2, epoch_secret(2), t0 + Duration::from_millis(10));
+        // Within 2,500ms grace window, E-1 still decrypts.
+        assert!(rx
+            .decrypt_frame_at(b"x", &pkt_old, t0 + Duration::from_millis(2_000))
+            .is_ok());
+        // After 2,500ms TTL, E-1 is zeroized & evicted; E remains active.
+        assert!(rx
+            .decrypt_frame_at(b"x", &pkt_old, t0 + Duration::from_millis(2_520))
+            .is_err());
+        assert_eq!(rx.active_ring_epochs(), vec![2]);
+        assert!(rx
+            .decrypt_frame_at(b"x", &pkt_new, t0 + Duration::from_millis(2_520))
+            .is_ok());
     }
 }

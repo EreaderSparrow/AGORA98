@@ -34,6 +34,8 @@ export const INSPECT_RING = 64;
 export const MAX_RATE_BUCKETS = 4096;
 const MAX_REPLAY_TAGS = 256;
 const MAX_REPLAY_PER_TAG = 48;
+export const DEFAULT_REPLAY_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_SSE_PENDING_WRITES = 64;
 const REPLAYABLE_KINDS = new Set(['mls_app_msg', 'mls_commit']);
 export const DEFAULT_KEEPALIVE_MS = 15_000;
 export const DEFAULT_RATE_BURST = 300;
@@ -243,6 +245,7 @@ export class Agora98BlindRelayDO {
       DEFAULT_RATE_REFILL_PER_SEC,
     );
     this.keepaliveMs = parsePositiveNumber(opts.keepaliveMs ?? this.env.KEEPALIVE_MS, DEFAULT_KEEPALIVE_MS);
+    this.replayTtlMs = parsePositiveNumber(opts.replayTtlMs ?? this.env.REPLAY_TTL_MS, DEFAULT_REPLAY_TTL_MS);
 
     this.seq = 0;
     this.subscribers = new Set(); // SSE: { tags:Set<string>, client:string, write, close, timer, closed }
@@ -346,6 +349,19 @@ export class Agora98BlindRelayDO {
     const now = Date.now();
     for (const [id, t] of this.transfers) {
       if (now - t.createdAt > TRANSFER_TTL_MS) this.purgeTransfer(id);
+    }
+    this.sweepExpiredReplay(now);
+  }
+
+  sweepExpiredReplay(now = Date.now()) {
+    for (const [tag, bucket] of this.tagReplay) {
+      while (bucket.items.length > 0 && now - bucket.items[0].storedAt > this.replayTtlMs) {
+        bucket.items.shift();
+      }
+      if (bucket.items.length === 0 && now - bucket.lastActive > this.replayTtlMs) {
+        this.tagReplay.delete(tag);
+        this.seenTags.delete(tag);
+      }
     }
   }
 
@@ -554,18 +570,21 @@ export class Agora98BlindRelayDO {
     if (b.kind === 'sframe_media') this.counters.routed_sframe_packets++;
 
     if (REPLAYABLE_KINDS.has(b.kind) && b.no_replay !== true) {
-      let arr = this.tagReplay.get(b.routing_tag_hex);
-      if (arr) {
+      const now = Date.now();
+      this.sweepExpiredReplay(now);
+      let bucket = this.tagReplay.get(b.routing_tag_hex);
+      if (bucket) {
         this.tagReplay.delete(b.routing_tag_hex);
       } else {
-        arr = [];
+        bucket = { lastActive: now, items: [] };
         while (this.tagReplay.size >= MAX_REPLAY_TAGS) {
           this.tagReplay.delete(this.tagReplay.keys().next().value);
         }
       }
-      arr.push(env);
-      if (arr.length > MAX_REPLAY_PER_TAG) arr.shift();
-      this.tagReplay.set(b.routing_tag_hex, arr);
+      bucket.lastActive = now;
+      bucket.items.push({ storedAt: now, env });
+      if (bucket.items.length > MAX_REPLAY_PER_TAG) bucket.items.shift();
+      this.tagReplay.set(b.routing_tag_hex, bucket);
     }
 
     await this.recordAudit(env, payloadBytes.byteLength, payloadBytes);
@@ -684,9 +703,22 @@ export class Agora98BlindRelayDO {
       client,
       closed: false,
       timer: null,
+      pendingWrites: 0,
       write: (text) => {
         if (sub.closed) return;
-        writer.write(textEncoder.encode(text)).catch(() => sub.close());
+        if (sub.pendingWrites >= MAX_SSE_PENDING_WRITES) {
+          sub.close();
+          return;
+        }
+        sub.pendingWrites++;
+        writer
+          .write(textEncoder.encode(text))
+          .then(
+            () => {
+              sub.pendingWrites = Math.max(0, sub.pendingWrites - 1);
+            },
+            () => sub.close(),
+          );
       },
       close: () => {
         if (sub.closed) return;
@@ -706,11 +738,16 @@ export class Agora98BlindRelayDO {
 
     sub.write('event: ready\ndata: {"ok":true}\n\n');
     if (url.searchParams.get('replay') === '1') {
+      const now = Date.now();
+      this.sweepExpiredReplay(now);
       const backlog = [];
       for (const tag of tags) {
-        const list = this.tagReplay.get(tag);
-        if (!list) continue;
-        for (const env of list) {
+        const bucket = this.tagReplay.get(tag);
+        if (!bucket) continue;
+        bucket.lastActive = now;
+        for (const entry of bucket.items) {
+          if (now - entry.storedAt > this.replayTtlMs) continue;
+          const env = entry.env;
           if (env.sender_nonce !== excludeClient && env.seq > sinceSeq) backlog.push(env);
         }
       }
@@ -798,11 +835,16 @@ export class Agora98BlindRelayDO {
     try {
       serverWs.send(JSON.stringify({ event: 'ready', data: { ok: true, hibernation: true } }));
       if (url.searchParams.get('replay') === '1') {
+        const now = Date.now();
+        this.sweepExpiredReplay(now);
         const backlog = [];
         for (const tag of tags) {
-          const list = this.tagReplay.get(tag);
-          if (!list) continue;
-          for (const env of list) {
+          const bucket = this.tagReplay.get(tag);
+          if (!bucket) continue;
+          bucket.lastActive = now;
+          for (const entry of bucket.items) {
+            if (now - entry.storedAt > this.replayTtlMs) continue;
+            const env = entry.env;
             if (env.sender_nonce !== excludeClient && env.seq > sinceSeq) backlog.push(env);
           }
         }

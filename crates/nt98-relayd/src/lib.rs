@@ -60,6 +60,10 @@ pub const MAX_CONNECTIONS: usize = 1024;
 pub const RECENT_RING: usize = 64;
 pub const MAX_REPLAY_TAGS: usize = 256;
 pub const MAX_REPLAY_PER_TAG: usize = 48;
+/// Default Chatmail-style TTL for ephemeral blind replay entries and idle tag pruning (`24h`).
+pub const DEFAULT_REPLAY_TTL_MS: u64 = 86_400_000;
+/// Ephemeral RAM TTL for abandoned P2P chunk transfers (`10 min`).
+pub const P2P_TRANSFER_TTL: Duration = Duration::from_secs(600);
 pub const UDP_MAGIC: u8 = 0x98;
 pub const UDP_OP_SUBSCRIBE: u8 = 0x01;
 pub const UDP_OP_DATA: u8 = 0x02;
@@ -722,9 +726,14 @@ struct StoredChunk {
     bytes: Vec<u8>,
 }
 
+struct TransferBucket {
+    last_touched: Instant,
+    chunks: VecDeque<StoredChunk>,
+}
+
 #[derive(Default)]
 struct P2pInner {
-    transfers: HashMap<String, VecDeque<StoredChunk>>,
+    transfers: HashMap<String, TransferBucket>,
     bytes_used: usize,
 }
 
@@ -742,6 +751,35 @@ impl P2pStore {
         !id.is_empty() && id.len() <= 64 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
     }
 
+    fn sweep_expired_locked(g: &mut P2pInner, now: Instant, ttl: Duration) -> usize {
+        let expired_keys: Vec<String> = g
+            .transfers
+            .iter()
+            .filter_map(|(k, b)| {
+                if now.saturating_duration_since(b.last_touched) > ttl {
+                    Some(k.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut freed = 0usize;
+        for k in expired_keys {
+            if let Some(bucket) = g.transfers.remove(&k) {
+                let b_bytes: usize = bucket.chunks.iter().map(|c| c.bytes.len()).sum();
+                g.bytes_used = g.bytes_used.saturating_sub(b_bytes);
+                freed += b_bytes;
+            }
+        }
+        freed
+    }
+
+    /// Sweeps any P2P transfer inactive longer than `ttl`; returns freed RAM bytes.
+    pub fn sweep_expired(&self, ttl: Duration) -> usize {
+        let mut g = self.inner.lock();
+        Self::sweep_expired_locked(&mut g, Instant::now(), ttl)
+    }
+
     /// Stores a ciphertext chunk, keeping a sliding window of [`MAX_P2P_CHUNKS_PER_TRANSFER`].
     pub fn put(&self, tid: &str, index: u64, total: u64, bao_hash_hex: &str, bytes: Vec<u8>) -> Result<usize, RelayError> {
         if !Self::valid_transfer_id(tid) {
@@ -750,41 +788,50 @@ impl P2pStore {
         if bytes.len() > MAX_P2P_CHUNK_BYTES {
             return Err(RelayError::PayloadTooLarge);
         }
+        let now = Instant::now();
         let mut g = self.inner.lock();
+        Self::sweep_expired_locked(&mut g, now, P2P_TRANSFER_TTL);
         // Replace an existing chunk with the same index.
-        if let Some(q) = g.transfers.get_mut(tid) {
-            if let Some(pos) = q.iter().position(|c| c.index == index) {
-                let old = q.remove(pos).unwrap();
+        if let Some(b) = g.transfers.get_mut(tid) {
+            b.last_touched = now;
+            if let Some(pos) = b.chunks.iter().position(|c| c.index == index) {
+                let old = b.chunks.remove(pos).unwrap();
                 g.bytes_used -= old.bytes.len();
             }
         }
-        while let Some(q) = g.transfers.get_mut(tid) {
-            if q.len() < MAX_P2P_CHUNKS_PER_TRANSFER {
+        while let Some(b) = g.transfers.get_mut(tid) {
+            if b.chunks.len() < MAX_P2P_CHUNKS_PER_TRANSFER {
                 break;
             }
-            let old = q.pop_front().unwrap();
+            let old = b.chunks.pop_front().unwrap();
             g.bytes_used -= old.bytes.len();
         }
         if g.bytes_used + bytes.len() > self.budget {
             return Err(RelayError::CapacityExceeded("P2P_RAM_BUDGET_EXCEEDED"));
         }
         g.bytes_used += bytes.len();
-        let q = g.transfers.entry(tid.to_string()).or_default();
-        q.push_back(StoredChunk { index, total, bao_hash_hex: bao_hash_hex.to_string(), bytes });
-        Ok(q.len())
+        let b = g.transfers.entry(tid.to_string()).or_insert_with(|| TransferBucket {
+            last_touched: now,
+            chunks: VecDeque::new(),
+        });
+        b.last_touched = now;
+        b.chunks.push_back(StoredChunk { index, total, bao_hash_hex: bao_hash_hex.to_string(), bytes });
+        Ok(b.chunks.len())
     }
 
     pub fn get(&self, tid: &str, index: u64) -> Option<(u64, String, Vec<u8>)> {
-        let g = self.inner.lock();
-        g.transfers.get(tid)?.iter().find(|c| c.index == index).map(|c| (c.total, c.bao_hash_hex.clone(), c.bytes.clone()))
+        let mut g = self.inner.lock();
+        let b = g.transfers.get_mut(tid)?;
+        b.last_touched = Instant::now();
+        b.chunks.iter().find(|c| c.index == index).map(|c| (c.total, c.bao_hash_hex.clone(), c.bytes.clone()))
     }
 
     /// Instantly purges every in-RAM chunk of `tid`; returns freed bytes.
     pub fn purge(&self, tid: &str) -> usize {
         let mut g = self.inner.lock();
         match g.transfers.remove(tid) {
-            Some(q) => {
-                let freed: usize = q.iter().map(|c| c.bytes.len()).sum();
+            Some(b) => {
+                let freed: usize = b.chunks.iter().map(|c| c.bytes.len()).sum();
                 g.bytes_used -= freed;
                 freed
             }
@@ -943,6 +990,16 @@ struct UdpSub {
     last_seen: Instant,
 }
 
+struct ReplayEntry {
+    stored_at: Instant,
+    env: BlindEnvelope,
+}
+
+struct TagReplayBucket {
+    last_active: Instant,
+    items: VecDeque<ReplayEntry>,
+}
+
 pub struct Relay {
     pub router: BlindRouter,
     pub sequencer: EpochSequencer,
@@ -952,7 +1009,8 @@ pub struct Relay {
     pub sse_keepalive: Duration,
     pub stats: Stats,
     recent: Mutex<VecDeque<RecentEnvelope>>,
-    tag_replay: Mutex<(VecDeque<RouteTag>, HashMap<RouteTag, VecDeque<BlindEnvelope>>)>,
+    tag_replay: Mutex<(VecDeque<RouteTag>, HashMap<RouteTag, TagReplayBucket>)>,
+    replay_ttl_ms: AtomicU64,
     seq: AtomicU64,
     udp_subs: Mutex<HashMap<RouteTag, Vec<UdpSub>>>,
     started: Instant,
@@ -978,6 +1036,11 @@ impl Relay {
     }
 
     pub fn with_limits(p2p_budget_bytes: usize, rate_burst: u32, rate_per_sec: u32, sse_keepalive: Duration) -> Self {
+        let replay_ttl_ms = std::env::var("NT98_REPLAY_TTL_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_REPLAY_TTL_MS);
         Self {
             router: BlindRouter::new(),
             sequencer: EpochSequencer::new(),
@@ -988,15 +1051,68 @@ impl Relay {
             stats: Stats::default(),
             recent: Mutex::new(VecDeque::with_capacity(RECENT_RING)),
             tag_replay: Mutex::new((VecDeque::new(), HashMap::new())),
+            replay_ttl_ms: AtomicU64::new(replay_ttl_ms),
             seq: AtomicU64::new(0),
             udp_subs: Mutex::new(HashMap::new()),
             started: Instant::now(),
         }
     }
 
-    fn record_replay(&self, tag: RouteTag, env: BlindEnvelope) {
+    /// Configures Chatmail-style ephemeral replay retention TTL in milliseconds.
+    pub fn set_replay_ttl_ms(&self, ttl_ms: u64) {
+        self.replay_ttl_ms.store(ttl_ms.max(1), Ordering::Relaxed);
+    }
+
+    pub fn replay_tag_count(&self) -> usize {
+        self.tag_replay.lock().1.len()
+    }
+
+    fn sweep_replay_locked(
+        order: &mut VecDeque<RouteTag>,
+        map: &mut HashMap<RouteTag, TagReplayBucket>,
+        now: Instant,
+        ttl: Duration,
+    ) -> usize {
+        let mut evicted_tags = 0usize;
+        let tags: Vec<RouteTag> = map.keys().copied().collect();
+        for tag in tags {
+            let remove_bucket = if let Some(bucket) = map.get_mut(&tag) {
+                while let Some(front) = bucket.items.front() {
+                    if now.saturating_duration_since(front.stored_at) > ttl {
+                        bucket.items.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                bucket.items.is_empty() && now.saturating_duration_since(bucket.last_active) > ttl
+            } else {
+                false
+            };
+            if remove_bucket {
+                map.remove(&tag);
+                if let Some(pos) = order.iter().position(|t| *t == tag) {
+                    order.remove(pos);
+                }
+                evicted_tags += 1;
+            }
+        }
+        evicted_tags
+    }
+
+    /// Prunes expired replay items and idle routing tags past `REPLAY_TTL_MS`.
+    pub fn sweep_expired_replay(&self) -> usize {
+        let ttl = Duration::from_millis(self.replay_ttl_ms.load(Ordering::Relaxed));
         let mut g = self.tag_replay.lock();
         let (order, map) = &mut *g;
+        Self::sweep_replay_locked(order, map, Instant::now(), ttl)
+    }
+
+    fn record_replay(&self, tag: RouteTag, env: BlindEnvelope) {
+        let now = Instant::now();
+        let ttl = Duration::from_millis(self.replay_ttl_ms.load(Ordering::Relaxed));
+        let mut g = self.tag_replay.lock();
+        let (order, map) = &mut *g;
+        Self::sweep_replay_locked(order, map, now, ttl);
         if let Some(pos) = order.iter().position(|t| *t == tag) {
             order.remove(pos);
         } else {
@@ -1007,19 +1123,32 @@ impl Relay {
             }
         }
         order.push_back(tag);
-        let q = map.entry(tag).or_default();
-        if q.len() >= MAX_REPLAY_PER_TAG {
-            q.pop_front();
+        let bucket = map.entry(tag).or_insert_with(|| TagReplayBucket {
+            last_active: now,
+            items: VecDeque::new(),
+        });
+        bucket.last_active = now;
+        if bucket.items.len() >= MAX_REPLAY_PER_TAG {
+            bucket.items.pop_front();
         }
-        q.push_back(env);
+        bucket.items.push_back(ReplayEntry { stored_at: now, env });
     }
 
     fn replay_for_tags(&self, tags: &[RouteTag], exclude: &str, since_seq: u64) -> Vec<BlindEnvelope> {
-        let g = self.tag_replay.lock();
+        let now = Instant::now();
+        let ttl = Duration::from_millis(self.replay_ttl_ms.load(Ordering::Relaxed));
+        let mut g = self.tag_replay.lock();
+        let (order, map) = &mut *g;
+        Self::sweep_replay_locked(order, map, now, ttl);
         let mut out = Vec::new();
         for tag in tags {
-            if let Some(list) = g.1.get(tag) {
-                for env in list {
+            if let Some(bucket) = map.get_mut(tag) {
+                bucket.last_active = now;
+                for entry in &bucket.items {
+                    if now.saturating_duration_since(entry.stored_at) > ttl {
+                        continue;
+                    }
+                    let env = &entry.env;
                     let s = env.seq.unwrap_or(0);
                     if env.sender_nonce != exclude && s > since_seq {
                         let mut item = env.clone();
@@ -1413,7 +1542,7 @@ struct CapabilityRegistration {
     capability_key_hex: String,
 }
 
-/// Resident set size in MiB (`/proc/self/statm` on Linux, `ps` elsewhere); `0.0` if unknown.
+/// Resident set size in MiB (`/proc/self/statm` on Linux, `proc_pid_rusage` on macOS); `0.0` if unknown.
 pub fn rss_mb() -> f64 {
     #[cfg(target_os = "linux")]
     {
@@ -1424,16 +1553,37 @@ pub fn rss_mb() -> f64 {
         }
         0.0
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("ps")
-            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .map(|kb| (kb / 1024.0 * 10.0).round() / 10.0)
-            .unwrap_or(0.0)
+        #[repr(C)]
+        #[derive(Default)]
+        struct RusageInfoV0 {
+            ri_uuid: [u8; 16],
+            ri_user_time: u64,
+            ri_system_time: u64,
+            ri_pkg_idle_wkups: u64,
+            ri_interrupt_wkups: u64,
+            ri_pageins: u64,
+            ri_wired_size: u64,
+            ri_resident_size: u64,
+            ri_phys_footprint: u64,
+            ri_proc_start_abstime: u64,
+            ri_proc_exit_abstime: u64,
+        }
+        extern "C" {
+            fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RusageInfoV0) -> i32;
+        }
+        let mut info = RusageInfoV0::default();
+        let rc = unsafe { proc_pid_rusage(std::process::id() as i32, 0, &mut info) };
+        if rc == 0 && info.ri_resident_size > 0 {
+            (info.ri_resident_size as f64 / 1_048_576.0 * 10.0).round() / 10.0
+        } else {
+            0.0
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        0.0
     }
 }
 
@@ -1448,6 +1598,7 @@ struct Request {
     origin: Option<String>,
     forwarded_ip: Option<String>,
     last_event_id: Option<u64>,
+    keep_alive: bool,
     body: Vec<u8>,
 }
 
@@ -1549,6 +1700,8 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, RelayError> {
     let mut rl = lines.next().unwrap_or("").split_whitespace();
     let method = rl.next().ok_or(RelayError::BadRequest("BAD_REQUEST_LINE"))?.to_string();
     let target = rl.next().ok_or(RelayError::BadRequest("BAD_REQUEST_LINE"))?;
+    let http_ver = rl.next().unwrap_or("HTTP/1.1");
+    let mut keep_alive = !http_ver.eq_ignore_ascii_case("HTTP/1.0");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let mut content_length = 0usize;
     let mut origin: Option<String> = None;
@@ -1563,6 +1716,12 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, RelayError> {
                 content_length = v.parse().map_err(|_| RelayError::BadRequest("BAD_CONTENT_LENGTH"))?;
             } else if k.eq_ignore_ascii_case("transfer-encoding") {
                 return Err(RelayError::BadRequest("CHUNKED_UNSUPPORTED"));
+            } else if k.eq_ignore_ascii_case("connection") {
+                if v.eq_ignore_ascii_case("close") {
+                    keep_alive = false;
+                } else if v.eq_ignore_ascii_case("keep-alive") {
+                    keep_alive = true;
+                }
             } else if k.eq_ignore_ascii_case("origin") {
                 origin = Some(v.to_string());
             } else if k.eq_ignore_ascii_case("last-event-id") && !v.is_empty() {
@@ -1604,15 +1763,16 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, RelayError> {
     }
     body.truncate(content_length);
     let forwarded_ip = cf_ip.or(xff_ip).or(xri_ip);
-    Ok(Request { method, path: path.to_string(), query: query.to_string(), origin, forwarded_ip, last_event_id, body })
+    Ok(Request { method, path: path.to_string(), query: query.to_string(), origin, forwarded_ip, last_event_id, keep_alive, body })
 }
 
-async fn write_response(w: &mut (impl AsyncWriteExt + Unpin), code: u16, ctype: &str, origin: Option<&str>, body: &[u8]) -> std::io::Result<()> {
+async fn write_response(w: &mut (impl AsyncWriteExt + Unpin), code: u16, ctype: &str, origin: Option<&str>, keep_alive: bool, body: &[u8]) -> std::io::Result<()> {
     let ao = allow_origin_header(origin);
     let vary = if ao == "*" { "" } else { "Vary: Origin\r\n" };
     let retry_after = if code == 429 { "Retry-After: 1\r\n" } else { "" };
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
     let head = format!(
-        "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: {ao}\r\n{vary}Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, authorization, last-event-id\r\n{retry_after}Connection: close\r\n\r\n",
+        "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: {ao}\r\n{vary}Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, authorization, last-event-id\r\n{retry_after}Connection: {conn_hdr}\r\n\r\n",
         status_text(code),
         body.len()
     );
@@ -1621,8 +1781,8 @@ async fn write_response(w: &mut (impl AsyncWriteExt + Unpin), code: u16, ctype: 
     w.flush().await
 }
 
-async fn write_json(w: &mut (impl AsyncWriteExt + Unpin), code: u16, origin: Option<&str>, v: &serde_json::Value) -> std::io::Result<()> {
-    write_response(w, code, "application/json", origin, v.to_string().as_bytes()).await
+async fn write_json(w: &mut (impl AsyncWriteExt + Unpin), code: u16, origin: Option<&str>, keep_alive: bool, v: &serde_json::Value) -> std::io::Result<()> {
+    write_response(w, code, "application/json", origin, keep_alive, v.to_string().as_bytes()).await
 }
 
 struct SubGuard {
@@ -1682,131 +1842,173 @@ fn check_rate_limit(relay: &Relay, peer_ip: std::net::IpAddr, forwarded_ip: Opti
     }
 }
 
-async fn handle_conn(relay: Arc<Relay>, mut stream: TcpStream, peer_ip: std::net::IpAddr, mut shutdown: watch::Receiver<bool>) {
-    let req = match tokio::time::timeout(Duration::from_secs(10), read_request(&mut stream)).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => {
-            let _ = write_json(&mut stream, e.status(), None, &e.to_json()).await;
-            let _ = stream.shutdown().await;
-            return;
+async fn handle_conn(
+    relay: Arc<Relay>,
+    mut stream: TcpStream,
+    peer_ip: std::net::IpAddr,
+    mut shutdown: watch::Receiver<bool>,
+    mut http_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    sse_sem: Arc<Semaphore>,
+) {
+    loop {
+        let req = match tokio::time::timeout(Duration::from_secs(30), read_request(&mut stream)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(RelayError::BadRequest("EOF"))) => {
+                let _ = stream.shutdown().await;
+                return;
+            }
+            Ok(Err(e)) => {
+                let _ = write_json(&mut stream, e.status(), None, false, &e.to_json()).await;
+                let _ = stream.shutdown().await;
+                return;
+            }
+            Err(_) => {
+                let _ = write_json(&mut stream, 408, None, false, &serde_json::json!({"ok": false, "error": "TIMEOUT"})).await;
+                return;
+            }
+        };
+
+        let keep_alive = req.keep_alive;
+        let origin = req.origin.as_deref();
+
+        if req.method == "OPTIONS" {
+            if write_response(&mut stream, 204, "text/plain", origin, keep_alive, b"").await.is_err() || !keep_alive {
+                return;
+            }
+            continue;
         }
-        Err(_) => {
-            let _ = write_json(&mut stream, 408, None, &serde_json::json!({"ok": false, "error": "TIMEOUT"})).await;
-            return;
+
+        if is_rate_limited_route(&req.method, &req.path) {
+            if let Err(e) = check_rate_limit(&relay, peer_ip, req.forwarded_ip.as_deref()) {
+                let _ = write_json(&mut stream, e.status(), origin, keep_alive, &e.to_json()).await;
+                if !keep_alive {
+                    return;
+                }
+                continue;
+            }
         }
-    };
 
-    let origin = req.origin.as_deref();
-
-    if req.method == "OPTIONS" {
-        let _ = write_response(&mut stream, 204, "text/plain", origin, b"").await;
-        return;
-    }
-
-    if is_rate_limited_route(&req.method, &req.path) {
-        if let Err(e) = check_rate_limit(&relay, peer_ip, req.forwarded_ip.as_deref()) {
-            let _ = write_json(&mut stream, e.status(), origin, &e.to_json()).await;
-            return;
-        }
-    }
-
-    let result: Result<(u16, serde_json::Value), RelayError> = match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/health") => Ok((200, relay.health_json())),
-        ("GET" | "POST", "/v1/blind/ice-servers") => Ok((200, Relay::ice_servers_json())),
-        ("GET", "/v1/blind/inspect") => Ok((200, relay.inspect_json())),
-        ("GET", "/v1/blind/stream") => {
+        if req.method == "GET" && req.path == "/v1/blind/stream" {
+            drop(http_permit.take());
+            let Ok(_sse_permit) = sse_sem.try_acquire_owned() else {
+                let _ = write_json(
+                    &mut stream,
+                    503,
+                    origin,
+                    false,
+                    &serde_json::json!({"ok": false, "error": "TOO_MANY_SUBSCRIBERS"}),
+                )
+                .await;
+                return;
+            };
             serve_sse(relay, stream, &req.query, origin, req.last_event_id, &mut shutdown).await;
             return;
         }
-        ("POST", "/v1/blind/publish") => parse_json_guarded(&req.body, &relay)
-            .and_then(|v| serde_json::from_value::<BlindEnvelope>(v).map_err(|_| RelayError::BadRequest("BAD_ENVELOPE")))
-            .and_then(|env| relay.publish_envelope(env))
-            .map(|a| (200, ack_json(&a))),
-        ("POST", "/v1/blind/sealed") => relay.publish_sealed(&req.body).map(|a| (200, ack_json(&a))),
-        ("POST", "/v1/blind/capability") => parse_json_guarded(&req.body, &relay)
-            .and_then(|v| serde_json::from_value::<CapabilityRegistration>(v).map_err(|_| RelayError::BadRequest("BAD_CAPABILITY")))
-            .and_then(|c| {
-                let tag = parse_tag(&c.routing_tag_hex).ok_or(RelayError::BadRequest("BAD_ROUTING_TAG"))?;
-                let key: [u8; 32] = from_hex(&c.capability_key_hex)
-                    .and_then(|v| v.try_into().ok())
-                    .ok_or(RelayError::BadRequest("BAD_CAPABILITY_KEY"))?;
-                if relay.capabilities.register(tag, key) {
-                    Ok((200, serde_json::json!({"ok": true})))
-                } else {
-                    Err(RelayError::CapabilityInvalid)
-                }
-            }),
-        ("POST", "/v1/blind/p2p-chunk") => parse_json_guarded(&req.body, &relay)
-            .and_then(|v| serde_json::from_value::<P2pChunkRequest>(v).map_err(|_| RelayError::BadRequest("BAD_P2P_CHUNK")))
-            .and_then(|c| relay.publish_p2p_chunk(c))
-            .map(|(stored, a)| {
-                let mut j = ack_json(&a);
-                j["stored_chunks"] = stored.into();
-                (200, j)
-            }),
-        ("GET", p) if p.starts_with("/v1/blind/p2p-chunk/") => {
-            let mut it = p["/v1/blind/p2p-chunk/".len()..].split('/');
-            match (it.next(), it.next().and_then(|i| i.parse::<u64>().ok()), it.next()) {
-                (Some(tid), Some(idx), None) => match relay.p2p.get(tid, idx) {
-                    Some((total, hash, bytes)) => Ok((
-                        200,
-                        serde_json::json!({"ok": true, "transfer_id": tid, "chunk_index": idx, "total_chunks": total, "bao_hash_hex": hash, "ciphertext_b64": b64::encode(&bytes)}),
-                    )),
-                    None => Err(RelayError::NotFound),
-                },
-                _ => Err(RelayError::BadRequest("BAD_PATH")),
-            }
-        }
-        ("DELETE", p) if p.starts_with("/v1/blind/p2p-transfer/") => {
-            let tid = &p["/v1/blind/p2p-transfer/".len()..];
-            if !P2pStore::valid_transfer_id(tid) {
-                Err(RelayError::BadRequest("BAD_TRANSFER_ID"))
-            } else {
-                let freed = relay.p2p.purge(tid);
-                // Optional: announce the vanish to peers on `?tag=<hex>&client=<nonce>`.
-                if let Some(tag) = query_param(&req.query, "tag").and_then(|t| parse_tag(&t)) {
-                    let client = query_param(&req.query, "client").unwrap_or_default();
-                    let meta = serde_json::to_vec(&serde_json::json!({"transfer_id": tid, "vanished": true})).unwrap();
-                    let seq = relay.record_recent(&tag, "p2p_vanish", 0, &meta);
-                    let wire = BlindEnvelope {
-                        routing_tag_hex: to_hex(&tag),
-                        sender_nonce: client.clone(),
-                        kind: "p2p_vanish".into(),
-                        epoch: 0,
-                        payload_b64: b64::encode(&meta),
-                        capability_mac_hex: None,
-                        transfer_id: Some(tid.to_string()),
-                        chunk_index: None,
-                        total_chunks: None,
-                        bao_hash_hex: None,
-                        seq: Some(seq),
-                        replayed: None,
-                        no_replay: None,
-                    };
-                    let outcome = relay.router.route(&tag, &client, sse_frame(&wire));
-                    relay.count_route("p2p_vanish", &outcome);
-                }
-                Ok((200, serde_json::json!({"ok": true, "purged_bytes": freed})))
-            }
-        }
-        (
-            _,
-            "/health"
-            | "/v1/blind/ice-servers"
-            | "/v1/blind/inspect"
-            | "/v1/blind/stream"
-            | "/v1/blind/publish"
-            | "/v1/blind/sealed"
-            | "/v1/blind/capability"
-            | "/v1/blind/p2p-chunk",
-        ) => Err(RelayError::BadRequest("METHOD_NOT_ALLOWED")),
-        _ => Err(RelayError::NotFound),
-    };
 
-    let _ = match result {
-        Ok((code, v)) => write_json(&mut stream, code, origin, &v).await,
-        Err(e) => write_json(&mut stream, e.status(), origin, &e.to_json()).await,
-    };
+        let result: Result<(u16, serde_json::Value), RelayError> = match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/health") => Ok((200, relay.health_json())),
+            ("GET" | "POST", "/v1/blind/ice-servers") => Ok((200, Relay::ice_servers_json())),
+            ("GET", "/v1/blind/inspect") => Ok((200, relay.inspect_json())),
+            ("POST", "/v1/blind/publish") => parse_json_guarded(&req.body, &relay)
+                .and_then(|v| serde_json::from_value::<BlindEnvelope>(v).map_err(|_| RelayError::BadRequest("BAD_ENVELOPE")))
+                .and_then(|env| relay.publish_envelope(env))
+                .map(|a| (200, ack_json(&a))),
+            ("POST", "/v1/blind/sealed") => relay.publish_sealed(&req.body).map(|a| (200, ack_json(&a))),
+            ("POST", "/v1/blind/capability") => parse_json_guarded(&req.body, &relay)
+                .and_then(|v| serde_json::from_value::<CapabilityRegistration>(v).map_err(|_| RelayError::BadRequest("BAD_CAPABILITY")))
+                .and_then(|c| {
+                    let tag = parse_tag(&c.routing_tag_hex).ok_or(RelayError::BadRequest("BAD_ROUTING_TAG"))?;
+                    let key: [u8; 32] = from_hex(&c.capability_key_hex)
+                        .and_then(|v| v.try_into().ok())
+                        .ok_or(RelayError::BadRequest("BAD_CAPABILITY_KEY"))?;
+                    if relay.capabilities.register(tag, key) {
+                        Ok((200, serde_json::json!({"ok": true})))
+                    } else {
+                        Err(RelayError::CapabilityInvalid)
+                    }
+                }),
+            ("POST", "/v1/blind/p2p-chunk") => parse_json_guarded(&req.body, &relay)
+                .and_then(|v| serde_json::from_value::<P2pChunkRequest>(v).map_err(|_| RelayError::BadRequest("BAD_P2P_CHUNK")))
+                .and_then(|c| relay.publish_p2p_chunk(c))
+                .map(|(stored, a)| {
+                    let mut j = ack_json(&a);
+                    j["stored_chunks"] = stored.into();
+                    (200, j)
+                }),
+            ("GET", p) if p.starts_with("/v1/blind/p2p-chunk/") => {
+                let mut it = p["/v1/blind/p2p-chunk/".len()..].split('/');
+                match (it.next(), it.next().and_then(|i| i.parse::<u64>().ok()), it.next()) {
+                    (Some(tid), Some(idx), None) => match relay.p2p.get(tid, idx) {
+                        Some((total, hash, bytes)) => Ok((
+                            200,
+                            serde_json::json!({"ok": true, "transfer_id": tid, "chunk_index": idx, "total_chunks": total, "bao_hash_hex": hash, "ciphertext_b64": b64::encode(&bytes)}),
+                        )),
+                        None => Err(RelayError::NotFound),
+                    },
+                    _ => Err(RelayError::BadRequest("BAD_PATH")),
+                }
+            }
+            ("DELETE", p) if p.starts_with("/v1/blind/p2p-transfer/") => {
+                let tid = &p["/v1/blind/p2p-transfer/".len()..];
+                if !P2pStore::valid_transfer_id(tid) {
+                    Err(RelayError::BadRequest("BAD_TRANSFER_ID"))
+                } else {
+                    let freed = relay.p2p.purge(tid);
+                    // Optional: announce the vanish to peers on `?tag=<hex>&client=<nonce>`.
+                    if let Some(tag) = query_param(&req.query, "tag").and_then(|t| parse_tag(&t)) {
+                        let client = query_param(&req.query, "client").unwrap_or_default();
+                        let meta = serde_json::to_vec(&serde_json::json!({"transfer_id": tid, "vanished": true})).unwrap();
+                        let seq = relay.record_recent(&tag, "p2p_vanish", 0, &meta);
+                        let wire = BlindEnvelope {
+                            routing_tag_hex: to_hex(&tag),
+                            sender_nonce: client.clone(),
+                            kind: "p2p_vanish".into(),
+                            epoch: 0,
+                            payload_b64: b64::encode(&meta),
+                            capability_mac_hex: None,
+                            transfer_id: Some(tid.to_string()),
+                            chunk_index: None,
+                            total_chunks: None,
+                            bao_hash_hex: None,
+                            seq: Some(seq),
+                            replayed: None,
+                            no_replay: None,
+                        };
+                        let outcome = relay.router.route(&tag, &client, sse_frame(&wire));
+                        relay.count_route("p2p_vanish", &outcome);
+                    }
+                    Ok((200, serde_json::json!({"ok": true, "purged_bytes": freed})))
+                }
+            }
+            (
+                _,
+                "/health"
+                | "/v1/blind/ice-servers"
+                | "/v1/blind/inspect"
+                | "/v1/blind/stream"
+                | "/v1/blind/publish"
+                | "/v1/blind/sealed"
+                | "/v1/blind/capability"
+                | "/v1/blind/p2p-chunk",
+            ) => Err(RelayError::BadRequest("METHOD_NOT_ALLOWED")),
+            _ => Err(RelayError::NotFound),
+        };
+
+        let wr_res = match result {
+            Ok((code, v)) => write_json(&mut stream, code, origin, keep_alive, &v).await,
+            Err(e) => write_json(&mut stream, e.status(), origin, keep_alive, &e.to_json()).await,
+        };
+        if wr_res.is_err() || !keep_alive {
+            break;
+        }
+    }
+}
+
+async fn write_sse_timeout(wr: &mut (impl AsyncWriteExt + Unpin), bytes: &[u8]) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), wr.write_all(bytes)).await,
+        Ok(Ok(()))
+    )
 }
 
 async fn serve_sse(
@@ -1826,13 +2028,13 @@ async fn serve_sse(
     let want_replay = query_param(query, "replay").as_deref() == Some("1");
     let Some(tags) = tags else {
         let e = RelayError::BadRequest("BAD_TAGS");
-        let _ = write_json(&mut wr, e.status(), origin, &e.to_json()).await;
+        let _ = write_json(&mut wr, e.status(), origin, false, &e.to_json()).await;
         return;
     };
     let (id, mut rx) = match relay.router.subscribe(&tags, &client) {
         Ok(v) => v,
         Err(e) => {
-            let _ = write_json(&mut wr, e.status(), origin, &e.to_json()).await;
+            let _ = write_json(&mut wr, e.status(), origin, false, &e.to_json()).await;
             return;
         }
     };
@@ -1842,13 +2044,13 @@ async fn serve_sse(
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: {ao}\r\n{vary}Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, authorization, last-event-id\r\nX-Accel-Buffering: no\r\n\r\nevent: ready\ndata: {{\"ok\":true}}\n\n"
     );
-    if wr.write_all(head.as_bytes()).await.is_err() {
+    if !write_sse_timeout(&mut wr, head.as_bytes()).await {
         return;
     }
     if want_replay {
         for env in relay.replay_for_tags(&tags, &exclude, since_seq) {
             let frame = sse_frame(&env);
-            if wr.write_all(frame.as_bytes()).await.is_err() {
+            if !write_sse_timeout(&mut wr, frame.as_bytes()).await {
                 return;
             }
         }
@@ -1860,10 +2062,10 @@ async fn serve_sse(
     loop {
         tokio::select! {
             frame = rx.recv() => match frame {
-                Some(f) => { if wr.write_all(f.as_bytes()).await.is_err() { break; } }
+                Some(f) => { if !write_sse_timeout(&mut wr, f.as_bytes()).await { break; } }
                 None => break,
             },
-            _ = hb.tick() => { if wr.write_all(b": keepalive\n\n").await.is_err() { break; } }
+            _ = hb.tick() => { if !write_sse_timeout(&mut wr, b": keepalive\n\n").await { break; } }
             r = rd.read(&mut sink) => { if matches!(r, Ok(0) | Err(_)) { break; } }
             _ = shutdown.changed() => break,
         }
@@ -1954,7 +2156,24 @@ pub async fn spawn_server(cfg: ServerConfig) -> std::io::Result<ServerHandle> {
         None
     };
 
-    let sem = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let http_sem = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let sse_sem = Arc::new(Semaphore::new(MAX_SUBSCRIBERS));
+
+    let r_sweep = relay.clone();
+    let mut sd_sweep = shutdown_rx.clone();
+    tasks.push(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(10));
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    r_sweep.p2p.sweep_expired(P2P_TRANSFER_TTL);
+                    r_sweep.sweep_expired_replay();
+                }
+                _ = sd_sweep.changed() => break,
+            }
+        }
+    }));
+
     let r2 = relay.clone();
     let mut sd = shutdown_rx.clone();
     tasks.push(tokio::spawn(async move {
@@ -1962,14 +2181,14 @@ pub async fn spawn_server(cfg: ServerConfig) -> std::io::Result<ServerHandle> {
             tokio::select! {
                 acc = listener.accept() => {
                     let Ok((stream, peer_addr)) = acc else { continue };
-                    let Ok(permit) = sem.clone().try_acquire_owned() else { continue };
+                    let Ok(permit) = http_sem.clone().try_acquire_owned() else { continue };
                     let _ = stream.set_nodelay(true);
                     let peer_ip = peer_addr.ip();
                     let relay = r2.clone();
                     let sdr = sd.clone();
+                    let sse_pool = sse_sem.clone();
                     tokio::spawn(async move {
-                        handle_conn(relay, stream, peer_ip, sdr).await;
-                        drop(permit);
+                        handle_conn(relay, stream, peer_ip, sdr, Some(permit), sse_pool).await;
                     });
                 }
                 _ = sd.changed() => break,
@@ -2846,6 +3065,53 @@ mod tests {
 
         drop(s_full);
         drop(s_since);
+        h.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replay_ttl_p2p_ttl_and_keepalive_reuse() {
+        let h = spawn_server(ServerConfig {
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            udp_bind: None,
+            ..ServerConfig::default()
+        })
+        .await
+        .unwrap();
+        h.relay.set_replay_ttl_ms(25);
+        let a = h.http_addr;
+        let th = to_hex(&tag(0x88));
+
+        // 1. Reuse one HTTP/1.1 keep-alive connection across two requests.
+        let mut s = TcpStream::connect(a).await.unwrap();
+        let req1 = format!("GET /health HTTP/1.1\r\nHost: {a}\r\nConnection: keep-alive\r\n\r\n");
+        s.write_all(req1.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n1 = s.read(&mut buf).await.unwrap();
+        let text1 = String::from_utf8_lossy(&buf[..n1]);
+        assert!(text1.contains("200 OK"));
+        assert!(text1.to_ascii_lowercase().contains("connection: keep-alive"));
+
+        let body = envelope_json(&th, "alice", "mls_app_msg", 1, b"ttl-msg");
+        let req2 = format!(
+            "POST /v1/blind/publish HTTP/1.1\r\nHost: {a}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(req2.as_bytes()).await.unwrap();
+        s.write_all(&body).await.unwrap();
+        let mut resp2 = Vec::new();
+        s.read_to_end(&mut resp2).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp2).contains("200 OK"));
+
+        assert_eq!(h.relay.replay_tag_count(), 1);
+        h.relay.p2p.put("xfer-ttl-1", 0, 1, &"a".repeat(64), vec![9u8; 64]).unwrap();
+        assert_eq!(h.relay.p2p.transfer_count(), 1);
+
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        assert_eq!(h.relay.sweep_expired_replay(), 1);
+        assert_eq!(h.relay.replay_tag_count(), 0);
+        assert_eq!(h.relay.p2p.sweep_expired(Duration::from_millis(25)), 64);
+        assert_eq!(h.relay.p2p.transfer_count(), 0);
+
         h.shutdown().await;
     }
 }

@@ -412,14 +412,41 @@ pub struct MacHostProbe {
 mod native {
     use super::{DisplayClass, MacHostProbe, VtEncoderProbe};
 
-    /// Apple Silicon hosts have a hardware HEVC media engine; Intel Macs use the T2/GPU path.
+    /// Queries `sysctl` on macOS to determine built-in ProMotion vs external desktop class
+    /// and VideoToolbox hardware encoder capabilities (M-series HEVC / M3+ AV1).
     #[cfg(target_os = "macos")]
     pub fn probe_host() -> MacHostProbe {
+        fn sysctl_str(key: &str) -> Option<String> {
+            let out = std::process::Command::new("/usr/sbin/sysctl")
+                .args(["-n", key])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if s.is_empty() { None } else { Some(s) }
+        }
+
+        let model = sysctl_str("hw.model").unwrap_or_default();
+        let brand = sysctl_str("machdep.cpu.brand_string").unwrap_or_default();
+        let is_arm64 = std::env::consts::ARCH == "aarch64"
+            || sysctl_str("hw.optional.arm64").as_deref() == Some("1");
+        let display = if model.starts_with("MacBook") {
+            DisplayClass::ProMotionBuiltIn
+        } else {
+            DisplayClass::External
+        };
+        let av1 = is_arm64 && (brand.contains("M3") || brand.contains("M4") || brand.contains("M5"));
+        let hevc_444 = is_arm64
+            && (brand.contains("Pro") || brand.contains("Max") || brand.contains("Ultra"));
         MacHostProbe {
-            display: DisplayClass::External,
+            display,
             vt: VtEncoderProbe {
                 hevc: true,
-                ..VtEncoderProbe::default()
+                av1,
+                vp9: false,
+                hevc_444,
             },
         }
     }
@@ -485,7 +512,10 @@ mod tests {
 
     #[test]
     fn av1_falls_back_to_hevc_unless_probed_and_av1_when_probed() {
-        let def = MacOsSckitBackend::default();
+        let def = MacOsSckitBackend {
+            display: DisplayClass::External,
+            vt_probe: VtEncoderProbe::default(),
+        };
         let p = def.plan(&cfg(VideoCodecHw::Av1Hw, 60, false, true)).unwrap();
         assert_eq!(p.codec, VideoCodecHw::HevcHw);
         assert!(!p.chroma_444);

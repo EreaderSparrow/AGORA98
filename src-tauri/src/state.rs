@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use crate::crypto::{MlsEngine, SFrameCipherSuite, SFrameContext};
+use crate::crypto::{EncryptedMlsKeystore, MlsEngine, SFrameCipherSuite, SFrameContext};
 use crate::error::{Nt98Error, Nt98Result};
 use crate::media::uncapped_pipeline::UncappedMediaEngine;
 use crate::net::ephemeral_p2p::EphemeralP2pManager;
@@ -55,6 +55,16 @@ pub struct CommittedMessageDto {
     pub plaintext: String,
     pub ciphertext_len: usize,
     pub committed_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_frame_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aad_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ciphertext_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u32>,
 }
 
 /// Active positional file target for direct-to-Downloads P2P streaming (`0 MB` WebView Blob accumulation).
@@ -65,6 +75,32 @@ pub struct P2pDownloadTargetHandle {
     file: Mutex<File>,
     written_bytes: AtomicU64,
     highest_offset_end: AtomicU64,
+    written_ranges: Mutex<Vec<(u64, u64)>>,
+}
+
+impl P2pDownloadTargetHandle {
+    fn record_written_range(&self, start: u64, end: u64) -> u64 {
+        if end <= start {
+            return self.written_bytes.load(Ordering::Acquire);
+        }
+        let mut ranges = self.written_ranges.lock();
+        ranges.push((start, end));
+        ranges.sort_unstable_by_key(|r| r.0);
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (s, e) in ranges.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        let total_unique: u64 = merged.iter().map(|(s, e)| e - s).sum();
+        *ranges = merged;
+        self.written_bytes.store(total_unique, Ordering::Release);
+        total_unique
+    }
 }
 
 /// Lightweight cross-platform OS process RSS and CPU sampler (zero external crates).
@@ -102,12 +138,12 @@ impl ProcessTelemetrySampler {
         }
     }
 
-    fn sample(&mut self) -> (f32, f32, f32) {
+    fn sample_fast_or_request_ps(&mut self) -> Result<(f32, f32, f32), (f32, f32, f32)> {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last_sample_at);
 
         if elapsed >= Duration::from_millis(250) {
-            if let Some((rss_bytes, cpu_ns)) = self.query_with_fallback(now) {
+            if let Some((rss_bytes, cpu_ns)) = query_os_process_rss_and_cpu_ns() {
                 let rss_mb = round1((rss_bytes as f64 / 1_048_576.0) as f32).max(0.1);
                 let wall_ns = elapsed.as_nanos() as u64;
                 let delta_cpu_ns = cpu_ns.saturating_sub(self.last_cpu_ns);
@@ -118,6 +154,19 @@ impl ProcessTelemetrySampler {
                 self.cached_cpu_pct = round2(pct.clamp(0.0, 100.0));
                 self.last_cpu_ns = cpu_ns;
                 self.last_sample_at = now;
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    let allow_ps = self
+                        .last_ps_fallback_at
+                        .map(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(3))
+                        .unwrap_or(true);
+                    if allow_ps {
+                        self.last_ps_fallback_at = Some(now);
+                        let core_mb = self.initial_core_rss_mb.min(self.cached_rss_mb);
+                        return Err((self.cached_rss_mb, round1(core_mb), self.cached_cpu_pct));
+                    }
+                }
             }
         } else if let Some((rss_bytes, _)) = query_os_process_rss_and_cpu_ns() {
             // Sub-microsecond RSS refresh even on back-to-back calls.
@@ -125,31 +174,16 @@ impl ProcessTelemetrySampler {
         }
 
         let core_mb = self.initial_core_rss_mb.min(self.cached_rss_mb);
-        (self.cached_rss_mb, round1(core_mb), self.cached_cpu_pct)
+        Ok((self.cached_rss_mb, round1(core_mb), self.cached_cpu_pct))
     }
 
-    fn query_with_fallback(&mut self, now: Instant) -> Option<(u64, u64)> {
-        if let Some(sample) = query_os_process_rss_and_cpu_ns() {
-            return Some(sample);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let allow_ps = self
-                .last_ps_fallback_at
-                .map(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(3))
-                .unwrap_or(true);
-            if allow_ps {
-                self.last_ps_fallback_at = Some(now);
-                if let Some((rss_bytes, cpu_pct)) = macos_ps_fallback_rss_and_cpu() {
-                    self.cached_rss_mb = round1((rss_bytes as f64 / 1_048_576.0) as f32).max(0.1);
-                    self.cached_cpu_pct = round2((cpu_pct / self.logical_cores as f32).clamp(0.0, 100.0));
-                    self.last_sample_at = now;
-                }
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = now;
-        None
+    #[cfg(target_os = "macos")]
+    fn apply_ps_fallback(&mut self, rss_bytes: u64, cpu_pct: f32) -> (f32, f32, f32) {
+        self.cached_rss_mb = round1((rss_bytes as f64 / 1_048_576.0) as f32).max(0.1);
+        self.cached_cpu_pct = round2((cpu_pct / self.logical_cores as f32).clamp(0.0, 100.0));
+        self.last_sample_at = Instant::now();
+        let core_mb = self.initial_core_rss_mb.min(self.cached_rss_mb);
+        (self.cached_rss_mb, round1(core_mb), self.cached_cpu_pct)
     }
 }
 
@@ -356,6 +390,7 @@ fn query_os_process_rss_and_cpu_ns() -> Option<(u64, u64)> {
 /// Shared Tauri v2 managed state (`tauri::State<'_, Nt98AppState>`).
 pub struct Nt98AppState {
     pub mls: Mutex<MlsEngine>,
+    pub keystore: Mutex<EncryptedMlsKeystore>,
     pub sframe: Mutex<SFrameContext>,
     pub keystroke: KeystrokeDatagramEngine,
     pub p2p: EphemeralP2pManager,
@@ -429,6 +464,7 @@ impl Nt98AppState {
 
         Ok(Self {
             mls: Mutex::new(mls_engine),
+            keystore: Mutex::new(EncryptedMlsKeystore::generate()),
             sframe: Mutex::new(sframe_ctx),
             keystroke: KeystrokeDatagramEngine::new(local_leaf, local_handle),
             p2p: EphemeralP2pManager::new(),
@@ -478,16 +514,31 @@ impl Nt98AppState {
         self.blind_relay_connected.load(Ordering::Acquire)
     }
 
-    /// Stores a spawned local blind relay child process handle, terminating any prior instance first.
+    /// Stores a spawned local blind relay child process handle, terminating any prior instance first
+    /// without holding the mutex across blocking `kill`/`wait`.
     pub fn store_local_relay_child(&self, child: Child) {
-        let mut guard = self.local_relay_child.lock();
-        if let Some(mut prev) = guard.take() {
+        let prev = {
+            let mut guard = self.local_relay_child.lock();
+            guard.replace(child)
+        };
+        if let Some(mut prev) = prev {
             if matches!(prev.try_wait(), Ok(None)) {
                 let _ = prev.kill();
             }
             let _ = prev.wait();
         }
-        *guard = Some(child);
+    }
+
+    /// Returns `Some(exit_code)` if the managed relay child already exited unexpectedly.
+    pub fn local_relay_child_exited(&self) -> Option<i32> {
+        let mut guard = self.local_relay_child.lock();
+        if let Some(child) = guard.as_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                *guard = None;
+                return Some(status.code().unwrap_or(-1));
+            }
+        }
+        None
     }
 
     /// Returns the PID of any active spawned local blind relay daemon.
@@ -506,9 +557,11 @@ impl Nt98AppState {
         }
     }
 
-    /// Cleanly terminates and reaps any local blind relay daemon spawned by `one_click_setup_local_relay`.
+    /// Cleanly terminates and reaps any local blind relay daemon spawned by `one_click_setup_local_relay`
+    /// without holding the mutex while waiting for process exit.
     pub fn terminate_local_relay_child(&self) {
-        if let Some(mut child) = self.local_relay_child.lock().take() {
+        let child_opt = self.local_relay_child.lock().take();
+        if let Some(mut child) = child_opt {
             if matches!(child.try_wait(), Ok(None)) {
                 let _ = child.kill();
             }
@@ -550,6 +603,7 @@ impl Nt98AppState {
             file: Mutex::new(file),
             written_bytes: AtomicU64::new(0),
             highest_offset_end: AtomicU64::new(0),
+            written_ranges: Mutex::new(Vec::new()),
         });
         self.p2p_downloads
             .lock()
@@ -593,11 +647,8 @@ impl Nt98AppState {
             f.write_all(chunk)?;
         }
 
-        let new_written = handle
-            .written_bytes
-            .fetch_add(chunk.len() as u64, Ordering::AcqRel)
-            .saturating_add(chunk.len() as u64);
         let end_offset = offset.saturating_add(chunk.len() as u64);
+        let new_written = handle.record_written_range(offset, end_offset);
         handle
             .highest_offset_end
             .fetch_max(end_offset, Ordering::AcqRel);
@@ -707,8 +758,28 @@ impl Nt98AppState {
             sframe_epochs.push(1);
         }
 
-        let (measured_rss_mb, measured_core_mb, measured_cpu_pct) =
-            self.telemetry_sampler.lock().sample();
+        let (measured_rss_mb, measured_core_mb, measured_cpu_pct) = {
+            let fast = self.telemetry_sampler.lock().sample_fast_or_request_ps();
+            match fast {
+                Ok(v) => v,
+                Err(fallback_cached) => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        if let Some((rss_bytes, cpu_pct)) = macos_ps_fallback_rss_and_cpu() {
+                            self.telemetry_sampler
+                                .lock()
+                                .apply_ps_fallback(rss_bytes, cpu_pct)
+                        } else {
+                            fallback_cached
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        fallback_cached
+                    }
+                }
+            }
+        };
 
         let (rss_memory_mb, rust_core_mb, webview_mb) = if suspended {
             (measured_rss_mb, measured_rss_mb, 0.0)

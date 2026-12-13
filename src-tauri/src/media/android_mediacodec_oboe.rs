@@ -424,10 +424,25 @@ mod native {
 
     #[cfg(target_os = "android")]
     pub fn probe_host() -> AndroidHostProbe {
-        AndroidHostProbe {
-            sdk_int: ASSUMED_SDK_INT,
-            own_uid: 10_000,
+        extern "C" {
+            fn __system_property_get(name: *const u8, value: *mut u8) -> i32;
+            fn getuid() -> u32;
         }
+        let mut buf = [0u8; 92];
+        let sdk_int = unsafe {
+            let len = __system_property_get(b"ro.build.version.sdk\0".as_ptr(), buf.as_mut_ptr());
+            if len > 0 {
+                std::str::from_utf8(&buf[..len as usize])
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(ASSUMED_SDK_INT)
+            } else {
+                ASSUMED_SDK_INT
+            }
+        };
+        let own_uid = unsafe { getuid() };
+        AndroidHostProbe { sdk_int, own_uid }
     }
 
     #[cfg(not(target_os = "android"))]

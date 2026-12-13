@@ -451,6 +451,71 @@ export function checkStatusBarUpdatePrompt(root = ROOT) {
   return failures;
 }
 
+export function checkDvhFallbacks(root = ROOT) {
+  const cssPath = path.join(root, 'src/styles/win98-black.css');
+  if (!existsSync(cssPath)) return [];
+  const src = readFileSync(cssPath, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const failures = [];
+  let i = 0;
+  while (i < src.length) {
+    const open = src.indexOf('{', i);
+    if (open === -1) break;
+    const prelude = src.slice(i, open).split(';').pop().trim();
+    let depth = 1;
+    let j = open + 1;
+    while (j < src.length && depth) {
+      if (src[j] === '{') depth++;
+      else if (src[j] === '}') depth--;
+      j++;
+    }
+    const body = src.slice(open + 1, j - 1);
+    if (!prelude.startsWith('@')) {
+      for (const m of body.matchAll(/(?:^|[;\s])(height|min-height|max-height)\s*:\s*([^;}]*100dvh[^;}]*)/gi)) {
+        const prop = m[1].toLowerCase();
+        const prior = body.slice(0, m.index);
+        const hasVhFallback = new RegExp(`(?:^|[;\\s])${prop}\\s*:\\s*[^;}]*100vh`, 'i').test(prior);
+        if (!hasVhFallback) {
+          failures.push(`src/styles/win98-black.css:${lineOf(src, open + 1 + m.index)} ${prelude} sets ${prop}:${m[2].trim()} without a preceding 100vh fallback`);
+        }
+      }
+    }
+    i = j;
+  }
+  return failures;
+}
+
+export function checkAndroidNativeBridges(root = ROOT) {
+  const failures = [];
+  const mainKtPath = path.join(root, 'src-tauri/gen/android/app/src/main/java/io/nt98/console/MainActivity.kt');
+  const manifestPath = path.join(root, 'src-tauri/gen/android/app/src/main/AndroidManifest.xml');
+  if (!existsSync(mainKtPath) || !existsSync(manifestPath)) return failures;
+  const mainKt = readFileSync(mainKtPath, 'utf8');
+  const manifest = readFileSync(manifestPath, 'utf8');
+
+  for (const sym of [
+    'override fun onRequestPermissionsResult',
+    'nt98:android-permission-result',
+    'fun setCallRinging(',
+    'nt98:android-call-action',
+    'fun openP2pMediaStoreTarget(',
+    'fun writeP2pMediaStoreChunk(',
+    'fun finishP2pMediaStoreTarget(',
+    'fun abortP2pMediaStoreTarget(',
+    'NT98_VAULT_MASTER_KEY_V1',
+    '__NT98_ANDROID_VAULT_SEED_JSON__',
+    'TYPE_BLUETOOTH_A2DP',
+  ]) {
+    if (!mainKt.includes(sym)) failures.push(`MainActivity.kt missing '${sym}'`);
+  }
+  if (!manifest.includes('android.permission.USE_FULL_SCREEN_INTENT')) {
+    failures.push('AndroidManifest.xml missing USE_FULL_SCREEN_INTENT');
+  }
+  for (const cfg of ['density', 'fontScale', 'colorMode']) {
+    if (!manifest.includes(cfg)) failures.push(`AndroidManifest.xml configChanges missing '${cfg}'`);
+  }
+  return failures;
+}
+
 export function runStaticProbes(root = ROOT) {
   const read = (rel) => readFileSync(path.join(root, rel), 'utf8');
   const checks = [];
@@ -509,6 +574,8 @@ export function runStaticProbes(root = ROOT) {
   );
 
   add('design-static-0px-no-blur', 'Static sources: 0px border-radius, zero backdrop-filter/blur', 'major', checkStaticDesignTokens(root));
+  add('design-static-dvh-fallback', 'win98-black.css pairs 100dvh with preceding 100vh fallback for Android WebView <108', 'major', checkDvhFallbacks(root));
+  add('android-native-bridges-static', 'MainActivity.kt & AndroidManifest.xml implement permissions, call actions, MediaStore P2P & Keystore vault', 'blocker', checkAndroidNativeBridges(root));
   add('qa-loader-lazy', 'Virtual QA loader is lazy (?autotest=qa / __NT98_QA_ENABLE__) with status strip', 'major', checkQaLoaderLazy(root));
   add('seam-popout-click-through-recovery', 'Popout Ghost Click-Through HUD: cross-window shortcut recovery & always-on-top restore', 'major', checkPopoutClickThroughRecovery(root), undefined, 'seam');
   add('seam-settings-recovery-kit-vault', 'Settings Tab 1 .nt98key <-> __NT98_IDENTITY_VAULT__ error & hydration seam', 'major', checkSettingsRecoveryKitSeam(root), undefined, 'seam');
@@ -1486,10 +1553,22 @@ async function runAndroidWebViewSuite({ relayPort, realCapture, log }) {
           if (!br || typeof br.readIdentityVaultJson !== 'function' || typeof br.writeIdentityVaultJson !== 'function') {
             f.push('window.__NT98_ANDROID__ native vault bridge missing');
           }
+          for (const fn of [
+            'setCallRinging',
+            'consumePendingCallActionJson',
+            'openP2pMediaStoreTarget',
+            'writeP2pMediaStoreChunk',
+            'finishP2pMediaStoreTarget',
+            'abortP2pMediaStoreTarget',
+          ]) {
+            if (!br || typeof br[fn] !== 'function') {
+              f.push('window.__NT98_ANDROID__.' + fn + ' missing on Android APK');
+            }
+          }
           if (typeof window.__NT98_REHYDRATE_STORE_FROM_STORAGE__ !== 'function') {
             f.push('window.__NT98_REHYDRATE_STORE_FROM_STORAGE__ hook missing');
           }
-          add('android-native-ota-vault-bridges', 'updater', 'Android native fetchAllowedReleaseText allowlist + IdentityVault + live store rehydrate bridges', 'blocker', f);
+          add('android-native-ota-vault-bridges', 'updater', 'Android native OTA, Keystore vault, call-ring, MediaStore P2P & live rehydrate bridges', 'blocker', f);
         }
         // 2) Live Android Back handler registration
         {

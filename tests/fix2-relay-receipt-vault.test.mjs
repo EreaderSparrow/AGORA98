@@ -893,9 +893,10 @@ describe('Fix #2 — Desktop Vault Split-Brain, Live Rehydrate, Voice Cues & Tau
     }
   });
 
-  test('Tauri set_window_click_through & capabilities default.json allow cursor ignore & workspace restore', () => {
+  test('Tauri set_window_click_through & capabilities allow cursor ignore & workspace restore', () => {
     const commandsRs = rd('src-tauri/src/ipc/commands.rs');
-    const clickThroughIdx = commandsRs.indexOf('pub fn set_window_click_through');
+    const clickMatch = commandsRs.match(/pub\s+(?:async\s+)?fn\s+set_window_click_through/);
+    const clickThroughIdx = clickMatch?.index ?? -1;
     assert.notEqual(clickThroughIdx, -1);
     const fnSlice = commandsRs.slice(clickThroughIdx, clickThroughIdx + 950);
     assert.equal(fnSlice.includes('always_on_top: Option<bool>'), true);
@@ -903,11 +904,20 @@ describe('Fix #2 — Desktop Vault Split-Brain, Live Rehydrate, Voice Cues & Tau
     assert.equal(fnSlice.includes('win.set_always_on_top(true)'), false);
     assert.equal(fnSlice.includes('win.set_visible_on_all_workspaces(ignore)'), true);
 
-    const caps = JSON.parse(rd('src-tauri/capabilities/default.json'));
-    assert.equal(
-      caps.permissions.includes('core:window:allow-set-ignore-cursor-events'),
-      true,
-      'capabilities/default.json must include core:window:allow-set-ignore-cursor-events',
-    );
+    if (existsSync(path.join(ROOT, 'src-tauri/capabilities/desktop-popout.json'))) {
+      const popCaps = JSON.parse(rd('src-tauri/capabilities/desktop-popout.json'));
+      assert.equal(
+        popCaps.permissions.includes('core:window:allow-set-ignore-cursor-events'),
+        true,
+        'capabilities/desktop-popout.json must include core:window:allow-set-ignore-cursor-events',
+      );
+    } else {
+      const caps = JSON.parse(rd('src-tauri/capabilities/default.json'));
+      assert.equal(
+        caps.permissions.includes('core:window:allow-set-ignore-cursor-events'),
+        true,
+        'capabilities/default.json must include core:window:allow-set-ignore-cursor-events',
+      );
+    }
   });
 });

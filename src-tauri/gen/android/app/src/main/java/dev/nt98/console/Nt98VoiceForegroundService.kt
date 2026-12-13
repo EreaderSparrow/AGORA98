@@ -93,10 +93,12 @@ class Nt98VoiceForegroundService : Service() {
         }.isSuccess
 
         if (!started) {
+            isActive = false
             stopSelf()
             return START_NOT_STICKY
         }
 
+        isActive = true
         acquireLocks()
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -121,7 +123,8 @@ class Nt98VoiceForegroundService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Voice survives swipe-away of the UI; only an explicit ACTION_STOP / hangup ends it.
+        // Voice survives swipe-away of the UI; only an explicit ACTION_STOP / ACTION_USER_DISCONNECT ends it.
+        Log.i(TAG, "Task removed from Recents; keeping active voice foreground service alive=${isActive}")
         super.onTaskRemoved(rootIntent)
     }
 
@@ -170,6 +173,7 @@ class Nt98VoiceForegroundService : Service() {
     }
 
     private fun stopSelfCleanly(callStopSelf: Boolean = true) {
+        isActive = false
         runCatching { nativeOnServiceStopped() }
         releaseLocks()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
@@ -229,6 +233,9 @@ class Nt98VoiceForegroundService : Service() {
         private const val NOTIFICATION_ID = 9801
         // Shared process with Trichrome WebView (~115-135 MB baseline RSS/PSS); budget covers process-wide PSS.
         private const val PSS_BUDGET_MB = 180f
+
+        @Volatile
+        var isActive: Boolean = false
 
         @Volatile
         var onUserDisconnectRequested: (() -> Unit)? = null

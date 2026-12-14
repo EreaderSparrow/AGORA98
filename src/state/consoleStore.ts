@@ -7986,6 +7986,11 @@ let epochSoakTimer: ReturnType<typeof setInterval> | null = null;
 export async function startLiveUncappedScreenShare(
   nextConfig: UncappedScreenShareConfig = screenShareConfig(),
 ): Promise<void> {
+  const extCfg = nextConfig as UncappedScreenShareConfig & {
+    captureBackend?: 'auto' | 'native_daemon' | 'webview_display_media';
+    nativeTargetId?: string;
+    audioTargetPid?: number | null;
+  };
   setScreenShareConfig(nextConfig);
   syncMediaQualityToWebRtcMesh();
   if (!screenEngine?.active && !callActive()) {
@@ -8001,6 +8006,10 @@ export async function startLiveUncappedScreenShare(
       fps: nextConfig.fps,
       targetBitrateKbps: nextConfig.target_bitrate_kbps,
       shareSystemAudio: nextConfig.audio_loopback !== 'Disabled',
+      captureBackend: extCfg.captureBackend,
+      nativeTargetId: extCfg.nativeTargetId,
+      audioTargetPid: extCfg.audioTargetPid,
+      lowRamEcoMode: ecoLowRamMode(),
     });
     await syncExportersAndSFrameRing(mediaGrp.id, mediaGrp.epoch, true);
     const snap = await ipcConfigureUncappedScreenshare(nextConfig);
@@ -8060,6 +8069,10 @@ export async function startLiveUncappedScreenShare(
       fps: nextConfig.fps,
       targetBitrateKbps: nextConfig.target_bitrate_kbps,
       shareSystemAudio: nextConfig.audio_loopback !== 'Disabled',
+      captureBackend: extCfg.captureBackend,
+      nativeTargetId: extCfg.nativeTargetId,
+      audioTargetPid: extCfg.audioTargetPid,
+      lowRamEcoMode: ecoLowRamMode(),
     });
   } catch (err) {
     screenEngine = null;
@@ -8098,9 +8111,11 @@ export async function startLiveUncappedScreenShare(
     ...snap,
     active_stream: true,
     encoder_backend:
-      started.source === 'DISPLAY'
-        ? `Display Capture (${started.codecLabel}) + E2EE`
-        : `Canvas Stream (${started.codecLabel}) + E2EE`,
+      started.captureBackendUsed === 'native_daemon'
+        ? `Native OS Capture (${started.codecLabel}) + E2EE`
+        : started.source === 'DISPLAY'
+          ? `Display Capture (${started.codecLabel}) + E2EE`
+          : `Canvas Stream (${started.codecLabel}) + E2EE`,
   });
   const rt = await ipcGetRuntimeTelemetry();
   setRuntimeTelemetry({
@@ -8112,6 +8127,11 @@ export async function startLiveUncappedScreenShare(
 export async function applyUncappedScreenShare(
   nextConfig: UncappedScreenShareConfig,
 ): Promise<void> {
+  const extCfg = nextConfig as UncappedScreenShareConfig & {
+    captureBackend?: 'auto' | 'native_daemon' | 'webview_display_media';
+    nativeTargetId?: string;
+    audioTargetPid?: number | null;
+  };
   setScreenShareConfig(nextConfig);
   syncMediaQualityToWebRtcMesh();
   if (screenEngine?.active) {
@@ -8121,6 +8141,10 @@ export async function applyUncappedScreenShare(
       fps: nextConfig.fps,
       targetBitrateKbps: nextConfig.target_bitrate_kbps,
       shareSystemAudio: nextConfig.audio_loopback !== 'Disabled',
+      captureBackend: extCfg.captureBackend,
+      nativeTargetId: extCfg.nativeTargetId,
+      audioTargetPid: extCfg.audioTargetPid,
+      lowRamEcoMode: ecoLowRamMode(),
     });
     setLiveScreenStats((prev) => ({
       ...prev,

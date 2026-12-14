@@ -521,7 +521,7 @@ export const UncappedScreenShareModal: Component = () => {
                 >
                   <span>Capture Engine</span>
                   <select
-                    class="win98-inset"
+                    class="nt98-select win98-inset"
                     data-testid="nt98-capture-engine-select"
                     aria-label="Capture Engine"
                     value={captureBackend()}
@@ -529,7 +529,7 @@ export const UncappedScreenShareModal: Component = () => {
                       handleSelectCaptureBackend(e.currentTarget.value as CaptureBackendMode)
                     }
                     style={{
-                      padding: isMobileViewport() ? '10px 8px' : '4px 6px',
+                      padding: isMobileViewport() ? '10px 1.65rem 10px 8px' : '4px 1.55rem 4px 6px',
                       'min-height': isMobileViewport() ? '48px' : undefined,
                       'background-color': 'var(--nt98-ui-bg)',
                       color: 'var(--nt98-ui-text)',
@@ -565,13 +565,13 @@ export const UncappedScreenShareModal: Component = () => {
                     >
                       <span>Native Window / Display Target</span>
                       <select
-                        class="win98-inset"
+                        class="nt98-select win98-inset"
                         data-testid="nt98-native-target-select"
                         aria-label="Native Window or Display Target"
                         value={nativeTargetId()}
                         onChange={(e) => handleSelectNativeTarget(e.currentTarget.value)}
                         style={{
-                          padding: isMobileViewport() ? '10px 8px' : '4px 6px',
+                          padding: isMobileViewport() ? '10px 1.65rem 10px 8px' : '4px 1.55rem 4px 6px',
                           'min-height': isMobileViewport() ? '48px' : undefined,
                           'background-color': 'var(--nt98-ui-bg)',
                           color: 'var(--nt98-ui-text)',

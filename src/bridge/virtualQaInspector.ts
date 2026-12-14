@@ -635,12 +635,22 @@ function installCaptureFallback(opts: { forceSynthetic: boolean; timeoutMs: numb
   const origGdm = typeof md.getDisplayMedia === 'function' ? md.getDisplayMedia.bind(md) : null;
   const synthetic: SyntheticStreamHandle[] = [];
   const audioCleanups: Array<() => void> = [];
+  const gScope = globalThis as unknown as Record<string, unknown>;
+  const prevQaForceSynthetic = gScope.__NT98_QA_FORCE_SYNTHETIC_CAPTURE__;
+  if (opts.forceSynthetic) {
+    gScope.__NT98_QA_FORCE_SYNTHETIC_CAPTURE__ = true;
+  }
   const state: CaptureFallbackState = {
     usedSynthetic: { camera: 0, screen: 0, mic: 0 },
     restore: () => {
       try {
         delete (md as unknown as Record<string, unknown>).getUserMedia;
         delete (md as unknown as Record<string, unknown>).getDisplayMedia;
+        if (prevQaForceSynthetic === undefined) {
+          delete gScope.__NT98_QA_FORCE_SYNTHETIC_CAPTURE__;
+        } else {
+          gScope.__NT98_QA_FORCE_SYNTHETIC_CAPTURE__ = prevQaForceSynthetic;
+        }
       } catch {
         /* ignore */
       }
@@ -1869,8 +1879,11 @@ async function probeDesktopScale150Stress(col: QaCollector, store: StoreModule):
       }
 
       store.openSettingsModal('profile');
+      const dlg = await waitFor(
+        () => document.querySelector<HTMLElement>('.nt98-modal-window, [role="dialog"]'),
+        2000,
+      );
       await nextFrame();
-      const dlg = document.querySelector<HTMLElement>('.nt98-modal-window, [role="dialog"]');
       if (dlg) {
         const dr = dlg.getBoundingClientRect();
         metrics.settingsDialog = [round(dr.width), round(dr.height)];
@@ -1945,9 +1958,11 @@ export async function probeGeometry(col: QaCollector): Promise<void> {
         ['getting-started-modal', () => store.openGettingStartedModal('create'), () => store.closeGettingStartedModal()],
       ] as Array<[string, () => void, () => void]>) {
         open();
-        await sleep(40);
+        await waitFor(() => document.querySelector('.nt98-modal-window, [role="dialog"]'), 2000);
+        await sleep(20);
         await scanState(id, id);
         close();
+        await nextFrame();
       }
     } finally {
       if (store.settingsModalOpen()) store.closeSettingsModal();
@@ -3166,7 +3181,7 @@ export async function probeChatMechanics(col: QaCollector, opts: ChatProbeOption
   }
 
   if (opts.mutateSocial ?? true) {
-    await probeSocialStore(col);
+    await probeSocialStore(col, { relayUrl });
     await probeLiveForgedAcceptAndDmCallDisconnect(col, relayUrl);
   }
 }
@@ -3434,7 +3449,10 @@ async function probeLiveForgedAcceptAndDmCallDisconnect(
 }
 
 /** Friend acceptance gate + timed mutes against the REAL store (throwaway handles, cleaned up). */
-export async function probeSocialStore(col: QaCollector, opts: { allowSend?: boolean } = {}): Promise<void> {
+export async function probeSocialStore(
+  col: QaCollector,
+  opts: { allowSend?: boolean; relayUrl?: string } = {},
+): Promise<void> {
   const store = await loadStore();
   if (!store) {
     col.skip('friend-gate', 'chat', 'Friend acceptance gate', 'consoleStore not loadable');
@@ -3449,7 +3467,7 @@ export async function probeSocialStore(col: QaCollector, opts: { allowSend?: boo
     const failures: string[] = [];
     const startedNav = store.activeNavMode();
     const uri = relay.encodeFriendInviteUri({
-      relayUrl: 'https://relay.agora98.workers.dev',
+      relayUrl: opts.relayUrl || 'https://relay.agora98.workers.dev',
       handle: peer,
       displayName: 'QA Gate',
       avatarColor: '#2bd968',
@@ -4603,7 +4621,7 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
         const clobberVaultJson = JSON.stringify({
           format: 'agora98-native-vault-v1',
           version: 1,
-          appVersion: '0.5.4',
+          appVersion: '0.5.5',
           savedAtMs: 7777,
           handle: 'qaclobberrecovered',
           userId: 'u_clobber',
@@ -4679,8 +4697,10 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
         try {
           if (mobile) {
             store.setMobileActiveTab('you');
+            await waitFor(() => document.querySelector('.nt98-mobile-shell'), 2000);
           } else {
             store.openSettingsModal('updates');
+            await waitFor(() => document.getElementById('nt98-settings-tabpanel'), 2000);
           }
           await nextFrame();
 
@@ -4788,6 +4808,7 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
         const failures: string[] = [];
         try {
           store.openSettingsModal('updates');
+          await waitFor(() => document.getElementById('nt98-settings-tabpanel'), 2000);
           await nextFrame();
           const marker = `QA-SHA256-BLOCKED-${Date.now().toString(36)}`;
           window.dispatchEvent(

@@ -1718,8 +1718,6 @@ export async function ipcStartNativeCaptureSession(
     try {
       const raw = await invoke<unknown>('start_native_capture_session', {
         config: normalizedReq,
-        req: normalizedReq,
-        request: normalizedReq,
       });
       return normalizeCaptureSessionInfo(raw, normalizedReq);
     } catch {
@@ -1750,8 +1748,6 @@ export async function ipcPollNativeCapturePacket(
       const raw = await invoke<unknown>('poll_native_capture_packet', {
         sessionId: cleanId,
         lastFrameSeq: safeSeq,
-        session_id: cleanId,
-        last_frame_seq: safeSeq,
       });
       return normalizeCapturePacket(raw);
     } catch {
@@ -1777,7 +1773,6 @@ export async function ipcStopNativeCaptureSession(sessionId: string): Promise<bo
       return Boolean(
         await invoke<boolean>('stop_native_capture_session', {
           sessionId: cleanId,
-          session_id: cleanId,
         }),
       );
     } catch {

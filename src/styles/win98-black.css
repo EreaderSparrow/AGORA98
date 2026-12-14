@@ -2277,6 +2277,14 @@ input[type='checkbox']:focus-visible {
   padding: 0.25rem 0.45rem;
 }
 
+select,
+select.win98-inset {
+  -webkit-appearance: none;
+  appearance: none;
+  border-radius: 0px !important;
+  min-width: 0;
+}
+
 select.nt98-select,
 select.nt98-text-input {
   -webkit-appearance: none;

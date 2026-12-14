@@ -1650,11 +1650,16 @@ export async function resolveWireTreeKemModule(): Promise<WireTreeKemContract | 
           }
         }
       }
-      const nodeSpecifier = '../crypto/wireTreeKem';
-      const loadedNode = await import(/* @vite-ignore */ nodeSpecifier);
-      if (isWireTreeKemContract(loadedNode)) {
-        cachedWireTreeKemModule = loadedNode;
-        return loadedNode;
+      for (const nodeSpecifier of ['../crypto/wireTreeKem.ts', '../crypto/wireTreeKem']) {
+        try {
+          const loadedNode = await import(/* @vite-ignore */ nodeSpecifier);
+          if (isWireTreeKemContract(loadedNode)) {
+            cachedWireTreeKemModule = loadedNode;
+            return loadedNode;
+          }
+        } catch {
+          /* try next Node resolution specifier */
+        }
       }
     } catch {
       /* wireTreeKem module not yet present in pre-merge worktree — allow retry on next attempt */
@@ -2830,8 +2835,9 @@ export class LiveRelayClient {
   private authoritativePinnedPeers = new Set<string>();
   private epochListeners = new Set<(groupId: string, epoch: number) => void>();
   private statusListeners = new Set<(status: LiveRelayStatus) => void>();
-  private refreshing = false;
   private refreshQueued = false;
+  private refreshQueuedForce = false;
+  private refreshInFlightPromise: Promise<boolean> | null = null;
   private healthTimer: ReturnType<typeof setTimeout> | null = null;
   private healthFails = 0;
   private connectEpoch = 0;
@@ -3646,6 +3652,7 @@ export class LiveRelayClient {
       savePersistedNetworkConfig(cfg);
       this.clearPrimaryTimers();
       this.closeAllExtraSlots();
+      this.closePrimaryWebSocket();
       this.es?.close();
       this.es = null;
       this.subSig = '';
@@ -3692,6 +3699,7 @@ export class LiveRelayClient {
     );
     this.disconnectedBackoffIdx = 0;
     this.clearPrimaryTimers();
+    this.closePrimaryWebSocket();
     this.es?.close();
     this.es = null;
     this.subSig = '';
@@ -5574,11 +5582,39 @@ export class LiveRelayClient {
 
   private async refreshSubscription(force = false): Promise<boolean> {
     if (!this.base || (typeof EventSource === 'undefined' && typeof WebSocket === 'undefined')) return false;
-    if (this.refreshing) {
+    if (this.refreshInFlightPromise) {
       this.refreshQueued = true;
-      return true;
+      if (force) this.refreshQueuedForce = true;
+      await this.refreshInFlightPromise;
+      if (this.refreshInFlightPromise) {
+        return this.refreshInFlightPromise;
+      }
+      return this.refreshSubscription(force);
     }
-    this.refreshing = true;
+
+    const runLoop = async (initialForce: boolean): Promise<boolean> => {
+      let nextForce = initialForce;
+      let lastOk = false;
+      do {
+        this.refreshQueued = false;
+        this.refreshQueuedForce = false;
+        lastOk = await this.performRefreshSubscription(nextForce);
+        nextForce = this.refreshQueuedForce;
+      } while (this.refreshQueued && this.started && !this.offlineForced && Boolean(this.base));
+      return lastOk;
+    };
+
+    const p = runLoop(force).finally(() => {
+      if (this.refreshInFlightPromise === p) {
+        this.refreshInFlightPromise = null;
+      }
+    });
+    this.refreshInFlightPromise = p;
+    return p;
+  }
+
+  private async performRefreshSubscription(force = false): Promise<boolean> {
+    if (!this.base || (typeof EventSource === 'undefined' && typeof WebSocket === 'undefined')) return false;
     const myEpoch = this.connectEpoch;
     const baseUrl = this.base;
     try {
@@ -5721,12 +5757,8 @@ export class LiveRelayClient {
       if (oldWs) this.closePrimaryWebSocket();
       if (old) old.close();
       return true;
-    } finally {
-      this.refreshing = false;
-      if (this.refreshQueued) {
-        this.refreshQueued = false;
-        void this.refreshSubscription();
-      }
+    } catch {
+      return false;
     }
   }
 

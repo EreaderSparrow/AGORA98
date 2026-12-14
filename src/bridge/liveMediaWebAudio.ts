@@ -3125,11 +3125,16 @@ export class ScreenShareEngine {
     const resolvedNativeTargetId = String(cfg.nativeTargetId ?? savedSel.nativeTargetId ?? '').trim();
     const resolvedAudioPid = cfg.audioTargetPid ?? savedSel.audioTargetPid ?? null;
     const wantAudio = Boolean(cfg.shareSystemAudio);
+    const qaForceSynthetic = Boolean(
+      (globalThis as unknown as { __NT98_QA_FORCE_SYNTHETIC_CAPTURE__?: boolean })
+        .__NT98_QA_FORCE_SYNTHETIC_CAPTURE__,
+    );
     const nativeRuntimeReady = isNativeCaptureRuntimeAvailable();
 
     const shouldTryNativeDaemon =
       resolvedBackend === 'native_daemon' ||
-      (resolvedBackend === 'auto' &&
+      (!qaForceSynthetic &&
+        resolvedBackend === 'auto' &&
         nativeRuntimeReady &&
         (resolvedNativeTargetId.length > 0 ||
           !hasNativeDisplayMedia ||

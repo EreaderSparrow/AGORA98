@@ -1464,7 +1464,7 @@ export class DatagramReceiver {
 }
 
 /* --------------------------------------------------------------------------
-   Epoch key schedule (stand-in for MLS exporters)
+   Epoch key schedule & RFC 9420 Wire TreeKEM Contract B Integration
    -------------------------------------------------------------------------- */
 
 export interface EpochKeys {
@@ -1474,6 +1474,17 @@ export interface EpochKeys {
   routeTagHex: string;
   appKey: CryptoKey;
   sframeBase: Uint8Array;
+}
+
+export function zeroizeEpochKeys(keys: EpochKeys | null | undefined): void {
+  if (!keys) return;
+  try {
+    keys.es.fill(0);
+    keys.keystrokeKey.fill(0);
+    keys.sframeBase.fill(0);
+  } catch {
+    /* ignore read-only views */
+  }
 }
 
 export async function groupRootFor(groupId: string, secret: string): Promise<Uint8Array> {
@@ -1488,14 +1499,195 @@ export async function deriveEpochKeys(groupRoot: Uint8Array, epoch: number): Pro
     exporter(es, 'nt98-app-msg-v1', be64(epoch), 32),
     sha256(be64(epoch)).then((ctx) => exporter(es, MLS_EXPORTER_LABELS.SFRAME_V1, ctx, 32)),
   ]);
+  const routeTagHex = toHex(routeTag);
+  const appKey = await importAesKey(appRaw);
+  appRaw.fill(0);
+  routeTag.fill(0);
   return {
     epoch,
     es,
     keystrokeKey,
-    routeTagHex: toHex(routeTag),
-    appKey: await importAesKey(appRaw),
+    routeTagHex,
+    appKey,
     sframeBase,
   };
+}
+
+export interface TreeKemKeyPackage {
+  version: 'nt98-treekem-kp-v1';
+  handle: string;
+  ed25519PubHex: string;
+  initHpkePubB64Url: string;
+  leafHpkePubB64Url: string;
+  issuedAtMs: number;
+  sigHex: string;
+  [key: string]: unknown;
+}
+
+export type TreeKemProposal =
+  | { kind: 'add'; leafIndex?: number; keyPackage: TreeKemKeyPackage }
+  | { kind: 'remove'; removedLeafIndex?: number; removedHandle: string }
+  | { kind: 'update' };
+
+export interface TreeKemUpdatePathNode {
+  [key: string]: unknown;
+}
+
+export interface TreeKemCommitBundle {
+  version: 'nt98-treekem-commit-v1';
+  groupId?: string;
+  epoch?: number;
+  committerHandle?: string;
+  committerLeafIndex?: number;
+  proposals?: TreeKemProposal[];
+  [key: string]: unknown;
+}
+
+export interface TreeKemWelcomeBundle {
+  version: 'nt98-treekem-welcome-v1';
+  groupId?: string;
+  epoch?: number;
+  recipientHandle?: string;
+  targetHandle?: string;
+  initHpkePubB64Url?: string;
+  [key: string]: unknown;
+}
+
+export interface TreeKemGroupSession {
+  groupId: string;
+  epoch: number;
+  [key: string]: unknown;
+}
+
+export interface TreeKemLocalKeyMaterial {
+  handle?: string;
+  [key: string]: unknown;
+}
+
+export interface WireTreeKemContract {
+  generateTreeKemKeyMaterial(identity: {
+    handle: string;
+    ed25519PubHex: string;
+    ed25519Sign: (msg: Uint8Array) => Promise<string>;
+    seedBytes?: Uint8Array;
+  }): Promise<{ keyPackage: TreeKemKeyPackage; keyMaterial: TreeKemLocalKeyMaterial }>;
+  verifyTreeKemKeyPackage(kp: TreeKemKeyPackage): Promise<boolean>;
+  initTreeKemGroup(
+    groupId: string,
+    creatorKp: TreeKemKeyPackage,
+    creatorKm: TreeKemLocalKeyMaterial,
+    initialBootstrapSecret?: Uint8Array,
+  ): Promise<{ session: TreeKemGroupSession; epochRootSecret: Uint8Array }>;
+  createTreeKemCommit(
+    session: TreeKemGroupSession,
+    proposals: TreeKemProposal[],
+    committerKm: TreeKemLocalKeyMaterial,
+    committerSign: (msg: Uint8Array) => Promise<string>,
+  ): Promise<{
+    nextSession: TreeKemGroupSession;
+    commit: TreeKemCommitBundle;
+    welcomes: TreeKemWelcomeBundle[];
+    epochRootSecret: Uint8Array;
+  }>;
+  applyTreeKemCommit(
+    session: TreeKemGroupSession,
+    commit: TreeKemCommitBundle,
+    localKm: TreeKemLocalKeyMaterial,
+  ): Promise<{
+    nextSession: TreeKemGroupSession;
+    epochRootSecret: Uint8Array;
+    wasRemoved: boolean;
+  }>;
+  joinFromTreeKemWelcome(
+    welcome: TreeKemWelcomeBundle,
+    localKm: TreeKemLocalKeyMaterial,
+  ): Promise<{ session: TreeKemGroupSession; epochRootSecret: Uint8Array }>;
+  serializeTreeKemSession(session: TreeKemGroupSession): string;
+  deserializeTreeKemSession(json: string): TreeKemGroupSession | null;
+}
+
+const viteWireTreeKemLoaders: Record<string, () => Promise<unknown>> | null =
+  typeof import.meta.glob === 'function' ? import.meta.glob('../crypto/wireTreeKem.ts') : null;
+
+let cachedWireTreeKemModule: WireTreeKemContract | null = null;
+let pendingWireTreeKemLoad: Promise<WireTreeKemContract | null> | null = null;
+
+function isWireTreeKemContract(candidate: unknown): candidate is WireTreeKemContract {
+  if (!candidate || typeof candidate !== 'object') return false;
+  const mod = candidate as Record<string, unknown>;
+  return (
+    typeof mod.generateTreeKemKeyMaterial === 'function' &&
+    typeof mod.verifyTreeKemKeyPackage === 'function' &&
+    typeof mod.initTreeKemGroup === 'function' &&
+    typeof mod.createTreeKemCommit === 'function' &&
+    typeof mod.applyTreeKemCommit === 'function' &&
+    typeof mod.joinFromTreeKemWelcome === 'function' &&
+    typeof mod.serializeTreeKemSession === 'function' &&
+    typeof mod.deserializeTreeKemSession === 'function'
+  );
+}
+
+export function registerWireTreeKemModule(mod: WireTreeKemContract | null): void {
+  cachedWireTreeKemModule = mod;
+  pendingWireTreeKemLoad = mod ? Promise.resolve(mod) : null;
+}
+
+export async function resolveWireTreeKemModule(): Promise<WireTreeKemContract | null> {
+  if (cachedWireTreeKemModule) return cachedWireTreeKemModule;
+  if (pendingWireTreeKemLoad) return pendingWireTreeKemLoad;
+
+  pendingWireTreeKemLoad = (async () => {
+    try {
+      if (viteWireTreeKemLoaders) {
+        const loader =
+          viteWireTreeKemLoaders['../crypto/wireTreeKem.ts'] ??
+          Object.values(viteWireTreeKemLoaders)[0];
+        if (loader) {
+          const loaded = await loader();
+          if (isWireTreeKemContract(loaded)) {
+            cachedWireTreeKemModule = loaded;
+            return loaded;
+          }
+        }
+      }
+      const nodeSpecifier = '../crypto/wireTreeKem';
+      const loadedNode = await import(/* @vite-ignore */ nodeSpecifier);
+      if (isWireTreeKemContract(loadedNode)) {
+        cachedWireTreeKemModule = loadedNode;
+        return loadedNode;
+      }
+    } catch {
+      /* wireTreeKem module not yet present in pre-merge worktree — allow retry on next attempt */
+    }
+    pendingWireTreeKemLoad = null;
+    return null;
+  })();
+
+  return pendingWireTreeKemLoad;
+}
+
+export function isTreeKemKeyPackageShape(x: unknown): x is TreeKemKeyPackage {
+  if (!x || typeof x !== 'object') return false;
+  const o = x as Record<string, unknown>;
+  return (
+    o.version === 'nt98-treekem-kp-v1' &&
+    typeof o.handle === 'string' &&
+    typeof o.ed25519PubHex === 'string' &&
+    typeof o.initHpkePubB64Url === 'string' &&
+    typeof o.leafHpkePubB64Url === 'string' &&
+    typeof o.issuedAtMs === 'number' &&
+    typeof o.sigHex === 'string'
+  );
+}
+
+export function isTreeKemCommitBundleShape(x: unknown): x is TreeKemCommitBundle {
+  if (!x || typeof x !== 'object') return false;
+  return (x as Record<string, unknown>).version === 'nt98-treekem-commit-v1';
+}
+
+export function isTreeKemWelcomeBundleShape(x: unknown): x is TreeKemWelcomeBundle {
+  if (!x || typeof x !== 'object') return false;
+  return (x as Record<string, unknown>).version === 'nt98-treekem-welcome-v1';
 }
 
 /* --------------------------------------------------------------------------
@@ -2176,6 +2368,8 @@ export interface InboundCommit {
   authorized: boolean;
   opaque: boolean;
   detail: string;
+  treekemApplied?: boolean;
+  wasRemoved?: boolean;
 }
 
 export interface InboundSframe {
@@ -2308,6 +2502,20 @@ export type WorkspaceControlPayload =
       withVideo?: boolean;
       roomId: string;
       ts?: number;
+    }
+  | {
+      _ctrl: 'treekem_kp_announce';
+      workspaceId: string;
+      keyPackage: TreeKemKeyPackage;
+    }
+  | {
+      _ctrl: 'treekem_welcome';
+      workspaceId: string;
+      groupId: string;
+      epoch: number;
+      targetHandle?: string;
+      welcome: TreeKemWelcomeBundle;
+      from: string;
     };
 
 const WS_CTRL_KINDS = new Set([
@@ -2323,6 +2531,8 @@ const WS_CTRL_KINDS = new Set([
   'call_accept',
   'call_decline',
   'call_hangup',
+  'treekem_kp_announce',
+  'treekem_welcome',
 ]);
 const WS_CRUD_OPS = new Set(['add_text', 'del_text', 'add_voice', 'del_voice']);
 
@@ -2379,6 +2589,16 @@ export function isWorkspaceControlPayload(x: unknown): x is WorkspaceControlPayl
     case 'call_decline':
     case 'call_hangup':
       return str(o.callId) && str(o.from) && str(o.roomId);
+    case 'treekem_kp_announce':
+      return str(o.workspaceId) && isTreeKemKeyPackageShape(o.keyPackage);
+    case 'treekem_welcome':
+      return (
+        str(o.workspaceId) &&
+        str(o.groupId) &&
+        typeof o.epoch === 'number' &&
+        str(o.from) &&
+        isTreeKemWelcomeBundleShape(o.welcome)
+      );
     default:
       return false;
   }
@@ -2507,6 +2727,10 @@ export interface LiveHandlers {
   onPublished: (e: { kind: string; bytes: number; ok: boolean }) => void;
   /** Phase 9: decrypted `_ctrl` payload from a `ws-ctrl:<id>` (or channel) group. Own echoes are dropped. */
   onControlMessage?: (groupId: string, payload: WorkspaceControlPayload) => void;
+  /** RFC 9420 TreeKEM cryptographic expulsion callback (`wasRemoved: true` or blanked leaf). */
+  onTreeKemExpelled?: (e: { groupId: string; epoch: number; by: string | null; reason: string }) => void;
+  /** RFC 9420 TreeKEM Welcome join callback. */
+  onTreeKemWelcome?: (e: { groupId: string; epoch: number; from: string | null }) => void;
 }
 
 export const MAX_SSE_TAGS = 64;
@@ -2617,6 +2841,24 @@ export class LiveRelayClient {
   private groups = new Map<string, GroupState>();
   private roots = new Map<string, Uint8Array>();
   private keyCache = new Map<string, EpochKeys>();
+  private ecoLowRamMode = false;
+  private treeKemEpochRoots = new Map<string, Uint8Array>();
+  private treeKemSessions = new Map<string, TreeKemGroupSession>();
+  private treeKemLockedMinEpoch = new Map<string, number>();
+  private treeKemExpelledGroups = new Set<string>();
+  private peerTreeKemKeyPackages = new Map<string, TreeKemKeyPackage>();
+  private workspacePeerHandles = new Map<string, Set<string>>();
+  private localTreeKemBundle: {
+    seedKey: string;
+    keyPackage: TreeKemKeyPackage;
+    keyMaterial: TreeKemLocalKeyMaterial;
+  } | null = null;
+  private localTreeKemPromise: Promise<{
+    keyPackage: TreeKemKeyPackage;
+    keyMaterial: TreeKemLocalKeyMaterial;
+  } | null> | null = null;
+  private groupCommitChains = new Map<string, Promise<void>>();
+  private commitAdvanceWaiters = new Map<string, Set<() => void>>();
   private tagMap = new Map<string, string>(); // tag -> groupId (primary subscription)
   private focus: { active?: string; general?: string; voice?: string } = {};
   private seqCounter: number;
@@ -2954,6 +3196,10 @@ export class LiveRelayClient {
   setHandle(newHandle: string): string {
     const clean = sanitizeHandle(newHandle);
     if (!clean) return this.handle;
+    if (this.handle !== clean) {
+      this.localTreeKemBundle = null;
+      this.localTreeKemPromise = null;
+    }
     this.handle = clean;
     this.rosterLeaf = rosterLeafOf(clean);
     this.wireLeaf = ((this.rosterLeaf << 16) | this.session16) >>> 0;
@@ -3042,9 +3288,24 @@ export class LiveRelayClient {
       if (g.workspaceId === wsId) evictIds.add(groupId);
     }
     for (const groupId of evictIds) {
+      this.roots.get(groupId)?.fill(0);
       this.roots.delete(groupId);
-      for (const kId of [...this.keyCache.keys()]) {
-        if (kId.startsWith(`${groupId}:`)) this.keyCache.delete(kId);
+      if (prevSecretB64 !== undefined && prevSecretB64 !== canonicalB64) {
+        this.treeKemSessions.delete(groupId);
+        this.treeKemLockedMinEpoch.delete(groupId);
+        this.treeKemExpelledGroups.delete(groupId);
+        for (const [tkId, tkBuf] of [...this.treeKemEpochRoots.entries()]) {
+          if (tkId.startsWith(`${groupId}:`)) {
+            tkBuf.fill(0);
+            this.treeKemEpochRoots.delete(tkId);
+          }
+        }
+      }
+      for (const [kId, kVal] of [...this.keyCache.entries()]) {
+        if (kId.startsWith(`${groupId}:`)) {
+          zeroizeEpochKeys(kVal);
+          this.keyCache.delete(kId);
+        }
       }
     }
 
@@ -3096,7 +3357,12 @@ export class LiveRelayClient {
   }
 
   setIdentityBundle(bundle: IdentityKeyBundle): void {
+    const prevSeed = this.identityBundle?.secretSeedHex;
     this.identityBundle = bundle;
+    if (prevSeed !== bundle.secretSeedHex || this.localTreeKemBundle?.seedKey !== `${this.handle}:${bundle.secretSeedHex}`) {
+      this.localTreeKemBundle = null;
+      this.localTreeKemPromise = null;
+    }
     if (/^[0-9a-fA-F]{64}$/.test(bundle.publicKeyHex)) {
       this.pinPeerPublicKey(this.handle, bundle.publicKeyHex);
     }
@@ -3151,9 +3417,20 @@ export class LiveRelayClient {
     this.pinnedPeerPubKeys.clear();
     this.authoritativePinnedPeers.clear();
     this.identityBundle = null;
+    this.localTreeKemBundle = null;
+    this.localTreeKemPromise = null;
+    this.peerTreeKemKeyPackages.clear();
+    this.workspacePeerHandles.clear();
+    this.treeKemSessions.clear();
+    this.treeKemLockedMinEpoch.clear();
+    this.treeKemExpelledGroups.clear();
+    for (const tkBuf of this.treeKemEpochRoots.values()) tkBuf.fill(0);
+    this.treeKemEpochRoots.clear();
     this.recentControlIds.clear();
     this.leafHandles.clear();
+    for (const rBuf of this.roots.values()) rBuf.fill(0);
     this.roots.clear();
+    for (const kVal of this.keyCache.values()) zeroizeEpochKeys(kVal);
     this.keyCache.clear();
     clearAllWorkspaceAuthRegistries();
   }
@@ -3524,11 +3801,26 @@ export class LiveRelayClient {
       changed = true;
     }
     for (const groupId of evictIds) {
+      this.roots.get(groupId)?.fill(0);
       this.roots.delete(groupId);
-      for (const kId of [...this.keyCache.keys()]) {
-        if (kId.startsWith(`${groupId}:`)) this.keyCache.delete(kId);
+      this.treeKemSessions.delete(groupId);
+      this.treeKemLockedMinEpoch.delete(groupId);
+      this.treeKemExpelledGroups.delete(groupId);
+      for (const [tkId, tkBuf] of [...this.treeKemEpochRoots.entries()]) {
+        if (tkId.startsWith(`${groupId}:`)) {
+          tkBuf.fill(0);
+          this.treeKemEpochRoots.delete(tkId);
+        }
+      }
+      for (const [kId, kVal] of [...this.keyCache.entries()]) {
+        if (kId.startsWith(`${groupId}:`)) {
+          zeroizeEpochKeys(kVal);
+          this.keyCache.delete(kId);
+        }
       }
     }
+    this.workspacePeerHandles.delete(workspaceId);
+    this.workspaceSecrets.get(workspaceId)?.fill(0);
     this.workspaceSecrets.delete(workspaceId);
     this.workspaceSecretB64.delete(workspaceId);
     this.workspaceRelayUrls.delete(workspaceId);
@@ -3598,29 +3890,384 @@ export class LiveRelayClient {
     return r;
   }
 
+  setEcoLowRamMode(enabled: boolean): void {
+    const next = Boolean(enabled);
+    this.ecoLowRamMode = next;
+    for (const [groupId, g] of this.groups.entries()) {
+      this.pruneAndZeroizeGroupEpochs(groupId, g.epoch);
+    }
+    this.trimKeyCacheLru();
+  }
+
+  isEcoLowRamMode(): boolean {
+    return this.ecoLowRamMode;
+  }
+
+  private maxKeyCacheEntries(): number {
+    return this.ecoLowRamMode ? 160 : 600;
+  }
+
+  private trimKeyCacheLru(): void {
+    const limit = this.maxKeyCacheEntries();
+    while (this.keyCache.size > limit) {
+      const oldestKey = this.keyCache.keys().next().value;
+      if (!oldestKey) break;
+      const evicted = this.keyCache.get(oldestKey);
+      zeroizeEpochKeys(evicted);
+      this.keyCache.delete(oldestKey);
+    }
+  }
+
+  /**
+   * Evict and zeroize (`fill(0)`) all cached `EpochKeys` & `treeKemEpochRoots` for `groupId`
+   * older than the 3-epoch active window `[latestEpoch - 2, latestEpoch - 1, latestEpoch]`.
+   */
+  pruneAndZeroizeGroupEpochs(groupId: string, latestEpoch = this.getEpoch(groupId)): number {
+    const minRetainedEpoch = Math.max(1, latestEpoch - 2);
+    const prefix = `${groupId}:`;
+    let evictedCount = 0;
+    for (const [kId, kVal] of [...this.keyCache.entries()]) {
+      if (!kId.startsWith(prefix)) continue;
+      const e = Number(kId.slice(prefix.length));
+      if (Number.isFinite(e) && e < minRetainedEpoch) {
+        zeroizeEpochKeys(kVal);
+        this.keyCache.delete(kId);
+        evictedCount++;
+      }
+    }
+    for (const [tkId, tkBuf] of [...this.treeKemEpochRoots.entries()]) {
+      if (!tkId.startsWith(prefix)) continue;
+      const e = Number(tkId.slice(prefix.length));
+      if (Number.isFinite(e) && e < minRetainedEpoch) {
+        tkBuf.fill(0);
+        this.treeKemEpochRoots.delete(tkId);
+      }
+    }
+    return evictedCount;
+  }
+
+  getCachedEpochsForGroup(groupId: string): number[] {
+    const prefix = `${groupId}:`;
+    const out: number[] = [];
+    for (const kId of this.keyCache.keys()) {
+      if (!kId.startsWith(prefix)) continue;
+      const e = Number(kId.slice(prefix.length));
+      if (Number.isFinite(e)) out.push(e);
+    }
+    return out.sort((a, b) => a - b);
+  }
+
+  /**
+   * Install a fresh RFC 9420 TreeKEM `epochRootSecret` for `(groupId, epoch)` so
+   * `deriveEpochKeys(epochRootSecret, epoch)` derives `es`, `keystrokeKey`, `routeTagHex`,
+   * `appKey`, and `sframeBase` from the TreeKEM `UpdatePath` secret instead of static `groupRoot`.
+   */
+  installTreeKemEpochRoot(groupId: string, epoch: number, epochRootSecret: Uint8Array): void {
+    const cleanGroup = String(groupId ?? '').trim();
+    if (!cleanGroup || !Number.isFinite(epoch) || epoch < 0) {
+      throw new Error('installTreeKemEpochRoot requires valid groupId and non-negative epoch');
+    }
+    if (!(epochRootSecret instanceof Uint8Array) || epochRootSecret.length < 16) {
+      throw new Error('installTreeKemEpochRoot requires >= 16-byte epochRootSecret');
+    }
+    const id = `${cleanGroup}:${Math.floor(epoch)}`;
+    const prevRoot = this.treeKemEpochRoots.get(id);
+    if (prevRoot) prevRoot.fill(0);
+    const rootCopy = new Uint8Array(epochRootSecret);
+    this.treeKemEpochRoots.set(id, rootCopy);
+    this.treeKemExpelledGroups.delete(cleanGroup);
+
+    const prevMin = this.treeKemLockedMinEpoch.get(cleanGroup);
+    if (prevMin === undefined || Math.floor(epoch) < prevMin) {
+      this.treeKemLockedMinEpoch.set(cleanGroup, Math.floor(epoch));
+    }
+
+    const staleCached = this.keyCache.get(id);
+    if (staleCached) {
+      zeroizeEpochKeys(staleCached);
+      this.keyCache.delete(id);
+    }
+    this.pruneAndZeroizeGroupEpochs(cleanGroup, Math.max(this.getEpoch(cleanGroup), Math.floor(epoch)));
+    this.scheduleGroupSlotRefresh(cleanGroup);
+  }
+
+  installTreeKemSession(
+    groupId: string,
+    session: TreeKemGroupSession,
+    epochRootSecret?: Uint8Array,
+  ): void {
+    const cleanGroup = String(groupId ?? '').trim();
+    if (!cleanGroup || !session) return;
+    this.treeKemSessions.set(cleanGroup, session);
+    const sessionEpoch =
+      typeof session.epoch === 'number' && Number.isFinite(session.epoch) && session.epoch >= 1
+        ? Math.floor(session.epoch)
+        : this.getEpoch(cleanGroup);
+    if (epochRootSecret) {
+      this.installTreeKemEpochRoot(cleanGroup, sessionEpoch, epochRootSecret);
+    }
+    if (!this.groups.has(cleanGroup)) {
+      this.registerGroup(cleanGroup, sessionEpoch);
+    } else if (sessionEpoch > this.getEpoch(cleanGroup)) {
+      this.noteAuthenticatedEpoch(cleanGroup, sessionEpoch);
+    }
+  }
+
+  getTreeKemSession(groupId: string): TreeKemGroupSession | null {
+    return this.treeKemSessions.get(String(groupId ?? '').trim()) ?? null;
+  }
+
+  isTreeKemActive(groupId: string): boolean {
+    const cleanGroup = String(groupId ?? '').trim();
+    return this.treeKemSessions.has(cleanGroup) || this.treeKemLockedMinEpoch.has(cleanGroup);
+  }
+
+  isGroupExpelled(groupId: string): boolean {
+    return this.treeKemExpelledGroups.has(String(groupId ?? '').trim());
+  }
+
+  purgeExpelledGroup(groupId: string, epoch = this.getEpoch(groupId), by: string | null = null, reason = 'TreeKEM leaf removed'): void {
+    const cleanGroup = String(groupId ?? '').trim();
+    if (!cleanGroup) return;
+    this.treeKemExpelledGroups.add(cleanGroup);
+    const prevMin = this.treeKemLockedMinEpoch.get(cleanGroup);
+    this.treeKemLockedMinEpoch.set(
+      cleanGroup,
+      prevMin !== undefined ? Math.min(prevMin, epoch) : epoch,
+    );
+    this.treeKemSessions.delete(cleanGroup);
+    this.roots.get(cleanGroup)?.fill(0);
+    this.roots.delete(cleanGroup);
+    const prefix = `${cleanGroup}:`;
+    for (const [tkId, tkBuf] of [...this.treeKemEpochRoots.entries()]) {
+      if (tkId.startsWith(prefix)) {
+        tkBuf.fill(0);
+        this.treeKemEpochRoots.delete(tkId);
+      }
+    }
+    for (const [kId, kVal] of [...this.keyCache.entries()]) {
+      if (kId.startsWith(prefix)) {
+        zeroizeEpochKeys(kVal);
+        this.keyCache.delete(kId);
+      }
+    }
+    this.notifyCommitAdvanceWaiters(cleanGroup);
+    this.scheduleGroupSlotRefresh(cleanGroup);
+    this.handlers.onTreeKemExpelled?.({ groupId: cleanGroup, epoch, by, reason });
+  }
+
+  private notifyCommitAdvanceWaiters(groupId: string): void {
+    const waiters = this.commitAdvanceWaiters.get(groupId);
+    if (!waiters || waiters.size === 0) return;
+    for (const fn of [...waiters]) {
+      try {
+        fn();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  async ensureLocalTreeKemKeyMaterial(): Promise<{
+    keyPackage: TreeKemKeyPackage;
+    keyMaterial: TreeKemLocalKeyMaterial;
+  } | null> {
+    const wireTreeKem = await resolveWireTreeKemModule();
+    if (!wireTreeKem) return null;
+    const idBundle = await this.ensureSigningBundle();
+    const seedKey = `${this.handle}:${idBundle.secretSeedHex}`;
+    if (this.localTreeKemBundle && this.localTreeKemBundle.seedKey === seedKey) {
+      return {
+        keyPackage: this.localTreeKemBundle.keyPackage,
+        keyMaterial: this.localTreeKemBundle.keyMaterial,
+      };
+    }
+    if (this.localTreeKemPromise) {
+      return this.localTreeKemPromise;
+    }
+    this.localTreeKemPromise = (async () => {
+      try {
+        const seedBytes = /^[0-9a-f]{64}$/i.test(idBundle.secretSeedHex)
+          ? fromHex(idBundle.secretSeedHex)
+          : undefined;
+        const generated = await wireTreeKem.generateTreeKemKeyMaterial({
+          handle: this.handle,
+          ed25519PubHex: idBundle.publicKeyHex.toLowerCase(),
+          ed25519Sign: async (msg: Uint8Array) => toHex(await idBundle.signBytes(msg)),
+          seedBytes,
+        });
+        this.localTreeKemBundle = {
+          seedKey,
+          keyPackage: generated.keyPackage,
+          keyMaterial: generated.keyMaterial,
+        };
+        this.peerTreeKemKeyPackages.set(this.handle, generated.keyPackage);
+        return generated;
+      } catch {
+        return null;
+      } finally {
+        this.localTreeKemPromise = null;
+      }
+    })();
+    return this.localTreeKemPromise;
+  }
+
+  async registerPeerTreeKemKeyPackage(
+    kp: TreeKemKeyPackage,
+    workspaceId?: string,
+  ): Promise<boolean> {
+    if (!isTreeKemKeyPackageShape(kp)) return false;
+    const cleanHandle = sanitizeHandle(kp.handle);
+    const cleanPub = String(kp.ed25519PubHex ?? '').trim().toLowerCase();
+    if (!cleanHandle || !/^[0-9a-f]{64}$/.test(cleanPub)) return false;
+    const pinned = this.pinnedPeerPubKeys.get(cleanHandle);
+    if (pinned && pinned !== cleanPub) return false;
+    const wireTreeKem = await resolveWireTreeKemModule();
+    if (wireTreeKem) {
+      const valid = await wireTreeKem.verifyTreeKemKeyPackage(kp).catch(() => false);
+      if (!valid) return false;
+    }
+    if (!this.pinPeerPublicKey(cleanHandle, cleanPub)) return false;
+    this.peerTreeKemKeyPackages.set(cleanHandle, kp);
+    if (workspaceId && workspaceId.trim()) {
+      const wsId = workspaceId.trim();
+      let set = this.workspacePeerHandles.get(wsId);
+      if (!set) {
+        set = new Set();
+        this.workspacePeerHandles.set(wsId, set);
+      }
+      set.add(cleanHandle);
+    }
+    return true;
+  }
+
+  getPeerTreeKemKeyPackage(handle: string): TreeKemKeyPackage | null {
+    const clean = sanitizeHandle(handle);
+    return clean ? (this.peerTreeKemKeyPackages.get(clean) ?? null) : null;
+  }
+
+  getWorkspacePeerTreeKemKeyPackages(workspaceId: string): TreeKemKeyPackage[] {
+    const handles = this.workspacePeerHandles.get(String(workspaceId ?? '').trim());
+    if (!handles || handles.size === 0) return [];
+    const out: TreeKemKeyPackage[] = [];
+    for (const h of handles) {
+      if (h === this.handle) continue;
+      const kp = this.peerTreeKemKeyPackages.get(h);
+      if (kp) out.push(kp);
+    }
+    return out;
+  }
+
+  async announceTreeKemKeyPackage(workspaceId: string): Promise<TreeKemKeyPackage | null> {
+    const wsId = String(workspaceId ?? '').trim();
+    if (!wsId || isFriendInboxGroup(wsId) || wsId.startsWith('dm:')) return null;
+    const localTk = await this.ensureLocalTreeKemKeyMaterial();
+    if (!localTk) return null;
+    const ctrlGroup = this.ensureControlGroup(wsId);
+    const sent = await this.sendControlMessage(ctrlGroup, {
+      _ctrl: 'treekem_kp_announce',
+      workspaceId: wsId,
+      keyPackage: localTk.keyPackage,
+    });
+    return sent ? localTk.keyPackage : localTk.keyPackage;
+  }
+
+  async initChannelTreeKemGroup(
+    groupId: string,
+    initialBootstrapSecret?: Uint8Array,
+  ): Promise<{ session: TreeKemGroupSession; epochRootSecret: Uint8Array } | null> {
+    const cleanGroup = String(groupId ?? '').trim();
+    if (!cleanGroup || isControlPlaneGroup(cleanGroup)) return null;
+    const wireTreeKem = await resolveWireTreeKemModule();
+    const localTk = await this.ensureLocalTreeKemKeyMaterial();
+    if (!wireTreeKem || !localTk) return null;
+    const bootSecret = initialBootstrapSecret ?? (await this.rootFor(cleanGroup));
+    const initRes = await wireTreeKem.initTreeKemGroup(
+      cleanGroup,
+      localTk.keyPackage,
+      localTk.keyMaterial,
+      bootSecret,
+    );
+    const curEpoch = Math.max(
+      1,
+      this.groups.has(cleanGroup) ? this.getEpoch(cleanGroup) : (initRes.session.epoch || 1),
+    );
+    this.treeKemSessions.set(cleanGroup, initRes.session);
+    this.installTreeKemEpochRoot(cleanGroup, curEpoch, initRes.epochRootSecret);
+    return initRes;
+  }
+
+  async serializeGroupTreeKemSession(groupId: string): Promise<string | null> {
+    const session = this.treeKemSessions.get(String(groupId ?? '').trim());
+    if (!session) return null;
+    const wireTreeKem = await resolveWireTreeKemModule();
+    if (!wireTreeKem) return null;
+    try {
+      return wireTreeKem.serializeTreeKemSession(session);
+    } catch {
+      return null;
+    }
+  }
+
+  async restoreGroupTreeKemSession(
+    groupId: string,
+    serializedJson: string,
+    epochRootSecret?: Uint8Array,
+  ): Promise<boolean> {
+    const cleanGroup = String(groupId ?? '').trim();
+    if (!cleanGroup || !serializedJson) return false;
+    const wireTreeKem = await resolveWireTreeKemModule();
+    if (!wireTreeKem) return false;
+    const session = wireTreeKem.deserializeTreeKemSession(serializedJson);
+    if (!session) return false;
+    this.installTreeKemSession(cleanGroup, session, epochRootSecret);
+    return true;
+  }
+
   async keysFor(groupId: string, epoch: number): Promise<EpochKeys> {
+    if (this.treeKemExpelledGroups.has(groupId)) {
+      throw new Error(`Cryptographically expelled from TreeKEM group "${groupId}" — epoch keys purged`);
+    }
     const id = `${groupId}:${epoch}`;
     let k = this.keyCache.get(id);
-    if (!k) {
-      const expectedWs = this.groups.get(groupId)?.workspaceId;
-      const expectedSecB64 = expectedWs ? this.workspaceSecretB64.get(expectedWs) : undefined;
-      k = await deriveEpochKeys(await this.rootFor(groupId), epoch);
-      if (
-        expectedWs !== undefined &&
-        this.groups.get(groupId)?.workspaceId === expectedWs &&
-        this.workspaceSecretB64.get(expectedWs) === expectedSecB64
-      ) {
-        this.keyCache.set(id, k);
-        if (this.keyCache.size > 600) {
-          const first = this.keyCache.keys().next().value;
-          if (first) this.keyCache.delete(first);
-        }
-      }
+    if (k) {
+      // Refresh LRU position
+      this.keyCache.delete(id);
+      this.keyCache.set(id, k);
+      return k;
+    }
+
+    const tkRoot = this.treeKemEpochRoots.get(id);
+    if (tkRoot) {
+      k = await deriveEpochKeys(tkRoot, epoch);
+      this.keyCache.set(id, k);
+      this.trimKeyCacheLru();
+      return k;
+    }
+
+    const lockedMin = this.treeKemLockedMinEpoch.get(groupId);
+    if (lockedMin !== undefined && epoch >= lockedMin) {
+      throw new Error(
+        `Forward-excluded from TreeKEM group "${groupId}" at epoch ${epoch}: missing UpdatePath epochRootSecret`,
+      );
+    }
+
+    const expectedWs = this.groups.get(groupId)?.workspaceId;
+    const expectedSecB64 = expectedWs ? this.workspaceSecretB64.get(expectedWs) : undefined;
+    k = await deriveEpochKeys(await this.rootFor(groupId), epoch);
+    if (
+      expectedWs !== undefined &&
+      this.groups.get(groupId)?.workspaceId === expectedWs &&
+      this.workspaceSecretB64.get(expectedWs) === expectedSecB64
+    ) {
+      this.keyCache.set(id, k);
+      this.trimKeyCacheLru();
     }
     return k;
   }
 
   private keysSync(groupId: string, epoch: number): EpochKeys | undefined {
+    if (this.treeKemExpelledGroups.has(groupId)) return undefined;
     return this.keyCache.get(`${groupId}:${epoch}`);
   }
 
@@ -3636,12 +4283,14 @@ export class LiveRelayClient {
     };
   }
 
-  /** Adopt a strictly higher, authenticated epoch (late join / peer rotation). */
+  /** Adopt a strictly higher, authenticated epoch (late join / peer rotation) and zeroize epochs beyond [E-2, E]. */
   noteAuthenticatedEpoch(groupId: string, epoch: number): void {
     if (isControlPlaneGroup(groupId)) return; // control plane is pinned to WS_CTRL_EPOCH
     const g = this.groups.get(groupId);
     if (!g || epoch <= g.epoch) return;
     g.epoch = epoch;
+    this.pruneAndZeroizeGroupEpochs(groupId, epoch);
+    this.notifyCommitAdvanceWaiters(groupId);
     this.notifyEpochListeners(groupId, epoch);
     this.handlers.onEpoch?.(groupId, epoch);
     this.scheduleGroupSlotRefresh(groupId);
@@ -4697,6 +5346,14 @@ export class LiveRelayClient {
     return fallbackMaxSeq > 0 ? fallbackMaxSeq : 0;
   }
 
+  private canDeriveEpochKeys(groupId: string, epoch: number): boolean {
+    if (this.treeKemExpelledGroups.has(groupId)) return false;
+    if (this.treeKemEpochRoots.has(`${groupId}:${epoch}`)) return true;
+    const lockedMin = this.treeKemLockedMinEpoch.get(groupId);
+    if (lockedMin !== undefined && epoch >= lockedMin) return false;
+    return true;
+  }
+
   /** Late-join epoch discovery: record candidate epochs from relay snapshot for SSE replay without blind adoption. */
   private async discoverEpochs(
     baseUrl: string | null = this.base,
@@ -4713,8 +5370,12 @@ export class LiveRelayClient {
     const focusSet = new Set([this.focus.active, this.focus.general, this.focus.voice].filter(Boolean));
     const manyWorkspaces = this.groups.size > 24;
     for (const [groupId, g] of this.groups) {
-      if (isControlPlaneGroup(groupId)) continue;
+      if (isControlPlaneGroup(groupId) || this.treeKemExpelledGroups.has(groupId)) continue;
       if (filterGroup && !filterGroup(groupId)) continue;
+      if (this.isTreeKemActive(groupId)) {
+        this.discoveredLookaheadEpochs.delete(groupId);
+        continue;
+      }
       const isHotGroup =
         !manyWorkspaces ||
         focusSet.has(groupId) ||
@@ -4723,6 +5384,7 @@ export class LiveRelayClient {
       let maxLookahead = isHotGroup ? 48 : 8;
       let best = g.epoch;
       for (let e = g.epoch; e <= g.epoch + maxLookahead; e++) {
+        if (!this.canDeriveEpochKeys(groupId, e)) break;
         const k = await this.keysFor(groupId, e);
         if (!live.has(k.routeTagHex)) continue;
         if (!isHotGroup && maxLookahead < 48) maxLookahead = 48;
@@ -4731,6 +5393,7 @@ export class LiveRelayClient {
           continue;
         }
         // Subscribe to `e` via lookahead ONLY; actual `g.epoch` adoption requires verified Ed25519 commit/message
+        if (!this.canDeriveEpochKeys(groupId, e + 1)) break;
         const nextK = await this.keysFor(groupId, e + 1);
         if (publishedTags.has(k.routeTagHex) || live.has(nextK.routeTagHex)) {
           best = e;
@@ -4749,7 +5412,9 @@ export class LiveRelayClient {
   private async desiredTags(
     filterGroup?: (groupId: string) => boolean,
   ): Promise<{ tags: string[]; map: Map<string, string> }> {
-    const accept = (g: string): boolean => (filterGroup ? filterGroup(g) : this.slotTargetForGroup(g).kind === 'primary');
+    const accept = (g: string): boolean =>
+      !this.treeKemExpelledGroups.has(g) &&
+      (filterGroup ? filterGroup(g) : this.slotTargetForGroup(g).kind === 'primary');
     const priorityWant: Array<{ g: string; e: number }> = [];
     const bgWant: Array<{ g: string; e: number }> = [];
     const f = this.focus;
@@ -4841,6 +5506,7 @@ export class LiveRelayClient {
     ) => {
       for (const w of list) {
         if (tags.length >= limit) break;
+        if (!this.canDeriveEpochKeys(w.g, w.e)) continue;
         const k = await this.keysFor(w.g, w.e);
         if (!map.has(k.routeTagHex)) {
           map.set(k.routeTagHex, w.g);
@@ -4857,6 +5523,7 @@ export class LiveRelayClient {
       const bgUnique: Array<{ tag: string; g: string }> = [];
       const seenBg = new Set<string>(map.keys());
       for (const w of bgWant) {
+        if (!this.canDeriveEpochKeys(w.g, w.e)) continue;
         const k = await this.keysFor(w.g, w.e);
         if (!seenBg.has(k.routeTagHex)) {
           seenBg.add(k.routeTagHex);
@@ -5327,6 +5994,94 @@ export class LiveRelayClient {
     return { ok: true, pubHex, handle: cleanHandle };
   }
 
+  private async ingestTreeKemControlPayload(
+    ctrlGroupId: string,
+    ctrl: WorkspaceControlPayload,
+    authenticatedSender?: string,
+  ): Promise<void> {
+    if (ctrl._ctrl === 'treekem_kp_announce') {
+      if (authenticatedSender && sanitizeHandle(ctrl.keyPackage.handle) !== sanitizeHandle(authenticatedSender)) {
+        return;
+      }
+      const wsId =
+        ctrl.workspaceId ||
+        (isWorkspaceControlGroup(ctrlGroupId) ? ctrlGroupId.slice(WS_CTRL_PREFIX.length) : ctrlGroupId);
+      await this.registerPeerTreeKemKeyPackage(ctrl.keyPackage, wsId);
+      return;
+    }
+    if (ctrl._ctrl === 'treekem_welcome') {
+      await this.ingestInboundTreeKemWelcome({
+        groupId: ctrl.groupId,
+        workspaceId: ctrl.workspaceId,
+        epoch: ctrl.epoch,
+        targetHandle: ctrl.targetHandle,
+        welcome: ctrl.welcome,
+        from: authenticatedSender ?? ctrl.from,
+      });
+    }
+  }
+
+  private async ingestInboundTreeKemWelcome(params: {
+    groupId: string;
+    workspaceId?: string;
+    epoch: number;
+    targetHandle?: string;
+    welcome: TreeKemWelcomeBundle;
+    from: string | null;
+  }): Promise<boolean> {
+    const cleanGroup = String(params.groupId ?? '').trim();
+    if (!cleanGroup || !isTreeKemWelcomeBundleShape(params.welcome)) return false;
+    const explicitTarget =
+      params.targetHandle ??
+      (typeof params.welcome.targetHandle === 'string' ? params.welcome.targetHandle : undefined) ??
+      (typeof params.welcome.recipientHandle === 'string' ? params.welcome.recipientHandle : undefined);
+    if (explicitTarget && sanitizeHandle(explicitTarget) !== this.handle) {
+      return false;
+    }
+    const wireTreeKem = await resolveWireTreeKemModule();
+    const localTk = await this.ensureLocalTreeKemKeyMaterial();
+    if (!wireTreeKem || !localTk) return false;
+    const targetEpoch =
+      typeof params.epoch === 'number' && Number.isFinite(params.epoch) && params.epoch >= 1
+        ? Math.floor(params.epoch)
+        : typeof params.welcome.epoch === 'number' && params.welcome.epoch >= 1
+          ? Math.floor(params.welcome.epoch)
+          : 1;
+    if (
+      this.treeKemSessions.has(cleanGroup) &&
+      this.getEpoch(cleanGroup) >= targetEpoch &&
+      this.treeKemEpochRoots.has(`${cleanGroup}:${targetEpoch}`)
+    ) {
+      return true;
+    }
+    try {
+      const joined = await wireTreeKem.joinFromTreeKemWelcome(params.welcome, localTk.keyMaterial);
+      const resolvedEpoch =
+        targetEpoch >= 1
+          ? targetEpoch
+          : typeof joined.session.epoch === 'number' && joined.session.epoch >= 1
+            ? Math.floor(joined.session.epoch)
+            : 1;
+      if (!this.groups.has(cleanGroup)) {
+        const wsId =
+          (params.workspaceId && params.workspaceId.trim()) ||
+          this.resolveWorkspaceIdForGroup(cleanGroup);
+        this.groups.set(cleanGroup, { epoch: resolvedEpoch, workspaceId: wsId });
+      }
+      this.treeKemSessions.set(cleanGroup, joined.session);
+      this.installTreeKemEpochRoot(cleanGroup, resolvedEpoch, joined.epochRootSecret);
+      this.noteAuthenticatedEpoch(cleanGroup, resolvedEpoch);
+      this.handlers.onTreeKemWelcome?.({
+        groupId: cleanGroup,
+        epoch: resolvedEpoch,
+        from: params.from ? sanitizeHandle(params.from) : null,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   ingestDirectControl(groupId: string, epoch: number, senderNonce: string, sealedPayload: Uint8Array): void {
     if (senderNonce === this.nonce || !this.epochAcceptable(groupId, epoch)) return;
     void (async () => {
@@ -5343,13 +6098,20 @@ export class LiveRelayClient {
         }>(keys.appKey, epoch, 'app', sealedPayload);
         if (typeof m.id === 'string' && this.rememberControlId(m.id)) return;
         if (!isWorkspaceControlPayload(m._ctrl)) return;
-        if (m._ctrl._ctrl === 'member_roster_sync' || m._ctrl._ctrl === 'friend_handshake') {
+        let verifiedHandle: string | undefined;
+        if (
+          m._ctrl._ctrl === 'member_roster_sync' ||
+          m._ctrl._ctrl === 'friend_handshake' ||
+          m._ctrl._ctrl === 'treekem_kp_announce' ||
+          m._ctrl._ctrl === 'treekem_welcome'
+        ) {
           const auth = await this.verifySignedBody(m.from, m.pub, m.sig, {
             ch: m.ch ?? groupId,
             from: m.from,
             _ctrl: m._ctrl,
           });
           if (!auth.ok) return;
+          verifiedHandle = auth.handle;
           if (m._ctrl._ctrl === 'friend_handshake') {
             if (sanitizeHandle(m._ctrl.from) !== auth.handle) return;
             if (m._ctrl.publicKeyHex && m._ctrl.publicKeyHex.trim().toLowerCase() !== auth.pubHex) return;
@@ -5359,6 +6121,7 @@ export class LiveRelayClient {
         if (typeof m.leaf === 'number' && typeof m.from === 'string') {
           this.leafHandles.set(m.leaf, sanitizeHandle(m.from));
         }
+        await this.ingestTreeKemControlPayload(groupId, m._ctrl, verifiedHandle);
         this.handlers.onControlMessage?.(groupId, m._ctrl);
       } catch {
         /* unauthenticated or foreign workspace control frame — drop silently */
@@ -5426,6 +6189,7 @@ export class LiveRelayClient {
     isBackspace: boolean,
     committed: boolean,
   ): Promise<{ dissection: KeystrokeWireDissection; seq: number } | null> {
+    if (this.treeKemExpelledGroups.has(groupId)) return null;
     const p2pOpen = (this.directTransport?.connectedPeerCount() ?? 0) > 0;
     const slotLive = this.isLive(groupId);
     if (!slotLive && !p2pOpen) return null;
@@ -5451,7 +6215,7 @@ export class LiveRelayClient {
   }
 
   async sendAppMessage(groupId: string, id: string, text: string, ts: number): Promise<boolean> {
-    if (!this.isLive(groupId)) return false;
+    if (this.treeKemExpelledGroups.has(groupId) || !this.isLive(groupId)) return false;
     const epoch = this.getEpoch(groupId);
     const keys = await this.keysFor(groupId, epoch);
     const sealed = await sealJson(keys.appKey, epoch, 'app', {
@@ -5531,45 +6295,492 @@ export class LiveRelayClient {
     return r.status === 200;
   }
 
-  /** CAS-sequenced epoch commit: first commit wins, 409 => adopt `current_epoch`. */
+  private extractSessionActiveHandles(session: TreeKemGroupSession): Set<string> | null {
+    const raw = session as Record<string, unknown>;
+    const handles = new Set<string>();
+    const addHandle = (val: unknown) => {
+      if (typeof val === 'string') {
+        const clean = sanitizeHandle(val);
+        if (clean) handles.add(clean);
+      }
+    };
+    if (Array.isArray(raw.leaves)) {
+      for (const leaf of raw.leaves) {
+        if (!leaf || typeof leaf !== 'object') continue;
+        const lObj = leaf as Record<string, unknown>;
+        if (lObj.blank === true || lObj.isBlank === true) continue;
+        addHandle(lObj.handle);
+        if (lObj.keyPackage && typeof lObj.keyPackage === 'object') {
+          addHandle((lObj.keyPackage as Record<string, unknown>).handle);
+        }
+      }
+      return handles;
+    }
+    if (Array.isArray(raw.nodes)) {
+      let sawLeafMeta = false;
+      for (let idx = 0; idx < raw.nodes.length; idx += 2) {
+        const node = raw.nodes[idx];
+        if (!node || typeof node !== 'object') continue;
+        const nObj = node as Record<string, unknown>;
+        if (nObj.blank === true || nObj.isBlank === true) continue;
+        if ('handle' in nObj || 'keyPackage' in nObj) {
+          sawLeafMeta = true;
+          addHandle(nObj.handle);
+          if (nObj.keyPackage && typeof nObj.keyPackage === 'object') {
+            addHandle((nObj.keyPackage as Record<string, unknown>).handle);
+          }
+        }
+      }
+      if (sawLeafMeta) return handles;
+    }
+    if (Array.isArray(raw.memberHandles)) {
+      for (const h of raw.memberHandles) addHandle(h);
+      return handles;
+    }
+    return null;
+  }
+
+  private rebaseProposalsAgainstSession(
+    session: TreeKemGroupSession,
+    proposals: TreeKemProposal[],
+  ): TreeKemProposal[] {
+    const activeHandles = this.extractSessionActiveHandles(session);
+    if (!activeHandles) {
+      return proposals.length > 0 ? proposals : [{ kind: 'update' }];
+    }
+    const filtered: TreeKemProposal[] = [];
+    for (const p of proposals) {
+      if (p.kind === 'add') {
+        const h = sanitizeHandle(p.keyPackage.handle);
+        if (h && activeHandles.has(h)) continue;
+        filtered.push(p);
+      } else if (p.kind === 'remove') {
+        const h = sanitizeHandle(p.removedHandle);
+        if (h && !activeHandles.has(h)) continue;
+        filtered.push(p);
+      } else {
+        filtered.push(p);
+      }
+    }
+    return filtered.length > 0 ? filtered : [{ kind: 'update' }];
+  }
+
+  private async waitForWinningCommitApplied(
+    groupId: string,
+    prevEpoch: number,
+    targetEpoch: number,
+    prevRouteTagHex: string,
+    timeoutMs = 2500,
+  ): Promise<boolean> {
+    const deadline = Date.now() + Math.max(120, timeoutMs);
+    const hasSettled = () =>
+      this.treeKemExpelledGroups.has(groupId) ||
+      (this.getEpoch(groupId) >= targetEpoch && this.treeKemEpochRoots.has(`${groupId}:${targetEpoch}`));
+
+    if (hasSettled()) {
+      await (this.groupCommitChains.get(groupId) ?? Promise.resolve());
+      return true;
+    }
+
+    let catchupFired = false;
+    const triggerCatchup = () => {
+      if (catchupFired || !prevRouteTagHex) return;
+      catchupFired = true;
+      const target = this.slotTargetForGroup(groupId);
+      if (target.kind === 'primary' && this.base) {
+        this.catchupColdTags(this.base, [prevRouteTagHex]);
+      } else if (target.kind === 'extra') {
+        const slot = this.extraSlots.get(target.relayUrl);
+        if (slot && slot.mode === 'LIVE') {
+          this.catchupColdTags(slot.relayUrl, [prevRouteTagHex], slot);
+        }
+      }
+    };
+
+    const ok = await new Promise<boolean>((resolve) => {
+      let done = false;
+      let waiters = this.commitAdvanceWaiters.get(groupId);
+      if (!waiters) {
+        waiters = new Set();
+        this.commitAdvanceWaiters.set(groupId, waiters);
+      }
+      const finish = (res: boolean) => {
+        if (done) return;
+        done = true;
+        waiters?.delete(onWake);
+        globalThis.clearTimeout(catchupTimer);
+        globalThis.clearTimeout(timeoutTimer);
+        globalThis.clearInterval(pollTimer);
+        resolve(res);
+      };
+      const onWake = () => {
+        if (hasSettled() || (this.getEpoch(groupId) > prevEpoch && !this.isTreeKemActive(groupId))) {
+          finish(true);
+        }
+      };
+      waiters.add(onWake);
+      const catchupTimer = globalThis.setTimeout(() => {
+        if (!hasSettled()) triggerCatchup();
+      }, 75);
+      (catchupTimer as unknown as { unref?: () => void })?.unref?.();
+      const pollTimer = globalThis.setInterval(() => {
+        if (hasSettled()) {
+          finish(true);
+        } else if (Date.now() >= deadline) {
+          finish(this.getEpoch(groupId) >= targetEpoch || this.treeKemExpelledGroups.has(groupId));
+        }
+      }, 45);
+      (pollTimer as unknown as { unref?: () => void })?.unref?.();
+      const timeoutTimer = globalThis.setTimeout(
+        () => finish(this.getEpoch(groupId) >= targetEpoch || this.treeKemExpelledGroups.has(groupId)),
+        Math.max(120, timeoutMs),
+      );
+      (timeoutTimer as unknown as { unref?: () => void })?.unref?.();
+    });
+
+    await (this.groupCommitChains.get(groupId) ?? Promise.resolve());
+    return ok;
+  }
+
+  private async publishTreeKemWelcomes(
+    groupId: string,
+    tagEpoch: number,
+    nextEpoch: number,
+    proposals: TreeKemProposal[],
+    welcomes: TreeKemWelcomeBundle[],
+  ): Promise<void> {
+    if (!welcomes || welcomes.length === 0) return;
+    const wsId = this.resolveWorkspaceIdForGroup(groupId);
+    const ctrlGroup = !isFriendInboxGroup(wsId) ? this.ensureControlGroup(wsId) : null;
+    const addProposals = proposals.filter(
+      (p): p is Extract<TreeKemProposal, { kind: 'add' }> => p.kind === 'add',
+    );
+
+    for (let i = 0; i < welcomes.length; i++) {
+      const w = welcomes[i];
+      const targetHandle =
+        (typeof w.targetHandle === 'string' && sanitizeHandle(w.targetHandle)) ||
+        (typeof w.recipientHandle === 'string' && sanitizeHandle(w.recipientHandle)) ||
+        (addProposals[i] ? sanitizeHandle(addProposals[i].keyPackage.handle) : undefined) ||
+        undefined;
+
+      if (ctrlGroup) {
+        await this.sendControlMessage(ctrlGroup, {
+          _ctrl: 'treekem_welcome',
+          workspaceId: wsId,
+          groupId,
+          epoch: nextEpoch,
+          targetHandle,
+          welcome: w,
+          from: this.handle,
+        });
+      }
+
+      const welcomeBody: Record<string, unknown> = {
+        type: 'sealed_welcome',
+        groupId,
+        workspaceId: wsId,
+        epoch: nextEpoch,
+        ...(targetHandle ? { targetHandle } : {}),
+        welcome: w,
+        from: this.handle,
+        ts: Date.now(),
+      };
+      const auth = await this.signReceiptBody(welcomeBody);
+      if (auth) {
+        const wireBytes = utf8(JSON.stringify({ ...welcomeBody, sig: auth.sig, pub: auth.pub }));
+        await this.publishRaw(groupId, 'sealed_welcome', nextEpoch, tagEpoch, wireBytes).catch(() => null);
+      }
+    }
+  }
+
+  /**
+   * CAS-sequenced MLS / RFC 9420 TreeKEM epoch commit:
+   * - Embeds `treekemCommit: TreeKemCommitBundle` whenever TreeKEM is active or proposals are supplied.
+   * - Fans out `treekem_welcome` bundles to newly added members.
+   * - On `409 CAS_EPOCH_CONFLICT`, ingests the winning `mls_commit`'s `treekemCommit` via `applyTreeKemCommit`,
+   *   advances `TreeKemGroupSession` to `E + 1`, and rebases/retries pending proposals cleanly at `E + 1`!
+   */
   async sendCommit(
     groupId: string,
     leafCount: number,
-  ): Promise<{ ok: boolean; epoch: number; conflict: boolean }> {
-    const cur = this.getEpoch(groupId);
-    if (!this.isLive(groupId)) return { ok: false, epoch: cur, conflict: false };
-    const keys = await this.keysFor(groupId, cur);
-    const next = cur + 1;
-    const commitBody = {
-      type: 'commit',
-      from: this.handle,
-      leaf: this.wireLeaf,
-      new_epoch: next,
-      path_nodes: treePathNodes(leafCount),
-      ts: Date.now(),
-    };
-    const auth = await this.signReceiptBody(commitBody);
-    if (!auth) return { ok: false, epoch: cur, conflict: false };
-    const sealed = await sealJson(keys.appKey, cur, 'commit', {
-      ...commitBody,
-      sig: auth.sig,
-      pub: auth.pub,
+    opts?: {
+      proposals?: TreeKemProposal[];
+      enableTreeKem?: boolean;
+      autoIncludeKnownWorkspacePeers?: boolean;
+      autoRebase?: boolean;
+      maxRebaseAttempts?: number;
+    },
+  ): Promise<{
+    ok: boolean;
+    epoch: number;
+    conflict: boolean;
+    rebased?: boolean;
+    expelled?: boolean;
+    treekemCommit?: TreeKemCommitBundle;
+    welcomes?: TreeKemWelcomeBundle[];
+  }> {
+    if (this.treeKemExpelledGroups.has(groupId)) {
+      return { ok: false, epoch: this.getEpoch(groupId), conflict: false, expelled: true };
+    }
+    const maxAttempts = Math.max(1, Math.min(8, (opts?.maxRebaseAttempts ?? 4) + 1));
+    let hadConflict = false;
+    const requestedProposals = opts?.proposals ? [...opts.proposals] : [];
+    const wantTreeKem =
+      this.treeKemSessions.has(groupId) ||
+      requestedProposals.length > 0 ||
+      opts?.enableTreeKem === true;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      await (this.groupCommitChains.get(groupId) ?? Promise.resolve());
+      if (this.treeKemExpelledGroups.has(groupId)) {
+        return { ok: false, epoch: this.getEpoch(groupId), conflict: hadConflict, expelled: true };
+      }
+      const cur = this.getEpoch(groupId);
+      if (!this.isLive(groupId)) {
+        return { ok: false, epoch: cur, conflict: hadConflict };
+      }
+
+      const keys = await this.keysFor(groupId, cur);
+      const next = cur + 1;
+
+      let tkCommitRes: {
+        nextSession: TreeKemGroupSession;
+        commit: TreeKemCommitBundle;
+        welcomes: TreeKemWelcomeBundle[];
+        epochRootSecret: Uint8Array;
+      } | null = null;
+      let effectiveProposals: TreeKemProposal[] = [];
+      let removedHandles: string[] = [];
+
+      if (wantTreeKem && !isControlPlaneGroup(groupId) && !groupId.startsWith('dm:')) {
+        const wireTreeKem = await resolveWireTreeKemModule();
+        const localTk = await this.ensureLocalTreeKemKeyMaterial();
+        if (wireTreeKem && localTk) {
+          let baseSession = this.treeKemSessions.get(groupId) ?? null;
+          let autoBootstrapped = false;
+          if (!baseSession) {
+            const initRes = await wireTreeKem.initTreeKemGroup(
+              groupId,
+              localTk.keyPackage,
+              localTk.keyMaterial,
+              await this.rootFor(groupId),
+            );
+            baseSession = initRes.session;
+            autoBootstrapped = true;
+          }
+
+          let candidateProposals = [...requestedProposals];
+          if (autoBootstrapped && opts?.autoIncludeKnownWorkspacePeers) {
+            const wsId = this.resolveWorkspaceIdForGroup(groupId);
+            const removedSet = new Set(
+              candidateProposals
+                .filter((p): p is Extract<TreeKemProposal, { kind: 'remove' }> => p.kind === 'remove')
+                .map((p) => sanitizeHandle(p.removedHandle)),
+            );
+            const alreadyAdding = new Set(
+              candidateProposals
+                .filter((p): p is Extract<TreeKemProposal, { kind: 'add' }> => p.kind === 'add')
+                .map((p) => sanitizeHandle(p.keyPackage.handle)),
+            );
+            for (const kp of this.getWorkspacePeerTreeKemKeyPackages(wsId)) {
+              const h = sanitizeHandle(kp.handle);
+              if (!h || h === this.handle || removedSet.has(h) || alreadyAdding.has(h)) continue;
+              candidateProposals.unshift({ kind: 'add', keyPackage: kp });
+              alreadyAdding.add(h);
+            }
+            // During bootstrap from static groupRoot, an excluded peer was never added to the fresh RatchetTree,
+            // so filter out any `remove` for a handle not yet in `baseSession` to avoid `unknown member` errors.
+            candidateProposals = candidateProposals.filter((p) => p.kind !== 'remove');
+            for (const rH of removedSet) {
+              if (rH) removedHandles.push(rH);
+            }
+          }
+
+          effectiveProposals = this.rebaseProposalsAgainstSession(baseSession, candidateProposals);
+          for (const p of effectiveProposals) {
+            if (p.kind === 'remove') {
+              const cleanRemoved = sanitizeHandle(p.removedHandle);
+              if (cleanRemoved && !removedHandles.includes(cleanRemoved)) {
+                removedHandles.push(cleanRemoved);
+              }
+            }
+          }
+
+          const idBundle = await this.ensureSigningBundle();
+          const signHex = async (msg: Uint8Array) => toHex(await idBundle.signBytes(msg));
+          try {
+            tkCommitRes = await wireTreeKem.createTreeKemCommit(
+              baseSession,
+              effectiveProposals,
+              localTk.keyMaterial,
+              signHex,
+            );
+          } catch (err) {
+            if (attempt > 0) {
+              // On concurrent rebase, a proposal may have already been applied by the winning commit; fall back to PCS update.
+              effectiveProposals = [{ kind: 'update' }];
+              tkCommitRes = await wireTreeKem.createTreeKemCommit(
+                baseSession,
+                effectiveProposals,
+                localTk.keyMaterial,
+                signHex,
+              );
+            } else {
+              throw err;
+            }
+          }
+        }
+      }
+
+      const commitBody: Record<string, unknown> = {
+        type: 'commit',
+        from: this.handle,
+        leaf: this.wireLeaf,
+        new_epoch: next,
+        path_nodes: treePathNodes(leafCount),
+        ts: Date.now(),
+        ...(tkCommitRes
+          ? {
+              treekemCommit: tkCommitRes.commit,
+              ...(removedHandles.length > 0 ? { removedHandles } : {}),
+            }
+          : {}),
+      };
+      const auth = await this.signReceiptBody(commitBody);
+      if (!auth) return { ok: false, epoch: cur, conflict: hadConflict };
+      const sealed = await sealJson(keys.appKey, cur, 'commit', {
+        ...commitBody,
+        sig: auth.sig,
+        pub: auth.pub,
+      });
+
+      const r = await this.publishRaw(groupId, 'mls_commit', next, cur, sealed);
+      if (r.status === 200) {
+        if (tkCommitRes) {
+          this.treeKemSessions.set(groupId, tkCommitRes.nextSession);
+          const prevMin = this.treeKemLockedMinEpoch.get(groupId);
+          this.treeKemLockedMinEpoch.set(
+            groupId,
+            prevMin !== undefined ? Math.min(prevMin, next) : next,
+          );
+          this.installTreeKemEpochRoot(groupId, next, tkCommitRes.epochRootSecret);
+          if (tkCommitRes.welcomes.length > 0) {
+            await this.publishTreeKemWelcomes(
+              groupId,
+              cur,
+              next,
+              effectiveProposals,
+              tkCommitRes.welcomes,
+            );
+          }
+        }
+        this.noteAuthenticatedEpoch(groupId, next);
+        return {
+          ok: true,
+          epoch: next,
+          conflict: hadConflict,
+          ...(hadConflict ? { rebased: true } : {}),
+          ...(tkCommitRes ? { treekemCommit: tkCommitRes.commit, welcomes: tkCommitRes.welcomes } : {}),
+        };
+      }
+
+      if (r.status === 409) {
+        hadConflict = true;
+        const ce = Number((r.json as { current_epoch?: number } | null)?.current_epoch ?? cur + 1);
+        const targetEpoch = Math.max(ce, cur + 1);
+        if (!tkCommitRes) {
+          this.noteAuthenticatedEpoch(groupId, ce);
+          return { ok: false, epoch: Math.max(ce, cur), conflict: true };
+        }
+        await this.waitForWinningCommitApplied(groupId, cur, targetEpoch, keys.routeTagHex, 2500);
+        if (this.treeKemExpelledGroups.has(groupId)) {
+          return { ok: false, epoch: this.getEpoch(groupId), conflict: true, expelled: true };
+        }
+        if (opts?.autoRebase === false || attempt + 1 >= maxAttempts) {
+          return { ok: false, epoch: Math.max(this.getEpoch(groupId), ce), conflict: true };
+        }
+        if (this.getEpoch(groupId) <= cur) {
+          return { ok: false, epoch: Math.max(ce, cur), conflict: true };
+        }
+        continue;
+      }
+
+      return { ok: false, epoch: cur, conflict: hadConflict };
+    }
+
+    return { ok: false, epoch: this.getEpoch(groupId), conflict: hadConflict };
+  }
+
+  async addMemberWithTreeKem(
+    groupId: string,
+    peerKeyPackageOrHandle: TreeKemKeyPackage | string,
+    leafCount = 16,
+  ): Promise<{
+    ok: boolean;
+    epoch: number;
+    conflict: boolean;
+    rebased?: boolean;
+    treekemCommit?: TreeKemCommitBundle;
+    welcomes?: TreeKemWelcomeBundle[];
+  }> {
+    const kp =
+      typeof peerKeyPackageOrHandle === 'string'
+        ? this.getPeerTreeKemKeyPackage(peerKeyPackageOrHandle)
+        : peerKeyPackageOrHandle;
+    if (!kp) {
+      return { ok: false, epoch: this.getEpoch(groupId), conflict: false };
+    }
+    const okKp = await this.registerPeerTreeKemKeyPackage(
+      kp,
+      this.resolveWorkspaceIdForGroup(groupId),
+    );
+    if (!okKp) {
+      return { ok: false, epoch: this.getEpoch(groupId), conflict: false };
+    }
+    return this.sendCommit(groupId, leafCount, {
+      proposals: [{ kind: 'add', keyPackage: kp }],
+      enableTreeKem: true,
     });
-    const r = await this.publishRaw(groupId, 'mls_commit', next, cur, sealed);
-    if (r.status === 200) {
-      this.noteAuthenticatedEpoch(groupId, next);
-      return { ok: true, epoch: next, conflict: false };
+  }
+
+  async kickMemberWithTreeKem(
+    groupId: string,
+    targetHandle: string,
+    leafCount = 16,
+    opts?: { autoIncludeKnownWorkspacePeers?: boolean },
+  ): Promise<{
+    ok: boolean;
+    epoch: number;
+    conflict: boolean;
+    rebased?: boolean;
+    treekemCommit?: TreeKemCommitBundle;
+  }> {
+    const cleanTarget = sanitizeHandle(targetHandle);
+    if (!cleanTarget || cleanTarget === this.handle) {
+      return { ok: false, epoch: this.getEpoch(groupId), conflict: false };
     }
-    if (r.status === 409) {
-      const ce = Number((r.json as { current_epoch?: number } | null)?.current_epoch ?? cur);
-      this.noteAuthenticatedEpoch(groupId, ce);
-      return { ok: false, epoch: Math.max(ce, cur), conflict: true };
+    const wsId = this.workspaceIdOfGroup(groupId) ?? undefined;
+    const verdict = verifyCommitAuthorization(
+      this.handle,
+      { type: 'RemoveMember', target: cleanTarget },
+      wsId,
+    );
+    if (!verdict.ok) {
+      return { ok: false, epoch: this.getEpoch(groupId), conflict: false };
     }
-    return { ok: false, epoch: cur, conflict: false };
+    if (wsId) {
+      this.workspacePeerHandles.get(wsId)?.delete(cleanTarget);
+    }
+    return this.sendCommit(groupId, leafCount, {
+      proposals: [{ kind: 'remove', removedHandle: cleanTarget }],
+      enableTreeKem: true,
+      autoIncludeKnownWorkspacePeers: opts?.autoIncludeKnownWorkspacePeers,
+    });
   }
 
   async sendSframePackets(groupId: string, packets: Uint8Array[]): Promise<boolean> {
-    if (packets.length === 0) return false;
+    if (packets.length === 0 || this.treeKemExpelledGroups.has(groupId)) return false;
     const epoch = this.getEpoch(groupId);
     const sentDirect = this.directTransport ? this.directTransport.sendSframeDirect(groupId, epoch, packets) : 0;
     if (sentDirect > 0 && this.peersOpenForGroup(groupId, 'swarm')) {
@@ -5639,7 +6850,12 @@ export class LiveRelayClient {
       const keys = await this.keysFor(groupId, epoch);
       const ctrlId = `ctrl-${toHex(randomBytes(6))}`;
       this.rememberControlId(ctrlId);
-      const needsSig = body._ctrl === 'member_roster_sync' || body._ctrl === 'friend_handshake';
+      const isTreeKemCtrl =
+        body._ctrl === 'treekem_kp_announce' || body._ctrl === 'treekem_welcome';
+      const needsSig =
+        body._ctrl === 'member_roster_sync' ||
+        body._ctrl === 'friend_handshake' ||
+        isTreeKemCtrl;
       const auth = needsSig
         ? await this.signReceiptBody({ ch: groupId, from: this.handle, _ctrl: body })
         : null;
@@ -5677,7 +6893,8 @@ export class LiveRelayClient {
         return sentDirect > 0;
       }
 
-      const r = await this.publishRaw(groupId, 'mls_app_msg', epoch, epoch, sealed, { no_replay: true }, opts);
+      const extraFlags: Record<string, unknown> = isTreeKemCtrl ? {} : { no_replay: true };
+      const r = await this.publishRaw(groupId, 'mls_app_msg', epoch, epoch, sealed, extraFlags, opts);
       return r.status === 200 || sentDirect > 0;
     } catch {
       return false;
@@ -5947,6 +7164,7 @@ export class LiveRelayClient {
       }
       return;
     }
+    if (this.treeKemExpelledGroups.has(groupId)) return;
     if (!this.epochAcceptable(groupId, env.epoch)) return;
     const payload = b64decode(env.payload_b64);
 
@@ -5954,6 +7172,241 @@ export class LiveRelayClient {
       this.directTransport?.onSignalEnvelope(groupId, env.epoch, env.sender_nonce, payload);
       h.onWebRtcSignal?.({ groupId, epoch: env.epoch, senderNonce: env.sender_nonce, sealedPayload: payload });
       return;
+    }
+
+    if (env.kind === 'sealed_welcome') {
+      if (env.sender_nonce === this.nonce) return;
+      const runWelcome = async () => {
+        try {
+          const parsed = JSON.parse(fromUtf8(payload)) as {
+            type?: string;
+            groupId?: string;
+            workspaceId?: string;
+            epoch?: number;
+            targetHandle?: string;
+            welcome?: unknown;
+            from?: string;
+            ts?: number;
+            sig?: string;
+            signature?: string;
+            pub?: string;
+          };
+          if (!parsed || typeof parsed.from !== 'string' || !isTreeKemWelcomeBundleShape(parsed.welcome)) return;
+          const rawSig =
+            typeof parsed.sig === 'string' && parsed.sig
+              ? parsed.sig
+              : typeof parsed.signature === 'string'
+                ? parsed.signature
+                : '';
+          const { sig: _sig, signature: _legacySig, pub: _pub, ...canonicalWelcome } = parsed;
+          const auth = await this.verifySignedBody(parsed.from, parsed.pub, rawSig, canonicalWelcome);
+          if (!auth.ok) return;
+          await this.ingestInboundTreeKemWelcome({
+            groupId: parsed.groupId || groupId,
+            workspaceId: parsed.workspaceId,
+            epoch: typeof parsed.epoch === 'number' ? parsed.epoch : env.epoch,
+            targetHandle: parsed.targetHandle,
+            welcome: parsed.welcome,
+            from: auth.handle,
+          });
+        } catch {
+          /* malformed or foreign welcome ignored */
+        }
+      };
+      const prevChain = this.groupCommitChains.get(groupId) ?? Promise.resolve();
+      const nextChain = prevChain.then(runWelcome, runWelcome);
+      this.groupCommitChains.set(groupId, nextChain);
+      await nextChain;
+      return;
+    }
+
+    if (env.kind === 'mls_commit') {
+      if (env.sender_nonce === this.nonce && this.treeKemEpochRoots.has(`${groupId}:${env.epoch}`)) {
+        this.noteAuthenticatedEpoch(groupId, env.epoch);
+        return;
+      }
+      const runCommit = async () => {
+        if (this.treeKemExpelledGroups.has(groupId)) return;
+        if (
+          this.getEpoch(groupId) >= env.epoch &&
+          (this.treeKemEpochRoots.has(`${groupId}:${env.epoch}`) || !this.isTreeKemActive(groupId))
+        ) {
+          return;
+        }
+        // Commit is sealed under the CURRENT-epoch key (E) and published with epoch E+1 on tag(E).
+        // Fail-closed: NEVER advance authenticated epoch if AEAD decryption, Ed25519 sig, ACL, or TreeKEM fails!
+        let from: string | null = null;
+        let authorized = false;
+        let opaque = false;
+        let detail = '';
+        let treekemApplied = false;
+        let wasRemoved = false;
+        try {
+          const prevEpoch = Math.max(0, env.epoch - 1);
+          const prev = await this.keysFor(groupId, prevEpoch);
+          const c = await openJson<{
+            type?: string;
+            from: string;
+            leaf?: number;
+            new_epoch?: number;
+            path_nodes?: number;
+            ts?: number;
+            treekemCommit?: unknown;
+            removedHandles?: unknown;
+            sig?: string;
+            signature?: string;
+            pub?: string;
+          }>(prev.appKey, prevEpoch, 'commit', payload);
+          if (typeof c.from !== 'string' || !c.from.trim()) {
+            throw new Error('Missing commit sender');
+          }
+          if (c.new_epoch !== undefined && c.new_epoch !== env.epoch) {
+            authorized = false;
+            detail = `Epoch mismatch in commit body (expected ${env.epoch}, got ${c.new_epoch})`;
+          } else {
+            const rawSig = typeof c.sig === 'string' && c.sig ? c.sig : typeof c.signature === 'string' ? c.signature : '';
+            const { signature: _legacySig, sig: _sig, pub: _pub, ...canonicalCommitBody } = c;
+            const auth = await this.verifySignedBody(c.from, c.pub, rawSig, canonicalCommitBody);
+            from = sanitizeHandle(c.from);
+            if (!auth.ok) {
+              authorized = false;
+              detail = `Commit Ed25519 verification failed: ${auth.reason}`;
+            } else {
+              const wsId = this.workspaceIdOfGroup(groupId) ?? undefined;
+              const removedSet = new Set<string>();
+              if (Array.isArray(c.removedHandles)) {
+                for (const rh of c.removedHandles) {
+                  if (typeof rh === 'string' && sanitizeHandle(rh)) removedSet.add(sanitizeHandle(rh));
+                }
+              }
+              if (isTreeKemCommitBundleShape(c.treekemCommit) && Array.isArray(c.treekemCommit.proposals)) {
+                for (const p of c.treekemCommit.proposals) {
+                  if (p && typeof p === 'object' && p.kind === 'remove' && typeof p.removedHandle === 'string') {
+                    const cleanRh = sanitizeHandle(p.removedHandle);
+                    if (cleanRh) removedSet.add(cleanRh);
+                  }
+                }
+              }
+
+              let aclVerdict = verifyCommitAuthorization(from, { type: 'RotateEpoch' }, wsId);
+              if (aclVerdict.ok && removedSet.size > 0) {
+                for (const target of removedSet) {
+                  const rv = verifyCommitAuthorization(from, { type: 'RemoveMember', target }, wsId);
+                  if (!rv.ok) {
+                    aclVerdict = rv;
+                    break;
+                  }
+                }
+              }
+
+              if (!aclVerdict.ok) {
+                authorized = false;
+                detail = aclVerdict.error;
+              } else if (isTreeKemCommitBundleShape(c.treekemCommit)) {
+                // Enforce RFC 9420 TreeKEM cryptographic transition & forward exclusion
+                const prevMin = this.treeKemLockedMinEpoch.get(groupId);
+                this.treeKemLockedMinEpoch.set(
+                  groupId,
+                  prevMin !== undefined ? Math.min(prevMin, env.epoch) : env.epoch,
+                );
+                if (wsId && removedSet.size > 0) {
+                  const wsPeers = this.workspacePeerHandles.get(wsId);
+                  if (wsPeers) {
+                    for (const rh of removedSet) wsPeers.delete(rh);
+                  }
+                }
+
+                if (env.sender_nonce === this.nonce && this.treeKemEpochRoots.has(`${groupId}:${env.epoch}`)) {
+                  authorized = true;
+                  treekemApplied = true;
+                  detail = `${aclVerdict.summary} (TreeKEM self-commit E#${env.epoch})`;
+                } else {
+                  const wireTreeKem = await resolveWireTreeKemModule();
+                  const localTk = await this.ensureLocalTreeKemKeyMaterial();
+                  const curSession = this.treeKemSessions.get(groupId) ?? null;
+
+                  if (!wireTreeKem || !localTk) {
+                    authorized = false;
+                    detail = 'TreeKEM commit received without local TreeKEM engine';
+                  } else if (!curSession) {
+                    if (removedSet.has(this.handle)) {
+                      authorized = true;
+                      wasRemoved = true;
+                      detail = `Cryptographically expelled from ${groupId} at E#${env.epoch} by @${from}`;
+                      this.purgeExpelledGroup(groupId, env.epoch, from, detail);
+                    } else {
+                      // Awaiting `treekem_welcome` / `sealed_welcome` on control plane for newly added member
+                      authorized = false;
+                      detail = `TreeKEM commit E#${env.epoch} awaiting Welcome session bootstrap`;
+                    }
+                  } else {
+                    try {
+                      const applied = await wireTreeKem.applyTreeKemCommit(
+                        curSession,
+                        c.treekemCommit,
+                        localTk.keyMaterial,
+                      );
+                      if (applied.wasRemoved || removedSet.has(this.handle)) {
+                        authorized = true;
+                        wasRemoved = true;
+                        detail = `Cryptographically expelled from ${groupId} at E#${env.epoch} by @${from}`;
+                        this.purgeExpelledGroup(groupId, env.epoch, from, detail);
+                      } else {
+                        this.treeKemSessions.set(groupId, applied.nextSession);
+                        this.installTreeKemEpochRoot(groupId, env.epoch, applied.epochRootSecret);
+                        authorized = true;
+                        treekemApplied = true;
+                        detail = `${aclVerdict.summary} (TreeKEM UpdatePath verified E#${env.epoch})`;
+                      }
+                    } catch (tkErr) {
+                      if (removedSet.has(this.handle)) {
+                        authorized = true;
+                        wasRemoved = true;
+                        detail = `Cryptographically expelled from ${groupId} at E#${env.epoch} by @${from} (blanked leaf excluded from UpdatePath)`;
+                        this.purgeExpelledGroup(groupId, env.epoch, from, detail);
+                      } else {
+                        authorized = false;
+                        detail = `TreeKEM UpdatePath rejection: ${(tkErr as Error)?.message ?? 'HPKE open failed'}`;
+                      }
+                    }
+                  }
+                }
+              } else {
+                authorized = true;
+                detail = `${aclVerdict.summary} (${c.path_nodes ?? '?'} path nodes)`;
+              }
+            }
+          }
+        } catch {
+          opaque = true;
+          authorized = false;
+          detail = 'unauthenticated opaque commit rejected (AEAD open failed)';
+        }
+        if (authorized && !opaque && !wasRemoved) {
+          this.noteAuthenticatedEpoch(groupId, env.epoch);
+        }
+        h.onCommit?.({
+          groupId,
+          epoch: env.epoch,
+          from,
+          authorized,
+          opaque,
+          detail,
+          ...(treekemApplied ? { treekemApplied: true } : {}),
+          ...(wasRemoved ? { wasRemoved: true } : {}),
+        });
+      };
+
+      const prevChain = this.groupCommitChains.get(groupId) ?? Promise.resolve();
+      const nextChain = prevChain.then(runCommit, runCommit);
+      this.groupCommitChains.set(groupId, nextChain);
+      await nextChain;
+      return;
+    }
+
+    if (env.epoch > this.getEpoch(groupId) && this.groupCommitChains.has(groupId)) {
+      await this.groupCommitChains.get(groupId);
+      if (this.treeKemExpelledGroups.has(groupId)) return;
     }
 
     const keysCached = this.keysSync(groupId, env.epoch);
@@ -5978,16 +7431,31 @@ export class LiveRelayClient {
           pub?: string;
         }>(keys.appKey, env.epoch, 'app', payload);
         if (m._ctrl !== undefined || isControlPlaneGroup(groupId)) {
-          if (env.sender_nonce === this.nonce || (env.replayed === true && !gapMissedLiveCtrl)) return; // own echo or stale backlog ctrl
+          const isReplayableTreeKemCtrl =
+            isWorkspaceControlPayload(m._ctrl) &&
+            (m._ctrl._ctrl === 'treekem_kp_announce' || m._ctrl._ctrl === 'treekem_welcome');
+          if (
+            env.sender_nonce === this.nonce ||
+            (env.replayed === true && !gapMissedLiveCtrl && !isReplayableTreeKemCtrl)
+          ) {
+            return; // own echo or stale backlog ctrl
+          }
           if (typeof m.id === 'string' && this.rememberControlId(m.id)) return;
           if (!isWorkspaceControlPayload(m._ctrl)) return;
-          if (m._ctrl._ctrl === 'member_roster_sync' || m._ctrl._ctrl === 'friend_handshake') {
+          let verifiedHandle: string | undefined;
+          if (
+            m._ctrl._ctrl === 'member_roster_sync' ||
+            m._ctrl._ctrl === 'friend_handshake' ||
+            m._ctrl._ctrl === 'treekem_kp_announce' ||
+            m._ctrl._ctrl === 'treekem_welcome'
+          ) {
             const auth = await this.verifySignedBody(m.from, m.pub, m.sig, {
               ch: m.ch ?? groupId,
               from: m.from,
               _ctrl: m._ctrl,
             });
             if (!auth.ok) return;
+            verifiedHandle = auth.handle;
             if (m._ctrl._ctrl === 'friend_handshake') {
               if (sanitizeHandle(m._ctrl.from) !== auth.handle) return;
               if (m._ctrl.publicKeyHex && m._ctrl.publicKeyHex.trim().toLowerCase() !== auth.pubHex) return;
@@ -5997,6 +7465,7 @@ export class LiveRelayClient {
           if (typeof m.leaf === 'number' && typeof m.from === 'string') {
             this.leafHandles.set(m.leaf, sanitizeHandle(m.from));
           }
+          await this.ingestTreeKemControlPayload(groupId, m._ctrl, verifiedHandle);
           h.onControlMessage?.(groupId, m._ctrl);
           return;
         }
@@ -6059,65 +7528,6 @@ export class LiveRelayClient {
           signed: true,
           pub: auth.pubHex,
         });
-        return;
-      }
-      case 'mls_commit': {
-        // Commit is sealed under the CURRENT-epoch key (E) and published with epoch E+1 on tag(E).
-        // Fail-closed: NEVER advance authenticated epoch if AEAD decryption, Ed25519 sig, or ACL fails!
-        let from: string | null = null;
-        let authorized = false;
-        let opaque = false;
-        let detail = '';
-        try {
-          const prevEpoch = Math.max(0, env.epoch - 1);
-          const prev = await this.keysFor(groupId, prevEpoch);
-          const c = await openJson<{
-            type?: string;
-            from: string;
-            leaf?: number;
-            new_epoch?: number;
-            path_nodes?: number;
-            ts?: number;
-            sig?: string;
-            signature?: string;
-            pub?: string;
-          }>(prev.appKey, prevEpoch, 'commit', payload);
-          if (typeof c.from !== 'string' || !c.from.trim()) {
-            throw new Error('Missing commit sender');
-          }
-          if (c.new_epoch !== undefined && c.new_epoch !== env.epoch) {
-            authorized = false;
-            detail = `Epoch mismatch in commit body (expected ${env.epoch}, got ${c.new_epoch})`;
-          } else {
-            const rawSig = typeof c.sig === 'string' && c.sig ? c.sig : typeof c.signature === 'string' ? c.signature : '';
-            const auth = await this.verifySignedBody(c.from, c.pub, rawSig, {
-              type: c.type ?? 'commit',
-              from: c.from,
-              leaf: c.leaf,
-              new_epoch: c.new_epoch,
-              path_nodes: c.path_nodes,
-              ts: c.ts,
-            });
-            from = sanitizeHandle(c.from);
-            if (!auth.ok) {
-              authorized = false;
-              detail = `Commit Ed25519 verification failed: ${auth.reason}`;
-            } else {
-              const wsId = this.workspaceIdOfGroup(groupId) ?? undefined;
-              const v = verifyCommitAuthorization(from, { type: 'RotateEpoch' }, wsId);
-              authorized = v.ok;
-              detail = v.ok ? `${v.summary} (${c.path_nodes ?? '?'} path nodes)` : v.error;
-            }
-          }
-        } catch {
-          opaque = true;
-          authorized = false;
-          detail = 'unauthenticated opaque commit rejected (AEAD open failed)';
-        }
-        if (authorized && !opaque) {
-          this.noteAuthenticatedEpoch(groupId, env.epoch);
-        }
-        h.onCommit?.({ groupId, epoch: env.epoch, from, authorized, opaque, detail });
         return;
       }
       case 'sframe_media': {

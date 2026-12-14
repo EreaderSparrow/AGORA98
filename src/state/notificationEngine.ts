@@ -393,7 +393,24 @@ export function isDocumentBackgrounded(opts?: { treatBlurAsBackground?: boolean 
 
 let sharedNotifAudioCtx: AudioContext | null = null;
 let ringtoneInterval: ReturnType<typeof setInterval> | null = null;
+let idleAudioSuspendTimer: ReturnType<typeof setTimeout> | null = null;
 let lastChimeAtMs = 0;
+
+function scheduleIdleNotifAudioSuspend(delayMs = 4_000): void {
+  if (idleAudioSuspendTimer !== null) {
+    globalThis.clearTimeout(idleAudioSuspendTimer);
+    idleAudioSuspendTimer = null;
+  }
+  if (ringtoneInterval !== null || !sharedNotifAudioCtx) return;
+  idleAudioSuspendTimer = globalThis.setTimeout(() => {
+    idleAudioSuspendTimer = null;
+    if (ringtoneInterval !== null || !sharedNotifAudioCtx) return;
+    if (sharedNotifAudioCtx.state === 'running' && typeof sharedNotifAudioCtx.suspend === 'function') {
+      void sharedNotifAudioCtx.suspend().catch(() => undefined);
+    }
+  }, delayMs);
+  (idleAudioSuspendTimer as unknown as { unref?: () => void })?.unref?.();
+}
 
 function getNotifAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -428,6 +445,7 @@ function playSynthNotes(
   if (!ctx) return;
   const gainScale = Math.max(0.02, Math.min(0.42, (volumePct / 100) * 0.2));
   const base = ctx.currentTime + 0.01;
+  let maxEndOffsetSec = 0;
 
   for (const n of notes) {
     try {
@@ -440,12 +458,23 @@ function playSynthNotes(
       env.gain.exponentialRampToValueAtTime(0.0001, base + n.offsetSec + n.durationSec);
       osc.connect(env);
       env.connect(ctx.destination);
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+          env.disconnect();
+        } catch {
+          /* ignore */
+        }
+      };
       osc.start(base + n.offsetSec);
-      osc.stop(base + n.offsetSec + n.durationSec + 0.02);
+      const stopOffset = n.offsetSec + n.durationSec + 0.02;
+      if (stopOffset > maxEndOffsetSec) maxEndOffsetSec = stopOffset;
+      osc.stop(base + stopOffset);
     } catch {
       /* ignore suspended audio errors */
     }
   }
+  scheduleIdleNotifAudioSuspend(Math.max(2_500, Math.ceil(maxEndOffsetSec * 1000) + 2_500));
 }
 
 export function playMessageNotificationChime(volumePct = 100, force = false): void {
@@ -513,6 +542,7 @@ export function stopIncomingCallRingtoneLoop(): void {
     globalThis.clearInterval(ringtoneInterval);
     ringtoneInterval = null;
   }
+  scheduleIdleNotifAudioSuspend(1_500);
   const android = getAndroidNotifBridge();
   try {
     android?.setCallRinging?.(false, '', '');

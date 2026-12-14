@@ -34,6 +34,7 @@ import {
   onMount,
 } from 'solid-js';
 import type { LiveTyperStream } from '../types/nt98';
+import { isDocumentHidden, isEcoModeActive } from './ecoModeHelper';
 import {
   TYPING_PAUSE_THRESHOLD_MS,
   type LivePreviewLayoutMode,
@@ -335,18 +336,20 @@ export const LivePreviewDeck: Component<LivePreviewDeckProps> = (props) => {
   const layoutMode = createMemo(() => resolveLivePreviewLayoutMode(activeStreams().length));
   const [nowMs, setNowMs] = createSignal<number>(Date.now());
 
-  // Sync `nowMs` immediately whenever streams arrive, and tick every 250ms ONLY while
-  // 1..4 chatters are active so paused (>1.2s) dots transition to static with 0.0% idle CPU.
+  // Sync `nowMs` immediately whenever streams arrive, and tick ONLY while visible and
+  // 1..4 chatters are active (500ms in Eco Mode, 250ms normal) for 0.0% idle/hidden CPU.
   createEffect(() => {
     const list = activeStreams();
     if (list.length > 0) {
       setNowMs(Date.now());
     }
-    if (list.length === 0 || list.length >= 5) return;
+    if (list.length === 0 || list.length >= 5 || isDocumentHidden()) return;
 
+    const intervalMs = isEcoModeActive() ? 500 : 250;
     const timer = globalThis.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       setNowMs(Date.now());
-    }, 250);
+    }, intervalMs);
     (timer as unknown as { unref?: () => void })?.unref?.();
     onCleanup(() => {
       globalThis.clearInterval(timer);

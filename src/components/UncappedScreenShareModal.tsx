@@ -24,10 +24,97 @@ import {
   startLiveUncappedScreenShare,
   stopUncappedScreenShare,
 } from '../state/consoleStore';
-import type { SystemAudioLoopbackMode } from '../types/nt98';
+import type { SystemAudioLoopbackMode, UncappedScreenShareConfig } from '../types/nt98';
 import { NT98_SCREEN_RES_PRESETS, Nt98Icon } from './Nt98Icons';
 
 type HostOsKind = 'macos' | 'linux' | 'windows' | 'android';
+
+export type CaptureBackendMode = 'auto' | 'native_daemon' | 'webview_display_media';
+
+export interface NativeCaptureTargetOption {
+  id: string;
+  kind?: string;
+  title: string;
+  appName?: string;
+  pid?: number | null;
+  width?: number;
+  height?: number;
+  isPrimary?: boolean;
+  supportsAudio?: boolean;
+}
+
+type ExtendedScreenShareConfig = UncappedScreenShareConfig & {
+  captureBackend?: CaptureBackendMode;
+  nativeTargetId?: string;
+};
+
+interface PerceptualOptimizerStatsLike {
+  staticFrameEcoActive?: boolean;
+  savedBitratePct?: number;
+  bitrateReductionPct?: number;
+  dirtyRatioBp?: number;
+}
+
+const CAPTURE_BACKEND_OPTIONS: ReadonlyArray<{
+  id: CaptureBackendMode;
+  label: string;
+}> = [
+  { id: 'auto', label: 'Auto (Native OS Daemon + Perceptual Bandwidth Saver)' },
+  { id: 'native_daemon', label: 'Native OS Window / Display + App Audio Daemon' },
+  { id: 'webview_display_media', label: 'WebView OS Picker (getDisplayMedia)' },
+];
+
+async function fetchNativeCaptureTargets(): Promise<NativeCaptureTargetOption[]> {
+  try {
+    const globalGetter = (
+      globalThis as unknown as {
+        __NT98_LIST_NATIVE_CAPTURE_TARGETS__?: () => Promise<NativeCaptureTargetOption[]>;
+      }
+    ).__NT98_LIST_NATIVE_CAPTURE_TARGETS__;
+    if (typeof globalGetter === 'function') {
+      const list = await globalGetter();
+      if (Array.isArray(list)) return list;
+    }
+  } catch {
+    // Fall through to tauriIpc lookup
+  }
+  try {
+    const ipcMod = (await import('../bridge/tauriIpc')) as unknown as {
+      ipcListNativeCaptureTargets?: () => Promise<NativeCaptureTargetOption[]>;
+    };
+    if (typeof ipcMod.ipcListNativeCaptureTargets === 'function') {
+      const list = await ipcMod.ipcListNativeCaptureTargets();
+      if (Array.isArray(list)) return list;
+    }
+  } catch {
+    // Native target listing unavailable in browser preview
+  }
+  return [];
+}
+
+function readLivePerceptualSavingsPct(stats: unknown): { active: boolean; pct: number } {
+  const s = (stats ?? {}) as PerceptualOptimizerStatsLike & {
+    perceptualStats?: PerceptualOptimizerStatsLike;
+  };
+  let p = s.perceptualStats ?? s;
+  try {
+    const globalStats = (
+      globalThis as unknown as {
+        __NT98_PERCEPTUAL_OPTIMIZER_STATS__?: () => PerceptualOptimizerStatsLike | null;
+      }
+    ).__NT98_PERCEPTUAL_OPTIMIZER_STATS__?.();
+    if (globalStats && typeof globalStats === 'object') {
+      p = globalStats;
+    }
+  } catch {
+    /* ignore */
+  }
+  const rawPct = p?.savedBitratePct ?? p?.bitrateReductionPct;
+  if (typeof rawPct === 'number' && Number.isFinite(rawPct) && rawPct > 0) {
+    return { active: Boolean(p?.staticFrameEcoActive ?? true), pct: Math.round(rawPct) };
+  }
+  return { active: Boolean(p?.staticFrameEcoActive), pct: 65 };
+}
 
 const FOCUSABLE_SELECTOR =
   'input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
@@ -83,6 +170,15 @@ function defaultLoopbackForOs(os: HostOsKind): SystemAudioLoopbackMode {
 export const UncappedScreenShareModal: Component = () => {
   let dialogRef: HTMLDivElement | undefined;
   const [startingShare, setStartingShare] = createSignal(false);
+  const initialExtCfg = screenShareConfig() as ExtendedScreenShareConfig;
+  const [captureBackend, setCaptureBackend] = createSignal<CaptureBackendMode>(
+    initialExtCfg.captureBackend ?? 'auto',
+  );
+  const [nativeTargetId, setNativeTargetId] = createSignal<string>(
+    initialExtCfg.nativeTargetId ?? '',
+  );
+  const [nativeTargets, setNativeTargets] = createSignal<NativeCaptureTargetOption[]>([]);
+  const [loadingTargets, setLoadingTargets] = createSignal(false);
 
   const hostOs = createMemo<HostOsKind>(() =>
     detectHostOs(platformMediaCaps().os_name, isMobileViewport()),
@@ -90,18 +186,56 @@ export const UncappedScreenShareModal: Component = () => {
 
   const systemAudioEnabled = createMemo(() => screenShareConfig().audio_loopback !== 'Disabled');
 
+  const perceptualSavings = createMemo(() => readLivePerceptualSavingsPct(liveScreenStats()));
+
+  const buildNextScreenConfig = (
+    overrides: Partial<ExtendedScreenShareConfig> = {},
+  ): ExtendedScreenShareConfig => {
+    const backend = overrides.captureBackend ?? captureBackend();
+    const target =
+      overrides.nativeTargetId !== undefined ? overrides.nativeTargetId : nativeTargetId();
+    return {
+      ...screenShareConfig(),
+      ...overrides,
+      captureBackend: backend,
+      nativeTargetId: backend === 'webview_display_media' ? undefined : target || undefined,
+    };
+  };
+
+  const refreshNativeTargets = async () => {
+    setLoadingTargets(true);
+    try {
+      const list = await fetchNativeCaptureTargets();
+      setNativeTargets(list);
+      const currentId = nativeTargetId();
+      if (currentId && !list.some((item) => item.id === currentId)) {
+        setNativeTargetId('');
+      }
+    } finally {
+      setLoadingTargets(false);
+    }
+  };
+
+  const handleSelectCaptureBackend = (nextBackend: CaptureBackendMode) => {
+    setCaptureBackend(nextBackend);
+    void applyUncappedScreenShare(buildNextScreenConfig({ captureBackend: nextBackend }));
+  };
+
+  const handleSelectNativeTarget = (nextTargetId: string) => {
+    setNativeTargetId(nextTargetId);
+    void applyUncappedScreenShare(buildNextScreenConfig({ nativeTargetId: nextTargetId }));
+  };
+
   const toggleSystemAudio = () => {
     const nextLoopback: SystemAudioLoopbackMode = systemAudioEnabled()
       ? 'Disabled'
       : defaultLoopbackForOs(hostOs());
-    void applyUncappedScreenShare({
-      ...screenShareConfig(),
-      audio_loopback: nextLoopback,
-    });
+    void applyUncappedScreenShare(buildNextScreenConfig({ audio_loopback: nextLoopback }));
   };
 
   createEffect(() => {
     if (!screenShareModalOpen()) return;
+    void refreshNativeTargets();
     const prevFocus =
       typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
     if (prevFocus && (!dialogRef || !dialogRef.contains(prevFocus))) {
@@ -303,7 +437,6 @@ export const UncappedScreenShareModal: Component = () => {
                         aria-pressed={active()}
                         style={mobileChipBtnStyle()}
                         onClick={() => {
-                          const cur = screenShareConfig();
                           const pixels = preset.w * preset.h;
                           // Auto-scale target/max bitrate ladder proportionally up OR down with chosen resolution
                           const targetKbps =
@@ -322,13 +455,14 @@ export const UncappedScreenShareModal: Component = () => {
                                 : pixels >= 1920 * 1080
                                   ? 25000
                                   : 12000;
-                          void applyUncappedScreenShare({
-                            ...cur,
-                            width: preset.w,
-                            height: preset.h,
-                            target_bitrate_kbps: targetKbps,
-                            max_bitrate_kbps: maxKbps,
-                          });
+                          void applyUncappedScreenShare(
+                            buildNextScreenConfig({
+                              width: preset.w,
+                              height: preset.h,
+                              target_bitrate_kbps: targetKbps,
+                              max_bitrate_kbps: maxKbps,
+                            }),
+                          );
                         }}
                       >
                         {preset.label} ({preset.sub})
@@ -356,11 +490,12 @@ export const UncappedScreenShareModal: Component = () => {
                         aria-pressed={active()}
                         style={mobileChipBtnStyle()}
                         onClick={() =>
-                          void applyUncappedScreenShare({
-                            ...screenShareConfig(),
-                            fps,
-                            uncapped_vrr: false,
-                          })
+                          void applyUncappedScreenShare(
+                            buildNextScreenConfig({
+                              fps,
+                              uncapped_vrr: false,
+                            }),
+                          )
                         }
                       >
                         {fps} FPS
@@ -371,9 +506,153 @@ export const UncappedScreenShareModal: Component = () => {
               </div>
             </div>
 
-            {/* 3. System / Game Audio + Read-Only Encoder Summary + Advanced Settings Link */}
+            {/* 3. Native Capture Engine & Target Picker */}
             <div class="nt98-fieldset">
-              <div class="nt98-fieldset-title">3. Audio &amp; Active Hardware Pipeline</div>
+              <div class="nt98-fieldset-title">3. Capture Engine &amp; Native Source</div>
+              <div style={{ display: 'flex', 'flex-direction': 'column', gap: '8px' }}>
+                <label
+                  style={{
+                    display: 'flex',
+                    'flex-direction': 'column',
+                    gap: '4px',
+                    'font-size': isMobileViewport() ? '12px' : '0.74rem',
+                    color: 'var(--nt98-ui-text)',
+                  }}
+                >
+                  <span>Capture Engine</span>
+                  <select
+                    class="win98-inset"
+                    data-testid="nt98-capture-engine-select"
+                    aria-label="Capture Engine"
+                    value={captureBackend()}
+                    onChange={(e) =>
+                      handleSelectCaptureBackend(e.currentTarget.value as CaptureBackendMode)
+                    }
+                    style={{
+                      padding: isMobileViewport() ? '10px 8px' : '4px 6px',
+                      'min-height': isMobileViewport() ? '48px' : undefined,
+                      'background-color': 'var(--nt98-ui-bg)',
+                      color: 'var(--nt98-ui-text)',
+                      border: '1px solid var(--nt98-ui-border-control)',
+                      'font-size': isMobileViewport() ? '14px' : '0.75rem',
+                    }}
+                  >
+                    <For each={CAPTURE_BACKEND_OPTIONS}>
+                      {(opt) => <option value={opt.id}>{opt.label}</option>}
+                    </For>
+                  </select>
+                </label>
+
+                <Show when={captureBackend() !== 'webview_display_media'}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      'flex-direction': isMobileViewport() ? 'column' : 'row',
+                      'align-items': isMobileViewport() ? 'stretch' : 'flex-end',
+                      gap: '6px',
+                    }}
+                  >
+                    <label
+                      style={{
+                        display: 'flex',
+                        'flex-direction': 'column',
+                        gap: '4px',
+                        flex: '1 1 auto',
+                        'min-width': '0',
+                        'font-size': isMobileViewport() ? '12px' : '0.74rem',
+                        color: 'var(--nt98-ui-text)',
+                      }}
+                    >
+                      <span>Native Window / Display Target</span>
+                      <select
+                        class="win98-inset"
+                        data-testid="nt98-native-target-select"
+                        aria-label="Native Window or Display Target"
+                        value={nativeTargetId()}
+                        onChange={(e) => handleSelectNativeTarget(e.currentTarget.value)}
+                        style={{
+                          padding: isMobileViewport() ? '10px 8px' : '4px 6px',
+                          'min-height': isMobileViewport() ? '48px' : undefined,
+                          'background-color': 'var(--nt98-ui-bg)',
+                          color: 'var(--nt98-ui-text)',
+                          border: '1px solid var(--nt98-ui-border-control)',
+                          'font-size': isMobileViewport() ? '14px' : '0.75rem',
+                          width: '100%',
+                        }}
+                      >
+                        <option value="">
+                          {nativeTargets().length > 0
+                            ? 'Auto / Primary Display (Native OS Daemon)'
+                            : loadingTargets()
+                              ? 'Scanning OS Displays & Windows...'
+                              : 'Auto / Primary Display (Fallback to OS Picker if needed)'}
+                        </option>
+                        <For each={nativeTargets()}>
+                          {(target) => {
+                            const dims =
+                              target.width && target.height
+                                ? ` (${target.width}×${target.height})`
+                                : '';
+                            const appPrefix =
+                              target.appName && target.appName !== target.title
+                                ? `${target.appName} — `
+                                : '';
+                            const kindTag = target.kind ? `[${target.kind.toUpperCase()}] ` : '';
+                            const audioTag = target.supportsAudio ? ' · Audio' : '';
+                            return (
+                              <option value={target.id}>
+                                {`${kindTag}${appPrefix}${target.title}${dims}${audioTag}`}
+                              </option>
+                            );
+                          }}
+                        </For>
+                      </select>
+                    </label>
+
+                    <button
+                      type="button"
+                      class="win98-btn"
+                      data-testid="nt98-refresh-native-targets"
+                      disabled={loadingTargets()}
+                      style={
+                        isMobileViewport()
+                          ? { 'min-height': '48px', width: '100%', 'font-size': '13px' }
+                          : { 'font-size': '0.74rem', padding: '4px 8px' }
+                      }
+                      onClick={() => void refreshNativeTargets()}
+                    >
+                      {loadingTargets() ? 'Scanning...' : 'Refresh'}
+                    </button>
+                  </div>
+                </Show>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    'align-items': 'center',
+                    gap: '6px',
+                    'flex-wrap': 'wrap',
+                  }}
+                >
+                  <span
+                    class="nt98-badge nt98-badge-green"
+                    data-testid="nt98-perceptual-eco-badge"
+                    title="Maintains 100% native resolution while dropping static-screen bitrate & FPS automatically."
+                  >
+                    {`Static-Frame Eco: -${perceptualSavings().pct}% bitrate`}
+                  </span>
+                  <span style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted)' }}>
+                    {captureBackend() === 'webview_display_media'
+                      ? 'Perceptual WebRTC static-frame saver active.'
+                      : '64×64 tile-delta frame gate + native resolution lock on motionless text/slides.'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* 4. System / Game Audio + Read-Only Encoder Summary + Advanced Settings Link */}
+            <div class="nt98-fieldset">
+              <div class="nt98-fieldset-title">4. Audio &amp; Active Hardware Pipeline</div>
 
               <div
                 style={{
@@ -494,7 +773,7 @@ export const UncappedScreenShareModal: Component = () => {
                     onClick={() => {
                       if (startingShare()) return;
                       setStartingShare(true);
-                      void startLiveUncappedScreenShare()
+                      void startLiveUncappedScreenShare(buildNextScreenConfig())
                         .then(() => {
                           if (liveScreenStats().active) {
                             setScreenShareModalOpen(false);

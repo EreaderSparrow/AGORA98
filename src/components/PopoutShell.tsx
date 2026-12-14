@@ -443,6 +443,34 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     () => targetFeed()?.channelName || snapshot().activeChannelName,
   );
   const chatMessages = createMemo(() => targetFeed()?.messages ?? snapshot().messages);
+  const POPOUT_CHAT_DOM_WINDOW_STEP = 80;
+  const [visibleWindowCount, setVisibleWindowCount] = createSignal<number>(POPOUT_CHAT_DOM_WINDOW_STEP);
+  let lastOlderExpandMs = 0;
+  const hiddenOlderCount = createMemo(() =>
+    Math.max(0, chatMessages().length - visibleWindowCount()),
+  );
+  const visibleChatMessages = createMemo(() => {
+    const all = chatMessages();
+    const cap = visibleWindowCount();
+    return all.length > cap ? all.slice(all.length - cap) : all;
+  });
+  const loadOlderMessages = () => {
+    if (hiddenOlderCount() <= 0) return;
+    const el = logScrollRef;
+    const prevScrollHeight = el?.scrollHeight ?? 0;
+    const prevScrollTop = el?.scrollTop ?? 0;
+    stickToBottom = false;
+    setVisibleWindowCount((n) => n + POPOUT_CHAT_DOM_WINDOW_STEP);
+    if (el) {
+      queueMicrotask(() => {
+        const delta = el.scrollHeight - prevScrollHeight;
+        if (delta > 0) {
+          el.scrollTop = prevScrollTop + delta;
+        }
+        receiptObserver.reobserveAll();
+      });
+    }
+  };
   const chatLiveTypers = createMemo(() => targetFeed()?.liveTypers ?? snapshot().liveTypers);
   const activeTransfers = createMemo(() => targetFeed()?.transfers ?? snapshot().transfers);
 
@@ -482,6 +510,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     if (chId !== lastScrolledChannelId) {
       lastScrolledChannelId = chId;
       stickToBottom = true;
+      setVisibleWindowCount(POPOUT_CHAT_DOM_WINDOW_STEP);
     }
     if (hasChatFeed() && msgCount >= 0 && logScrollRef) {
       const shouldScroll = stickToBottom;
@@ -873,15 +902,35 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
         onScroll={(e) => {
           const el = e.currentTarget;
           stickToBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 64;
+          if (el.scrollTop <= 24 && hiddenOlderCount() > 0) {
+            const now = Date.now();
+            if (now - lastOlderExpandMs >= 160) {
+              lastOlderExpandMs = now;
+              loadOlderMessages();
+            }
+          }
         }}
       >
-        <For each={chatMessages()}>
+        <Show when={hiddenOlderCount() > 0}>
+          <div class="nt98-load-older-bar">
+            <button
+              type="button"
+              class="win98-btn nt98-load-older-btn"
+              data-testid="nt98-load-older-messages"
+              onClick={loadOlderMessages}
+            >
+              ▲ Load older messages ({hiddenOlderCount()} hidden)
+            </button>
+          </div>
+        </Show>
+
+        <For each={visibleChatMessages()}>
           {(msg, idx) => (
             <div
               ref={(el) =>
                 observePopoutMessageRow(el, msg.channelId || effectiveChannelId(), msg.id)
               }
-              class="nt98-msg-row"
+              class="nt98-msg-row nt98-log-entry"
             >
               <div class="nt98-msg-main">
                 <span class="nt98-msg-ts">[{msg.timestampHms}]</span>
@@ -898,7 +947,7 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
                     </span>
                     <div
                       class="nt98-receipt-tooltip"
-                      classList={{ 'is-below': idx() < 2 && chatMessages().length > 2 }}
+                      classList={{ 'is-below': idx() < 2 && visibleChatMessages().length > 2 }}
                       role="tooltip"
                     >
                       <div class="nt98-receipt-tooltip-title">Seen On Screen (Encrypted)</div>

@@ -318,6 +318,11 @@ export const StatusBar: Component = () => {
       setHoverStatusHint(`Update blocked: ${feedback.actionTaken}`);
     }
     if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      (
+        window as unknown as {
+          __NT98_LAST_UPDATE_INSTALL_FEEDBACK__?: typeof feedback;
+        }
+      ).__NT98_LAST_UPDATE_INSTALL_FEEDBACK__ = feedback;
       window.dispatchEvent(
         new CustomEvent('nt98:update-install-feedback', { detail: feedback }),
       );

@@ -149,6 +149,7 @@ import {
   openPeerAudioMenu,
   peerAudioMenu,
 } from './stageLayoutHelper';
+import { isDocumentHidden, isEcoModeActive } from './ecoModeHelper';
 import { createViewportReceiptObserver } from './viewportReceiptHelper';
 
 /** True when the WebView supports dynamic viewport units (Android WebView >= 108); falls back to vh/vw on older engines. */
@@ -340,6 +341,8 @@ const PresenceDot: Component<{ color: string; size?: number }> = (props) => {
    Shared Mobile Chat Log + Inline P2P Transfers + Live Preview + 16px Composer
    (Used for both Full-Screen Mobile DM Chat and Full-Screen Channel Chat)
    ========================================================================== */
+const MOBILE_CHAT_DOM_WINDOW_STEP = 80;
+
 const MobileChatStream: Component<{
   placeholder: string;
   compactKeyboard?: boolean;
@@ -349,6 +352,37 @@ const MobileChatStream: Component<{
   let composerInputRef: HTMLInputElement | undefined;
   let fileInputRef: HTMLInputElement | undefined;
   const [openReceiptId, setOpenReceiptId] = createSignal<string | null>(null);
+  const [visibleWindowCount, setVisibleWindowCount] = createSignal<number>(
+    MOBILE_CHAT_DOM_WINDOW_STEP,
+  );
+  let lastOlderExpandMs = 0;
+
+  const hiddenOlderCount = createMemo(() =>
+    Math.max(0, activeChannelMessages().length - visibleWindowCount()),
+  );
+  const visibleChannelMessages = createMemo(() => {
+    const all = activeChannelMessages();
+    const cap = visibleWindowCount();
+    return all.length > cap ? all.slice(all.length - cap) : all;
+  });
+
+  const loadOlderMessages = () => {
+    if (hiddenOlderCount() <= 0) return;
+    const el = scrollRef;
+    const prevScrollHeight = el?.scrollHeight ?? 0;
+    const prevScrollTop = el?.scrollTop ?? 0;
+    stickToBottom = false;
+    setVisibleWindowCount((n) => n + MOBILE_CHAT_DOM_WINDOW_STEP);
+    if (el) {
+      queueMicrotask(() => {
+        const delta = el.scrollHeight - prevScrollHeight;
+        if (delta > 0) {
+          el.scrollTop = prevScrollTop + delta;
+        }
+        receiptObserver.reobserveAll();
+      });
+    }
+  };
 
   const receiptObserver = createViewportReceiptObserver((ch, id, ratioBp) => {
     void notifyMessageViewportIntersected(ch, id, false, ratioBp);
@@ -375,6 +409,7 @@ const MobileChatStream: Component<{
     if (chId !== lastMobileChId) {
       lastMobileChId = chId;
       stickToBottom = true;
+      setVisibleWindowCount(MOBILE_CHAT_DOM_WINDOW_STEP);
     }
     if ((count >= 0 || txCount >= 0 || kb) && scrollRef) {
       const shouldScroll = stickToBottom || kb;
@@ -420,6 +455,13 @@ const MobileChatStream: Component<{
         onScroll={(e) => {
           const el = e.currentTarget;
           stickToBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 72;
+          if (el.scrollTop <= 24 && hiddenOlderCount() > 0) {
+            const now = Date.now();
+            if (now - lastOlderExpandMs >= 160) {
+              lastOlderExpandMs = now;
+              loadOlderMessages();
+            }
+          }
         }}
         onClick={() => {
           if (openReceiptId() !== null) setOpenReceiptId(null);
@@ -454,11 +496,29 @@ const MobileChatStream: Component<{
           }
         >
           <div style={{ display: 'flex', 'flex-direction': 'column', gap: TOUCH_GAP }}>
-            <For each={activeChannelMessages()}>
+            <Show when={hiddenOlderCount() > 0}>
+              <div class="nt98-load-older-bar">
+                <button
+                  type="button"
+                  class="win98-btn nt98-load-older-btn"
+                  data-testid="nt98-load-older-messages"
+                  style={{ 'min-height': TOUCH_MIN, width: '100%', 'font-size': scaledPx(12) }}
+                  onClick={loadOlderMessages}
+                >
+                  ▲ Load older messages ({hiddenOlderCount()} hidden)
+                </button>
+              </div>
+            </Show>
+
+            <For each={visibleChannelMessages()}>
               {(msg, idx) => (
                 <div
                   ref={(el) => observeRow(el, msg)}
-                  class={msg.justCommittedUpward ? 'nt98-msg-row is-committing-upward' : 'nt98-msg-row'}
+                  class={
+                    msg.justCommittedUpward
+                      ? 'nt98-msg-row nt98-log-entry is-committing-upward'
+                      : 'nt98-msg-row nt98-log-entry'
+                  }
                   style={{
                     display: 'flex',
                     'align-items': 'center',
@@ -1755,17 +1815,18 @@ export const MobileAppShell: Component = () => {
   };
 
   const mobileAudioPct = (p: MobileCallParticipant): number => {
-    if (p.micMuted) return 0;
+    if (p.micMuted || isDocumentHidden()) return 0;
+    const quantize = (pct: number) => (isEcoModeActive() ? Math.round(pct / 5) * 5 : pct);
     if (p.handle === localHandle()) {
       if (!liveVoiceStats().active) return 0;
-      return mobileLevelToPct(Math.max(liveVoiceStats().rmsL, liveVoiceStats().rmsR));
+      return quantize(mobileLevelToPct(Math.max(liveVoiceStats().rmsL, liveVoiceStats().rmsR)));
     }
     const raw = Math.max(
       remoteVoicePeers()[p.handle]?.rms ?? 0,
       webrtcCallTelemetry().peers[p.handle]?.rxAudioLevel ?? 0,
     );
-    if (raw > 1e-5) return mobileLevelToPct(raw);
-    return p.speaking ? 36 : 0;
+    if (raw > 1e-5) return quantize(mobileLevelToPct(raw));
+    return p.speaking ? quantize(36) : 0;
   };
 
   // Real participant grid (including 1-on-1 DM peers AND server voice rooms!)

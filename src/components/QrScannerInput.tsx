@@ -1,4 +1,5 @@
 import { createSignal, onCleanup, Show, type Component } from 'solid-js';
+import { decodeQrFromRgba } from '../crypto/pureQrDecoder';
 import { Nt98Icon } from './Nt98Icons';
 
 export interface QrScannerInputProps {
@@ -33,16 +34,88 @@ export function isNativeQrDetectorSupported(): boolean {
   return getNativeBarcodeDetectorCtor() !== null;
 }
 
+export function isUniversalQrDecoderSupported(): boolean {
+  return true;
+}
+
+const MAX_PURE_QR_DECODE_DIM = 960;
+let sharedDecodeCanvas: HTMLCanvasElement | null = null;
+let sharedDecodeCtx: CanvasRenderingContext2D | null = null;
+
+function extractRgbaFromSource(
+  source: ImageBitmapSource,
+): { data: Uint8ClampedArray; width: number; height: number } | null {
+  // Direct ImageData fast path (also enables pure Node/headless testing without DOM canvas)
+  if (
+    source &&
+    typeof source === 'object' &&
+    'data' in source &&
+    'width' in source &&
+    'height' in source &&
+    source.data instanceof Uint8ClampedArray
+  ) {
+    return {
+      data: source.data,
+      width: Number(source.width) || 0,
+      height: Number(source.height) || 0,
+    };
+  }
+
+  if (typeof document === 'undefined') return null;
+
+  const anySrc = source as unknown as {
+    videoWidth?: number;
+    videoHeight?: number;
+    naturalWidth?: number;
+    naturalHeight?: number;
+    width?: number;
+    height?: number;
+  };
+  const srcW = Number(anySrc?.videoWidth || anySrc?.naturalWidth || anySrc?.width || 0);
+  const srcH = Number(anySrc?.videoHeight || anySrc?.naturalHeight || anySrc?.height || 0);
+  if (srcW < 21 || srcH < 21) return null;
+
+  const maxSide = Math.max(srcW, srcH);
+  const scale = maxSide > MAX_PURE_QR_DECODE_DIM ? MAX_PURE_QR_DECODE_DIM / maxSide : 1;
+  const targetW = Math.max(21, Math.round(srcW * scale));
+  const targetH = Math.max(21, Math.round(srcH * scale));
+
+  if (!sharedDecodeCanvas) {
+    sharedDecodeCanvas = document.createElement('canvas');
+    sharedDecodeCtx = sharedDecodeCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  if (!sharedDecodeCtx) return null;
+
+  if (sharedDecodeCanvas.width !== targetW) sharedDecodeCanvas.width = targetW;
+  if (sharedDecodeCanvas.height !== targetH) sharedDecodeCanvas.height = targetH;
+
+  sharedDecodeCtx.imageSmoothingEnabled = scale < 1;
+  sharedDecodeCtx.drawImage(source as CanvasImageSource, 0, 0, targetW, targetH);
+  const imgData = sharedDecodeCtx.getImageData(0, 0, targetW, targetH);
+  return { data: imgData.data, width: imgData.width, height: imgData.height };
+}
+
 export async function decodeQrFromImageSource(source: ImageBitmapSource): Promise<string | null> {
   const Ctor = getNativeBarcodeDetectorCtor();
-  if (!Ctor) return null;
-  const detector = new Ctor({ formats: ['qr_code'] });
-  const results = await detector.detect(source);
-  for (const item of results) {
-    const raw = typeof item?.rawValue === 'string' ? item.rawValue.trim() : '';
-    if (raw.length > 0) return raw;
+  if (Ctor) {
+    try {
+      const detector = new Ctor({ formats: ['qr_code'] });
+      const results = await detector.detect(source);
+      for (const item of results) {
+        const raw = typeof item?.rawValue === 'string' ? item.rawValue.trim() : '';
+        if (raw.length > 0) return raw;
+      }
+    } catch {
+      // Native BarcodeDetector unavailable/failed for this source — fall through to pure-TS decoder
+    }
   }
-  return null;
+
+  // Universal zero-dependency pure-TS ISO/IEC 18004 decoder (works on macOS WKWebView, Linux WebKitGTK, Windows, Android)
+  const rgba = extractRgbaFromSource(source);
+  if (!rgba || rgba.width < 21 || rgba.height < 21) return null;
+  const decoded = decodeQrFromRgba(rgba.data, rgba.width, rgba.height);
+  const text = decoded?.text?.trim() ?? '';
+  return text.length > 0 ? text : null;
 }
 
 export const QrScannerInput: Component<QrScannerInputProps> = (props) => {
@@ -104,13 +177,6 @@ export const QrScannerInput: Component<QrScannerInputProps> = (props) => {
 
   const startCameraScan = async () => {
     setScanStatus(null);
-    if (!isNativeQrDetectorSupported()) {
-      setScanStatus({
-        kind: 'info',
-        text: 'Live camera QR decoding requires BarcodeDetector support in this OS WebView. Paste the pairing code below or scan from an Android / Windows device.',
-      });
-      return;
-    }
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       setScanStatus({
         kind: 'err',
@@ -142,21 +208,26 @@ export const QrScannerInput: Component<QrScannerInputProps> = (props) => {
 
       const pollFrame = async () => {
         if (destroyed || !activeStream) return;
-        try {
-          if (videoRef && videoRef.readyState >= 2 && videoRef.videoWidth > 0) {
-            const decoded = await decodeQrFromImageSource(videoRef);
-            if (decoded && acceptDecodedValue(decoded)) {
-              stopCameraScan();
-              return;
+        const hidden = typeof document !== 'undefined' && document.hidden;
+        if (!hidden) {
+          try {
+            if (videoRef && videoRef.readyState >= 2 && videoRef.videoWidth > 0) {
+              const decoded = await decodeQrFromImageSource(videoRef);
+              if (decoded && acceptDecodedValue(decoded)) {
+                stopCameraScan();
+                return;
+              }
             }
+          } catch {
+            // Transient frame read errors are safe to retry on next tick
           }
-        } catch {
-          // Transient frame read errors are safe to retry on next tick
         }
         if (!destroyed && activeStream && typeof window !== 'undefined') {
+          const eco = typeof document !== 'undefined' && document.documentElement.dataset.nt98Eco === '1';
+          const delayMs = hidden ? 600 : eco ? 320 : 180;
           scanTimerId = window.setTimeout(() => {
             void pollFrame();
-          }, 180);
+          }, delayMs);
         }
       };
 
@@ -182,13 +253,6 @@ export const QrScannerInput: Component<QrScannerInputProps> = (props) => {
   const handleImageFileSelected = async (file: File | undefined | null) => {
     if (!file) return;
     setScanStatus(null);
-    if (!isNativeQrDetectorSupported()) {
-      setScanStatus({
-        kind: 'info',
-        text: 'QR image decoding requires BarcodeDetector support in this OS WebView. Paste the pairing code text directly below.',
-      });
-      return;
-    }
     setScanBusy(true);
     try {
       let source: ImageBitmap | HTMLImageElement | null = null;
@@ -236,7 +300,7 @@ export const QrScannerInput: Component<QrScannerInputProps> = (props) => {
 
   const btnStyle = () =>
     props.mobile
-      ? { 'min-height': '44px', flex: '1 1 auto', 'font-size': '13px' }
+      ? { 'min-height': '48px', flex: '1 1 auto', 'font-size': '13px' }
       : { 'font-size': '11px' };
 
   const prefix = () => props.testIdPrefix || 'nt98-qr-scanner';

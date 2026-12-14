@@ -168,10 +168,11 @@ fi
 
 run_cmd git push origin "${TAG}"
 
-# 3. Collect local release-assets/* files
+# 3. Collect local release-assets/* files matching current TAG version only (never upload stale prior versions)
+TAG_VERSION="${TAG#v}"
 shopt -s nullglob
 ASSETS=()
-for f in release-assets/*; do
+for f in "release-assets/NT98_${TAG_VERSION}_"*; do
   if [[ -f "$f" ]]; then
     ASSETS+=("$f")
   fi

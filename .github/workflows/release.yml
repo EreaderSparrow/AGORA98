@@ -397,5 +397,5 @@ jobs:
           } > checksum-stage/COMBINED_RELEASE_NOTES.md
           gh release edit "${RELEASE_TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "AGORA98 (NT98) ${RELEASE_TAG} — macOS Live Video Fix, Column-Locked StatusBar, Live Preview Deck & Multi-Relay WebSocket Pool" \
+            --title "AGORA98 (NT98) ${RELEASE_TAG} — Native OS Screen & Audio Capture, RFC 9420 Wire TreeKEM, Pure-TS QR Decoder & 2010 8GB-RAM Hardware Diet" \
             --notes-file checksum-stage/COMBINED_RELEASE_NOTES.md

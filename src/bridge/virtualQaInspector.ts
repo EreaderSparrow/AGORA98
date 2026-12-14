@@ -462,9 +462,9 @@ export async function verifyVideoSurface(
       let d = 0;
       for (let i = 0; i < f1.luma.length; i++) d += Math.abs(f1.luma[i] - f2.luma[i]);
       frameDelta = d / f1.luma.length;
-      if (requireMotion && frameDelta <= 0) {
-        // Give heavy emulator/software decoders one extra frame window right after HAVE_CURRENT_DATA
-        await sleep(Math.max(160, frameGapMs));
+      for (let retry = 0; requireMotion && frameDelta <= 0 && retry < 3; retry++) {
+        // Give heavy emulator/software decoders extra frame windows right after HAVE_CURRENT_DATA
+        await sleep(Math.max(180, frameGapMs));
         f2 = sampleLuma(ctx, video, w, h);
         d = 0;
         for (let i = 0; i < f1.luma.length; i++) d += Math.abs(f1.luma[i] - f2.luma[i]);
@@ -1785,6 +1785,7 @@ async function probeDesktopScale150Stress(col: QaCollector, store: StoreModule):
     const camWasOn = store.localCameraStream() !== null;
     const failures: string[] = [];
     const metrics: Record<string, unknown> = { viewport: `${window.innerWidth}x${window.innerHeight}` };
+    const scaleFallback = installCaptureFallback({ forceSynthetic: true, timeoutMs: 2500 });
     try {
       store.setUiScale(1.5);
       if (store.hasAnyServer()) store.setActiveNavMode('server');
@@ -1885,6 +1886,7 @@ async function probeDesktopScale150Stress(col: QaCollector, store: StoreModule):
       store.updateLayoutConfig({ mediaStageDock: origDock });
       store.setActiveNavMode(origNav);
       store.setUiScale(origScale);
+      scaleFallback?.restore();
       await nextFrame();
     }
     return { failures, metrics };
@@ -4224,7 +4226,7 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
                 typeof gotObj.userId === 'string' ? gotObj.userId : null,
                 typeof gotObj.handle === 'string' ? gotObj.handle : null,
               );
-              const { secretSeedHex: _ws, ...wantRest } = wantObj;
+              const { secretSeedHex: _ws, secretSeedRedacted: _wr, ...wantRest } = wantObj;
               const { secretSeedHex: _gs, secretSeedRedacted, ...gotRest } = gotObj;
               if (
                 'secretSeedHex' in gotObj ||
@@ -4463,6 +4465,11 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
       };
       const prevAndroidGlobal = g.__NT98_ANDROID__;
       const createdTempWindow = typeof g.window === 'undefined';
+      const tauriDesc =
+        !createdTempWindow && g.window
+          ? Object.getOwnPropertyDescriptor(g.window, '__TAURI_INTERNALS__')
+          : undefined;
+      const canMockTauri = !tauriDesc || Boolean(tauriDesc.writable || tauriDesc.configurable);
       const prevWinTauri = g.window?.__TAURI_INTERNALS__;
       const prevWinAndroid = g.window?.__NT98_ANDROID__;
       try {
@@ -4535,7 +4542,7 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
           failures.push('Second-Device Transfer failed to restore dynamic nt98.enc_hist.v4:* key');
         }
 
-        // (3) Desktop Tauri native vault write scrubs plaintext secretSeedHex from localStorage
+        // (3) Desktop Tauri / Native Vault write scrubs plaintext secretSeedHex from localStorage
         let tauriVaultDisk = '';
         const mockTauri = {
           invoke: async (cmd: string, args?: Record<string, unknown>) => {
@@ -4549,17 +4556,30 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
             return null;
           },
         };
-        delete g.__NT98_ANDROID__;
-        if (createdTempWindow) {
-          g.window = {
-            __TAURI_INTERNALS__: mockTauri,
-            dispatchEvent: () => true,
-            addEventListener: () => undefined,
-            removeEventListener: () => undefined,
+        if (canMockTauri) {
+          delete g.__NT98_ANDROID__;
+          if (createdTempWindow) {
+            g.window = {
+              __TAURI_INTERNALS__: mockTauri,
+              dispatchEvent: () => true,
+              addEventListener: () => undefined,
+              removeEventListener: () => undefined,
+            };
+          } else if (g.window) {
+            delete g.window.__NT98_ANDROID__;
+            g.window.__TAURI_INTERNALS__ = mockTauri;
+          }
+        } else {
+          // Real frozen __TAURI_INTERNALS__ WebView (e.g. Android Tauri): verify redaction via writable native bridge mock
+          const redactMockAndroid = {
+            readIdentityVaultJson: () => tauriVaultDisk,
+            writeIdentityVaultJson: (payload: string) => {
+              tauriVaultDisk = String(payload ?? '');
+              return true;
+            },
           };
-        } else if (g.window) {
-          delete g.window.__NT98_ANDROID__;
-          g.window.__TAURI_INTERNALS__ = mockTauri;
+          g.__NT98_ANDROID__ = redactMockAndroid;
+          if (g.window) g.window.__NT98_ANDROID__ = redactMockAndroid;
         }
         localStorage.setItem(
           'nt98.profile.v3',
@@ -4572,10 +4592,11 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
         );
         const tauriSync = await vault.syncToNativeVaultNow({ allowLabSession: true, force: true });
         const afterDesktopRaw = localStorage.getItem('nt98.profile.v3') ?? '';
-        if (!tauriSync.ok || tauriSync.target !== 'tauri') {
-          failures.push('Desktop Tauri syncToNativeVaultNow did not target tauri IPC');
+        const expectedSyncTarget = canMockTauri ? 'tauri' : 'android';
+        if (!tauriSync.ok || tauriSync.target !== expectedSyncTarget) {
+          failures.push(`Native syncToNativeVaultNow did not target ${expectedSyncTarget} (got ${tauriSync.target})`);
         } else if (afterDesktopRaw.includes(senderSeedHex)) {
-          failures.push('Desktop Tauri localStorage retained plaintext secretSeedHex after native vault sync');
+          failures.push('Native localStorage retained plaintext secretSeedHex after native vault sync');
         }
 
         // (4) Wiping __NT98_ANDROID_VAULT_SEED_JSON__ & DOCUMENT_START watermark-clobber recovery
@@ -4603,7 +4624,7 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
         };
         g.__NT98_ANDROID__ = mockAndroid;
         if (g.window) {
-          delete g.window.__TAURI_INTERNALS__;
+          if (canMockTauri) delete g.window.__TAURI_INTERNALS__;
           g.window.__NT98_ANDROID__ = mockAndroid;
           g.window.__NT98_ANDROID_VAULT_SEED_JSON__ = clobberVaultJson;
         }
@@ -4627,8 +4648,10 @@ export async function probeFix1Seams(col: QaCollector): Promise<void> {
         if (createdTempWindow) {
           delete g.window;
         } else if (g.window) {
-          if (prevWinTauri === undefined) delete g.window.__TAURI_INTERNALS__;
-          else g.window.__TAURI_INTERNALS__ = prevWinTauri;
+          if (canMockTauri) {
+            if (prevWinTauri === undefined) delete g.window.__TAURI_INTERNALS__;
+            else g.window.__TAURI_INTERNALS__ = prevWinTauri;
+          }
           if (prevWinAndroid === undefined) delete g.window.__NT98_ANDROID__;
           else g.window.__NT98_ANDROID__ = prevWinAndroid;
           delete g.window.__NT98_ANDROID_VAULT_SEED_JSON__;

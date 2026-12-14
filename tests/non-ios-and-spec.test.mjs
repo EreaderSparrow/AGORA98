@@ -60,7 +60,11 @@ describe('non-iOS mandate: compile-time guards', () => {
       assert.doesNotMatch(toml, /aarch64-apple-ios|x86_64-apple-ios|uikit|objc2-ui-kit/i);
     }
     const t = rd('src-tauri/Cargo.toml');
-    assert.match(t, /target_os = "windows"/); assert.match(t, /target_os = "macos"/); assert.match(t, /target_os = "linux"/); assert.match(t, /target_os = "android"/);
+    assert.match(t, /\[target\.'cfg\(not\(target_os = "ios"\)\)'\.dependencies\]/);
+    const rustSrc = ALL.filter((x) => x.startsWith(path.join(ROOT, 'src-tauri', 'src'))).map((f) => readFileSync(f, 'utf8')).join('\n');
+    for (const osName of ['windows', 'macos', 'linux', 'android']) {
+      assert.match(rustSrc, new RegExp(`target_os\\s*=\\s*"${osName}"`), `src-tauri/src missing ${osName} platform gating`);
+    }
   });
 });
 

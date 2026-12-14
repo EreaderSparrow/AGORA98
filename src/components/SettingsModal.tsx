@@ -782,7 +782,10 @@ export const SettingsModal: Component = () => {
     }
 
     const scheduleFocus =
-      typeof requestAnimationFrame === 'function' ? requestAnimationFrame : queueMicrotask;
+      typeof requestAnimationFrame === 'function' &&
+      (typeof document === 'undefined' || !document.hidden)
+        ? requestAnimationFrame
+        : queueMicrotask;
     scheduleFocus(() => {
       if (!settingsModalOpen() || !dialogRef) return;
       if (dialogRef.contains(document.activeElement)) return;

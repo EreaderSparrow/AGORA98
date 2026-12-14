@@ -898,7 +898,9 @@ describe('Fix #2 — Desktop Vault Split-Brain, Live Rehydrate, Voice Cues & Tau
     const clickMatch = commandsRs.match(/pub\s+(?:async\s+)?fn\s+set_window_click_through/);
     const clickThroughIdx = clickMatch?.index ?? -1;
     assert.notEqual(clickThroughIdx, -1);
-    const fnSlice = commandsRs.slice(clickThroughIdx, clickThroughIdx + 1250);
+    const fnEndIdx = commandsRs.indexOf('    }\n}', clickThroughIdx);
+    const fnSlice = commandsRs.slice(clickThroughIdx, fnEndIdx !== -1 ? fnEndIdx + 6 : clickThroughIdx + 1800);
+    assert.equal(fnSlice.includes('window.label() != "main" && window.label() != label'), true);
     assert.equal(fnSlice.includes('always_on_top: Option<bool>'), true);
     assert.equal(fnSlice.includes('win.set_always_on_top(always_on_top.unwrap_or(ignore))'), true);
     assert.equal(fnSlice.includes('win.set_always_on_top(true)'), false);

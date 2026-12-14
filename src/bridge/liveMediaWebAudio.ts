@@ -2972,15 +2972,15 @@ export class ScreenShareEngine {
       typeof navigator.userAgent === 'string' &&
       /Android/i.test(navigator.userAgent);
     const hasNativeDisplayMedia =
-      !isAndroidRuntime &&
       typeof navigator !== 'undefined' &&
       typeof navigator.mediaDevices?.getDisplayMedia === 'function';
     try {
-      if (isAndroidRuntime) {
-        throw new Error('getDisplayMedia screen capture is unsupported on Android WebView');
-      }
       if (!hasNativeDisplayMedia) {
-        throw new Error('getDisplayMedia unavailable on this platform');
+        throw new Error(
+          isAndroidRuntime
+            ? 'getDisplayMedia screen capture is unsupported on Android WebView'
+            : 'getDisplayMedia unavailable on this platform',
+        );
       }
       const videoConstraints: MediaTrackConstraints = {
         width: { ideal: cfg.width },

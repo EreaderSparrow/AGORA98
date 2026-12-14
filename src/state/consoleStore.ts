@@ -5819,16 +5819,33 @@ async function rehydrateStoreFromStorageInternal(): Promise<boolean> {
   if (!rawProfile) return false;
 
   const prevHandle = sanitizeHandle(userProfile().handle);
+  const prevSeed = (
+    userProfile().secretSeedHex ||
+    getInMemoryVaultSeedHex(userProfile().userId, prevHandle) ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
   const prevRelayUrl = relayClient.getConfiguredRelayUrl();
   const recovered = loadInitialProfileState(resolveLocalHandle());
   if (!recovered.profile.handle) return false;
 
+  const nextSeed = (
+    recovered.profile.secretSeedHex ||
+    getInMemoryVaultSeedHex(recovered.profile.userId, recovered.profile.handle) ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
   const handleChanged = prevHandle !== recovered.profile.handle;
+  const seedChanged = Boolean(prevSeed && nextSeed) && prevSeed !== nextSeed;
+  const identityChanged = handleChanged || seedChanged;
   if (
-    connectedVoiceRoomId() !== null ||
-    callSession().phase !== 'idle' ||
-    screenEngine?.active ||
-    localCameraStream() !== null
+    identityChanged &&
+    (connectedVoiceRoomId() !== null ||
+      callSession().phase !== 'idle' ||
+      screenEngine?.active ||
+      localCameraStream() !== null)
   ) {
     await hangUpCallInternal(false);
   }
@@ -5886,7 +5903,8 @@ async function rehydrateStoreFromStorageInternal(): Promise<boolean> {
     setNotificationPrefs(nextNotif.prefs);
     setNotificationMutes(nextNotif.mutes);
     if (localStorage.getItem(DEVICE_STORAGE_KEY)) {
-      setDeviceState({ ...loadDeviceSelection(), cameraActive: false });
+      const keepCam = !identityChanged && Boolean(localCameraStream());
+      setDeviceState({ ...loadDeviceSelection(), cameraActive: keepCam });
     }
     setActiveDmId(null);
     setMemberDirectoryByServer({});

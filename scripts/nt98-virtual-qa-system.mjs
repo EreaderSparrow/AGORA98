@@ -950,7 +950,7 @@ function locateDebugBinary() {
 
 function ensureSwiftWkWebViewRunner() {
   if (process.platform !== 'darwin' || !existsSync('/usr/bin/swiftc')) return null;
-  const binPath = path.join(os.tmpdir(), 'nt98-qa-wkwebview-runner-v3e');
+  const binPath = path.join(os.tmpdir(), 'nt98-qa-wkwebview-runner-v3f');
   if (existsSync(binPath)) return binPath;
   const srcPath = `${binPath}.swift`;
   const swiftSrc = `
@@ -996,6 +996,9 @@ app.setActivationPolicy(.accessory)
 let cfg = WKWebViewConfiguration()
 cfg.websiteDataStore = .nonPersistent()
 cfg.mediaTypesRequiringUserActionForPlayback = []
+cfg.preferences.setValue(false, forKey: "hiddenPageDOMTimerThrottlingEnabled")
+cfg.preferences.setValue(false, forKey: "hiddenPageDOMTimerThrottlingAutoIncreases")
+cfg.preferences.setValue(false, forKey: "pageVisibilityBasedProcessSuppressionEnabled")
 let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 1440, height: 900), configuration: cfg)
 let uiDel = QaMediaDelegate()
 wv.uiDelegate = uiDel

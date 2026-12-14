@@ -422,6 +422,49 @@ function stopStreamTracks(stream: MediaStream | null | undefined): void {
   }
 }
 
+const USER_MEDIA_ACQUIRE_TIMEOUT_MS = 12_000;
+
+/**
+ * Bounds a pending `getUserMedia` call so an unresponsive OS/driver prompt
+ * never deadlocks the serialized `gumMutex`, releasing any late-arriving tracks.
+ */
+async function acquireStreamWithTimeout(
+  gumPromise: Promise<MediaStream>,
+  timeoutMs: number,
+  timeoutMessage: string,
+): Promise<MediaStream> {
+  let timedOut = false;
+  let timerId: ReturnType<typeof globalThis.setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      gumPromise.then(
+        (st) => {
+          if (timedOut) {
+            stopStreamTracks(st);
+            throw new Error(timeoutMessage);
+          }
+          return st;
+        },
+        (err) => {
+          if (timedOut) {
+            throw new Error(timeoutMessage);
+          }
+          throw err;
+        },
+      ),
+      new Promise<MediaStream>((_, reject) => {
+        timerId = globalThis.setTimeout(() => {
+          timedOut = true;
+          reject(new Error(timeoutMessage));
+        }, timeoutMs);
+        (timerId as unknown as { unref?: () => void })?.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timerId !== null) globalThis.clearTimeout(timerId);
+  }
+}
+
 function inferFacingFromLabel(label: string): 'user' | 'environment' | null {
   if (/\b(back|rear|environment|world)\b/i.test(label)) return 'environment';
   if (/\b(front|user|selfie|facetime)\b/i.test(label)) return 'user';
@@ -496,7 +539,11 @@ export class HardwareDeviceManager {
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
         throw new Error('getUserMedia unavailable in this runtime');
       }
-      return navigator.mediaDevices.getUserMedia(constraints);
+      return acquireStreamWithTimeout(
+        navigator.mediaDevices.getUserMedia(constraints),
+        USER_MEDIA_ACQUIRE_TIMEOUT_MS,
+        `Media device initialization timed out after ${USER_MEDIA_ACQUIRE_TIMEOUT_MS}ms`,
+      );
     });
   }
 
@@ -975,34 +1022,15 @@ export class HardwareDeviceManager {
               ? CAMERA_DRIVER_INIT_TIMEOUT_MS
               : FIRST_OPEN_DRIVER_TIMEOUT_MS;
 
-        const acquireTierBounded = async (videoConstraint: MediaTrackConstraints | true): Promise<MediaStream> => {
-          const gumPromise = navigator.mediaDevices.getUserMedia({
-            video: videoConstraint,
-            audio: false,
-          });
-          let timedOut = false;
-          let timerId: ReturnType<typeof globalThis.setTimeout> | null = null;
-          try {
-            return await Promise.race([
-              gumPromise.then((st) => {
-                if (timedOut) {
-                  stopStreamTracks(st);
-                  throw new Error('Camera driver init timed out');
-                }
-                return st;
-              }),
-              new Promise<MediaStream>((_, reject) => {
-                timerId = globalThis.setTimeout(() => {
-                  timedOut = true;
-                  reject(new Error(`Camera driver initialization timed out after ${explicitTimeout}ms`));
-                }, explicitTimeout);
-                (timerId as unknown as { unref?: () => void })?.unref?.();
-              }),
-            ]);
-          } finally {
-            if (timerId !== null) globalThis.clearTimeout(timerId);
-          }
-        };
+        const acquireTierBounded = async (videoConstraint: MediaTrackConstraints | true): Promise<MediaStream> =>
+          acquireStreamWithTimeout(
+            navigator.mediaDevices.getUserMedia({
+              video: videoConstraint,
+              audio: false,
+            }),
+            explicitTimeout,
+            `Camera driver initialization timed out after ${explicitTimeout}ms`,
+          );
 
         for (const tier of tiers) {
           if (myCamSeq !== this.cameraRequestSeq) {

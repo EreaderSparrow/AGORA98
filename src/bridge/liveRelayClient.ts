@@ -2601,6 +2601,7 @@ export class LiveRelayClient {
   private tagLastSeq = new Map<string, number>();
   private discoveredLookaheadEpochs = new Map<string, number>();
   private bgTagRotationOffset = 0;
+  private lastBgRotationAtMs = 0;
   private pinnedPeerPubKeys = new Map<string, string>();
   private authoritativePinnedPeers = new Set<string>();
   private epochListeners = new Set<(groupId: string, epoch: number) => void>();
@@ -4868,13 +4869,19 @@ export class LiveRelayClient {
           tags.push(item.tag);
         }
       } else {
+        const now = Date.now();
+        if (this.lastBgRotationAtMs === 0) {
+          this.lastBgRotationAtMs = now;
+        } else if (now - this.lastBgRotationAtMs >= 30_000) {
+          this.bgTagRotationOffset = (this.bgTagRotationOffset + remainingSlots) % bgUnique.length;
+          this.lastBgRotationAtMs = now;
+        }
         const start = this.bgTagRotationOffset % bgUnique.length;
         for (let i = 0; i < remainingSlots; i++) {
           const item = bgUnique[(start + i) % bgUnique.length];
           map.set(item.tag, item.g);
           tags.push(item.tag);
         }
-        this.bgTagRotationOffset = (start + remainingSlots) % bgUnique.length;
       }
     }
     if (tags.length === 0) {
@@ -5900,12 +5907,15 @@ export class LiveRelayClient {
   }
 
   private async dispatch(groupId: string, env: BlindWireEnvelope, extraSlot?: ExtraRelaySlot): Promise<void> {
+    let gapMissedLiveCtrl = false;
     if (typeof env.seq === 'number' && Number.isFinite(env.seq)) {
       const tagSeqMap = extraSlot ? extraSlot.tagLastSeq : this.tagLastSeq;
       const prevTagSeq = env.routing_tag_hex ? tagSeqMap.get(env.routing_tag_hex) : undefined;
       if (env.replayed === true && prevTagSeq !== undefined && env.seq <= prevTagSeq) {
         return;
       }
+      gapMissedLiveCtrl =
+        env.replayed === true && prevTagSeq !== undefined && env.seq > prevTagSeq;
       if (env.routing_tag_hex && (prevTagSeq === undefined || env.seq > prevTagSeq)) {
         tagSeqMap.set(env.routing_tag_hex, env.seq);
       }
@@ -5968,7 +5978,7 @@ export class LiveRelayClient {
           pub?: string;
         }>(keys.appKey, env.epoch, 'app', payload);
         if (m._ctrl !== undefined || isControlPlaneGroup(groupId)) {
-          if (env.sender_nonce === this.nonce || env.replayed === true) return; // own echo or stale backlog ctrl
+          if (env.sender_nonce === this.nonce || (env.replayed === true && !gapMissedLiveCtrl)) return; // own echo or stale backlog ctrl
           if (typeof m.id === 'string' && this.rememberControlId(m.id)) return;
           if (!isWorkspaceControlPayload(m._ctrl)) return;
           if (m._ctrl._ctrl === 'member_roster_sync' || m._ctrl._ctrl === 'friend_handshake') {

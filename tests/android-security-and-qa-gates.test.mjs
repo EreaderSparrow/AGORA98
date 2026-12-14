@@ -50,11 +50,12 @@ describe('Android Native Bridges — Permissions, Background Calls, FGS, BT A2DP
     assert.match(kt, /ACTION_CALL_DECLINE/);
     assert.match(kt, /nt98:android-call-action/);
     assert.match(kt, /if\s*\(\s*isFinishing\s*&&\s*!isChangingConfigurations\s*\)/);
-    assert.match(kt, /if\s*\(\s*!callActive\s*\)\s*\{\s*updateCallActiveState\(false,\s*""\)/);
+    assert.match(kt, /abortAllOpenP2pTargets\(\)\s*[\r\n]+\s*updateCallActiveState\(false,\s*""\)\s*[\r\n]+\s*runCatching\s*\{\s*otaExecutor\.shutdown\(\)\s*\}/);
 
     const fgsKt = rd('src-tauri/gen/android/app/src/main/java/dev/nt98/console/Nt98VoiceForegroundService.kt');
     assert.match(fgsKt, /var isActive:\s*Boolean\s*=\s*false/);
-    assert.match(fgsKt, /override fun onTaskRemoved\(/);
+    assert.match(fgsKt, /return START_NOT_STICKY/);
+    assert.match(fgsKt, /override fun onTaskRemoved\([\s\S]*?stopSelfCleanly\(\)/);
 
     const manifest = rd('src-tauri/gen/android/app/src/main/AndroidManifest.xml');
     assert.match(manifest, /android\.permission\.USE_FULL_SCREEN_INTENT/);
@@ -103,34 +104,88 @@ describe('Android Native Bridges — Permissions, Background Calls, FGS, BT A2DP
     const fakeVaultPayload = JSON.stringify({
       savedAtMs: 1734000000123,
       entries: {
-        'nt98.profile.v3': JSON.stringify({ handle: 'alice', secretSeedHex: secretSample }),
+        'nt98.profile.v3': JSON.stringify({ handle: 'alice', displayName: 'Alice Vault', secretSeedHex: secretSample }),
+        'nt98.workspaces.v5': JSON.stringify([{ id: 'ws-1' }]),
+        'nt98.friend_secret.v5': 'should-never-restore',
+        'nt98.handle': 'alice',
         'nt98.vault_saved_at_ms': '1734000000123',
       },
     });
 
-    const localMap = new Map();
-    const fakeStorage = {
-      getItem: (k) => (localMap.has(k) ? localMap.get(k) : null),
-      setItem: (k, v) => localMap.set(k, String(v)),
+    const makeFakeStorage = (initial = {}) => {
+      const m = new Map(Object.entries(initial).map(([k, v]) => [k, String(v)]));
+      return {
+        map: m,
+        getItem: (k) => (m.has(k) ? m.get(k) : null),
+        setItem: (k, v) => m.set(k, String(v)),
+      };
     };
-    const win = {
+
+    // Case 1: Cold wipe (empty localStorage) -> restores secret-stripped profile & non-secret keys, never leaks secretSeedHex or window dump
+    const coldStorage = makeFakeStorage();
+    const coldWin = {
       location: { search: '' },
-      localStorage: fakeStorage,
+      localStorage: coldStorage,
+      addEventListener() {},
+      __NT98_ANDROID_VAULT_SEED_JSON__: 'stale-leak-must-be-deleted',
+      __NT98_ANDROID__: {
+        readIdentityVaultJson: () => fakeVaultPayload,
+        installPendingApk: () => true,
+      },
+    };
+    vm.runInNewContext(bootstrapJs, { window: coldWin, localStorage: coldStorage });
+
+    assert.equal(coldWin.__NT98_ANDROID_VAULT_SEED_JSON__, undefined, 'window must NEVER expose plaintext vault JSON');
+    assert.equal(coldWin.__NT98_VAULT_RESTORED_AT_BOOT__, 2);
+    const restoredColdProfile = JSON.parse(coldStorage.map.get('nt98.profile.v3'));
+    assert.equal(restoredColdProfile.handle, 'alice');
+    assert.equal(restoredColdProfile.secretSeedHex, undefined, 'secretSeedHex must be stripped before writing localStorage');
+    assert.equal(restoredColdProfile.secretSeedRedacted, true);
+    assert.equal(coldStorage.map.get('nt98.friend_secret.v5'), undefined);
+    assert.equal(coldStorage.map.get('nt98.handle'), undefined);
+    assert.equal(coldStorage.map.get('nt98.vault_saved_at_ms'), '1734000000123');
+    for (const [k, v] of coldStorage.map.entries()) {
+      assert.ok(!v.includes(secretSample), `localStorage key ${k} leaked secretSeedHex`);
+    }
+
+    // Case 2: Pre-SIGKILL stale localStorage (localSavedAt < vaultSavedAt) -> does NOT pre-clobber nt98.vault_saved_at_ms; overwrites stale profile with newer vault
+    const staleStorage = makeFakeStorage({
+      'nt98.profile.v3': JSON.stringify({ handle: 'alice', displayName: 'Stale Old' }),
+      'nt98.vault_saved_at_ms': '1734000000000',
+    });
+    const staleWin = {
+      location: { search: '' },
+      localStorage: staleStorage,
       addEventListener() {},
       __NT98_ANDROID__: {
         readIdentityVaultJson: () => fakeVaultPayload,
         installPendingApk: () => true,
       },
     };
-    vm.runInNewContext(bootstrapJs, { window: win, localStorage: fakeStorage });
+    vm.runInNewContext(bootstrapJs, { window: staleWin, localStorage: staleStorage });
+    assert.equal(staleWin.__NT98_VAULT_RESTORED_AT_BOOT__, 2);
+    assert.equal(JSON.parse(staleStorage.map.get('nt98.profile.v3')).displayName, 'Alice Vault');
+    assert.equal(JSON.parse(staleStorage.map.get('nt98.profile.v3')).secretSeedHex, undefined);
+    assert.equal(staleStorage.map.get('nt98.vault_saved_at_ms'), '1734000000123');
 
-    assert.equal(win.__NT98_ANDROID_VAULT_SEED_JSON__, fakeVaultPayload);
-    assert.equal(win.__NT98_VAULT_RESTORED_AT_BOOT__, 2);
-    assert.equal(localMap.get('nt98.profile.v3'), undefined, 'secretSeedHex/profile must NEVER be written to localStorage');
-    assert.equal(localMap.get('nt98.vault_saved_at_ms'), '1734000000123');
-    for (const [k, v] of localMap.entries()) {
-      assert.ok(!v.includes(secretSample), `localStorage key ${k} leaked secretSeedHex`);
-    }
+    // Case 3: Warm boot (localSavedAt >= vaultSavedAt with existing profile) -> 0 overwrites
+    const warmStorage = makeFakeStorage({
+      'nt98.profile.v3': JSON.stringify({ handle: 'alice', displayName: 'Warm Newest', secretSeedRedacted: true }),
+      'nt98.vault_saved_at_ms': '1734000000999',
+    });
+    const warmWin = {
+      location: { search: '' },
+      localStorage: warmStorage,
+      addEventListener() {},
+      __NT98_ANDROID__: {
+        readIdentityVaultJson: () => fakeVaultPayload,
+        installPendingApk: () => true,
+      },
+    };
+    vm.runInNewContext(bootstrapJs, { window: warmWin, localStorage: warmStorage });
+    assert.equal(warmWin.__NT98_VAULT_RESTORED_AT_BOOT__, undefined);
+    assert.equal(JSON.parse(warmStorage.map.get('nt98.profile.v3')).displayName, 'Warm Newest');
+    assert.equal(warmStorage.map.get('nt98.vault_saved_at_ms'), '1734000000999');
   });
 
   test('scripts/nt98-virtual-qa-system.mjs static Android bridge gate passes and checkDvhFallbacks detects missing 100vh fallback', () => {

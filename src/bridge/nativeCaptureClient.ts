@@ -23,11 +23,14 @@
    ========================================================================== */
 
 import {
+  type NativeBinaryFramePacket,
   type NativeCapturePacket,
   type NativeCaptureSessionInfo,
   type NativeCaptureSessionRequest,
   type NativeCaptureTargetDescriptor,
   ipcListNativeCaptureTargets,
+  ipcPollNativeAudioPacketBin,
+  ipcPollNativeCaptureFrameBin,
   ipcPollNativeCapturePacket,
   ipcStartNativeCaptureSession,
   ipcStopNativeCaptureSession,
@@ -35,10 +38,11 @@ import {
 } from './tauriIpc';
 
 export const NATIVE_STATIC_BACKOFF_AFTER_MS = 500;
-export const NATIVE_STATIC_POLL_INTERVAL_MS = 72; // ~13.9 Hz (inside 12–15 Hz window, safe for 200ms audio ring)
-const AUDIO_RING_FRAMES = 32768; // ~682 ms @ 48 kHz stereo (power of 2)
+export const NATIVE_STATIC_POLL_INTERVAL_MS = 72; // ~13.9 Hz video poll when static (audio pumps independently at 20ms!)
+export const NATIVE_AUDIO_PUMP_INTERVAL_MS = 20;  // 50 Hz dedicated lock-free stereo audio pump
+const AUDIO_RING_FRAMES = 65536; // ~1,365 ms @ 48 kHz stereo (power of 2, matches 1.5s native ring)
 const AUDIO_RING_MASK = AUDIO_RING_FRAMES - 1;
-const WORKLET_POOL_SIZE = 6;
+const WORKLET_POOL_SIZE = 8;
 const WORKLET_CHUNK_MAX_FRAMES = 4800; // 100 ms @ 48 kHz
 
 /* --------------------------------------------------------------------------
@@ -258,6 +262,7 @@ registerProcessor('${NATIVE_LOOPBACK_WORKLET_NAME}', Nt98NativeLoopbackProcessor
 interface NativeAudioPipeline {
   track: MediaStreamTrack;
   pushS16LeBase64: (b64: string, channels: number) => void;
+  pushS16LeBytes: (bytes: Uint8Array, channels: number) => void;
   setEnabled: (enabled: boolean) => void;
   dispose: () => void;
 }
@@ -425,73 +430,83 @@ async function createNativeLoopbackAudioPipeline(sampleRate: number): Promise<Na
 
   let disposed = false;
 
+  const ingestPcmView = (view: DataView, byteLen: number, rawChannels: number): void => {
+    if (disposed || byteLen <= 0 || outTrack.enabled === false) return;
+    const ch = rawChannels === 1 ? 1 : 2;
+    const bytesPerFrame = ch * 2;
+    const totalFrames = Math.floor(byteLen / bytesPerFrame);
+    if (totalFrames <= 0) return;
+
+    if (workletNode) {
+      let offsetFrames = 0;
+      while (offsetFrames < totalFrames) {
+        const chunkFrames = Math.min(WORKLET_CHUNK_MAX_FRAMES, totalFrames - offsetFrames);
+        const neededBytes = chunkFrames * ch * 4;
+        let transferBuf = workletPool.pop();
+        if (!transferBuf || transferBuf.byteLength < neededBytes) {
+          transferBuf = new ArrayBuffer(Math.max(WORKLET_CHUNK_MAX_FRAMES * 2 * 4, neededBytes));
+        }
+        const f32 = new Float32Array(transferBuf);
+        let bytePos = offsetFrames * bytesPerFrame;
+        const samples = chunkFrames * ch;
+        for (let s = 0; s < samples; s++) {
+          f32[s] = view.getInt16(bytePos, true) / 32768;
+          bytePos += 2;
+        }
+        try {
+          workletNode.port.postMessage(
+            { pcmBuf: transferBuf, frames: chunkFrames, channels: ch },
+            [transferBuf],
+          );
+        } catch {
+          break;
+        }
+        offsetFrames += chunkFrames;
+      }
+      return;
+    }
+
+    if (ringL && ringR) {
+      const used = (ringWrite - ringRead) & AUDIO_RING_MASK;
+      const free = AUDIO_RING_FRAMES - 1 - used;
+      if (totalFrames > free) {
+        ringRead = (ringRead + (totalFrames - free)) & AUDIO_RING_MASK;
+      }
+      let w = ringWrite;
+      let bytePos = 0;
+      if (ch === 2) {
+        for (let i = 0; i < totalFrames; i++) {
+          ringL[w] = view.getInt16(bytePos, true) / 32768;
+          ringR[w] = view.getInt16(bytePos + 2, true) / 32768;
+          bytePos += 4;
+          w = (w + 1) & AUDIO_RING_MASK;
+        }
+      } else {
+        for (let i = 0; i < totalFrames; i++) {
+          const sample = view.getInt16(bytePos, true) / 32768;
+          ringL[w] = sample;
+          ringR[w] = sample;
+          bytePos += 2;
+          w = (w + 1) & AUDIO_RING_MASK;
+        }
+      }
+      ringWrite = w;
+    }
+  };
+
   return {
     track: outTrack,
     pushS16LeBase64: (b64: string, rawChannels: number): void => {
-      if (disposed || !b64 || !outTrack.enabled) return;
-      const ch = rawChannels === 1 ? 1 : 2;
+      if (disposed || !b64 || outTrack.enabled === false) return;
       const maxDecoded = Math.ceil((b64.length * 3) / 4) + 4;
       ensurePcmScratchCapacity(maxDecoded);
       const byteLen = decodeBase64IntoScratch(b64, pcmByteScratch);
-      const bytesPerFrame = ch * 2;
-      const totalFrames = Math.floor(byteLen / bytesPerFrame);
-      if (totalFrames <= 0) return;
-
-      if (workletNode) {
-        let offsetFrames = 0;
-        while (offsetFrames < totalFrames) {
-          const chunkFrames = Math.min(WORKLET_CHUNK_MAX_FRAMES, totalFrames - offsetFrames);
-          const neededBytes = chunkFrames * ch * 4;
-          let transferBuf = workletPool.pop();
-          if (!transferBuf || transferBuf.byteLength < neededBytes) {
-            transferBuf = new ArrayBuffer(Math.max(WORKLET_CHUNK_MAX_FRAMES * 2 * 4, neededBytes));
-          }
-          const f32 = new Float32Array(transferBuf);
-          let bytePos = offsetFrames * bytesPerFrame;
-          const samples = chunkFrames * ch;
-          for (let s = 0; s < samples; s++) {
-            f32[s] = pcmView.getInt16(bytePos, true) / 32768;
-            bytePos += 2;
-          }
-          try {
-            workletNode.port.postMessage(
-              { pcmBuf: transferBuf, frames: chunkFrames, channels: ch },
-              [transferBuf],
-            );
-          } catch {
-            break;
-          }
-          offsetFrames += chunkFrames;
-        }
-        return;
-      }
-
-      if (ringL && ringR) {
-        const used = (ringWrite - ringRead) & AUDIO_RING_MASK;
-        const free = AUDIO_RING_FRAMES - 1 - used;
-        if (totalFrames > free) {
-          ringRead = (ringRead + (totalFrames - free)) & AUDIO_RING_MASK;
-        }
-        let w = ringWrite;
-        let bytePos = 0;
-        if (ch === 2) {
-          for (let i = 0; i < totalFrames; i++) {
-            ringL[w] = pcmView.getInt16(bytePos, true) / 32768;
-            ringR[w] = pcmView.getInt16(bytePos + 2, true) / 32768;
-            bytePos += 4;
-            w = (w + 1) & AUDIO_RING_MASK;
-          }
-        } else {
-          for (let i = 0; i < totalFrames; i++) {
-            const sample = pcmView.getInt16(bytePos, true) / 32768;
-            ringL[w] = sample;
-            ringR[w] = sample;
-            bytePos += 2;
-            w = (w + 1) & AUDIO_RING_MASK;
-          }
-        }
-        ringWrite = w;
-      }
+      ingestPcmView(pcmView, byteLen, rawChannels);
+    },
+    pushS16LeBytes: (bytes: Uint8Array, rawChannels: number): void => {
+      if (disposed || !bytes || bytes.byteLength === 0 || outTrack.enabled === false) return;
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      ingestPcmView(view, bytes.byteLength, rawChannels);
     },
     setEnabled: (enabled: boolean): void => {
       outTrack.enabled = Boolean(enabled);
@@ -544,6 +559,7 @@ export interface NativeOsCaptureStartOptions {
   width: number;
   height: number;
   fps: number;
+  captureVideo?: boolean;
   captureAudio?: boolean;
   excludeSelfAudio?: boolean;
   audioTargetPid?: number | null;
@@ -602,7 +618,11 @@ export class NativeOsCaptureClient {
   private videoTrack: CanvasCaptureTrackWithRequestFrame | null = null;
   private audioPipeline: NativeAudioPipeline | null = null;
   private pollTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private audioPumpTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private pollInFlight = false;
+  private audioPollInFlight = false;
+  private binaryFrameSupported: boolean | null = null;
+  private binaryAudioSupported: boolean | null = null;
   private stopped = true;
   private lastFrameSeq = 0;
   private framesRendered = 0;
@@ -656,7 +676,8 @@ export class NativeOsCaptureClient {
     if (!isNativeCaptureRuntimeAvailable()) {
       return null;
     }
-    if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+    const wantVideo = opts.captureVideo !== false;
+    if (wantVideo && (typeof document === 'undefined' || typeof document.createElement !== 'function')) {
       return null;
     }
 
@@ -664,7 +685,7 @@ export class NativeOsCaptureClient {
     let inferredAudioPid = opts.audioTargetPid ?? null;
     let selectedDescriptor: NativeCaptureTargetDescriptor | null = null;
 
-    if (!resolvedTargetId || inferredAudioPid === null) {
+    if (wantVideo && (!resolvedTargetId || inferredAudioPid === null)) {
       const targets = await ipcListNativeCaptureTargets().catch((): NativeCaptureTargetDescriptor[] => []);
       if (!resolvedTargetId) {
         const primaryDisplay = targets.find((t) => t.kind === 'display') ?? targets[0];
@@ -676,6 +697,8 @@ export class NativeOsCaptureClient {
       if (inferredAudioPid === null && selectedDescriptor?.kind === 'window' && selectedDescriptor.pid) {
         inferredAudioPid = selectedDescriptor.pid;
       }
+    } else if (!resolvedTargetId) {
+      resolvedTargetId = 'audio:loopback';
     }
 
     const req: NativeCaptureSessionRequest = {
@@ -683,6 +706,7 @@ export class NativeOsCaptureClient {
       width: opts.width,
       height: opts.height,
       fps: opts.fps,
+      captureVideo: wantVideo,
       captureAudio: Boolean(opts.captureAudio),
       excludeSelfAudio: opts.excludeSelfAudio ?? true,
       audioTargetPid: inferredAudioPid,
@@ -692,6 +716,58 @@ export class NativeOsCaptureClient {
     const session = await ipcStartNativeCaptureSession(req);
     if (!session) {
       return null;
+    }
+
+    // Audio-Only Hybrid Fast Path: pairs Zero-Copy OS GPU `getDisplayMedia` video with isolated native stereo loopback!
+    if (!wantVideo) {
+      let audioPipeline: NativeAudioPipeline | null = null;
+      if (opts.captureAudio && session.audioActive) {
+        audioPipeline = await createNativeLoopbackAudioPipeline(session.audioSampleRate || 48000);
+      }
+      if (!audioPipeline?.track) {
+        await ipcStopNativeCaptureSession(session.sessionId).catch(() => false);
+        return null;
+      }
+      let outStream: TaggedNativeMediaStream;
+      if (typeof MediaStream === 'function') {
+        outStream = new MediaStream([audioPipeline.track]) as TaggedNativeMediaStream;
+      } else {
+        outStream = {
+          id: `nt98-audio-only-${session.sessionId}`,
+          getTracks: () => (audioPipeline ? [audioPipeline.track] : []),
+          getAudioTracks: () => (audioPipeline ? [audioPipeline.track] : []),
+          getVideoTracks: () => [],
+        } as unknown as TaggedNativeMediaStream;
+      }
+      outStream.__nt98NativeCaptureClient = this;
+      this.opts = { ...opts, targetId: resolvedTargetId, audioTargetPid: inferredAudioPid, captureVideo: false };
+      this.sessionInfo = session;
+      this.stream = outStream;
+      this.audioPipeline = audioPipeline;
+      this.stopped = false;
+      this.binaryAudioSupported = null;
+      this.binaryFrameSupported = false;
+
+      const origAudioStop = audioPipeline.track.stop.bind(audioPipeline.track);
+      audioPipeline.track.stop = () => {
+        origAudioStop();
+        if (!this.stopped) {
+          void this.stop();
+        }
+      };
+
+      await this.pollAudioOnce();
+      if (!this.stopped) {
+        this.scheduleNextAudioPoll(NATIVE_AUDIO_PUMP_INTERVAL_MS);
+      }
+      return {
+        stream: outStream,
+        session,
+        width: 0,
+        height: 0,
+        hasAudioTrack: true,
+        note: session.note || `Hybrid Native Stereo Audio Loopback (${session.backend})`,
+      };
     }
 
     const initW = Math.max(2, session.actualWidth || opts.width);
@@ -713,14 +789,29 @@ export class NativeOsCaptureClient {
     }
 
     // Demand-driven captureStream(0): ZERO redundant frames enter WebRTC while desktop/code is static!
+    // If a WebKit build lacks `requestFrame()` on both track and stream, fall back to paced `captureStream(targetFps)`.
+    const targetCaptureFps = Math.max(1, session.targetFps || opts.fps);
     let canvasStream: MediaStream;
     try {
       canvasStream = canvas.captureStream(0);
     } catch {
-      canvasStream = canvas.captureStream(Math.max(1, session.targetFps || opts.fps));
+      canvasStream = canvas.captureStream(targetCaptureFps);
     }
 
-    const videoTrack = (canvasStream.getVideoTracks?.()[0] ?? null) as CanvasCaptureTrackWithRequestFrame | null;
+    let videoTrack = (canvasStream.getVideoTracks?.()[0] ?? null) as CanvasCaptureTrackWithRequestFrame | null;
+    if (
+      videoTrack &&
+      typeof videoTrack.requestFrame !== 'function' &&
+      typeof (canvasStream as MediaStream & { requestFrame?: () => void }).requestFrame !== 'function'
+    ) {
+      try {
+        for (const tr of canvasStream.getTracks?.() ?? []) tr.stop();
+      } catch {
+        /* ignore */
+      }
+      canvasStream = canvas.captureStream(targetCaptureFps);
+      videoTrack = (canvasStream.getVideoTracks?.()[0] ?? null) as CanvasCaptureTrackWithRequestFrame | null;
+    }
     if (!videoTrack) {
       await ipcStopNativeCaptureSession(session.sessionId).catch(() => false);
       return null;
@@ -770,6 +861,8 @@ export class NativeOsCaptureClient {
     this.lastDirtyRatioBp = 10_000;
     this.unchangedSinceMs = null;
     this.currentPollIntervalMs = this.computeMotionIntervalMs();
+    this.binaryFrameSupported = null;
+    this.binaryAudioSupported = null;
 
     // Stop native daemon automatically if consumer stops the video track directly
     const origStop = videoTrack.stop.bind(videoTrack);
@@ -784,6 +877,9 @@ export class NativeOsCaptureClient {
     await this.pollOnce();
     if (!this.stopped) {
       this.scheduleNextPoll(this.currentPollIntervalMs);
+      if (this.audioPipeline) {
+        this.scheduleNextAudioPoll(NATIVE_AUDIO_PUMP_INTERVAL_MS);
+      }
     }
 
     const hasAudioTrack = Boolean(audioPipeline?.track);
@@ -883,6 +979,64 @@ export class NativeOsCaptureClient {
     (this.pollTimer as unknown as { unref?: () => void })?.unref?.();
   }
 
+  private scheduleNextAudioPoll(delayMs: number): void {
+    if (this.stopped || !this.audioPipeline || this.binaryAudioSupported === false) return;
+    if (this.audioPumpTimer !== null) {
+      globalThis.clearTimeout(this.audioPumpTimer);
+      this.audioPumpTimer = null;
+    }
+    this.audioPumpTimer = globalThis.setTimeout(() => {
+      this.audioPumpTimer = null;
+      void this.tickAudioLoop();
+    }, Math.max(4, delayMs));
+    (this.audioPumpTimer as unknown as { unref?: () => void })?.unref?.();
+  }
+
+  private isBinaryAudioDisabled(): boolean {
+    return this.binaryAudioSupported === false;
+  }
+
+  private async tickAudioLoop(): Promise<void> {
+    if (this.stopped || !this.audioPipeline || this.isBinaryAudioDisabled()) return;
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    await this.pollAudioOnce();
+    if (this.stopped || !this.audioPipeline || this.isBinaryAudioDisabled()) return;
+    const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+    const nextDelay = Math.max(5, NATIVE_AUDIO_PUMP_INTERVAL_MS - Math.round(elapsed));
+    this.scheduleNextAudioPoll(nextDelay);
+  }
+
+  private async pollAudioOnce(): Promise<void> {
+    if (this.stopped || this.audioPollInFlight || !this.sessionInfo || !this.audioPipeline) return;
+    if (this.binaryAudioSupported === false) return;
+    this.audioPollInFlight = true;
+    try {
+      const audioPkt = await ipcPollNativeAudioPacketBin(this.sessionInfo.sessionId);
+      if (this.stopped) return;
+      if (!audioPkt) {
+        this.binaryAudioSupported = false;
+        return;
+      }
+      this.binaryAudioSupported = true;
+      if (audioPkt.status === 'stopped') {
+        const endedCb = this.opts?.onEnded;
+        await this.stop();
+        endedCb?.();
+        return;
+      }
+      if (audioPkt.status === 'pcm' && audioPkt.audioFrames > 0) {
+        const ch = audioPkt.channels || this.sessionInfo?.audioChannels || 2;
+        if (audioPkt.pcmS16LeBytes && audioPkt.pcmS16LeBytes.byteLength > 0) {
+          this.audioPipeline.pushS16LeBytes(audioPkt.pcmS16LeBytes, ch);
+        } else if (audioPkt.pcmS16LeBase64) {
+          this.audioPipeline.pushS16LeBase64(audioPkt.pcmS16LeBase64, ch);
+        }
+      }
+    } finally {
+      this.audioPollInFlight = false;
+    }
+  }
+
   private async tickLoop(): Promise<void> {
     if (this.stopped) return;
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -897,12 +1051,122 @@ export class NativeOsCaptureClient {
     if (this.stopped || this.pollInFlight || !this.sessionInfo) return;
     this.pollInFlight = true;
     try {
+      // Fast Path: Zero-Base64 binary RGBA8 frame polling over Tauri v2 IPC (`poll_native_capture_frame_bin`)
+      if (this.binaryFrameSupported !== false) {
+        const binPkt = await ipcPollNativeCaptureFrameBin(this.sessionInfo.sessionId, this.lastFrameSeq);
+        if (this.stopped) return;
+        if (binPkt) {
+          this.binaryFrameSupported = true;
+          await this.ingestBinaryFramePacket(binPkt);
+          return;
+        }
+        this.binaryFrameSupported = false;
+      }
       const pkt = await ipcPollNativeCapturePacket(this.sessionInfo.sessionId, this.lastFrameSeq);
       if (this.stopped || !pkt) return;
       await this.ingestPacket(pkt);
     } finally {
       this.pollInFlight = false;
     }
+  }
+
+  private async ingestBinaryFramePacket(pkt: NativeBinaryFramePacket): Promise<void> {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (pkt.status === 'stopped') {
+      const endedCb = this.opts?.onEnded;
+      await this.stop();
+      endedCb?.();
+      return;
+    }
+    if (pkt.skippedStaticFrames > 0) {
+      this.skippedStaticFrames = Math.max(this.skippedStaticFrames, pkt.skippedStaticFrames);
+    }
+    if (pkt.captureCpuUs > 0) {
+      this.captureCpuUs = pkt.captureCpuUs;
+    }
+
+    const motionInterval = this.computeMotionIntervalMs();
+    const hasNewFrame =
+      pkt.status === 'frame' && Boolean(pkt.rgbaBytes && pkt.rgbaBytes.byteLength > 0) && pkt.frameSeq > this.lastFrameSeq;
+
+    if (hasNewFrame && pkt.rgbaBytes) {
+      this.lastFrameSeq = pkt.frameSeq;
+      const dirtyBp = pkt.dirtyRatioBp > 0 ? pkt.dirtyRatioBp : 100;
+      this.lastDirtyRatioBp = dirtyBp;
+      this.unchangedSinceMs = null;
+      this.currentPollIntervalMs = motionInterval;
+      const fw = pkt.width > 0 ? pkt.width : (this.canvas?.width ?? this.sessionInfo?.actualWidth ?? 1920);
+      const fh = pkt.height > 0 ? pkt.height : (this.canvas?.height ?? this.sessionInfo?.actualHeight ?? 1080);
+      this.renderDirtyBinaryRgbaFrame(pkt.rgbaBytes, fw, fh, now, dirtyBp);
+    } else {
+      this.lastDirtyRatioBp = 0;
+      if (this.unchangedSinceMs === null) {
+        this.unchangedSinceMs = now;
+      }
+      const staticDuration = now - this.unchangedSinceMs;
+      if (staticDuration > NATIVE_STATIC_BACKOFF_AFTER_MS) {
+        this.currentPollIntervalMs = Math.max(motionInterval, NATIVE_STATIC_POLL_INTERVAL_MS);
+      } else {
+        this.currentPollIntervalMs = motionInterval;
+      }
+    }
+
+    const staticDurationMs =
+      this.unchangedSinceMs !== null ? Math.max(0, Math.round(now - this.unchangedSinceMs)) : 0;
+    const sample: NativeCaptureActivitySample = {
+      sessionId: this.sessionInfo?.sessionId ?? '',
+      streamId: this.stream?.id ?? '',
+      frameSeq: this.lastFrameSeq,
+      status: pkt.status,
+      dirtyRatioBp: this.lastDirtyRatioBp,
+      width: this.canvas?.width ?? 0,
+      height: this.canvas?.height ?? 0,
+      pollIntervalMs: this.currentPollIntervalMs,
+      staticDurationMs,
+      skippedStaticFrames: this.skippedStaticFrames,
+      captureCpuUs: this.captureCpuUs,
+      tsMs: now,
+    };
+    this.opts?.onActivity?.(sample);
+    emitCaptureActivity(sample);
+  }
+
+  private renderDirtyBinaryRgbaFrame(
+    rgbaBytes: Uint8Array,
+    width: number,
+    height: number,
+    tsMs: number,
+    dirtyRatioBp: number,
+  ): void {
+    if (!this.ctx2d || !this.canvas) return;
+    const imgData = this.ensureScratchImageData(width, height);
+    if (!imgData || !this.frameScratch) return;
+    const expectedBytes = width * height * 4;
+    const copyLen = Math.min(expectedBytes, rgbaBytes.byteLength);
+    this.frameScratch.set(rgbaBytes.subarray(0, copyLen), 0);
+    if (copyLen < expectedBytes) {
+      for (let i = Math.max(3, copyLen); i < expectedBytes; i += 4) {
+        this.frameScratch[i] = 255;
+      }
+    }
+    this.ctx2d.putImageData(imgData, 0, 0);
+    this.framesRendered += 1;
+    try {
+      if (typeof this.videoTrack?.requestFrame === 'function') {
+        this.videoTrack.requestFrame();
+      } else if (typeof this.canvasStream?.requestFrame === 'function') {
+        this.canvasStream.requestFrame();
+      }
+    } catch {
+      /* track ended or auto-capturing */
+    }
+    this.opts?.onFrame?.({
+      index: this.framesRendered,
+      width,
+      height,
+      tsMs,
+      dirtyRatioBp,
+    });
   }
 
   private async ingestPacket(pkt: NativeCapturePacket): Promise<void> {
@@ -1055,6 +1319,10 @@ export class NativeOsCaptureClient {
     if (this.pollTimer !== null) {
       globalThis.clearTimeout(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.audioPumpTimer !== null) {
+      globalThis.clearTimeout(this.audioPumpTimer);
+      this.audioPumpTimer = null;
     }
     const prevSessionId = this.sessionInfo?.sessionId ?? null;
     const prevStreamId = this.stream?.id ?? '';

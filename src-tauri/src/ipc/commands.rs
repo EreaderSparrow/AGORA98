@@ -880,6 +880,25 @@ pub mod direct {
         state.native_capture.poll_packet(&session_id, last_frame_seq)
     }
 
+    /// 9d-bin. Zero-Base64 binary video frame poll (`32-byte` LE header + raw `RGBA8` pixels).
+    pub fn poll_native_capture_frame_bin(
+        state: &Nt98AppState,
+        session_id: String,
+        last_frame_seq: u64,
+    ) -> Result<Vec<u8>, String> {
+        state
+            .native_capture
+            .poll_frame_binary(&session_id, last_frame_seq)
+    }
+
+    /// 9d-audio. Lock-free zero-Base64 binary 48kHz stereo `s16le` audio packet poll (`16-byte` LE header + PCM).
+    pub fn poll_native_audio_packet_bin(
+        state: &Nt98AppState,
+        session_id: String,
+    ) -> Result<Vec<u8>, String> {
+        state.native_capture.poll_audio_binary(&session_id)
+    }
+
     /// 9e. Stops and tears down a native OS capture session and its audio loopback workers.
     pub fn stop_native_capture_session(
         state: &Nt98AppState,
@@ -2374,6 +2393,35 @@ pub mod tauri_adapters {
         })
         .await
         .map_err(|e| format!("Native capture poll task panicked: {e}"))?
+    }
+
+    #[tauri::command]
+    pub fn poll_native_capture_frame_bin(
+        window: tauri::WebviewWindow,
+        state: State<'_, Nt98AppState>,
+        session_id: String,
+        last_frame_seq: u64,
+    ) -> Result<tauri::ipc::Response, String> {
+        #[cfg(not(target_os = "android"))]
+        ensure_main_window(&window).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "android")]
+        let _ = &window;
+        let bytes = direct::poll_native_capture_frame_bin(&state, session_id, last_frame_seq)?;
+        Ok(tauri::ipc::Response::new(bytes))
+    }
+
+    #[tauri::command]
+    pub fn poll_native_audio_packet_bin(
+        window: tauri::WebviewWindow,
+        state: State<'_, Nt98AppState>,
+        session_id: String,
+    ) -> Result<tauri::ipc::Response, String> {
+        #[cfg(not(target_os = "android"))]
+        ensure_main_window(&window).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "android")]
+        let _ = &window;
+        let bytes = direct::poll_native_audio_packet_bin(&state, session_id)?;
+        Ok(tauri::ipc::Response::new(bytes))
     }
 
     #[tauri::command]

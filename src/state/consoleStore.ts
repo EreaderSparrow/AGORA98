@@ -138,6 +138,17 @@ import {
   type NotificationPreferences,
   type Nt98Server,
   type Nt98TextChannel,
+  type StreamingColorGamut,
+  type StreamingContentHint,
+  type StreamingCustomPreset,
+  type StreamingDegradationPolicy,
+  type StreamingHdrMode,
+  type StreamingLimitImpactSummary,
+  type StreamingRateControlMode,
+  type StreamingStudioPreferences,
+  type StreamingSvcMode,
+  type StreamingToneMapPolicy,
+  type SystemAudioLoopbackMode,
   type PlatformMediaCapabilities,
   type PopoutPanelKind,
   type PopoutWindowSpec,
@@ -545,7 +556,8 @@ function detectInitialHardwareEcoRecommended(): boolean {
   }
   if (typeof navigator !== 'undefined') {
     const nav = navigator as Navigator & { deviceMemory?: number };
-    if (typeof nav.deviceMemory === 'number' && nav.deviceMemory > 0 && nav.deviceMemory <= 8) {
+    // W3C caps `navigator.deviceMemory` at 8 on ALL modern desktops/phones; only `<= 4` proves low RAM.
+    if (typeof nav.deviceMemory === 'number' && nav.deviceMemory > 0 && nav.deviceMemory <= 4) {
       return true;
     }
     if (
@@ -1264,6 +1276,498 @@ const [activeMlsExportersState, setActiveMlsExportersState] = createSignal<MlsEx
   deriveSimulatedMlsExporters(1),
 );
 
+const SCREENSHARE_CONFIG_STORAGE_KEY = 'nt98.screenshare_config.v2';
+const STREAMING_STUDIO_STORAGE_KEY = 'nt98.streaming_studio.v1';
+
+export function detectDefaultHostAudioLoopbackMode(): SystemAudioLoopbackMode {
+  const ua =
+    typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string'
+      ? navigator.userAgent
+      : '';
+  if (/Android/i.test(ua)) return 'AndroidAudioPlaybackCapture';
+  if (/Macintosh|Mac OS X/i.test(ua)) {
+    return { MacOsScreenCaptureKitApp: { bundle_id: null } };
+  }
+  if (/Linux/i.test(ua) && !/Android/i.test(ua)) {
+    return { LinuxPipeWireNode: { node_id: null } };
+  }
+  return { WindowsWasapiProcessLoopback: { target_pid: null } };
+}
+
+export const DEFAULT_SCREEN_SHARE_CONFIG: UncappedScreenShareConfig = {
+  width: 1920,
+  height: 1080,
+  fps: 60,
+  uncapped_vrr: false,
+  codec: 'Av1Hw',
+  target_bitrate_kbps: 15_000,
+  max_bitrate_kbps: 28_000,
+  keyframe_interval_ms: 2_000,
+  chroma_444: false,
+  zero_copy_gpu_capture: true,
+  audio_loopback: detectDefaultHostAudioLoopbackMode(),
+  opus: {
+    bitrate_bps: 256_000,
+    frame_duration_ms: 10,
+    stereo_fullband: true,
+    fec_enabled: true,
+    dtx_enabled: false,
+    rnnoise_enabled: false,
+    aec3_enabled: false,
+    agc_enabled: false,
+  },
+};
+
+export const DEFAULT_STREAMING_STUDIO_PREFS: StreamingStudioPreferences = {
+  activePresetId: 'competitive-1080p60',
+  hdrMode: 'sdr',
+  colorGamut: 'rec709',
+  bitDepth: 8,
+  sdrToneMapPolicy: 'aces',
+  stageContrastPct: 100,
+  stageSaturationPct: 100,
+  stageSharpnessPct: 15,
+  rateControlMode: 'capped-vbr',
+  minBitrateKbps: 4_500,
+  hardUploadCapMbps: 0,
+  hourlyDataCapGb: 0,
+  degradationPolicy: 'maintain-framerate',
+  ecoDownscaleCapEnabled: false,
+  preferDirectP2pOverTurn: true,
+  svcMode: 'auto',
+  contentHint: 'auto',
+  receiverPlayoutDelayMs: 20,
+  staticSaverEnabled: true,
+  staticSaverFps: 10,
+  staticSaverBitratePct: 35,
+  soundshareOpusBitrateKbps: 256,
+  soundshareMixVolumePct: 100,
+  voiceDuckingPct: 25,
+  customPresets: [],
+};
+
+export interface BuiltInStreamingProfileDef {
+  id: string;
+  label: string;
+  badge: string;
+  summary: string;
+  screen: Partial<UncappedScreenShareConfig>;
+  studio: Partial<Omit<StreamingStudioPreferences, 'customPresets' | 'activePresetId'>>;
+}
+
+export const BUILT_IN_STREAMING_PROFILES: ReadonlyArray<BuiltInStreamingProfileDef> = [
+  {
+    id: 'competitive-1080p60',
+    label: '1080p 60fps Guaranteed',
+    badge: 'Q1 BASELINE',
+    summary: 'Locked 1920x1080 @ 60 FPS, 15 Mbps target / 28 Mbps peak, framerate-locked congestion policy, 20 ms playout.',
+    screen: {
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      uncapped_vrr: false,
+      codec: 'Av1Hw',
+      target_bitrate_kbps: 15_000,
+      max_bitrate_kbps: 28_000,
+      keyframe_interval_ms: 2_000,
+      chroma_444: false,
+      zero_copy_gpu_capture: true,
+    },
+    studio: {
+      hdrMode: 'sdr',
+      colorGamut: 'rec709',
+      bitDepth: 8,
+      rateControlMode: 'capped-vbr',
+      minBitrateKbps: 4_500,
+      degradationPolicy: 'maintain-framerate',
+      ecoDownscaleCapEnabled: false,
+      svcMode: 'L1T3',
+      contentHint: 'motion',
+      receiverPlayoutDelayMs: 20,
+      soundshareOpusBitrateKbps: 256,
+    },
+  },
+  {
+    id: 'cinema-4k60-hdr10',
+    label: '4K 60fps HDR10 Master',
+    badge: 'HDR10 10-BIT',
+    summary: '3840x2160 @ 60 FPS, Rec.2020 PQ 10-bit HDR10, 42 Mbps target / 75 Mbps peak, 510 kbps reference stereo Opus.',
+    screen: {
+      width: 3840,
+      height: 2160,
+      fps: 60,
+      uncapped_vrr: false,
+      codec: 'Av1Hw',
+      target_bitrate_kbps: 42_000,
+      max_bitrate_kbps: 75_000,
+      keyframe_interval_ms: 2_000,
+      chroma_444: false,
+      zero_copy_gpu_capture: true,
+    },
+    studio: {
+      hdrMode: 'hdr10',
+      colorGamut: 'rec2020',
+      bitDepth: 10,
+      sdrToneMapPolicy: 'aces',
+      rateControlMode: 'capped-vbr',
+      minBitrateKbps: 14_000,
+      degradationPolicy: 'balanced',
+      ecoDownscaleCapEnabled: false,
+      svcMode: 'L1T2',
+      contentHint: 'motion',
+      receiverPlayoutDelayMs: 45,
+      soundshareOpusBitrateKbps: 510,
+    },
+  },
+  {
+    id: 'esports-1440p120',
+    label: '1440p 120Hz Ultra-Low Latency',
+    badge: '0-10ms VRR',
+    summary: '2560x1440 @ 120 FPS VRR, 28 Mbps target / 50 Mbps peak, 0 ms receiver jitter target, L1T3 temporal resilience.',
+    screen: {
+      width: 2560,
+      height: 1440,
+      fps: 120,
+      uncapped_vrr: true,
+      codec: 'HevcHw',
+      target_bitrate_kbps: 28_000,
+      max_bitrate_kbps: 50_000,
+      keyframe_interval_ms: 1_500,
+      chroma_444: false,
+      zero_copy_gpu_capture: true,
+    },
+    studio: {
+      hdrMode: 'auto',
+      colorGamut: 'display-p3',
+      bitDepth: 8,
+      rateControlMode: 'low-latency-vbr',
+      minBitrateKbps: 8_000,
+      degradationPolicy: 'maintain-framerate',
+      ecoDownscaleCapEnabled: false,
+      svcMode: 'L1T3',
+      contentHint: 'motion',
+      receiverPlayoutDelayMs: 0,
+      soundshareOpusBitrateKbps: 320,
+    },
+  },
+  {
+    id: 'crisp-code-444',
+    label: 'Crisp Code & CAD 4:4:4',
+    badge: 'YUV 4:4:4',
+    summary: '2560x1440 @ 60 FPS, YUV 4:4:4 subpixel text clarity, resolution-locked, aggressive static-screen bandwidth saver.',
+    screen: {
+      width: 2560,
+      height: 1440,
+      fps: 60,
+      uncapped_vrr: false,
+      codec: 'HevcHw',
+      target_bitrate_kbps: 14_000,
+      max_bitrate_kbps: 28_000,
+      keyframe_interval_ms: 3_000,
+      chroma_444: true,
+      zero_copy_gpu_capture: true,
+    },
+    studio: {
+      hdrMode: 'sdr',
+      colorGamut: 'display-p3',
+      bitDepth: 8,
+      stageSharpnessPct: 35,
+      rateControlMode: 'capped-vbr',
+      minBitrateKbps: 3_000,
+      degradationPolicy: 'maintain-resolution',
+      ecoDownscaleCapEnabled: false,
+      svcMode: 'off',
+      contentHint: 'text',
+      receiverPlayoutDelayMs: 35,
+      staticSaverEnabled: true,
+      staticSaverFps: 8,
+      staticSaverBitratePct: 25,
+      soundshareOpusBitrateKbps: 160,
+    },
+  },
+  {
+    id: 'metered-mobile-saver',
+    label: 'Metered 5G / Hotspot Cap',
+    badge: 'DATA CAP',
+    summary: '1920x1080 @ 60 FPS within a strict 8 Mbps ceiling (~3.6 GB/hr) using AV1 + static-frame saver.',
+    screen: {
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      uncapped_vrr: false,
+      codec: 'Av1Hw',
+      target_bitrate_kbps: 6_000,
+      max_bitrate_kbps: 8_000,
+      keyframe_interval_ms: 3_000,
+      chroma_444: false,
+      zero_copy_gpu_capture: true,
+    },
+    studio: {
+      hdrMode: 'sdr',
+      colorGamut: 'rec709',
+      bitDepth: 8,
+      rateControlMode: 'capped-vbr',
+      minBitrateKbps: 1_800,
+      hardUploadCapMbps: 8,
+      hourlyDataCapGb: 4,
+      degradationPolicy: 'balanced',
+      ecoDownscaleCapEnabled: false,
+      svcMode: 'L1T3',
+      contentHint: 'auto',
+      receiverPlayoutDelayMs: 60,
+      staticSaverEnabled: true,
+      staticSaverFps: 8,
+      staticSaverBitratePct: 25,
+      soundshareOpusBitrateKbps: 128,
+    },
+  },
+];
+
+function normalizeStreamingStudioPrefs(raw: unknown): StreamingStudioPreferences {
+  const b = DEFAULT_STREAMING_STUDIO_PREFS;
+  if (!raw || typeof raw !== 'object') return { ...b, customPresets: [] };
+  const r = raw as Record<string, unknown>;
+  const clampNum = (v: unknown, lo: number, hi: number, def: number): number => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(lo, Math.min(hi, Math.round(n))) : def;
+  };
+  const hdrMode: StreamingHdrMode =
+    r.hdrMode === 'hdr10' || r.hdrMode === 'hlg' || r.hdrMode === 'auto' || r.hdrMode === 'sdr'
+      ? r.hdrMode
+      : b.hdrMode;
+  const colorGamut: StreamingColorGamut =
+    r.colorGamut === 'rec2020' || r.colorGamut === 'display-p3' || r.colorGamut === 'rec709'
+      ? r.colorGamut
+      : hdrMode === 'hdr10' || hdrMode === 'hlg'
+        ? 'rec2020'
+        : b.colorGamut;
+  const bitDepth: 8 | 10 =
+    r.bitDepth === 10 || hdrMode === 'hdr10' || hdrMode === 'hlg' ? 10 : 8;
+  const sdrToneMapPolicy: StreamingToneMapPolicy =
+    r.sdrToneMapPolicy === 'reinhard' ||
+    r.sdrToneMapPolicy === 'aces' ||
+    r.sdrToneMapPolicy === 'hable' ||
+    r.sdrToneMapPolicy === 'clip'
+      ? r.sdrToneMapPolicy
+      : b.sdrToneMapPolicy;
+  const rateControlMode: StreamingRateControlMode =
+    r.rateControlMode === 'cbr' || r.rateControlMode === 'low-latency-vbr' || r.rateControlMode === 'capped-vbr'
+      ? r.rateControlMode
+      : b.rateControlMode;
+  const degradationPolicy: StreamingDegradationPolicy =
+    r.degradationPolicy === 'maintain-framerate' ||
+    r.degradationPolicy === 'maintain-resolution' ||
+    r.degradationPolicy === 'balanced' ||
+    r.degradationPolicy === 'auto'
+      ? r.degradationPolicy
+      : b.degradationPolicy;
+  const svcMode: StreamingSvcMode =
+    r.svcMode === 'L1T3' || r.svcMode === 'L1T2' || r.svcMode === 'off' || r.svcMode === 'auto'
+      ? r.svcMode
+      : b.svcMode;
+  const contentHint: StreamingContentHint =
+    r.contentHint === 'motion' || r.contentHint === 'detail' || r.contentHint === 'text' || r.contentHint === 'auto'
+      ? r.contentHint
+      : b.contentHint;
+  const rawPresets = Array.isArray(r.customPresets) ? r.customPresets : [];
+  const customPresets: StreamingCustomPreset[] = rawPresets
+    .filter((item): item is StreamingCustomPreset => Boolean(item && typeof item === 'object'))
+    .slice(0, 12)
+    .map((item) => ({
+      id: String(item.id || `preset-${Date.now()}`),
+      name: String(item.name || 'Custom Preset').slice(0, 40),
+      createdAtMs: Number(item.createdAtMs) || Date.now(),
+      screenConfig: { ...DEFAULT_SCREEN_SHARE_CONFIG, ...(item.screenConfig ?? {}) },
+      studio: {
+        ...b,
+        ...(item.studio ?? {}),
+      },
+    }));
+
+  return {
+    activePresetId: typeof r.activePresetId === 'string' && r.activePresetId.trim() ? r.activePresetId.trim() : b.activePresetId,
+    hdrMode,
+    colorGamut,
+    bitDepth,
+    sdrToneMapPolicy,
+    stageContrastPct: clampNum(r.stageContrastPct, 50, 160, b.stageContrastPct),
+    stageSaturationPct: clampNum(r.stageSaturationPct, 50, 180, b.stageSaturationPct),
+    stageSharpnessPct: clampNum(r.stageSharpnessPct, 0, 100, b.stageSharpnessPct),
+    rateControlMode,
+    minBitrateKbps: clampNum(r.minBitrateKbps, 500, 80_000, b.minBitrateKbps),
+    hardUploadCapMbps: clampNum(r.hardUploadCapMbps, 0, 200, b.hardUploadCapMbps),
+    hourlyDataCapGb: clampNum(r.hourlyDataCapGb, 0, 200, b.hourlyDataCapGb),
+    degradationPolicy,
+    ecoDownscaleCapEnabled: Boolean(r.ecoDownscaleCapEnabled ?? false),
+    preferDirectP2pOverTurn: r.preferDirectP2pOverTurn !== undefined ? Boolean(r.preferDirectP2pOverTurn) : true,
+    svcMode,
+    contentHint,
+    receiverPlayoutDelayMs: clampNum(r.receiverPlayoutDelayMs, 0, 250, b.receiverPlayoutDelayMs),
+    staticSaverEnabled: r.staticSaverEnabled !== undefined ? Boolean(r.staticSaverEnabled) : true,
+    staticSaverFps: clampNum(r.staticSaverFps, 5, 30, b.staticSaverFps),
+    staticSaverBitratePct: clampNum(r.staticSaverBitratePct, 20, 85, b.staticSaverBitratePct),
+    soundshareOpusBitrateKbps: clampNum(r.soundshareOpusBitrateKbps, 64, 510, b.soundshareOpusBitrateKbps),
+    soundshareMixVolumePct: clampNum(r.soundshareMixVolumePct, 0, 200, b.soundshareMixVolumePct),
+    voiceDuckingPct: clampNum(r.voiceDuckingPct, 0, 80, b.voiceDuckingPct),
+    customPresets,
+  };
+}
+
+function loadInitialStreamingStudioPrefs(): StreamingStudioPreferences {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(STREAMING_STUDIO_STORAGE_KEY);
+      if (raw) return normalizeStreamingStudioPrefs(JSON.parse(raw));
+    } catch {
+      /* ignore */
+    }
+  }
+  return { ...DEFAULT_STREAMING_STUDIO_PREFS, customPresets: [] };
+}
+
+function loadInitialScreenShareConfig(): UncappedScreenShareConfig {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(SCREENSHARE_CONFIG_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<UncappedScreenShareConfig>;
+        if (parsed && typeof parsed === 'object') {
+          return {
+            ...DEFAULT_SCREEN_SHARE_CONFIG,
+            ...parsed,
+            width: Math.max(320, Math.min(7680, Math.round(Number(parsed.width) || 1920))) & ~1,
+            height: Math.max(240, Math.min(4320, Math.round(Number(parsed.height) || 1080))) & ~1,
+            fps: Math.max(15, Math.min(360, Math.round(Number(parsed.fps) || 60))),
+            target_bitrate_kbps: Math.max(1000, Math.min(150_000, Math.round(Number(parsed.target_bitrate_kbps) || 15_000))),
+            max_bitrate_kbps: Math.max(1500, Math.min(150_000, Math.round(Number(parsed.max_bitrate_kbps) || 28_000))),
+            audio_loopback: parsed.audio_loopback ?? detectDefaultHostAudioLoopbackMode(),
+            opus: {
+              ...DEFAULT_SCREEN_SHARE_CONFIG.opus,
+              ...(parsed.opus ?? {}),
+            },
+          };
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return { ...DEFAULT_SCREEN_SHARE_CONFIG };
+}
+
+/**
+ * Pure calculator translating the user's streaming sliders & limits into exact real-world entailments:
+ * sustained/peak Mbps, required ISP upload headroom, GB/hr data consumption, bits-per-pixel quality tier,
+ * 10-bit HDR headroom check, congestion sacrifice order, and opt-in Eco cap warnings.
+ */
+export function computeStreamingLimitImpact(
+  screenCfg: UncappedScreenShareConfig,
+  studio: StreamingStudioPreferences,
+): StreamingLimitImpactSummary {
+  const effectiveW = studio.ecoDownscaleCapEnabled ? Math.min(screenCfg.width, 1280) : screenCfg.width;
+  const effectiveH = studio.ecoDownscaleCapEnabled ? Math.min(screenCfg.height, 720) : screenCfg.height;
+  const effectiveFps = studio.ecoDownscaleCapEnabled
+    ? Math.min(screenCfg.fps, 30)
+    : screenCfg.uncapped_vrr
+      ? Math.max(screenCfg.fps, 120)
+      : screenCfg.fps;
+
+  const hardCapKbps = studio.hardUploadCapMbps > 0 ? studio.hardUploadCapMbps * 1_000 : 0;
+  const rawTargetKbps = Math.max(500, screenCfg.target_bitrate_kbps);
+  const rawPeakKbps =
+    studio.rateControlMode === 'cbr'
+      ? rawTargetKbps
+      : Math.max(rawTargetKbps, screenCfg.max_bitrate_kbps);
+  const clampedByHardUploadCap = hardCapKbps > 0 && (rawPeakKbps > hardCapKbps || rawTargetKbps > hardCapKbps);
+  const effPeakKbps = hardCapKbps > 0 ? Math.min(rawPeakKbps, hardCapKbps) : rawPeakKbps;
+  const effTargetKbps = Math.min(effPeakKbps, rawTargetKbps);
+  const effMinKbps =
+    studio.rateControlMode === 'cbr'
+      ? effTargetKbps
+      : Math.min(effTargetKbps, Math.max(500, studio.minBitrateKbps));
+
+  const audioKbps = screenCfg.audio_loopback !== 'Disabled' ? studio.soundshareOpusBitrateKbps : 0;
+  const sframeOverheadKbps = Math.round(effFpsPacketOverheadKbps(effectiveFps));
+  const sustainedTotalKbps = effTargetKbps + audioKbps + sframeOverheadKbps;
+  const sustainedUploadMbpsWithAudio = Number((sustainedTotalKbps / 1_000).toFixed(2));
+  const recommendedIspUploadMbps = Number(((effPeakKbps + audioKbps + sframeOverheadKbps) * 1.25 / 1_000).toFixed(1));
+  // 1 Mbps sustained for 3,600s = 450 MB = 0.45 GB/hr
+  const estimatedGbPerHour = Number(((sustainedTotalKbps / 1_000) * 0.45).toFixed(2));
+
+  const pixelsPerSec = Math.max(1, effectiveW * effectiveH * Math.max(1, effectiveFps));
+  const codecEfficiencyMult =
+    screenCfg.codec === 'Av1Hw' ? 1.42 : screenCfg.codec === 'HevcHw' ? 1.25 : 1.1;
+  const rawBpp = (effTargetKbps * 1_000) / pixelsPerSec;
+  const effectiveBpp = rawBpp * codecEfficiencyMult;
+  const bitsPerPixel = Number(rawBpp.toFixed(3));
+  const bppQualityTier: StreamingLimitImpactSummary['bppQualityTier'] =
+    effectiveBpp >= 0.14
+      ? 'reference'
+      : effectiveBpp >= 0.085
+        ? 'high'
+        : effectiveBpp >= 0.05
+          ? 'balanced'
+          : 'starved';
+
+  const isHdrRequested = studio.hdrMode === 'hdr10' || studio.hdrMode === 'hlg';
+  const minHdrRecommendedKbps = effectiveW >= 3840 ? 28_000 : effectiveW >= 2560 ? 16_000 : 10_000;
+  const hdr10Ready = !isHdrRequested || effTargetKbps >= minHdrRecommendedKbps;
+  const hdrEntailmentNote =
+    studio.hdrMode === 'sdr'
+      ? '8-bit Rec.709 SDR: universal hardware decode on every desktop and phone with zero tone-mapping overhead.'
+      : studio.hdrMode === 'auto'
+        ? `Auto Display EDR/HDR: captures Wide-Gamut Display-P3/HDR when the source monitor supports it, tone-mapping (${studio.sdrToneMapPolicy.toUpperCase()}) cleanly for SDR viewers.`
+        : hdr10Ready
+          ? `10-bit ${studio.hdrMode.toUpperCase()} (${studio.colorGamut.toUpperCase()}): +25% 10-bit color precision active with sufficient bitrate headroom; SDR peers receive ${studio.sdrToneMapPolicy.toUpperCase()} tone-mapped fallback.`
+          : `10-bit ${studio.hdrMode.toUpperCase()} Warning: 10-bit PQ/HLG needs >= ${(minHdrRecommendedKbps / 1000).toFixed(0)} Mbps at ${effectiveW}x${effectiveH} to avoid sky/gradient banding (current target ${(effTargetKbps / 1000).toFixed(1)} Mbps).`;
+
+  const resolvedDeg =
+    studio.degradationPolicy === 'auto'
+      ? effectiveFps >= 120
+        ? 'maintain-framerate'
+        : effectiveFps >= 60
+          ? 'balanced'
+          : 'maintain-resolution'
+      : studio.degradationPolicy;
+  const congestionBehaviorNote =
+    resolvedDeg === 'maintain-framerate'
+      ? `Framerate Locked (${effectiveFps} FPS): if upload drops below ${(effTargetKbps / 1000).toFixed(1)} Mbps, WebRTC dynamically scales resolution before ever dropping below ${effectiveFps} FPS.`
+      : resolvedDeg === 'maintain-resolution'
+        ? `Sharpness Locked (${effectiveW}x${effectiveH}): pixel geometry never downscales under packet loss; frame rate steps down gracefully first to keep code/UI text razor-sharp.`
+        : `Balanced Adaptation: WebRTC trades slight QP compression and intermediate FPS/scale steps evenly when network throughput dips toward ${(effMinKbps / 1000).toFixed(1)} Mbps.`;
+
+  const hourlyCapReachedInMinutes =
+    studio.hourlyDataCapGb > 0 && estimatedGbPerHour > 0
+      ? Math.max(1, Math.round((studio.hourlyDataCapGb / estimatedGbPerHour) * 60))
+      : null;
+
+  const ecoCapWarning = studio.ecoDownscaleCapEnabled
+    ? 'Opt-In Eco Hardware Cap is ON: outgoing capture is intentionally clamped to 1280x720 @ 30 FPS for legacy dual-core hardware. Turn OFF for full 1080p60 / 4K60.'
+    : null;
+
+  return {
+    effectiveTargetMbps: Number((effTargetKbps / 1_000).toFixed(2)),
+    effectivePeakMbps: Number((effPeakKbps / 1_000).toFixed(2)),
+    effectiveMinMbps: Number((effMinKbps / 1_000).toFixed(2)),
+    sustainedUploadMbpsWithAudio,
+    recommendedIspUploadMbps,
+    estimatedGbPerHour,
+    bitsPerPixel,
+    bppQualityTier,
+    hdr10Ready,
+    hdrEntailmentNote,
+    congestionBehaviorNote,
+    hourlyCapReachedInMinutes,
+    clampedByHardUploadCap,
+    ecoCapWarning,
+  };
+}
+
+function effFpsPacketOverheadKbps(fps: number): number {
+  // RFC 9605 SFrame header + AES-128-GCM 16B auth tag (~22 bytes/frame + RTP framing)
+  return Math.max(8, (Math.max(15, fps) * 38 * 8) / 1_000);
+}
+
 const [platformMediaCaps, setPlatformMediaCaps] = createSignal<PlatformMediaCapabilities>({
   os_name: 'Desktop Hardware Pipeline',
   hw_encoders: ['AV1_HW', 'HEVC_HW', 'VP9_HW'],
@@ -1274,29 +1778,141 @@ const [platformMediaCaps, setPlatformMediaCaps] = createSignal<PlatformMediaCapa
   supports_opus_510k: true,
 });
 
-const [screenShareConfig, setScreenShareConfig] = createSignal<UncappedScreenShareConfig>({
-  width: 1920,
-  height: 1080,
-  fps: 60,
-  uncapped_vrr: false,
-  codec: 'HevcHw',
-  target_bitrate_kbps: 18000,
-  max_bitrate_kbps: 45000,
-  keyframe_interval_ms: 2000,
-  chroma_444: true,
-  zero_copy_gpu_capture: true,
-  audio_loopback: { WindowsWasapiProcessLoopback: { target_pid: 14920 } },
-  opus: {
-    bitrate_bps: 128000,
-    frame_duration_ms: 10,
-    stereo_fullband: true,
-    fec_enabled: true,
-    dtx_enabled: false,
-    rnnoise_enabled: true,
-    aec3_enabled: true,
-    agc_enabled: true,
-  },
-});
+const [screenShareConfig, setScreenShareConfig] = createSignal<UncappedScreenShareConfig>(
+  loadInitialScreenShareConfig(),
+);
+const [streamingStudioPrefs, setStreamingStudioPrefs] = createSignal<StreamingStudioPreferences>(
+  loadInitialStreamingStudioPrefs(),
+);
+
+function persistScreenShareConfig(cfg: UncappedScreenShareConfig): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(SCREENSHARE_CONFIG_STORAGE_KEY, JSON.stringify(cfg));
+  } catch {
+    /* ignore */
+  }
+}
+
+function persistStreamingStudioPrefs(prefs: StreamingStudioPreferences): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(STREAMING_STUDIO_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    /* ignore */
+  }
+}
+
+export function updateStreamingStudioPrefs(patch: Partial<StreamingStudioPreferences>): StreamingStudioPreferences {
+  const next = normalizeStreamingStudioPrefs({
+    ...streamingStudioPrefs(),
+    ...patch,
+  });
+  setStreamingStudioPrefs(next);
+  persistStreamingStudioPrefs(next);
+  syncMediaQualityToWebRtcMesh();
+  return next;
+}
+
+export function updateScreenShareConfigDraft(patch: Partial<UncappedScreenShareConfig>): UncappedScreenShareConfig {
+  const prev = screenShareConfig();
+  const rawW = patch.width !== undefined ? Number(patch.width) : prev.width;
+  const rawH = patch.height !== undefined ? Number(patch.height) : prev.height;
+  const chroma444 = patch.chroma_444 !== undefined ? Boolean(patch.chroma_444) : prev.chroma_444;
+  const alignMask = chroma444 ? ~0 : ~1;
+  const width = Math.max(320, Math.min(7680, Math.round(rawW || 1920))) & alignMask;
+  const height = Math.max(240, Math.min(4320, Math.round(rawH || 1080))) & alignMask;
+  const targetKbps = Math.max(
+    500,
+    Math.min(150_000, Math.round(Number(patch.target_bitrate_kbps ?? prev.target_bitrate_kbps) || 15_000)),
+  );
+  const maxKbps = Math.max(
+    targetKbps,
+    Math.min(150_000, Math.round(Number(patch.max_bitrate_kbps ?? prev.max_bitrate_kbps) || targetKbps)),
+  );
+  const next: UncappedScreenShareConfig = {
+    ...prev,
+    ...patch,
+    width,
+    height,
+    fps: Math.max(15, Math.min(360, Math.round(Number(patch.fps ?? prev.fps) || 60))),
+    target_bitrate_kbps: targetKbps,
+    max_bitrate_kbps: maxKbps,
+    keyframe_interval_ms: Math.max(
+      250,
+      Math.min(15_000, Math.round(Number(patch.keyframe_interval_ms ?? prev.keyframe_interval_ms) || 2_000)),
+    ),
+    chroma_444: chroma444,
+    opus: {
+      ...prev.opus,
+      ...(patch.opus ?? {}),
+    },
+  };
+  setScreenShareConfig(next);
+  persistScreenShareConfig(next);
+  syncMediaQualityToWebRtcMesh();
+  return next;
+}
+
+export function applyStreamingStudioPreset(presetId: string): boolean {
+  const builtIn = BUILT_IN_STREAMING_PROFILES.find((p) => p.id === presetId);
+  if (builtIn) {
+    const curScreen = screenShareConfig();
+    const keepAudio = curScreen.audio_loopback;
+    const soundKbps = builtIn.studio.soundshareOpusBitrateKbps ?? streamingStudioPrefs().soundshareOpusBitrateKbps;
+    updateScreenShareConfigDraft({
+      ...builtIn.screen,
+      audio_loopback: keepAudio === 'Disabled' ? detectDefaultHostAudioLoopbackMode() : keepAudio,
+      opus: {
+        ...curScreen.opus,
+        bitrate_bps: Math.max(64_000, Math.min(510_000, soundKbps * 1_000)),
+      },
+    });
+    updateStreamingStudioPrefs({
+      ...builtIn.studio,
+      activePresetId: builtIn.id,
+    });
+    return true;
+  }
+  const custom = streamingStudioPrefs().customPresets.find((p) => p.id === presetId);
+  if (custom) {
+    updateScreenShareConfigDraft(custom.screenConfig);
+    updateStreamingStudioPrefs({
+      ...custom.studio,
+      activePresetId: custom.id,
+    });
+    return true;
+  }
+  return false;
+}
+
+export function saveCustomStreamingPreset(name: string): StreamingCustomPreset {
+  const cleanName = String(name || '').trim().slice(0, 36) || `Studio Preset ${streamingStudioPrefs().customPresets.length + 1}`;
+  const cur = streamingStudioPrefs();
+  const { customPresets: prevList, activePresetId: _ignoreActive, ...studioSnapshot } = cur;
+  const preset: StreamingCustomPreset = {
+    id: `custom-${Date.now().toString(36)}`,
+    name: cleanName,
+    createdAtMs: Date.now(),
+    screenConfig: structuredClone(screenShareConfig()),
+    studio: structuredClone(studioSnapshot),
+  };
+  const nextList = [preset, ...prevList.filter((p) => p.name.toLowerCase() !== cleanName.toLowerCase())].slice(0, 12);
+  updateStreamingStudioPrefs({
+    activePresetId: preset.id,
+    customPresets: nextList,
+  });
+  return preset;
+}
+
+export function deleteCustomStreamingPreset(presetId: string): void {
+  const cur = streamingStudioPrefs();
+  const nextList = cur.customPresets.filter((p) => p.id !== presetId);
+  updateStreamingStudioPrefs({
+    customPresets: nextList,
+    activePresetId: cur.activePresetId === presetId ? 'competitive-1080p60' : cur.activePresetId,
+  });
+}
 
 const INITIAL_NOTIFICATIONS_STATE = loadPersistedNotificationsState();
 const [notificationPrefs, setNotificationPrefs] = createSignal<NotificationPreferences>(
@@ -1683,7 +2299,12 @@ const webrtcMesh = new WebRtcPeerMesh(relayClient, {
 function syncMediaQualityToWebRtcMesh(): void {
   const dev = deviceState();
   const sc = screenShareConfig();
+  const studio = streamingStudioPrefs();
   const opusBps = Math.max(64_000, Math.min(510_000, (dev.voiceBitrateKbps || 128) * 1000));
+  const soundshareOpusBps = Math.max(
+    64_000,
+    Math.min(510_000, (studio.soundshareOpusBitrateKbps || 256) * 1000),
+  );
   const camMaxBps =
     dev.cameraResolution === '1440p'
       ? 8_000_000
@@ -1692,26 +2313,38 @@ function syncMediaQualityToWebRtcMesh(): void {
         : dev.cameraFps >= 60
           ? 5_000_000
           : 3_000_000;
-  const meshExt = webrtcMesh as unknown as {
-    setOpusBitrateBps?: (bps: number) => void;
-    setVideoQualityConfig?: (cfg: {
-      cameraMaxBitrateBps?: number;
-      cameraFps?: number;
-      screenMaxBitrateBps?: number;
-      screenFps?: number;
-      preferredCodec?: UncappedScreenShareConfig['codec'];
-    }) => void;
-  };
-  meshExt.setOpusBitrateBps?.(opusBps);
-  meshExt.setVideoQualityConfig?.({
+  const targetBps = Math.max(1_000_000, (sc.target_bitrate_kbps || 15_000) * 1_000);
+  const maxBps =
+    studio.rateControlMode === 'cbr'
+      ? targetBps
+      : Math.max(targetBps, (sc.max_bitrate_kbps || sc.target_bitrate_kbps || 28_000) * 1_000);
+  const minBps =
+    studio.rateControlMode === 'cbr'
+      ? targetBps
+      : Math.min(targetBps, Math.max(500_000, (studio.minBitrateKbps || 4_500) * 1_000));
+  const hardUploadCapBps =
+    studio.hardUploadCapMbps > 0 ? studio.hardUploadCapMbps * 1_000_000 : 0;
+
+  webrtcMesh.setOpusBitrateBps(opusBps);
+  webrtcMesh.setVideoQualityConfig({
     cameraMaxBitrateBps: camMaxBps,
     cameraFps: dev.cameraFps,
-    screenMaxBitrateBps: Math.max(
-      2_000_000,
-      (sc.max_bitrate_kbps || sc.target_bitrate_kbps || 20_000) * 1000,
-    ),
-    screenFps: sc.fps,
+    screenTargetBitrateBps: targetBps,
+    screenMinBitrateBps: minBps,
+    screenMaxBitrateBps: maxBps,
+    hardUploadCapBps,
+    screenFps: sc.uncapped_vrr ? Math.max(sc.fps, 120) : sc.fps,
     preferredCodec: sc.codec,
+    hdrMode: studio.hdrMode,
+    rateControlMode: studio.rateControlMode,
+    degradationPolicy: studio.degradationPolicy,
+    svcMode: studio.svcMode,
+    contentHint: studio.contentHint,
+    receiverPlayoutDelayMs: studio.receiverPlayoutDelayMs,
+    soundshareOpusBitrateBps: soundshareOpusBps,
+    staticSaverEnabled: studio.staticSaverEnabled,
+    staticSaverFps: studio.staticSaverFps,
+    staticSaverBitrateRatio: Number((studio.staticSaverBitratePct / 100).toFixed(2)),
   });
 }
 syncMediaQualityToWebRtcMesh();
@@ -7992,7 +8625,9 @@ export async function startLiveUncappedScreenShare(
     audioTargetPid?: number | null;
   };
   setScreenShareConfig(nextConfig);
+  persistScreenShareConfig(nextConfig);
   syncMediaQualityToWebRtcMesh();
+  const studio = streamingStudioPrefs();
   if (!screenEngine?.active && !callActive()) {
     setHoverStatusHint('Join a voice room or start a call first to share your screen.');
     return;
@@ -8009,7 +8644,10 @@ export async function startLiveUncappedScreenShare(
       captureBackend: extCfg.captureBackend,
       nativeTargetId: extCfg.nativeTargetId,
       audioTargetPid: extCfg.audioTargetPid,
-      lowRamEcoMode: ecoLowRamMode(),
+      // Never silently butcher 1080p60/4K60 behind the user's back; only downscale when explicitly opted-in!
+      lowRamEcoMode: studio.ecoDownscaleCapEnabled,
+      hdrMode: studio.hdrMode,
+      colorGamut: studio.colorGamut,
     });
     await syncExportersAndSFrameRing(mediaGrp.id, mediaGrp.epoch, true);
     const snap = await ipcConfigureUncappedScreenshare(nextConfig);
@@ -8072,7 +8710,9 @@ export async function startLiveUncappedScreenShare(
       captureBackend: extCfg.captureBackend,
       nativeTargetId: extCfg.nativeTargetId,
       audioTargetPid: extCfg.audioTargetPid,
-      lowRamEcoMode: ecoLowRamMode(),
+      lowRamEcoMode: studio.ecoDownscaleCapEnabled,
+      hdrMode: studio.hdrMode,
+      colorGamut: studio.colorGamut,
     });
   } catch (err) {
     screenEngine = null;
@@ -8133,7 +8773,9 @@ export async function applyUncappedScreenShare(
     audioTargetPid?: number | null;
   };
   setScreenShareConfig(nextConfig);
+  persistScreenShareConfig(nextConfig);
   syncMediaQualityToWebRtcMesh();
+  const studio = streamingStudioPrefs();
   if (screenEngine?.active) {
     await screenEngine.applyConfig({
       width: nextConfig.width,
@@ -8144,7 +8786,9 @@ export async function applyUncappedScreenShare(
       captureBackend: extCfg.captureBackend,
       nativeTargetId: extCfg.nativeTargetId,
       audioTargetPid: extCfg.audioTargetPid,
-      lowRamEcoMode: ecoLowRamMode(),
+      lowRamEcoMode: studio.ecoDownscaleCapEnabled,
+      hdrMode: studio.hdrMode,
+      colorGamut: studio.colorGamut,
     });
     setLiveScreenStats((prev) => ({
       ...prev,
@@ -11496,6 +12140,7 @@ export {
   lastWireDissection,
   platformMediaCaps,
   screenShareConfig,
+  streamingStudioPrefs,
   mediaTelemetry,
   screenShareModalOpen,
   setScreenShareModalOpen,

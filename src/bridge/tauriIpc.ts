@@ -1294,6 +1294,7 @@ export interface NativeCaptureSessionRequest {
   width: number;
   height: number;
   fps: number;
+  captureVideo?: boolean;
   captureAudio: boolean;
   excludeSelfAudio?: boolean;
   audioTargetPid?: number | null;
@@ -1343,6 +1344,7 @@ interface Nt98AndroidCaptureBridge {
     captureAudio: boolean,
   ) => string;
   pollNativeScreenAudioPacket?: (lastFrameSeq: number) => string;
+  pollNativeScreenAudioOnlyPacket?: () => string;
   stopNativeScreenAudioCapture?: () => boolean;
   getHardwareEcoProfileJson?: () => string;
 }
@@ -1455,12 +1457,19 @@ function buildBrowserFallbackEcoProfile(): HardwareEcoProfile {
     typeof navigator !== 'undefined'
       ? (navigator as Navigator & { deviceMemory?: number })
       : undefined;
-  const logicalCores = Math.max(1, Math.trunc(Number(nav?.hardwareConcurrency ?? 4) || 4));
-  const memGb = typeof nav?.deviceMemory === 'number' && Number.isFinite(nav.deviceMemory) && nav.deviceMemory > 0
-    ? nav.deviceMemory
-    : null;
-  const totalRamMb = memGb !== null ? Math.round(memGb * 1024) : logicalCores <= 4 ? 8192 : 16384;
-  const recommendedEcoMode = totalRamMb <= 8600 || logicalCores <= 4;
+  const logicalCores = Math.max(1, Math.trunc(Number(nav?.hardwareConcurrency ?? 8) || 8));
+  const memGb =
+    typeof nav?.deviceMemory === 'number' && Number.isFinite(nav.deviceMemory) && nav.deviceMemory > 0
+      ? nav.deviceMemory
+      : null;
+  // W3C caps `navigator.deviceMemory` at 8 even on 64 GB desktops; treat >= 8 with > 4 cores as 16 GB+ modern hardware.
+  const totalRamMb =
+    memGb !== null && memGb < 8
+      ? Math.round(memGb * 1024)
+      : logicalCores <= 4
+        ? 8192
+        : 16384;
+  const recommendedEcoMode = (memGb !== null ? memGb <= 4 : totalRamMb <= 8600) || logicalCores <= 4;
   return {
     totalRamMb,
     logicalCores,
@@ -1663,20 +1672,20 @@ async function awaitAndroidMediaProjectionConsent(
 export async function ipcStartNativeCaptureSession(
   req: NativeCaptureSessionRequest,
 ): Promise<NativeCaptureSessionInfo | null> {
-  const ecoAttr =
-    typeof document !== 'undefined' && document.documentElement?.dataset?.nt98Eco === '1';
   const normalizedReq = {
     targetId: String(req.targetId || 'display:primary').trim() || 'display:primary',
     width: Math.max(64, Math.trunc(Number(req.width) || 1920)),
     height: Math.max(64, Math.trunc(Number(req.height) || 1080)),
     fps: Math.max(1, Math.min(360, Math.trunc(Number(req.fps) || 60))),
+    captureVideo: req.captureVideo ?? true,
     captureAudio: Boolean(req.captureAudio),
     excludeSelfAudio: req.excludeSelfAudio ?? true,
     audioTargetPid:
       typeof req.audioTargetPid === 'number' && Number.isFinite(req.audioTargetPid) && req.audioTargetPid > 0
         ? Math.trunc(req.audioTargetPid)
         : null,
-    lowRamEcoMode: Boolean(req.lowRamEcoMode ?? ecoAttr),
+    // Never silently clamp capture resolution to 720p30 unless caller explicitly requested `lowRamEcoMode: true`.
+    lowRamEcoMode: Boolean(req.lowRamEcoMode ?? false),
   };
 
   const androidBridge = getAndroidCaptureBridge();
@@ -1725,6 +1734,161 @@ export async function ipcStartNativeCaptureSession(
     }
   }
   return null;
+}
+
+export interface NativeBinaryFramePacket {
+  status: 'stopped' | 'pending_permission' | 'unchanged' | 'frame';
+  frameSeq: number;
+  width: number;
+  height: number;
+  dirtyRatioBp: number;
+  skippedStaticFrames: number;
+  captureCpuUs: number;
+  rgbaBytes: Uint8Array | null;
+}
+
+export interface NativeBinaryAudioPacket {
+  status: 'stopped' | 'pending_permission' | 'empty' | 'pcm';
+  channels: number;
+  sampleRate: number;
+  audioFrames: number;
+  pcmS16LeBytes: Uint8Array | null;
+  pcmS16LeBase64: string | null;
+}
+
+function toUint8View(raw: unknown): Uint8Array | null {
+  if (raw instanceof Uint8Array) return raw;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (ArrayBuffer.isView(raw)) return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  if (Array.isArray(raw)) return Uint8Array.from(raw as number[]);
+  return null;
+}
+
+/**
+ * Zero-Base64 binary video frame IPC (`poll_native_capture_frame_bin`).
+ * Parses the 32-byte LE `0x4E543938` header + raw RGBA8 slice without JSON or Base64 overhead.
+ */
+export async function ipcPollNativeCaptureFrameBin(
+  sessionId: string,
+  lastFrameSeq: number,
+): Promise<NativeBinaryFramePacket | null> {
+  if (!isTauriRuntime()) return null;
+  const cleanId = String(sessionId ?? '').trim();
+  if (!cleanId) return null;
+  const safeSeq = Math.max(0, Math.trunc(Number(lastFrameSeq) || 0));
+  try {
+    const raw = await invoke<unknown>('poll_native_capture_frame_bin', {
+      sessionId: cleanId,
+      lastFrameSeq: safeSeq,
+    });
+    const bytes = toUint8View(raw);
+    if (!bytes || bytes.byteLength < 32) return null;
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (dv.getUint32(0, true) !== 0x4e543938) return null;
+    const statusCode = dv.getUint8(4);
+    const dirtyRatioBp = dv.getUint16(6, true);
+    const seqLo = dv.getUint32(8, true);
+    const seqHi = dv.getUint32(12, true);
+    const frameSeq = seqLo + seqHi * 4294967296;
+    const width = dv.getUint32(16, true);
+    const height = dv.getUint32(20, true);
+    const skippedStaticFrames = dv.getUint32(24, true);
+    const captureCpuUs = dv.getUint32(28, true);
+    const status: NativeBinaryFramePacket['status'] =
+      statusCode === 0
+        ? 'stopped'
+        : statusCode === 1
+          ? 'pending_permission'
+          : statusCode === 3
+            ? 'frame'
+            : 'unchanged';
+    const rgbaBytes = status === 'frame' && bytes.byteLength > 32 ? bytes.subarray(32) : null;
+    return {
+      status,
+      frameSeq,
+      width,
+      height,
+      dirtyRatioBp,
+      skippedStaticFrames,
+      captureCpuUs,
+      rgbaBytes,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Lock-free 20ms independent audio-only IPC (`poll_native_audio_packet_bin` on desktop Tauri,
+ * `pollNativeScreenAudioOnlyPacket` on Android) so stereo 48kHz audio NEVER stalls on video frames.
+ */
+export async function ipcPollNativeAudioPacketBin(
+  sessionId: string,
+): Promise<NativeBinaryAudioPacket | null> {
+  const androidBridge = getAndroidCaptureBridge();
+  if (androidBridge) {
+    if (typeof androidBridge.pollNativeScreenAudioOnlyPacket !== 'function') {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(androidBridge.pollNativeScreenAudioOnlyPacket()) as Record<
+        string,
+        unknown
+      > | null;
+      if (!parsed || typeof parsed !== 'object') return null;
+      const stRaw = String(parsed.status ?? 'empty').toLowerCase();
+      const b64Raw = parsed.audioPcmS16LeBase64;
+      const audioFrames = Math.max(0, Math.trunc(Number(parsed.audioFrames ?? 0) || 0));
+      const status: NativeBinaryAudioPacket['status'] =
+        stRaw === 'stopped'
+          ? 'stopped'
+          : stRaw === 'pending_permission'
+            ? 'pending_permission'
+            : audioFrames > 0 && typeof b64Raw === 'string' && b64Raw.length > 0
+              ? 'pcm'
+              : 'empty';
+      return {
+        status,
+        channels: 2,
+        sampleRate: 48000,
+        audioFrames,
+        pcmS16LeBytes: null,
+        pcmS16LeBase64:
+          typeof b64Raw === 'string' && b64Raw.length > 0 ? b64Raw : null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  if (!isTauriRuntime()) return null;
+  const cleanId = String(sessionId ?? '').trim();
+  if (!cleanId) return null;
+  try {
+    const raw = await invoke<unknown>('poll_native_audio_packet_bin', {
+      sessionId: cleanId,
+    });
+    const bytes = toUint8View(raw);
+    if (!bytes || bytes.byteLength < 16) return null;
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (dv.getUint32(0, true) !== 0x4e544155) return null;
+    const statusCode = dv.getUint8(4);
+    const channels = Math.max(1, Math.min(2, dv.getUint8(5) || 2));
+    const sampleRate = dv.getUint32(8, true) || 48000;
+    const audioFrames = dv.getUint32(12, true);
+    const status: NativeBinaryAudioPacket['status'] =
+      statusCode === 0 ? 'stopped' : statusCode === 2 && bytes.byteLength > 16 ? 'pcm' : 'empty';
+    return {
+      status,
+      channels,
+      sampleRate,
+      audioFrames,
+      pcmS16LeBytes: status === 'pcm' ? bytes.subarray(16) : null,
+      pcmS16LeBase64: null,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function ipcPollNativeCapturePacket(

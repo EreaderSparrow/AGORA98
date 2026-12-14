@@ -1725,6 +1725,37 @@ pub mod live_capture {
         req: &NativeCaptureSessionRequest,
         audio_ring: Arc<PcmLoopbackRing>,
     ) -> Result<(Box<dyn OsCaptureBackendSession>, NativeCaptureSetupMeta), String> {
+        if !req.capture_video {
+            let mut audio_active = false;
+            let mut audio_worker = None;
+            let mut note = "WASAPI loopback standby".to_string();
+            if req.capture_audio {
+                match start_wasapi_loopback_thread(audio_ring) {
+                    Ok(worker) => {
+                        audio_active = true;
+                        audio_worker = Some(worker);
+                        note = "WASAPI 48kHz stereo loopback active (hybrid zero-copy mode)".to_string();
+                    }
+                    Err(err) => {
+                        note = format!("WASAPI loopback unavailable: {err}");
+                    }
+                }
+            }
+            return Ok((
+                Box::new(WindowsLiveCaptureSession { audio_worker }),
+                NativeCaptureSetupMeta {
+                    native_width: req.width.max(64),
+                    native_height: req.height.max(64),
+                    audio_active,
+                    audio_sample_rate: PCM_LOOPBACK_SAMPLE_RATE,
+                    audio_channels: PCM_LOOPBACK_CHANNELS,
+                    backend: "WASAPI-Audio-Only".to_string(),
+                    note,
+                    pending_permission: false,
+                },
+            ));
+        }
+
         let targets = list_capture_targets()?;
         let matched = targets
             .iter()

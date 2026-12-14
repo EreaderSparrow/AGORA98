@@ -17,8 +17,10 @@ function detectHardwareEcoDefault(): boolean {
   if (typeof navigator === 'undefined') return false;
   const memGb = (navigator as unknown as { deviceMemory?: number }).deviceMemory;
   const cores = navigator.hardwareConcurrency;
-  if (typeof memGb === 'number' && Number.isFinite(memGb) && memGb <= 8) return true;
-  if (typeof cores === 'number' && Number.isFinite(cores) && cores <= 4) return true;
+  // W3C Device Memory caps `navigator.deviceMemory` at 8 on ALL modern 16-128 GB systems;
+  // only `<= 4` reliably indicates a genuine low-RAM machine from browser JS.
+  if (typeof memGb === 'number' && Number.isFinite(memGb) && memGb > 0 && memGb <= 4) return true;
+  if (typeof cores === 'number' && Number.isFinite(cores) && cores > 0 && cores <= 4) return true;
   return false;
 }
 

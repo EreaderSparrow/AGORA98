@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.5.5)'
+        description: 'Release tag (e.g. v0.5.6)'
         required: false
-        default: 'v0.5.5'
+        default: 'v0.5.6'
 
 permissions:
   contents: write
@@ -397,5 +397,5 @@ jobs:
           } > checksum-stage/COMBINED_RELEASE_NOTES.md
           gh release edit "${RELEASE_TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "AGORA98 (NT98) ${RELEASE_TAG} — Native OS Screen & Audio Capture, RFC 9420 Wire TreeKEM, Pure-TS QR Decoder & 2010 8GB-RAM Hardware Diet" \
+            --title "AGORA98 (NT98) ${RELEASE_TAG} — Q1 Zero-Stall 1080p60–4K240 Hybrid Streaming, HDR10 Color Pipeline & Broadcast Studio" \
             --notes-file checksum-stage/COMBINED_RELEASE_NOTES.md

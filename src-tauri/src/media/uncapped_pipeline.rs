@@ -995,8 +995,17 @@ mod backend_tests {
 pub const PCM_LOOPBACK_SAMPLE_RATE: u32 = 48_000;
 /// Standard loopback audio channel count (`2` = stereo).
 pub const PCM_LOOPBACK_CHANNELS: u8 = 2;
-/// Bounded 200ms stereo `i16` ring capacity (`48,000 * 2 * 0.2 = 19,200` samples).
-pub const PCM_LOOPBACK_MAX_SAMPLES: usize = 19_200;
+/// Bounded 1,500ms stereo `i16` ring capacity (`48,000 * 2 * 1.5 = 144,000` samples, ~281 KiB).
+/// Eliminates audio underruns/2s choppiness even under heavy 4K GPU or IPC scheduling bursts.
+pub const PCM_LOOPBACK_MAX_SAMPLES: usize = 144_000;
+/// Binary frame IPC magic (`0x4E54_3938` = `"NT98"`).
+pub const NT98_FRAME_BIN_MAGIC: u32 = 0x4E54_3938;
+/// Binary frame IPC header size in bytes (`32`).
+pub const NT98_FRAME_BIN_HEADER_BYTES: usize = 32;
+/// Binary audio IPC magic (`0x4E54_4155` = `"NTAU"`).
+pub const NT98_AUDIO_BIN_MAGIC: u32 = 0x4E54_4155;
+/// Binary audio IPC header size in bytes (`16`).
+pub const NT98_AUDIO_BIN_HEADER_BYTES: usize = 16;
 /// Threshold in MiB at or below which 2010 / 8 GB RAM Eco Mode is recommended.
 pub const ECO_RAM_THRESHOLD_MB: u64 = 8_600;
 /// Logical core threshold at or below which Eco Mode is recommended.
@@ -1028,6 +1037,8 @@ pub struct NativeCaptureSessionRequest {
     pub height: u32,
     #[serde(default = "default_capture_fps")]
     pub fps: u32,
+    #[serde(default = "default_true")]
+    pub capture_video: bool,
     #[serde(default)]
     pub capture_audio: bool,
     #[serde(default = "default_true")]
@@ -1111,6 +1122,19 @@ pub trait OsCaptureBackendSession: Send {
         low_ram_eco_mode: bool,
         out_rgba: &mut Vec<u8>,
     ) -> Result<(u32, u32), String>;
+
+    /// Captures the latest frame and (when supported by OS GPU/Quartz/GDI) scales directly into
+    /// `(dst_w, dst_h)` RGBA8, avoiding full Retina VRAM readbacks and software resize passes.
+    fn capture_rgba_frame_scaled(
+        &mut self,
+        target_id: &str,
+        _dst_w: u32,
+        _dst_h: u32,
+        low_ram_eco_mode: bool,
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<(u32, u32), String> {
+        self.capture_rgba_frame(target_id, low_ram_eco_mode, out_rgba)
+    }
 
     /// Releases OS handles, subprocesses, and audio capture threads.
     fn stop(&mut self) {}
@@ -1511,20 +1535,29 @@ impl PcmLoopbackRing {
         self.push_stereo_i16(&tmp);
     }
 
-    /// Drains all buffered stereo `i16` samples and encodes them as `s16le` base64.
-    pub fn drain_s16le_base64(&self) -> (Option<String>, u32) {
+    /// Drains all buffered stereo `i16` samples into a raw little-endian `s16le` byte vector.
+    pub fn drain_s16le_bytes(&self) -> (Vec<u8>, u32) {
         let mut guard = self.samples.lock();
         let avail_pairs = guard.len() / 2;
         if avail_pairs == 0 {
-            return (None, 0);
+            return (Vec::new(), 0);
         }
         let sample_count = avail_pairs * 2;
         let mut bytes = Vec::with_capacity(sample_count * 2);
         for sample in guard.drain(..sample_count) {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
-        drop(guard);
-        (Some(encode_base64_fast(&bytes)), avail_pairs as u32)
+        (bytes, avail_pairs as u32)
+    }
+
+    /// Drains all buffered stereo `i16` samples and encodes them as `s16le` base64.
+    pub fn drain_s16le_base64(&self) -> (Option<String>, u32) {
+        let (bytes, frames) = self.drain_s16le_bytes();
+        if frames == 0 {
+            (None, 0)
+        } else {
+            (Some(encode_base64_fast(&bytes)), frames)
+        }
     }
 
     pub fn clear(&self) {
@@ -1691,14 +1724,24 @@ fn query_os_total_ram_mb() -> u64 {
     8_192
 }
 
-struct ActiveCaptureSession {
+struct CachedVideoFrame {
+    frame_seq: u64,
+    width: u32,
+    height: u32,
+    dirty_ratio_bp: u16,
+    skipped_static_frames: u64,
+    capture_cpu_us: u64,
+    rgba: Vec<u8>,
+    last_error: Option<String>,
+}
+
+struct SyncCaptureState {
     target_id: String,
     actual_width: u32,
     actual_height: u32,
     low_ram_eco_mode: bool,
-    pending_permission: bool,
+    capture_video: bool,
     driver: Box<dyn OsCaptureBackendSession>,
-    audio_ring: Arc<PcmLoopbackRing>,
     frame_gate: PerceptualFrameGate,
     raw_rgba: Vec<u8>,
     scaled_rgba: Vec<u8>,
@@ -1706,16 +1749,98 @@ struct ActiveCaptureSession {
     skipped_static_frames: u64,
 }
 
-impl Drop for ActiveCaptureSession {
-    fn drop(&mut self) {
-        self.driver.stop();
+enum SessionVideoMode {
+    Background {
+        cached: Arc<(Mutex<CachedVideoFrame>, parking_lot::Condvar)>,
+        stop_flag: Arc<std::sync::atomic::AtomicBool>,
+        worker_join: Mutex<Option<std::thread::JoinHandle<()>>>,
+    },
+    Sync(Mutex<SyncCaptureState>),
+}
+
+struct ActiveCaptureSession {
+    actual_width: u32,
+    actual_height: u32,
+    pending_permission: bool,
+    audio_ring: Arc<PcmLoopbackRing>,
+    video: SessionVideoMode,
+}
+
+impl ActiveCaptureSession {
+    fn shutdown(&self) {
+        match &self.video {
+            SessionVideoMode::Background {
+                stop_flag,
+                worker_join,
+                ..
+            } => {
+                stop_flag.store(true, Ordering::Release);
+                if let Some(join) = worker_join.lock().take() {
+                    let _ = join.join();
+                }
+            }
+            SessionVideoMode::Sync(state) => {
+                state.lock().driver.stop();
+            }
+        }
         self.audio_ring.clear();
     }
 }
 
+impl Drop for ActiveCaptureSession {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[inline]
+fn encode_frame_bin_packet(
+    status: u8,
+    dirty_ratio_bp: u16,
+    frame_seq: u64,
+    width: u32,
+    height: u32,
+    skipped_static_frames: u64,
+    capture_cpu_us: u64,
+    rgba: Option<&[u8]>,
+) -> Vec<u8> {
+    let payload_len = rgba.map(|b| b.len()).unwrap_or(0);
+    let mut out = Vec::with_capacity(NT98_FRAME_BIN_HEADER_BYTES + payload_len);
+    out.extend_from_slice(&NT98_FRAME_BIN_MAGIC.to_le_bytes());
+    out.push(status);
+    out.push(1u8); // format = 1 (rgba8)
+    out.extend_from_slice(&dirty_ratio_bp.to_le_bytes());
+    out.extend_from_slice(&frame_seq.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&(skipped_static_frames.min(u32::MAX as u64) as u32).to_le_bytes());
+    out.extend_from_slice(&(capture_cpu_us.min(u32::MAX as u64) as u32).to_le_bytes());
+    debug_assert_eq!(out.len(), NT98_FRAME_BIN_HEADER_BYTES);
+    if let Some(bytes) = rgba {
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
+#[inline]
+fn encode_audio_bin_packet(status: u8, audio_frames: u32, pcm_s16le: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(NT98_AUDIO_BIN_HEADER_BYTES + pcm_s16le.len());
+    out.extend_from_slice(&NT98_AUDIO_BIN_MAGIC.to_le_bytes());
+    out.push(status);
+    out.push(PCM_LOOPBACK_CHANNELS);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&PCM_LOOPBACK_SAMPLE_RATE.to_le_bytes());
+    out.extend_from_slice(&audio_frames.to_le_bytes());
+    debug_assert_eq!(out.len(), NT98_AUDIO_BIN_HEADER_BYTES);
+    if !pcm_s16le.is_empty() {
+        out.extend_from_slice(pcm_s16le);
+    }
+    out
+}
+
 /// Manages live OS screen/window + isolated audio capture sessions across all 4 supported OSes.
 pub struct NativeCaptureDaemon {
-    sessions: Mutex<HashMap<String, Arc<Mutex<ActiveCaptureSession>>>>,
+    sessions: Mutex<HashMap<String, Arc<ActiveCaptureSession>>>,
     next_session_seq: AtomicU64,
 }
 
@@ -1747,15 +1872,16 @@ impl NativeCaptureDaemon {
     ) -> Result<NativeCaptureSessionInfo, String> {
         let audio_ring = Arc::new(PcmLoopbackRing::new());
         let (driver, meta) = start_host_capture_session(&req, Arc::clone(&audio_ring))?;
-        self.register_session(req, driver, meta, audio_ring)
+        self.register_session(req, driver, meta, audio_ring, true)
     }
 
     fn register_session(
         &self,
         req: NativeCaptureSessionRequest,
-        driver: Box<dyn OsCaptureBackendSession>,
+        mut driver: Box<dyn OsCaptureBackendSession>,
         meta: NativeCaptureSetupMeta,
         audio_ring: Arc<PcmLoopbackRing>,
+        use_background_worker: bool,
     ) -> Result<NativeCaptureSessionInfo, String> {
         let (actual_width, actual_height, target_fps) = negotiate_capture_dimensions(
             req.width,
@@ -1778,29 +1904,315 @@ impl NativeCaptureDaemon {
             backend: meta.backend,
             note: meta.note,
         };
-        let session = Arc::new(Mutex::new(ActiveCaptureSession {
-            target_id: req.target_id,
+
+        let video_mode = if use_background_worker && req.capture_video && !meta.pending_permission {
+            let cached = Arc::new((
+                Mutex::new(CachedVideoFrame {
+                    frame_seq: 0,
+                    width: actual_width,
+                    height: actual_height,
+                    dirty_ratio_bp: 0,
+                    skipped_static_frames: 0,
+                    capture_cpu_us: 0,
+                    rgba: Vec::new(),
+                    last_error: None,
+                }),
+                parking_lot::Condvar::new(),
+            ));
+            let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let worker_cached = Arc::clone(&cached);
+            let worker_stop = Arc::clone(&stop_flag);
+            let target_id = req.target_id.clone();
+            let eco = req.low_ram_eco_mode;
+            let frame_budget_us = (1_000_000u64 / (target_fps.max(1) as u64)).max(4_000);
+
+            let join = std::thread::Builder::new()
+                .name(format!("nt98-cap-worker-{seq}"))
+                .spawn(move || {
+                    let mut raw_rgba = Vec::new();
+                    let mut scaled_rgba = Vec::new();
+                    let mut frame_gate = PerceptualFrameGate::new();
+                    let mut frame_seq = 0u64;
+                    let mut skipped_static = 0u64;
+                    let mut consecutive_static_ms = 0u64;
+
+                    while !worker_stop.load(Ordering::Acquire) {
+                        let t0 = Instant::now();
+                        match driver.capture_rgba_frame_scaled(
+                            &target_id,
+                            actual_width,
+                            actual_height,
+                            eco,
+                            &mut raw_rgba,
+                        ) {
+                            Ok((src_w, src_h)) => {
+                                let delta = frame_gate.evaluate(src_w, src_h, &raw_rgba);
+                                if delta.is_unchanged && frame_seq > 0 {
+                                    skipped_static += 1;
+                                    let cpu_us = t0.elapsed().as_micros() as u64;
+                                    {
+                                        let (lock, _) = &*worker_cached;
+                                        let mut g = lock.lock();
+                                        g.skipped_static_frames = skipped_static;
+                                        g.capture_cpu_us = cpu_us;
+                                        g.last_error = None;
+                                    }
+                                    consecutive_static_ms =
+                                        consecutive_static_ms.saturating_add(frame_budget_us / 1_000);
+                                } else {
+                                    consecutive_static_ms = 0;
+                                    frame_seq += 1;
+                                    let out_slice: &[u8] =
+                                        if src_w == actual_width && src_h == actual_height {
+                                            &raw_rgba[..(actual_width as usize
+                                                * actual_height as usize
+                                                * 4)]
+                                        } else {
+                                            resize_rgba_bilinear(
+                                                &raw_rgba,
+                                                src_w,
+                                                src_h,
+                                                &mut scaled_rgba,
+                                                actual_width,
+                                                actual_height,
+                                            );
+                                            &scaled_rgba
+                                        };
+                                    let cpu_us = t0.elapsed().as_micros() as u64;
+                                    {
+                                        let (lock, cvar) = &*worker_cached;
+                                        let mut g = lock.lock();
+                                        g.frame_seq = frame_seq;
+                                        g.width = actual_width;
+                                        g.height = actual_height;
+                                        g.dirty_ratio_bp = delta.dirty_ratio_bp;
+                                        g.skipped_static_frames = skipped_static;
+                                        g.capture_cpu_us = cpu_us;
+                                        g.rgba.clear();
+                                        g.rgba.extend_from_slice(out_slice);
+                                        g.last_error = None;
+                                        cvar.notify_all();
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let (lock, cvar) = &*worker_cached;
+                                let mut g = lock.lock();
+                                g.last_error = Some(err);
+                                cvar.notify_all();
+                            }
+                        }
+
+                        let elapsed_us = t0.elapsed().as_micros() as u64;
+                        let target_sleep_us = if consecutive_static_ms >= 500 {
+                            50_000u64.saturating_sub(elapsed_us)
+                        } else {
+                            frame_budget_us.saturating_sub(elapsed_us)
+                        };
+                        if target_sleep_us > 500 && !worker_stop.load(Ordering::Acquire) {
+                            std::thread::sleep(std::time::Duration::from_micros(target_sleep_us));
+                        }
+                    }
+
+                    driver.stop();
+                })
+                .map_err(|e| format!("Failed spawning native capture producer thread: {e}"))?;
+
+            SessionVideoMode::Background {
+                cached,
+                stop_flag,
+                worker_join: Mutex::new(Some(join)),
+            }
+        } else {
+            SessionVideoMode::Sync(Mutex::new(SyncCaptureState {
+                target_id: req.target_id,
+                actual_width,
+                actual_height,
+                low_ram_eco_mode: req.low_ram_eco_mode,
+                capture_video: req.capture_video,
+                driver,
+                frame_gate: PerceptualFrameGate::new(),
+                raw_rgba: Vec::new(),
+                scaled_rgba: Vec::new(),
+                frame_seq: 0,
+                skipped_static_frames: 0,
+            }))
+        };
+
+        let session = Arc::new(ActiveCaptureSession {
             actual_width,
             actual_height,
-            low_ram_eco_mode: req.low_ram_eco_mode,
             pending_permission: meta.pending_permission,
-            driver,
             audio_ring,
-            frame_gate: PerceptualFrameGate::new(),
-            raw_rgba: Vec::new(),
-            scaled_rgba: Vec::new(),
-            frame_seq: 0,
-            skipped_static_frames: 0,
-        }));
+            video: video_mode,
+        });
         let mut map = self.sessions.lock();
         // Bound active capture sessions so zombie tabs cannot exhaust memory.
         if map.len() >= 8 {
             if let Some(oldest_key) = map.keys().next().cloned() {
-                map.remove(&oldest_key);
+                if let Some(old) = map.remove(&oldest_key) {
+                    old.shutdown();
+                }
             }
         }
         map.insert(session_id, session);
         Ok(info)
+    }
+
+    /// Zero-Base64 binary audio-only poll (`16-byte` LE header + raw `s16le` PCM).
+    /// Lock-free relative to video capture so 20ms audio pumping never stalls on 4K video frames!
+    pub fn poll_audio_binary(&self, session_id: &str) -> Result<Vec<u8>, String> {
+        let session_arc = {
+            let map = self.sessions.lock();
+            map.get(session_id).cloned()
+        };
+        let Some(sess) = session_arc else {
+            return Ok(encode_audio_bin_packet(0, 0, &[]));
+        };
+        let (pcm_bytes, audio_frames) = sess.audio_ring.drain_s16le_bytes();
+        if audio_frames == 0 {
+            Ok(encode_audio_bin_packet(1, 0, &[]))
+        } else {
+            Ok(encode_audio_bin_packet(2, audio_frames, &pcm_bytes))
+        }
+    }
+
+    /// Zero-Base64 binary video frame poll (`32-byte` LE header + raw `RGBA8` pixels).
+    /// Eliminates 11+ MB Base64 encoding and WebView JSON parsing overhead on 1080p60 / 4K60 streams!
+    pub fn poll_frame_binary(
+        &self,
+        session_id: &str,
+        last_frame_seq: u64,
+    ) -> Result<Vec<u8>, String> {
+        let session_arc = {
+            let map = self.sessions.lock();
+            map.get(session_id).cloned()
+        };
+        let Some(sess) = session_arc else {
+            return Ok(encode_frame_bin_packet(
+                0,
+                0,
+                last_frame_seq,
+                0,
+                0,
+                0,
+                0,
+                None,
+            ));
+        };
+
+        if sess.pending_permission {
+            return Ok(encode_frame_bin_packet(
+                1,
+                0,
+                last_frame_seq,
+                sess.actual_width,
+                sess.actual_height,
+                0,
+                0,
+                None,
+            ));
+        }
+
+        match &sess.video {
+            SessionVideoMode::Background { cached, .. } => {
+                let (lock, cvar) = &**cached;
+                let mut g = lock.lock();
+                if g.frame_seq == 0 && g.last_error.is_none() {
+                    let _ = cvar.wait_for(&mut g, std::time::Duration::from_millis(90));
+                }
+                if let Some(ref err) = g.last_error {
+                    if g.frame_seq == 0 {
+                        return Err(err.clone());
+                    }
+                }
+                if g.frame_seq == 0 || (last_frame_seq >= g.frame_seq && last_frame_seq != 0) {
+                    Ok(encode_frame_bin_packet(
+                        2,
+                        0,
+                        g.frame_seq,
+                        g.width,
+                        g.height,
+                        g.skipped_static_frames,
+                        g.capture_cpu_us,
+                        None,
+                    ))
+                } else {
+                    Ok(encode_frame_bin_packet(
+                        3,
+                        g.dirty_ratio_bp,
+                        g.frame_seq,
+                        g.width,
+                        g.height,
+                        g.skipped_static_frames,
+                        g.capture_cpu_us,
+                        Some(&g.rgba),
+                    ))
+                }
+            }
+            SessionVideoMode::Sync(state_mutex) => {
+                let mut st = state_mutex.lock();
+                if !st.capture_video {
+                    return Ok(encode_frame_bin_packet(
+                        2,
+                        0,
+                        st.frame_seq,
+                        st.actual_width,
+                        st.actual_height,
+                        st.skipped_static_frames,
+                        0,
+                        None,
+                    ));
+                }
+                let t0 = Instant::now();
+                let target_id = st.target_id.clone();
+                let eco = st.low_ram_eco_mode;
+                let dst_w = st.actual_width;
+                let dst_h = st.actual_height;
+                let SyncCaptureState {
+                    driver,
+                    raw_rgba,
+                    scaled_rgba,
+                    frame_gate,
+                    frame_seq,
+                    skipped_static_frames,
+                    ..
+                } = &mut *st;
+                let (src_w, src_h) =
+                    driver.capture_rgba_frame_scaled(&target_id, dst_w, dst_h, eco, raw_rgba)?;
+                if last_frame_seq == 0 && *frame_seq > 0 {
+                    frame_gate.reset();
+                }
+                let delta = frame_gate.evaluate(src_w, src_h, raw_rgba);
+                if delta.is_unchanged && *frame_seq > 0 && last_frame_seq >= *frame_seq {
+                    *skipped_static_frames += 1;
+                    let cpu_us = t0.elapsed().as_micros() as u64;
+                    return Ok(encode_frame_bin_packet(
+                        2,
+                        0,
+                        *frame_seq,
+                        dst_w,
+                        dst_h,
+                        *skipped_static_frames,
+                        cpu_us,
+                        None,
+                    ));
+                }
+                resize_rgba_bilinear(raw_rgba, src_w, src_h, scaled_rgba, dst_w, dst_h);
+                *frame_seq += 1;
+                let cpu_us = t0.elapsed().as_micros() as u64;
+                Ok(encode_frame_bin_packet(
+                    3,
+                    delta.dirty_ratio_bp,
+                    *frame_seq,
+                    dst_w,
+                    dst_h,
+                    *skipped_static_frames,
+                    cpu_us,
+                    Some(scaled_rgba),
+                ))
+            }
+        }
     }
 
     pub fn poll_packet(
@@ -1812,7 +2224,7 @@ impl NativeCaptureDaemon {
             let map = self.sessions.lock();
             map.get(session_id).cloned()
         };
-        let Some(session_arc) = session_arc else {
+        let Some(sess) = session_arc else {
             return Ok(NativeCapturePacket {
                 status: "stopped".to_string(),
                 frame_seq: last_frame_seq,
@@ -1828,14 +2240,13 @@ impl NativeCaptureDaemon {
             });
         };
 
-        let mut sess = session_arc.lock();
         let t0 = Instant::now();
         let (audio_pcm_s16_le_base64, audio_frames) = sess.audio_ring.drain_s16le_base64();
 
         if sess.pending_permission {
             return Ok(NativeCapturePacket {
                 status: "pending_permission".to_string(),
-                frame_seq: sess.frame_seq,
+                frame_seq: last_frame_seq,
                 width: sess.actual_width,
                 height: sess.actual_height,
                 format: "rgba8".to_string(),
@@ -1843,73 +2254,134 @@ impl NativeCaptureDaemon {
                 frame_base64: None,
                 audio_pcm_s16_le_base64,
                 audio_frames,
-                skipped_static_frames: sess.skipped_static_frames,
+                skipped_static_frames: 0,
                 capture_cpu_us: t0.elapsed().as_micros() as u64,
             });
         }
 
-        let target_id = sess.target_id.clone();
-        let eco = sess.low_ram_eco_mode;
-        let ActiveCaptureSession {
-            driver,
-            raw_rgba,
-            scaled_rgba,
-            frame_gate,
-            actual_width,
-            actual_height,
-            frame_seq,
-            skipped_static_frames,
-            ..
-        } = &mut *sess;
+        match &sess.video {
+            SessionVideoMode::Background { cached, .. } => {
+                let (lock, cvar) = &**cached;
+                let mut g = lock.lock();
+                if g.frame_seq == 0 && g.last_error.is_none() {
+                    let _ = cvar.wait_for(&mut g, std::time::Duration::from_millis(90));
+                }
+                if let Some(ref err) = g.last_error {
+                    if g.frame_seq == 0 {
+                        return Err(err.clone());
+                    }
+                }
+                if g.frame_seq == 0 || (last_frame_seq >= g.frame_seq && last_frame_seq != 0) {
+                    Ok(NativeCapturePacket {
+                        status: "unchanged".to_string(),
+                        frame_seq: g.frame_seq,
+                        width: g.width,
+                        height: g.height,
+                        format: "rgba8".to_string(),
+                        dirty_ratio_bp: 0,
+                        frame_base64: None,
+                        audio_pcm_s16_le_base64,
+                        audio_frames,
+                        skipped_static_frames: g.skipped_static_frames,
+                        capture_cpu_us: g.capture_cpu_us,
+                    })
+                } else {
+                    let b64 = encode_base64_fast(&g.rgba);
+                    Ok(NativeCapturePacket {
+                        status: "frame".to_string(),
+                        frame_seq: g.frame_seq,
+                        width: g.width,
+                        height: g.height,
+                        format: "rgba8".to_string(),
+                        dirty_ratio_bp: g.dirty_ratio_bp,
+                        frame_base64: Some(b64),
+                        audio_pcm_s16_le_base64,
+                        audio_frames,
+                        skipped_static_frames: g.skipped_static_frames,
+                        capture_cpu_us: g.capture_cpu_us,
+                    })
+                }
+            }
+            SessionVideoMode::Sync(state_mutex) => {
+                let mut st = state_mutex.lock();
+                if !st.capture_video {
+                    return Ok(NativeCapturePacket {
+                        status: "unchanged".to_string(),
+                        frame_seq: st.frame_seq,
+                        width: st.actual_width,
+                        height: st.actual_height,
+                        format: "rgba8".to_string(),
+                        dirty_ratio_bp: 0,
+                        frame_base64: None,
+                        audio_pcm_s16_le_base64,
+                        audio_frames,
+                        skipped_static_frames: st.skipped_static_frames,
+                        capture_cpu_us: t0.elapsed().as_micros() as u64,
+                    });
+                }
+                let target_id = st.target_id.clone();
+                let eco = st.low_ram_eco_mode;
+                let dst_w = st.actual_width;
+                let dst_h = st.actual_height;
+                let SyncCaptureState {
+                    driver,
+                    raw_rgba,
+                    scaled_rgba,
+                    frame_gate,
+                    frame_seq,
+                    skipped_static_frames,
+                    ..
+                } = &mut *st;
 
-        let (src_w, src_h) = driver.capture_rgba_frame(&target_id, eco, raw_rgba)?;
-        if last_frame_seq == 0 && *frame_seq > 0 {
-            frame_gate.reset();
+                let (src_w, src_h) =
+                    driver.capture_rgba_frame_scaled(&target_id, dst_w, dst_h, eco, raw_rgba)?;
+                if last_frame_seq == 0 && *frame_seq > 0 {
+                    frame_gate.reset();
+                }
+                let delta = frame_gate.evaluate(src_w, src_h, raw_rgba);
+
+                if delta.is_unchanged && *frame_seq > 0 && last_frame_seq >= *frame_seq {
+                    *skipped_static_frames += 1;
+                    return Ok(NativeCapturePacket {
+                        status: "unchanged".to_string(),
+                        frame_seq: *frame_seq,
+                        width: dst_w,
+                        height: dst_h,
+                        format: "rgba8".to_string(),
+                        dirty_ratio_bp: 0,
+                        frame_base64: None,
+                        audio_pcm_s16_le_base64,
+                        audio_frames,
+                        skipped_static_frames: *skipped_static_frames,
+                        capture_cpu_us: t0.elapsed().as_micros() as u64,
+                    });
+                }
+
+                resize_rgba_bilinear(raw_rgba, src_w, src_h, scaled_rgba, dst_w, dst_h);
+                let frame_base64 = Some(encode_base64_fast(scaled_rgba));
+                *frame_seq += 1;
+
+                Ok(NativeCapturePacket {
+                    status: "frame".to_string(),
+                    frame_seq: *frame_seq,
+                    width: dst_w,
+                    height: dst_h,
+                    format: "rgba8".to_string(),
+                    dirty_ratio_bp: delta.dirty_ratio_bp,
+                    frame_base64,
+                    audio_pcm_s16_le_base64,
+                    audio_frames,
+                    skipped_static_frames: *skipped_static_frames,
+                    capture_cpu_us: t0.elapsed().as_micros() as u64,
+                })
+            }
         }
-        let delta = frame_gate.evaluate(src_w, src_h, raw_rgba);
-
-        if delta.is_unchanged && *frame_seq > 0 && last_frame_seq >= *frame_seq {
-            *skipped_static_frames += 1;
-            return Ok(NativeCapturePacket {
-                status: "unchanged".to_string(),
-                frame_seq: *frame_seq,
-                width: *actual_width,
-                height: *actual_height,
-                format: "rgba8".to_string(),
-                dirty_ratio_bp: 0,
-                frame_base64: None,
-                audio_pcm_s16_le_base64,
-                audio_frames,
-                skipped_static_frames: *skipped_static_frames,
-                capture_cpu_us: t0.elapsed().as_micros() as u64,
-            });
-        }
-
-        let dst_w = *actual_width;
-        let dst_h = *actual_height;
-        resize_rgba_bilinear(raw_rgba, src_w, src_h, scaled_rgba, dst_w, dst_h);
-        let frame_base64 = Some(encode_base64_fast(scaled_rgba));
-        *frame_seq += 1;
-
-        Ok(NativeCapturePacket {
-            status: "frame".to_string(),
-            frame_seq: *frame_seq,
-            width: dst_w,
-            height: dst_h,
-            format: "rgba8".to_string(),
-            dirty_ratio_bp: delta.dirty_ratio_bp,
-            frame_base64,
-            audio_pcm_s16_le_base64,
-            audio_frames,
-            skipped_static_frames: *skipped_static_frames,
-            capture_cpu_us: t0.elapsed().as_micros() as u64,
-        })
     }
 
     pub fn stop_session(&self, session_id: &str) -> Result<bool, String> {
         let removed = self.sessions.lock().remove(session_id);
         if let Some(sess) = removed {
-            sess.lock().driver.stop();
+            sess.shutdown();
             Ok(true)
         } else {
             Ok(false)
@@ -1919,7 +2391,7 @@ impl NativeCaptureDaemon {
     pub fn stop_all_sessions(&self) {
         let drained: Vec<_> = self.sessions.lock().drain().map(|(_, v)| v).collect();
         for sess in drained {
-            sess.lock().driver.stop();
+            sess.shutdown();
         }
     }
 
@@ -1931,7 +2403,7 @@ impl NativeCaptureDaemon {
         meta: NativeCaptureSetupMeta,
         audio_ring: Arc<PcmLoopbackRing>,
     ) -> Result<NativeCaptureSessionInfo, String> {
-        self.register_session(req, driver, meta, audio_ring)
+        self.register_session(req, driver, meta, audio_ring, false)
     }
 }
 
@@ -2100,6 +2572,7 @@ mod live_capture_tests {
                     width: 2560,
                     height: 1440,
                     fps: 120,
+                    capture_video: true,
                     capture_audio: true,
                     exclude_self_audio: true,
                     audio_target_pid: None,
@@ -2170,14 +2643,83 @@ mod live_capture_tests {
     }
 
     #[test]
-    fn pcm_ring_bounds_to_200ms_and_resamples_44100_to_48000() {
+    fn pcm_ring_bounds_to_1500ms_and_resamples_44100_to_48000() {
         let ring = PcmLoopbackRing::new();
-        // Push 500ms of 44.1kHz mono float audio; ring must stay bounded at <= 200ms (9600 frames).
-        let input = vec![0.5f32; 22_050];
+        // Push 2,000ms of 44.1kHz mono float audio; ring must stay bounded at <= 1,500ms (72,000 frames).
+        let input = vec![0.5f32; 88_200];
         ring.push_f32_resampled(&input, 44_100, 1);
-        let (b64, frames) = ring.drain_s16le_base64();
-        assert!(b64.is_some());
-        assert_eq!(frames, 9_600);
+        let (bytes, frames) = ring.drain_s16le_bytes();
+        assert_eq!(frames, 72_000);
+        assert_eq!(bytes.len(), 72_000 * 4);
+    }
+
+    #[test]
+    fn binary_frame_and_audio_ipc_packets_roundtrip_without_base64() {
+        let daemon = NativeCaptureDaemon::new();
+        let w = 128u32;
+        let h = 72u32;
+        let f1 = vec![0xA5u8; (w * h * 4) as usize];
+        let f2 = f1.clone();
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ring = Arc::new(PcmLoopbackRing::new());
+        let driver = Box::new(SyntheticDriver {
+            frames: vec![(w, h, f1), (w, h, f2)],
+            cursor: 0,
+            stopped: Arc::clone(&stopped),
+        });
+        let info = daemon
+            .start_session_with_driver_for_test(
+                NativeCaptureSessionRequest {
+                    target_id: "display:bin".to_string(),
+                    width: w,
+                    height: h,
+                    fps: 60,
+                    capture_video: true,
+                    capture_audio: true,
+                    exclude_self_audio: true,
+                    audio_target_pid: None,
+                    low_ram_eco_mode: false,
+                },
+                driver,
+                NativeCaptureSetupMeta {
+                    native_width: w,
+                    native_height: h,
+                    audio_active: true,
+                    audio_sample_rate: 48_000,
+                    audio_channels: 2,
+                    backend: "SyntheticBinTest".to_string(),
+                    note: "bin".to_string(),
+                    pending_permission: false,
+                },
+                Arc::clone(&ring),
+            )
+            .unwrap();
+
+        assert_eq!((info.actual_width, info.actual_height, info.target_fps), (128, 72, 60));
+
+        // Frame 1: status 3 (frame) + exact RGBA8 payload
+        let fb1 = daemon.poll_frame_binary(&info.session_id, 0).unwrap();
+        assert_eq!(fb1.len(), NT98_FRAME_BIN_HEADER_BYTES + (w * h * 4) as usize);
+        assert_eq!(u32::from_le_bytes([fb1[0], fb1[1], fb1[2], fb1[3]]), NT98_FRAME_BIN_MAGIC);
+        assert_eq!(fb1[4], 3);
+        let seq1 = u64::from_le_bytes(fb1[8..16].try_into().unwrap());
+        assert_eq!(seq1, 1);
+
+        // Frame 2 (identical): status 2 (unchanged), header-only 32 bytes!
+        let fb2 = daemon.poll_frame_binary(&info.session_id, seq1).unwrap();
+        assert_eq!(fb2.len(), NT98_FRAME_BIN_HEADER_BYTES);
+        assert_eq!(fb2[4], 2);
+
+        // Audio binary packet: status 2 (pcm) + exact 960 stereo frames (3840 bytes)
+        ring.push_stereo_i16(&vec![4096i16; 1920]);
+        let ab = daemon.poll_audio_binary(&info.session_id).unwrap();
+        assert_eq!(ab.len(), NT98_AUDIO_BIN_HEADER_BYTES + 3840);
+        assert_eq!(u32::from_le_bytes([ab[0], ab[1], ab[2], ab[3]]), NT98_AUDIO_BIN_MAGIC);
+        assert_eq!(ab[4], 2);
+        assert_eq!(u32::from_le_bytes([ab[12], ab[13], ab[14], ab[15]]), 960);
+
+        daemon.stop_session(&info.session_id).unwrap();
+        assert!(stopped.load(Ordering::Acquire));
     }
 
     #[test]

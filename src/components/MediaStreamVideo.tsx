@@ -38,7 +38,12 @@ import {
   subscribePeerAudioPrefs,
   subscribeWebAudioPumpRegistry,
 } from '../bridge/liveMediaWebAudio';
-import { deviceState, remoteMediaStreams } from '../state/consoleStore';
+import {
+  deviceState,
+  remoteMediaStreams,
+  remoteVoicePeers,
+  streamingStudioPrefs,
+} from '../state/consoleStore';
 
 export interface MediaStreamVideoProps {
   stream: MediaStream | null | undefined;
@@ -560,6 +565,23 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
 
   const fitMode = () => props.fit ?? 'contain';
 
+  const stageVideoVisualStyle = createMemo(() => {
+    const studio = streamingStudioPrefs();
+    const contrast = studio.stageContrastPct ?? 100;
+    const saturate = studio.stageSaturationPct ?? 100;
+    const sharpness = studio.stageSharpnessPct ?? 15;
+    const hdrEnabled =
+      studio.hdrMode === 'hdr10' || studio.hdrMode === 'hlg' || studio.hdrMode === 'auto';
+    // Micro-crispness contrast boost without ANY blur filter (MASTER.md strict 0-blur rule)
+    const effectiveContrast = Number((contrast + sharpness * 0.08).toFixed(1));
+    const hasFilter = Math.abs(effectiveContrast - 100) > 0.5 || Math.abs(saturate - 100) > 0.5;
+    return {
+      filter: hasFilter ? `contrast(${effectiveContrast}%) saturate(${saturate}%)` : undefined,
+      'dynamic-range-limit': hdrEnabled ? 'no-limit' : 'standard',
+      'image-rendering': sharpness >= 70 ? ('crisp-edges' as const) : undefined,
+    };
+  });
+
   return (
     <Dynamic
       component="video"
@@ -572,6 +594,7 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
         'max-height': '100%',
         'object-fit': fitMode(),
         'background-color': '#000000',
+        ...stageVideoVisualStyle(),
         ...(props.mirror ? { transform: 'scaleX(-1)' } : {}),
       }}
       autoplay
@@ -722,9 +745,23 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
     if (deafOrPeerMuted) return { deafOrPeerMuted: true, linearGain: 0 };
     const globalGain = Math.max(0, Math.min(2, (dev.outputVolumePct ?? 100) / 100));
     const peerGain = Math.max(0, Math.min(2, peerSpec.volumePct / 100));
+    let streamMixMult = 1.0;
+    if (entry()?.kind === 'screen') {
+      const studio = streamingStudioPrefs();
+      streamMixMult = Math.max(0, Math.min(2, (studio.soundshareMixVolumePct ?? 100) / 100));
+      const duckPct = Math.max(0, Math.min(80, studio.voiceDuckingPct ?? 0));
+      if (
+        duckPct > 0 &&
+        Object.values(remoteVoicePeers()).some((p) =>
+          Boolean((p as { speaking?: boolean; rmsPct?: number })?.speaking || ((p as { rmsPct?: number })?.rmsPct ?? 0) > 6),
+        )
+      ) {
+        streamMixMult *= 1 - duckPct / 100;
+      }
+    }
     return {
       deafOrPeerMuted: false,
-      linearGain: Math.max(0, Math.min(4, globalGain * peerGain)),
+      linearGain: Math.max(0, Math.min(4, globalGain * peerGain * streamMixMult)),
     };
   };
 
@@ -880,6 +917,9 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
   createEffect(() => {
     void deviceState().outputVolumePct;
     void deviceState().speakerDeafened;
+    void streamingStudioPrefs().soundshareMixVolumePct;
+    void streamingStudioPrefs().voiceDuckingPct;
+    void remoteVoicePeers();
     void peerGainSpec();
     void externallyPumped();
     void localGraphRunning();

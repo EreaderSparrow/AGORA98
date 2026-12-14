@@ -16,7 +16,6 @@ import {
 import { installOrDownloadUpdate } from '../bridge/autoUpdater';
 import { deviceManager } from '../bridge/deviceManager';
 import { identityVaultApi } from '../bridge/identityVault';
-import { canCaptureSystemAudio } from '../bridge/liveMediaWebAudio';
 import { ipcOneClickSetupLocalRelay } from '../bridge/tauriIpc';
 import { DEFAULT_WEBRTC_STUN_SERVERS } from '../bridge/webrtcPeerMesh';
 import { MediaStreamVideo } from './MediaStreamVideo';
@@ -34,7 +33,6 @@ import {
   activeMlsExporters,
   activeNotificationMuteList,
   applyLayoutPreset,
-  applyUncappedScreenShare,
   availableCameras,
   availableMics,
   availableSpeakers,
@@ -57,7 +55,6 @@ import {
   myFriendInviteUri,
   notificationPrefs,
   openSettingsModal,
-  platformMediaCaps,
   profileSetupModalOpen,
   refreshHardwareDevices,
   rehydrateStoreFromStorage,
@@ -68,7 +65,6 @@ import {
   runtimeTelemetry,
   saveUserProfile,
   scaledMinBounds,
-  screenShareConfig,
   secondDevicePairingState,
   sendSecondDeviceTransferBundle,
   setCloseToTrayPreference,
@@ -108,17 +104,15 @@ import {
   type LocalRelaySetupStatus,
   type NotificationSoundPolicy,
   type SettingsTabId,
-  type SystemAudioLoopbackMode,
   type ThemePresetId,
   type UserPresenceStatus,
-  type VideoCodecHw,
   type WorkspaceLayoutPresetId,
 } from '../types/nt98';
 import {
   NT98_AVATAR_SWATCHES,
-  NT98_SCREEN_RES_PRESETS,
   Nt98Icon,
 } from './Nt98Icons';
+import { StreamingStudioPanel } from './StreamingStudioPanel';
 
 const SETTINGS_TABS: ReadonlyArray<{
   id: SettingsTabId;
@@ -141,8 +135,8 @@ const SETTINGS_TABS: ReadonlyArray<{
   {
     id: 'screenshare',
     code: '03',
-    label: 'Screen Share',
-    tip: 'Configure screen share resolution, frame rate up to 240 FPS, hardware video encoder, and system audio.',
+    label: 'Streaming Studio',
+    tip: 'Personalize 1080p60–4K240 streaming, HDR10/HLG color, bitrate/data limits & entailments, encoder sliders, latency buffer, and 510 kbps soundshare.',
   },
   {
     id: 'appearance',
@@ -220,8 +214,6 @@ const VOICE_BITRATE_PRESETS = [
   { kbps: 256, label: '256 kbps', sub: 'High Fidelity' },
   { kbps: 510, label: '510 kbps', sub: 'Uncompressed-Grade Studio Stereo' },
 ] as const;
-
-const SCREEN_FPS_PRESETS = [30, 60, 120, 144, 240] as const;
 
 const THEME_PRESET_CARDS: ReadonlyArray<{
   id: ThemePresetId;
@@ -1326,35 +1318,6 @@ export const SettingsModal: Component = () => {
     } else {
       await startCameraTest();
     }
-  };
-
-  // --- Tab 3 Screen Share helpers ---
-  const systemAudioEnabled = createMemo(() => screenShareConfig().audio_loopback !== 'Disabled');
-
-  const resolveDefaultPlatformLoopback = (): SystemAudioLoopbackMode => {
-    const osLower = (platformMediaCaps().os_name || '').toLowerCase();
-    const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '').toLowerCase() : '';
-    const plat = typeof navigator !== 'undefined' ? (navigator.platform || '').toLowerCase() : '';
-    if (isMobileViewport() || osLower.includes('android') || ua.includes('android')) {
-      return 'AndroidAudioPlaybackCapture';
-    }
-    if (osLower.includes('mac') || ua.includes('mac') || plat.includes('mac')) {
-      return { MacOsScreenCaptureKitApp: { bundle_id: null } };
-    }
-    if (osLower.includes('linux') || osLower.includes('pipewire') || ua.includes('linux') || plat.includes('linux')) {
-      return { LinuxPipeWireNode: { node_id: null } };
-    }
-    return { WindowsWasapiProcessLoopback: { target_pid: null } };
-  };
-
-  const toggleSystemAudioShare = () => {
-    const nextLoopback: SystemAudioLoopbackMode = systemAudioEnabled()
-      ? 'Disabled'
-      : resolveDefaultPlatformLoopback();
-    void applyUncappedScreenShare({
-      ...screenShareConfig(),
-      audio_loopback: nextLoopback,
-    });
   };
 
   // --- Tab 5 Network handlers ---
@@ -3361,198 +3324,10 @@ export const SettingsModal: Component = () => {
                 </Match>
 
                 {/* ======================================================
-                    TAB 3: SCREEN SHARE
+                    TAB 3: STREAMING & BROADCAST STUDIO
                    ====================================================== */}
                 <Match when={settingsActiveTab() === 'screenshare'}>
-                  <div
-                    class="nt98-fieldset"
-                    style={{
-                      'background-color': 'var(--nt98-ui-panel, #0c0c0c)',
-                      'border-color': 'var(--nt98-ui-bevel-hi, #383838)',
-                      display: 'flex',
-                      'flex-direction': 'column',
-                      gap: '10px',
-                    }}
-                  >
-                    <div
-                      class="nt98-fieldset-title"
-                      style={{ color: 'var(--nt98-ui-text, #dedede)', margin: 0 }}
-                    >
-                      Uncapped Screen Share Quality (No Paywalls)
-                    </div>
-
-                    {/* Resolution */}
-                    <div>
-                      <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)', 'margin-bottom': '5px' }}>
-                        Capture Resolution
-                      </div>
-                      <div class="nt98-chip-row" style={mobileChipRowStyle()}>
-                        <For each={NT98_SCREEN_RES_PRESETS}>
-                          {(preset) => {
-                            const active = () =>
-                              screenShareConfig().width === preset.w &&
-                              screenShareConfig().height === preset.h;
-                            return (
-                              <button
-                                type="button"
-                                class={`win98-btn ${active() ? 'win98-btn-green is-active' : ''}`}
-                                style={mobileChipBtnStyle()}
-                                onClick={() => {
-                                  const cur = screenShareConfig();
-                                  const pixels = preset.w * preset.h;
-                                  const targetKbps =
-                                    pixels >= 3840 * 2160
-                                      ? 30000
-                                      : pixels >= 2560 * 1440
-                                        ? 20000
-                                        : pixels >= 1920 * 1080
-                                          ? 12000
-                                          : 6000;
-                                  const maxKbps =
-                                    pixels >= 3840 * 2160
-                                      ? 45000
-                                      : pixels >= 2560 * 1440
-                                        ? 35000
-                                        : pixels >= 1920 * 1080
-                                          ? 25000
-                                          : 12000;
-                                  void applyUncappedScreenShare({
-                                    ...cur,
-                                    width: preset.w,
-                                    height: preset.h,
-                                    target_bitrate_kbps: targetKbps,
-                                    max_bitrate_kbps: maxKbps,
-                                  });
-                                }}
-                                data-tip-title={`Resolution: ${preset.label}`}
-                                data-tip={`Stream your screen at ${preset.w}×${preset.h} (${preset.sub}).`}
-                              >
-                                {preset.label} ({preset.sub})
-                              </button>
-                            );
-                          }}
-                        </For>
-                      </div>
-                    </div>
-
-                    {/* Frame Rate */}
-                    <div>
-                      <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)', 'margin-bottom': '5px' }}>
-                        Frame Rate
-                      </div>
-                      <div class="nt98-chip-row" style={mobileChipRowStyle()}>
-                        <For each={SCREEN_FPS_PRESETS}>
-                          {(fps) => (
-                            <button
-                              type="button"
-                              class={`win98-btn ${screenShareConfig().fps === fps ? 'win98-btn-green is-active' : ''}`}
-                              style={mobileChipBtnStyle()}
-                              onClick={() =>
-                                void applyUncappedScreenShare({
-                                  ...screenShareConfig(),
-                                  fps,
-                                  uncapped_vrr: false,
-                                })
-                              }
-                              data-tip-title={`Frame Rate: ${fps} FPS`}
-                              data-tip={`Capture and transmit screen share video at ${fps} frames per second.`}
-                            >
-                              {fps} FPS
-                            </button>
-                          )}
-                        </For>
-                      </div>
-                    </div>
-
-                    {/* Hardware Encoder */}
-                    <div>
-                      <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)', 'margin-bottom': '5px' }}>
-                        Hardware Video Encoder
-                      </div>
-                      <div class="nt98-chip-row" style={mobileChipRowStyle()}>
-                        {(
-                          [
-                            { id: 'Av1Hw', label: 'AV1 (Hardware)', tip: 'Best quality per megabit on RTX 40/50, RX 7000+, Intel Arc, and M3+.' },
-                            { id: 'HevcHw', label: 'HEVC / H.265 (Hardware)', tip: 'Broad hardware support with crisp 10-bit color and low GPU load.' },
-                            { id: 'Vp9Hw', label: 'VP9 (Hardware)', tip: 'Wide cross-platform compatibility across Linux VAAPI, macOS, and Android.' },
-                          ] as ReadonlyArray<{ id: VideoCodecHw; label: string; tip: string }>
-                        ).map((enc) => (
-                          <button
-                            type="button"
-                            class={`win98-btn ${screenShareConfig().codec === enc.id ? 'win98-btn-green is-active' : ''}`}
-                            style={mobileChipBtnStyle()}
-                            onClick={() =>
-                              void applyUncappedScreenShare({
-                                ...screenShareConfig(),
-                                codec: enc.id,
-                              })
-                            }
-                            data-tip-title={`Encoder: ${enc.label}`}
-                            data-tip={enc.tip}
-                          >
-                            {enc.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    {/* Bitrate Slider */}
-                    <div class="nt98-slider-row" style={mobileSliderRowStyle()}>
-                      <span style={{ color: 'var(--nt98-ui-text, #dedede)' }}>Video Bitrate:</span>
-                      <input
-                        type="range"
-                        aria-label="Screen Share Video Bitrate"
-                        class="nt98-range"
-                        style={mobileRangeStyle()}
-                        min={2000}
-                        max={80000}
-                        step={1000}
-                        value={screenShareConfig().target_bitrate_kbps}
-                        onInput={(e) => {
-                          const targetKbps = Number(e.currentTarget.value);
-                          void applyUncappedScreenShare({
-                            ...screenShareConfig(),
-                            target_bitrate_kbps: targetKbps,
-                            max_bitrate_kbps: Math.max(targetKbps, Math.round(targetKbps * 1.35)),
-                          });
-                        }}
-                        data-tip-title="Screen Share Bitrate"
-                        data-tip="Set target video bandwidth (higher Mbps preserves razor-sharp game detail and fine text)."
-                      />
-                      <strong style={{ 'text-align': 'right', color: 'var(--nt98-ui-text, #dedede)' }}>
-                        {(screenShareConfig().target_bitrate_kbps / 1000).toFixed(1)} Mbps
-                      </strong>
-                    </div>
-
-                    {/* System / Game Audio Toggle */}
-                    <div
-                      style={{
-                        display: 'flex',
-                        'flex-direction': isMobileViewport() ? 'column' : 'row',
-                        'align-items': isMobileViewport() ? 'stretch' : 'center',
-                        gap: MOBILE_TOUCH_GAP,
-                        'flex-wrap': 'wrap',
-                        'padding-top': '4px',
-                      }}
-                    >
-                      <button
-                        type="button"
-                        class={`win98-btn ${systemAudioEnabled() ? 'win98-btn-green is-active' : ''}`}
-                        aria-pressed={systemAudioEnabled()}
-                        style={mobileActionBtnStyle()}
-                        onClick={toggleSystemAudioShare}
-                        data-tip-title="Share System / Game Audio"
-                        data-tip="Include desktop or per-app game sound alongside your screen share video."
-                      >
-                        Share System/Game Audio: {systemAudioEnabled() ? 'ON' : 'OFF'}
-                      </button>
-                      <Show when={!canCaptureSystemAudio()}>
-                        <span style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted, #8a8a8a)' }}>
-                          System audio capture via display picker is unavailable on this OS WebView (video-only screen share).
-                        </span>
-                      </Show>
-                    </div>
-                  </div>
+                  <StreamingStudioPanel />
                 </Match>
 
                 {/* ======================================================

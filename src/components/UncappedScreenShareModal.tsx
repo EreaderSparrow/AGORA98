@@ -10,8 +10,11 @@ import {
 } from 'solid-js';
 import { canCaptureSystemAudio } from '../bridge/liveMediaWebAudio';
 import {
+  BUILT_IN_STREAMING_PROFILES,
+  applyStreamingStudioPreset,
   applyUncappedScreenShare,
   callActive,
+  computeStreamingLimitImpact,
   hasCompletedProfileSetup,
   isMobileViewport,
   liveScreenStats,
@@ -23,6 +26,7 @@ import {
   setScreenShareModalOpen,
   startLiveUncappedScreenShare,
   stopUncappedScreenShare,
+  streamingStudioPrefs,
 } from '../state/consoleStore';
 import type { SystemAudioLoopbackMode, UncappedScreenShareConfig } from '../types/nt98';
 import { NT98_SCREEN_RES_PRESETS, Nt98Icon } from './Nt98Icons';
@@ -59,9 +63,9 @@ const CAPTURE_BACKEND_OPTIONS: ReadonlyArray<{
   id: CaptureBackendMode;
   label: string;
 }> = [
-  { id: 'auto', label: 'Auto (Native OS Daemon + Perceptual Bandwidth Saver)' },
+  { id: 'auto', label: 'Auto (Hybrid Zero-Copy GPU Video + Native Isolated Stereo Audio)' },
   { id: 'native_daemon', label: 'Native OS Window / Display + App Audio Daemon' },
-  { id: 'webview_display_media', label: 'WebView OS Picker (getDisplayMedia)' },
+  { id: 'webview_display_media', label: 'WebView OS Picker Only (getDisplayMedia)' },
 ];
 
 async function fetchNativeCaptureTargets(): Promise<NativeCaptureTargetOption[]> {
@@ -418,6 +422,75 @@ export const UncappedScreenShareModal: Component = () => {
               gap: '10px',
             }}
           >
+            {/* 0. Quick Broadcast Profiles + Open Full Streaming Studio */}
+            <div class="nt98-fieldset">
+              <div
+                style={{
+                  display: 'flex',
+                  'align-items': 'center',
+                  'justify-content': 'space-between',
+                  gap: '8px',
+                  'flex-wrap': 'wrap',
+                  'margin-bottom': '6px',
+                }}
+              >
+                <div class="nt98-fieldset-title" style={{ margin: 0 }}>
+                  Broadcast Profile ({streamingStudioPrefs().hdrMode.toUpperCase()} •{' '}
+                  {computeStreamingLimitImpact(screenShareConfig(), streamingStudioPrefs()).sustainedUploadMbpsWithAudio}{' '}
+                  Mbps • ~
+                  {computeStreamingLimitImpact(screenShareConfig(), streamingStudioPrefs()).estimatedGbPerHour}{' '}
+                  GB/hr)
+                </div>
+                <button
+                  type="button"
+                  class="win98-btn"
+                  style={mobileChipBtnStyle()}
+                  onClick={() => {
+                    setScreenShareModalOpen(false);
+                    openSettingsModal('screenshare');
+                  }}
+                >
+                  <Nt98Icon name="settings" />
+                  <span>Full Streaming Studio (HDR, Limits &amp; Sliders)</span>
+                </button>
+              </div>
+              <div
+                class="nt98-chip-row"
+                style={isMobileViewport() ? { gap: 'var(--nt98-mobile-touch-gap, 8px)' } : undefined}
+              >
+                <For each={BUILT_IN_STREAMING_PROFILES}>
+                  {(prof) => (
+                    <button
+                      type="button"
+                      class={`win98-btn ${streamingStudioPrefs().activePresetId === prof.id ? 'win98-btn-green is-active' : ''}`}
+                      style={mobileChipBtnStyle()}
+                      onClick={() => {
+                        applyStreamingStudioPreset(prof.id);
+                        void applyUncappedScreenShare(buildNextScreenConfig());
+                      }}
+                    >
+                      {prof.label}
+                    </button>
+                  )}
+                </For>
+                <For each={streamingStudioPrefs().customPresets}>
+                  {(cp) => (
+                    <button
+                      type="button"
+                      class={`win98-btn ${streamingStudioPrefs().activePresetId === cp.id ? 'win98-btn-green is-active' : ''}`}
+                      style={mobileChipBtnStyle()}
+                      onClick={() => {
+                        applyStreamingStudioPreset(cp.id);
+                        void applyUncappedScreenShare(buildNextScreenConfig());
+                      }}
+                    >
+                      {cp.name}
+                    </button>
+                  )}
+                </For>
+              </div>
+            </div>
+
             {/* 1. Quick Resolution Picker */}
             <div class="nt98-fieldset">
               <div class="nt98-fieldset-title">1. Capture Resolution</div>

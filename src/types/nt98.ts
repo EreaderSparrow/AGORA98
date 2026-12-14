@@ -516,7 +516,7 @@ export interface MlsExporterPreviewSet {
 }
 
 /* 8. Phase 8–10 (v0.5.0) — Profile, Preferences, Hardware Devices, Auto-Updater & Local Relay */
-export const APP_VERSION = '0.5.5';
+export const APP_VERSION = '0.5.6';
 export const GITHUB_REPO_SLUG = 'EreaderSparrow/AGORA98';
 export const GITHUB_LATEST_RELEASE_URL = 'https://github.com/EreaderSparrow/AGORA98/releases/latest';
 
@@ -819,4 +819,74 @@ export interface IceServersResponse {
   turn_enabled: boolean;
   ttl: number;
   iceServers: RTCIceServer[];
+}
+
+/* 8. Q1 Broadcast & Streaming Studio Personalization Models */
+export type StreamingHdrMode = 'sdr' | 'hdr10' | 'hlg' | 'auto';
+export type StreamingColorGamut = 'rec709' | 'display-p3' | 'rec2020';
+export type StreamingToneMapPolicy = 'reinhard' | 'aces' | 'hable' | 'clip';
+export type StreamingRateControlMode = 'capped-vbr' | 'cbr' | 'low-latency-vbr';
+export type StreamingDegradationPolicy =
+  | 'auto'
+  | 'maintain-framerate'
+  | 'maintain-resolution'
+  | 'balanced';
+export type StreamingSvcMode = 'auto' | 'L1T3' | 'L1T2' | 'off';
+export type StreamingContentHint = 'auto' | 'motion' | 'detail' | 'text';
+
+export interface StreamingCustomPreset {
+  id: string;
+  name: string;
+  createdAtMs: number;
+  screenConfig: UncappedScreenShareConfig;
+  studio: Omit<StreamingStudioPreferences, 'customPresets' | 'activePresetId'>;
+}
+
+export interface StreamingStudioPreferences {
+  activePresetId: string;
+  /* HDR, Color Pipeline & Stage Post-Processing */
+  hdrMode: StreamingHdrMode;
+  colorGamut: StreamingColorGamut;
+  bitDepth: 8 | 10;
+  sdrToneMapPolicy: StreamingToneMapPolicy;
+  stageContrastPct: number;     // 50..160 (default 100)
+  stageSaturationPct: number;   // 50..180 (default 100)
+  stageSharpnessPct: number;    // 0..100 (default 20 crispness matrix, 0 blur!)
+  /* Rate Control, Bandwidth Limits & What-It-Entails Controls */
+  rateControlMode: StreamingRateControlMode;
+  minBitrateKbps: number;       // 500..50000 (default 4000 for 1080p60)
+  hardUploadCapMbps: number;    // 0 = uncapped, or 2..200 Mbps hard session ceiling
+  hourlyDataCapGb: number;      // 0 = uncapped, or 1..100 GB/hr advisory/cap
+  degradationPolicy: StreamingDegradationPolicy;
+  ecoDownscaleCapEnabled: boolean; // Opt-in 720p30 Eco hardware cap (DEFAULT FALSE — never silently butcher!)
+  preferDirectP2pOverTurn: boolean;
+  /* Encoder Micro-Tuning, Latency & Perceptual Static-Frame Saver */
+  svcMode: StreamingSvcMode;
+  contentHint: StreamingContentHint;
+  receiverPlayoutDelayMs: number; // 0..250 ms jitter buffer target (0 = ultra-low latency)
+  staticSaverEnabled: boolean;
+  staticSaverFps: number;         // 5..30 fps during motionless reading (default 10)
+  staticSaverBitratePct: number;  // 20..85 % of target bitrate when static (default 35)
+  /* Game Soundshare & Audio Mix Studio */
+  soundshareOpusBitrateKbps: number; // 64..510 kbps independent stereo soundshare bitrate
+  soundshareMixVolumePct: number;    // 0..200 % receiver playback mix gain
+  voiceDuckingPct: number;           // 0..80 % auto-duck game soundshare when peers speak
+  customPresets: StreamingCustomPreset[];
+}
+
+export interface StreamingLimitImpactSummary {
+  effectiveTargetMbps: number;
+  effectivePeakMbps: number;
+  effectiveMinMbps: number;
+  sustainedUploadMbpsWithAudio: number;
+  recommendedIspUploadMbps: number;
+  estimatedGbPerHour: number;
+  bitsPerPixel: number;
+  bppQualityTier: 'reference' | 'high' | 'balanced' | 'starved';
+  hdr10Ready: boolean;
+  hdrEntailmentNote: string;
+  congestionBehaviorNote: string;
+  hourlyCapReachedInMinutes: number | null;
+  clampedByHardUploadCap: boolean;
+  ecoCapWarning: string | null;
 }

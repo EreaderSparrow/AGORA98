@@ -1406,7 +1406,7 @@ pub mod live_capture {
     }
 
     pub struct LinuxLiveCaptureSession {
-        display: X11DisplayGuard,
+        display: Option<X11DisplayGuard>,
         audio: Option<PipeWireSubprocessAudio>,
     }
 
@@ -1417,7 +1417,10 @@ pub mod live_capture {
             _low_ram_eco_mode: bool,
             out_rgba: &mut Vec<u8>,
         ) -> Result<(u32, u32), String> {
-            capture_x11_rgba(&self.display, target_id, out_rgba)
+            let Some(ref display) = self.display else {
+                return Err("Linux session started in audio-only PipeWire loopback mode".to_string());
+            };
+            capture_x11_rgba(display, target_id, out_rgba)
         }
 
         fn stop(&mut self) {
@@ -1431,6 +1434,40 @@ pub mod live_capture {
         req: &NativeCaptureSessionRequest,
         audio_ring: Arc<PcmLoopbackRing>,
     ) -> Result<(Box<dyn OsCaptureBackendSession>, NativeCaptureSetupMeta), String> {
+        if !req.capture_video {
+            let mut audio_active = false;
+            let mut audio = None;
+            let mut note = "Linux PipeWire loopback standby".to_string();
+            if req.capture_audio {
+                match start_linux_audio_loopback(audio_ring) {
+                    Ok((proc_guard, label)) => {
+                        audio_active = true;
+                        audio = Some(proc_guard);
+                        note = format!("Linux {label} 48kHz stereo loopback active");
+                    }
+                    Err(err) => {
+                        note = format!("Linux audio loopback unavailable: {err}");
+                    }
+                }
+            }
+            return Ok((
+                Box::new(LinuxLiveCaptureSession {
+                    display: None,
+                    audio,
+                }),
+                NativeCaptureSetupMeta {
+                    native_width: req.width.max(64),
+                    native_height: req.height.max(64),
+                    audio_active,
+                    audio_sample_rate: PCM_LOOPBACK_SAMPLE_RATE,
+                    audio_channels: PCM_LOOPBACK_CHANNELS,
+                    backend: "PipeWire-Audio-Only".to_string(),
+                    note,
+                    pending_permission: false,
+                },
+            ));
+        }
+
         let display = X11DisplayGuard::open()?;
         let (native_width, native_height) = {
             let mut probe_buf = Vec::new();
@@ -1459,7 +1496,10 @@ pub mod live_capture {
         }
 
         Ok((
-            Box::new(LinuxLiveCaptureSession { display, audio }),
+            Box::new(LinuxLiveCaptureSession {
+                display: Some(display),
+                audio,
+            }),
             NativeCaptureSetupMeta {
                 native_width,
                 native_height,

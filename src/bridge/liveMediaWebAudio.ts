@@ -2939,6 +2939,8 @@ export interface ScreenStartConfig {
   nativeTargetId?: string | null;
   audioTargetPid?: number | null;
   lowRamEcoMode?: boolean;
+  hdrMode?: 'sdr' | 'hdr10' | 'hlg' | 'auto';
+  colorGamut?: 'rec709' | 'display-p3' | 'rec2020';
 }
 
 export interface ScreenEngineEvents {
@@ -2997,6 +2999,7 @@ export class ScreenShareEngine {
   private video: HTMLVideoElement | null = null;
   private canvas: HTMLCanvasElement | null = null;
   private nativeCaptureClient: NativeOsCaptureClient | null = null;
+  private hybridAudioClient: NativeOsCaptureClient | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private thumbTimer: ReturnType<typeof setInterval> | null = null;
   private loopTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3093,7 +3096,8 @@ export class ScreenShareEngine {
       this.statsTimer !== null ||
       this.thumbTimer !== null ||
       this.stream !== null ||
-      this.nativeCaptureClient !== null
+      this.nativeCaptureClient !== null ||
+      this.hybridAudioClient !== null
     ) {
       this.stop();
     }
@@ -3131,14 +3135,18 @@ export class ScreenShareEngine {
     );
     const nativeRuntimeReady = isNativeCaptureRuntimeAvailable();
 
+    // In `'auto'` mode on desktop WebViews with native `getDisplayMedia` (macOS ScreenCaptureKit, Windows DXGI,
+    // Linux PipeWire) and no pinned native window ID, prefer ZERO-COPY GPU `getDisplayMedia` for video (locked 60-240fps
+    // IOSurface/D3D11/DMA-BUF -> hardware encoder) and seamlessly attach isolated native CoreAudio/WASAPI/PipeWire stereo
+    // audio loopback underneath if the WebView surface returned video-only!
+    // Use full `NativeOsCaptureClient` (`native_daemon`) first ONLY when explicitly requested, when a specific native
+    // window/display ID was chosen, or on Android (`!hasNativeDisplayMedia`, MediaProjection + AudioPlaybackCapture).
     const shouldTryNativeDaemon =
       resolvedBackend === 'native_daemon' ||
       (!qaForceSynthetic &&
         resolvedBackend === 'auto' &&
         nativeRuntimeReady &&
-        (resolvedNativeTargetId.length > 0 ||
-          !hasNativeDisplayMedia ||
-          (wantAudio && !canWebViewCaptureSystemAudio())));
+        (resolvedNativeTargetId.length > 0 || !hasNativeDisplayMedia));
 
     if (shouldTryNativeDaemon) {
       const client = new NativeOsCaptureClient();
@@ -3207,10 +3215,16 @@ export class ScreenShareEngine {
               : 'getDisplayMedia unavailable on this platform',
           );
         }
-        const videoConstraints: MediaTrackConstraints = {
+        const wantHdr = cfg.hdrMode === 'hdr10' || cfg.hdrMode === 'hlg' || cfg.hdrMode === 'auto';
+        const videoConstraints: MediaTrackConstraints & Record<string, unknown> = {
           width: { ideal: cfg.width },
           height: { ideal: cfg.height },
           frameRate: cfg.fps >= 60 ? { ideal: cfg.fps } : { ideal: cfg.fps, max: cfg.fps },
+          ...(wantHdr
+            ? {
+                colorSpace: { ideal: cfg.colorGamut === 'rec2020' || cfg.hdrMode === 'hdr10' ? 'rec2020' : 'display-p3' },
+              }
+            : {}),
         };
         try {
           stream = await navigator.mediaDevices.getDisplayMedia({
@@ -3276,7 +3290,7 @@ export class ScreenShareEngine {
           /* OS capture surface kept native dimensions/refresh */
         }
         // Configure captured system/window audio tracks for raw stereo fullband game/music soundshare (zero AEC/NS/AGC ducking!)
-        const audioTracks = stream.getAudioTracks?.() ?? [];
+        let audioTracks = stream.getAudioTracks?.() ?? [];
         for (const aTrack of audioTracks) {
           if ('contentHint' in aTrack) {
             try {
@@ -3295,12 +3309,52 @@ export class ScreenShareEngine {
               .catch(() => undefined);
           }
         }
+
+        // Hybrid Zero-Copy GPU Video + Native Isolated Stereo Audio Loopback:
+        // On macOS WKWebView & Linux WebKitGTK, `getDisplayMedia` delivers 100% zero-copy 60-240fps GPU video
+        // (`ScreenCaptureKit -> IOSurface -> VideoToolbox`), while WebKit omits system audio tracks.
+        // Attach our audio-only `NativeOsCaptureClient` (`CoreAudio-Tap-Only` / `PipeWire-Audio-Only` / `WASAPI-Audio-Only`)
+        // so the outgoing WebRTC stream gets BOTH locked 60-240fps zero-copy GPU video AND 48kHz stereo game audio!
+        let hybridAudioNote = '';
+        if (wantAudio && audioTracks.length === 0 && nativeRuntimeReady && !qaForceSynthetic) {
+          const audioClient = new NativeOsCaptureClient();
+          try {
+            const audioRes = await audioClient.start({
+              targetId: 'audio:loopback',
+              width: cfg.width,
+              height: cfg.height,
+              fps: cfg.fps,
+              captureVideo: false,
+              captureAudio: true,
+              excludeSelfAudio: true,
+              audioTargetPid: resolvedAudioPid,
+              lowRamEcoMode: false,
+            });
+            const nativeAudioTrack = audioRes?.stream?.getAudioTracks?.()?.[0] ?? null;
+            if (audioRes && nativeAudioTrack) {
+              this.hybridAudioClient = audioClient;
+              stream.addTrack?.(nativeAudioTrack);
+              audioTracks = stream.getAudioTracks?.() ?? [nativeAudioTrack];
+              hybridAudioNote = ' + Hybrid Native Stereo Loopback';
+            } else {
+              await audioClient.stop().catch(() => undefined);
+            }
+          } catch {
+            await audioClient.stop().catch(() => undefined);
+          }
+        }
+
         t.addEventListener('ended', () => {
+          if (this.hybridAudioClient) {
+            const hc = this.hybridAudioClient;
+            this.hybridAudioClient = null;
+            void hc.stop().catch(() => undefined);
+          }
           if (!this.stopped) this.ev.onEnded();
         });
         const s = t.getSettings();
         const hasAudioTrack = audioTracks.length > 0;
-        note = `OS capture ${s.width ?? '?'}x${s.height ?? '?'} @ ${Math.round(s.frameRate ?? 0)} fps${hasAudioTrack ? ' + System Audio' : wantAudio ? ' (OS surface returned video-only)' : ''} (requested ${cfg.width}x${cfg.height} @ ${cfg.fps})`;
+        note = `OS Zero-Copy GPU ${s.width ?? '?'}x${s.height ?? '?'} @ ${Math.round(s.frameRate ?? cfg.fps)} fps${hybridAudioNote || (hasAudioTrack ? ' + System Audio' : wantAudio ? ' (OS surface returned video-only)' : '')} (requested ${cfg.width}x${cfg.height} @ ${cfg.fps})`;
         this.stream = stream;
         if (!(this.isChromiumWebRtcZeroCopyEligible() && this.isThumbFallbackDisabled())) {
           this.attachVideoCounter(stream);
@@ -3387,6 +3441,35 @@ export class ScreenShareEngine {
       } else if (liveAudioTracks.length > 0) {
         for (const aTrack of liveAudioTracks) {
           aTrack.enabled = true;
+        }
+      } else if (this.source === 'DISPLAY' && isNativeCaptureRuntimeAvailable()) {
+        const audioClient = new NativeOsCaptureClient();
+        try {
+          const audioRes = await audioClient.start({
+            targetId: 'audio:loopback',
+            width: cfg.width,
+            height: cfg.height,
+            fps: cfg.fps,
+            captureVideo: false,
+            captureAudio: true,
+            excludeSelfAudio: true,
+            audioTargetPid: cfg.audioTargetPid ?? null,
+            lowRamEcoMode: false,
+          });
+          const nativeAudioTrack = audioRes?.stream?.getAudioTracks?.()?.[0] ?? null;
+          if (audioRes && nativeAudioTrack && !this.stopped && this.stream === activeStream) {
+            this.hybridAudioClient = audioClient;
+            activeStream.addTrack?.(nativeAudioTrack);
+            (
+              this.webrtcMesh as
+                | (WebRtcRelayMeshHandle & { setLocalMediaStream?: (kind: 'screen', s: MediaStream | null) => void })
+                | null
+            )?.setLocalMediaStream?.('screen', activeStream);
+          } else {
+            await audioClient.stop().catch(() => undefined);
+          }
+        } catch {
+          await audioClient.stop().catch(() => undefined);
         }
       } else if (
         this.source === 'DISPLAY' &&
@@ -3765,6 +3848,11 @@ export class ScreenShareEngine {
       const prevClient = this.nativeCaptureClient;
       this.nativeCaptureClient = null;
       void prevClient.stop().catch(() => undefined);
+    }
+    if (this.hybridAudioClient) {
+      const prevAudio = this.hybridAudioClient;
+      this.hybridAudioClient = null;
+      void prevAudio.stop().catch(() => undefined);
     }
     this.stream?.getTracks().forEach((t) => t.stop());
     this.teardownCounterVideo();

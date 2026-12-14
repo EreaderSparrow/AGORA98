@@ -704,6 +704,20 @@ pub mod live_capture {
         fn CGImageGetDataProvider(image: CGImageRef) -> CGDataProviderRef;
         fn CGDataProviderCopyData(provider: CGDataProviderRef) -> CFDataRef;
         fn CGImageRelease(image: CGImageRef);
+        fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+        fn CGColorSpaceRelease(space: *mut c_void);
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: *mut c_void,
+            bitmap_info: u32,
+        ) -> *mut c_void;
+        fn CGContextSetInterpolationQuality(c: *mut c_void, quality: i32);
+        fn CGContextDrawImage(c: *mut c_void, rect: CGRect, image: CGImageRef);
+        fn CGContextRelease(c: *mut c_void);
         fn CGPreflightScreenCaptureAccess() -> bool;
         fn CGRequestScreenCaptureAccess() -> bool;
     }
@@ -1719,7 +1733,23 @@ pub mod live_capture {
             low_ram_eco_mode: bool,
             out_rgba: &mut Vec<u8>,
         ) -> Result<(u32, u32), String> {
-            capture_macos_target_rgba(target_id, low_ram_eco_mode, out_rgba)
+            capture_macos_target_rgba_scaled(target_id, None, low_ram_eco_mode, out_rgba)
+        }
+
+        fn capture_rgba_frame_scaled(
+            &mut self,
+            target_id: &str,
+            dst_w: u32,
+            dst_h: u32,
+            low_ram_eco_mode: bool,
+            out_rgba: &mut Vec<u8>,
+        ) -> Result<(u32, u32), String> {
+            let target_dims = if dst_w >= 64 && dst_h >= 64 {
+                Some((dst_w, dst_h))
+            } else {
+                None
+            };
+            capture_macos_target_rgba_scaled(target_id, target_dims, low_ram_eco_mode, out_rgba)
         }
 
         fn stop(&mut self) {
@@ -1727,8 +1757,9 @@ pub mod live_capture {
         }
     }
 
-    fn capture_macos_target_rgba(
+    fn capture_macos_target_rgba_scaled(
         target_id: &str,
+        target_dims: Option<(u32, u32)>,
         low_ram_eco_mode: bool,
         out_rgba: &mut Vec<u8>,
     ) -> Result<(u32, u32), String> {
@@ -1737,8 +1768,10 @@ pub mod live_capture {
                 .trim()
                 .parse()
                 .map_err(|_| format!("Invalid macOS window target id '{target_id}'"))?;
+            let use_nominal = low_ram_eco_mode
+                || target_dims.map(|(tw, th)| tw <= 1920 && th <= 1200).unwrap_or(false);
             let img_opts = K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING
-                | if low_ram_eco_mode {
+                | if use_nominal {
                     K_CG_WINDOW_IMAGE_NOMINAL_RESOLUTION
                 } else {
                     K_CG_WINDOW_IMAGE_BEST_RESOLUTION
@@ -1772,11 +1805,76 @@ pub mod live_capture {
 
         let w = unsafe { CGImageGetWidth(img_ref) };
         let h = unsafe { CGImageGetHeight(img_ref) };
+        if w == 0 || h == 0 {
+            return Err(format!("Unsupported macOS CGImage geometry {w}x{h}"));
+        }
+
+        let (dst_w, dst_h) = target_dims
+            .map(|(tw, th)| (tw.max(2) as usize, th.max(2) as usize))
+            .unwrap_or((w, h));
+
+        // Fast Path: Hardware-accelerated Quartz / Accelerate CGBitmapContext direct RGBA8 render + scale.
+        // Avoids 24–31 MB Retina CGDataProviderCopyData readback, BGRA->RGBA CPU swizzle, and Rust CPU resize!
+        let color_space = unsafe { CGColorSpaceCreateDeviceRGB() };
+        if !color_space.is_null() {
+            let needed = dst_w * dst_h * 4;
+            out_rgba.resize(needed, 255);
+            // kCGImageAlphaNoneSkipLast (5) | kCGBitmapByteOrder32Big (0x4000) = 0x4005 (RGBX in memory)
+            // Fallback: kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (0x4000) = 0x4001 (RGBA in memory)
+            let mut ctx = unsafe {
+                CGBitmapContextCreate(
+                    out_rgba.as_mut_ptr() as *mut c_void,
+                    dst_w,
+                    dst_h,
+                    8,
+                    dst_w * 4,
+                    color_space,
+                    0x4005,
+                )
+            };
+            if ctx.is_null() {
+                ctx = unsafe {
+                    CGBitmapContextCreate(
+                        out_rgba.as_mut_ptr() as *mut c_void,
+                        dst_w,
+                        dst_h,
+                        8,
+                        dst_w * 4,
+                        color_space,
+                        0x4001,
+                    )
+                };
+            }
+            unsafe { CGColorSpaceRelease(color_space) };
+
+            if !ctx.is_null() {
+                unsafe {
+                    // kCGInterpolationLow = 2 when scaling down >=1.5x for real-time 60fps; kCGInterpolationDefault = 0 otherwise
+                    let interp = if w > dst_w || h > dst_h { 2 } else { 1 };
+                    CGContextSetInterpolationQuality(ctx, interp);
+                    let rect = CGRect {
+                        origin: CGPoint { x: 0.0, y: 0.0 },
+                        size: CGSize {
+                            width: dst_w as f64,
+                            height: dst_h as f64,
+                        },
+                    };
+                    CGContextDrawImage(ctx, rect, img_ref);
+                    CGContextRelease(ctx);
+                }
+                // Ensure opaque alpha byte (0x4005 leaves X undefined on some older Quartz paths)
+                for px in out_rgba.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+                return Ok((dst_w as u32, dst_h as u32));
+            }
+        }
+
         let bpr = unsafe { CGImageGetBytesPerRow(img_ref) };
         let bpp = unsafe { CGImageGetBitsPerPixel(img_ref) };
         let bitmap_info = unsafe { CGImageGetBitmapInfo(img_ref) };
 
-        if w == 0 || h == 0 || bpp != 32 {
+        if bpp != 32 {
             return Err(format!(
                 "Unsupported macOS CGImage geometry {w}x{h} ({bpp} bpp)"
             ));
@@ -1839,6 +1937,51 @@ pub mod live_capture {
         req: &NativeCaptureSessionRequest,
         audio_ring: Arc<PcmLoopbackRing>,
     ) -> Result<(Box<dyn OsCaptureBackendSession>, NativeCaptureSetupMeta), String> {
+        let ca = probe_coreaudio();
+
+        // Hybrid Audio-Only Loopback Fast Path (`capture_video == false`):
+        // Pairs zero-copy GPU WebKit `getDisplayMedia` (ScreenCaptureKit IOSurface -> VideoToolbox)
+        // with isolated 48kHz stereo CoreAudio Process Tap without touching CGDisplayCreateImage!
+        if !req.capture_video {
+            let mut audio_active = false;
+            let mut audio_tap = None;
+            let mut note = "CoreAudio loopback standby".to_string();
+            if req.capture_audio {
+                match try_start_coreaudio_tap(
+                    audio_ring,
+                    req.audio_target_pid,
+                    req.exclude_self_audio,
+                    &ca,
+                ) {
+                    Ok(handle) => {
+                        audio_active = true;
+                        audio_tap = Some(handle);
+                        note = if let Some(p) = req.audio_target_pid {
+                            format!("CoreAudio isolated process tap active (PID {p})")
+                        } else {
+                            "CoreAudio system stereo loopback active (NT98 self-excluded)".to_string()
+                        };
+                    }
+                    Err(err) => {
+                        note = format!("CoreAudio loopback unavailable: {err}");
+                    }
+                }
+            }
+            return Ok((
+                Box::new(MacOsLiveCaptureSession { audio_tap }),
+                NativeCaptureSetupMeta {
+                    native_width: req.width.max(64),
+                    native_height: req.height.max(64),
+                    audio_active,
+                    audio_sample_rate: PCM_LOOPBACK_SAMPLE_RATE,
+                    audio_channels: PCM_LOOPBACK_CHANNELS,
+                    backend: "CoreAudio-Tap-Only".to_string(),
+                    note,
+                    pending_permission: false,
+                },
+            ));
+        }
+
         if !unsafe { CGPreflightScreenCaptureAccess() } {
             let _ = unsafe { CGRequestScreenCaptureAccess() };
         }
@@ -1853,7 +1996,6 @@ pub mod live_capture {
             None => (1920, 1080, None),
         };
 
-        let ca = probe_coreaudio();
         let mut audio_active = false;
         let mut audio_tap = None;
         let mut note = if let Some(dev) = &ca.default_output_name {

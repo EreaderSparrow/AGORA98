@@ -2727,6 +2727,33 @@ class MainActivity : TauriActivity() {
     }.toString()
   }
 
+  /**
+   * Lock-free 20ms independent audio-only drain for Android `AudioPlaybackCapture` so stereo 48kHz
+   * game/app audio never waits on `ImageReader` RGBA Base64 video frame serialization.
+   */
+  internal fun pollNativeScreenAudioOnlyPacketInternal(): String {
+    if (!nativeScreenCaptureActive) {
+      val status = if (pendingScreenCaptureRequest != null) "pending_permission" else "stopped"
+      return JSONObject().apply {
+        put("status", status)
+        put("audioPcmS16LeBase64", JSONObject.NULL)
+        put("audioFrames", 0)
+      }.toString()
+    }
+    val pcmBytes = capturePcmRing.drain()
+    val audioFrames = pcmBytes.size / 4
+    val audioB64: Any = if (pcmBytes.isNotEmpty()) {
+      Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
+    } else {
+      JSONObject.NULL
+    }
+    return JSONObject().apply {
+      put("status", if (audioFrames > 0) "pcm" else "empty")
+      put("audioPcmS16LeBase64", audioB64)
+      put("audioFrames", audioFrames)
+    }.toString()
+  }
+
   internal fun stopNativeScreenAudioCaptureInternal(
     notifyWebView: Boolean = true,
     reason: String = "stopped"
@@ -2853,14 +2880,15 @@ class MainActivity : TauriActivity() {
 
     val logicalCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
     val isLowRamDevice = runCatching { am?.isLowRamDevice == true }.getOrDefault(false)
-    val recommendedEcoMode = isLowRamDevice || totalRamMb <= 8600L || logicalCores <= 4
+    // On Android smartphones, 6-8 GB RAM is mainstream flagship/midrange silicon capable of 1080p60+
+    // hardware MediaCodec decode; reserve Eco Mode recommendation for <= 4.2 GB RAM or <= 4 cores.
+    val recommendedEcoMode = isLowRamDevice || totalRamMb <= 4200L || logicalCores <= 4
     val maxRecommendedDecodeFps = when {
-      isLowRamDevice || totalRamMb <= 4096L || logicalCores <= 2 -> 24
-      recommendedEcoMode -> 30
+      isLowRamDevice || totalRamMb <= 3072L || logicalCores <= 2 -> 30
       else -> 60
     }
     val chatDomWindowSize = when {
-      isLowRamDevice || totalRamMb <= 4096L -> 50
+      isLowRamDevice || totalRamMb <= 4200L -> 60
       recommendedEcoMode -> 80
       else -> 120
     }
@@ -3060,6 +3088,11 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun pollNativeScreenAudioPacket(lastFrameSeq: Long): String =
       activity.pollNativeScreenAudioPacketInternal(lastFrameSeq)
+
+    @Keep
+    @JavascriptInterface
+    fun pollNativeScreenAudioOnlyPacket(): String =
+      activity.pollNativeScreenAudioOnlyPacketInternal()
 
     @Keep
     @JavascriptInterface
@@ -3280,8 +3313,8 @@ class MainActivity : TauriActivity() {
     private const val PENDING_INSTALL_DEBOUNCE_MS = 500L
     private const val CAPTURE_AUDIO_SAMPLE_RATE = 48_000
     private const val CAPTURE_AUDIO_CHANNELS = 2
-    // 200ms bounded stereo 16-bit PCM ring buffer: 48,000 * 0.200 * 2ch * 2bytes = 38,400 bytes
-    private const val CAPTURE_AUDIO_RING_BYTES = (CAPTURE_AUDIO_SAMPLE_RATE * CAPTURE_AUDIO_CHANNELS * 2) / 5
+    // 1,500ms bounded stereo 16-bit PCM ring buffer: 48,000 * 1.500 * 2ch * 2bytes = 288,000 bytes
+    private const val CAPTURE_AUDIO_RING_BYTES = (CAPTURE_AUDIO_SAMPLE_RATE * CAPTURE_AUDIO_CHANNELS * 2 * 3) / 2
     // 20ms stereo 16-bit read chunk: 960 stereo frames = 3,840 bytes
     private const val CAPTURE_AUDIO_CHUNK_BYTES = (CAPTURE_AUDIO_SAMPLE_RATE / 50) * CAPTURE_AUDIO_CHANNELS * 2
     private const val CAPTURE_TILE_SIZE = 64

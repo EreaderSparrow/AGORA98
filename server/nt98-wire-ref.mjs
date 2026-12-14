@@ -194,6 +194,570 @@ export class RatchetTreeSim {
   }
 }
 
+// ─────── RFC 9420 Wire TreeKEM + RFC 9180 X25519 HPKE Reference ───────
+const X25519_PKCS8_DER_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex');
+const X25519_SPKI_DER_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
+const ED25519_PKCS8_DER_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+const ED25519_SPKI_DER_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+const HPKE_VER_BUF = Buffer.from('HPKE-v1', 'utf8');
+const KEM_SUITE_X25519 = Buffer.from([0x4b, 0x45, 0x4d, 0x00, 0x20]);
+const HPKE_SUITE_X25519_AES128GCM = Buffer.from([0x48, 0x50, 0x4b, 0x45, 0x00, 0x20, 0x00, 0x01, 0x00, 0x01]);
+
+const be16 = (n) => { const b = Buffer.alloc(2); b.writeUInt16BE(Number(n) & 0xffff); return b; };
+const b64uEnc = (buf) => Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const b64uDec = (str) => {
+  const s = String(str ?? '').trim().replace(/-/g, '+').replace(/_/g, '/');
+  return Buffer.from(s + '='.repeat((4 - (s.length % 4)) % 4), 'base64');
+};
+const cleanRefHandle = (h) => String(h ?? '').trim().toLowerCase().replace(/^@+/, '').replace(/[^a-z0-9._-]/g, '').slice(0, 48);
+const isZeroBuf = (b) => { let acc = 0; for (let i = 0; i < b.length; i++) acc |= b[i]; return acc === 0; };
+
+function hkdfExtractRef(salt, ikm) {
+  const key = salt && salt.length > 0 ? Buffer.from(salt) : Buffer.alloc(32, 0);
+  return createHmac('sha256', key).update(ikm).digest();
+}
+function hkdfExpandRef(prk, info, len) {
+  const out = Buffer.alloc(len);
+  let prev = Buffer.alloc(0);
+  let off = 0;
+  let ctr = 1;
+  while (off < len) {
+    prev = createHmac('sha256', prk).update(Buffer.concat([prev, info, Buffer.from([ctr])])).digest();
+    const take = Math.min(prev.length, len - off);
+    prev.copy(out, off, 0, take);
+    off += take;
+    ctr += 1;
+  }
+  return out;
+}
+function hpkeLabeledExtractRef(salt, suiteId, label, ikm) {
+  return hkdfExtractRef(salt, Buffer.concat([HPKE_VER_BUF, suiteId, Buffer.from(label, 'utf8'), Buffer.from(ikm)]));
+}
+function hpkeLabeledExpandRef(prk, suiteId, label, info, len) {
+  return hkdfExpandRef(prk, Buffer.concat([be16(len), HPKE_VER_BUF, suiteId, Buffer.from(label, 'utf8'), Buffer.from(info)]), len);
+}
+function x25519PrivObj(raw32) {
+  return crypto.createPrivateKey({ key: Buffer.concat([X25519_PKCS8_DER_PREFIX, Buffer.from(raw32)]), format: 'der', type: 'pkcs8' });
+}
+function x25519PubObj(raw32) {
+  return crypto.createPublicKey({ key: Buffer.concat([X25519_SPKI_DER_PREFIX, Buffer.from(raw32)]), format: 'der', type: 'spki' });
+}
+export function x25519PubFromPrivRef(priv32) {
+  const spki = crypto.createPublicKey(x25519PrivObj(priv32)).export({ format: 'der', type: 'spki' });
+  return Buffer.from(spki.subarray(spki.length - 32));
+}
+export function hpkeDeriveKeyPairRef(ikm) {
+  const dkpPrk = hpkeLabeledExtractRef(Buffer.alloc(0), KEM_SUITE_X25519, 'dkp_prk', ikm);
+  const priv = hpkeLabeledExpandRef(dkpPrk, KEM_SUITE_X25519, 'sk', Buffer.alloc(0), 32);
+  const pub = x25519PubFromPrivRef(priv);
+  if (isZeroBuf(pub)) throw new Error('Low-order X25519 HPKE public key');
+  return { priv, pub };
+}
+function hpkeKeyScheduleBaseRef(sharedSecret, info) {
+  const pskIdHash = hpkeLabeledExtractRef(Buffer.alloc(0), HPKE_SUITE_X25519_AES128GCM, 'psk_id_hash', Buffer.alloc(0));
+  const infoHash = hpkeLabeledExtractRef(Buffer.alloc(0), HPKE_SUITE_X25519_AES128GCM, 'info_hash', info);
+  const ctx = Buffer.concat([Buffer.from([0x00]), pskIdHash, infoHash]);
+  const secret = hpkeLabeledExtractRef(sharedSecret, HPKE_SUITE_X25519_AES128GCM, 'secret', Buffer.alloc(0));
+  return {
+    key: hpkeLabeledExpandRef(secret, HPKE_SUITE_X25519_AES128GCM, 'key', ctx, 16),
+    baseNonce: hpkeLabeledExpandRef(secret, HPKE_SUITE_X25519_AES128GCM, 'base_nonce', ctx, 12),
+  };
+}
+export function hpkeSealBaseRef(recipientPub32, info, aad, plaintext) {
+  if (recipientPub32.length !== 32 || isZeroBuf(recipientPub32)) throw new Error('Invalid HPKE recipient pub');
+  const { priv: skE, pub: enc } = hpkeDeriveKeyPairRef(randomBytes(32));
+  const dh = crypto.diffieHellman({ privateKey: x25519PrivObj(skE), publicKey: x25519PubObj(recipientPub32) });
+  if (isZeroBuf(dh)) throw new Error('Low-order X25519 DH');
+  const eaePrk = hpkeLabeledExtractRef(Buffer.alloc(0), KEM_SUITE_X25519, 'eae_prk', dh);
+  const shared = hpkeLabeledExpandRef(eaePrk, KEM_SUITE_X25519, 'shared_secret', Buffer.concat([enc, Buffer.from(recipientPub32)]), 32);
+  const { key, baseNonce } = hpkeKeyScheduleBaseRef(shared, info);
+  const c = createCipheriv('aes-128-gcm', key, baseNonce, { authTagLength: 16 });
+  c.setAAD(Buffer.from(aad));
+  const ciphertext = Buffer.concat([c.update(Buffer.from(plaintext)), c.final(), c.getAuthTag()]);
+  return { enc, ciphertext };
+}
+export function hpkeOpenBaseRef(enc32, recipientPriv32, info, aad, ciphertext) {
+  if (enc32.length !== 32 || recipientPriv32.length !== 32 || isZeroBuf(enc32)) throw new Error('Invalid HPKE inputs');
+  const pkR = x25519PubFromPrivRef(recipientPriv32);
+  const dh = crypto.diffieHellman({ privateKey: x25519PrivObj(recipientPriv32), publicKey: x25519PubObj(enc32) });
+  if (isZeroBuf(dh)) throw new Error('Low-order X25519 DH');
+  const eaePrk = hpkeLabeledExtractRef(Buffer.alloc(0), KEM_SUITE_X25519, 'eae_prk', dh);
+  const shared = hpkeLabeledExpandRef(eaePrk, KEM_SUITE_X25519, 'shared_secret', Buffer.concat([Buffer.from(enc32), pkR]), 32);
+  const { key, baseNonce } = hpkeKeyScheduleBaseRef(shared, info);
+  const ctBuf = Buffer.from(ciphertext);
+  if (ctBuf.length < 16) throw new Error('HPKE ciphertext truncated');
+  const d = createDecipheriv('aes-128-gcm', key, baseNonce, { authTagLength: 16 });
+  d.setAAD(Buffer.from(aad));
+  d.setAuthTag(ctBuf.subarray(ctBuf.length - 16));
+  return Buffer.concat([d.update(ctBuf.subarray(0, ctBuf.length - 16)), d.final()]);
+}
+
+/** RFC 9420 §4.1.1 resolution over `{ kind: 'leaf' | 'parent', ... } | null` array tree. */
+export function resolveTreeNode(nodes, leafCount, x) {
+  const n = nodes[x] ?? null;
+  if ((x & 1) === 0) return n && n.kind === 'leaf' ? [x] : [];
+  if (!n || n.kind !== 'parent') {
+    return [...resolveTreeNode(nodes, leafCount, treeLeft(x)), ...resolveTreeNode(nodes, leafCount, treeRight(x, leafCount))];
+  }
+  const out = [x];
+  for (const l of n.unmergedLeaves ?? []) {
+    if (nodes[2 * l]?.kind === 'leaf') out.push(2 * l);
+  }
+  return out;
+}
+
+/** RFC 9420 §12.1.3 Remove blanking: blanks leaf `2*removedLeaf`, its direct path, and unmerged entries. */
+export function blankLeafAndDirectPath(nodes, leafCount, removedLeaf) {
+  nodes[2 * removedLeaf] = null;
+  for (const anc of directPath(removedLeaf, leafCount)) nodes[anc] = null;
+  for (const n of nodes) {
+    if (n && n.kind === 'parent' && Array.isArray(n.unmergedLeaves)) {
+      n.unmergedLeaves = n.unmergedLeaves.filter((l) => l !== removedLeaf);
+    }
+  }
+}
+
+function mlsExpandWithLabelRef(secretPrk, label, context, len) {
+  const full = Buffer.from(`MLS 1.0 ${label}`, 'utf8');
+  return hkdfExpandRef(secretPrk, Buffer.concat([be16(len), Buffer.from([full.length]), full, be16(context.length), Buffer.from(context)]), len);
+}
+const mlsDeriveSecretRef = (secretPrk, label) => mlsExpandWithLabelRef(secretPrk, label, Buffer.alloc(0), 32);
+
+function kpTranscriptRef(kp) {
+  return Buffer.from(`nt98-treekem-kp-v1|${cleanRefHandle(kp.handle)}|${String(kp.ed25519PubHex).toLowerCase()}|${kp.initHpkePubB64Url}|${kp.leafHpkePubB64Url}|${Number(kp.issuedAtMs) || 0}`, 'utf8');
+}
+export function generateRefTreeKemIdentity(handle) {
+  const clean = cleanRefHandle(handle);
+  const edSeed = randomBytes(32);
+  const edPriv = crypto.createPrivateKey({ key: Buffer.concat([ED25519_PKCS8_DER_PREFIX, edSeed]), format: 'der', type: 'pkcs8' });
+  const spki = crypto.createPublicKey(edPriv).export({ format: 'der', type: 'spki' });
+  const ed25519PubHex = Buffer.from(spki.subarray(spki.length - 32)).toString('hex');
+  const initPair = hpkeDeriveKeyPairRef(randomBytes(32));
+  const leafPair = hpkeDeriveKeyPairRef(randomBytes(32));
+  const issuedAtMs = Date.now();
+  const unsignedKp = {
+    version: 'nt98-treekem-kp-v1',
+    handle: clean,
+    ed25519PubHex,
+    initHpkePubB64Url: b64uEnc(initPair.pub),
+    leafHpkePubB64Url: b64uEnc(leafPair.pub),
+    issuedAtMs,
+  };
+  const sigHex = crypto.sign(null, kpTranscriptRef(unsignedKp), edPriv).toString('hex');
+  return {
+    edPriv,
+    signHex: (msg) => crypto.sign(null, Buffer.from(msg), edPriv).toString('hex'),
+    keyPackage: { ...unsignedKp, sigHex },
+    keyMaterial: {
+      handle: clean,
+      ed25519PubHex,
+      initHpkePubB64Url: unsignedKp.initHpkePubB64Url,
+      initHpkePrivB64Url: b64uEnc(initPair.priv),
+      leafHpkePubB64Url: unsignedKp.leafHpkePubB64Url,
+      leafHpkePrivB64Url: b64uEnc(leafPair.priv),
+      issuedAtMs,
+    },
+  };
+}
+export function verifyRefTreeKemKeyPackage(kp) {
+  try {
+    if (!kp || kp.version !== 'nt98-treekem-kp-v1') return false;
+    const initPub = b64uDec(kp.initHpkePubB64Url);
+    const leafPub = b64uDec(kp.leafHpkePubB64Url);
+    if (initPub.length !== 32 || leafPub.length !== 32 || isZeroBuf(initPub) || isZeroBuf(leafPub) || timingSafeEqual(initPub, leafPub)) return false;
+    const edPub = crypto.createPublicKey({ key: Buffer.concat([ED25519_SPKI_DER_PREFIX, Buffer.from(kp.ed25519PubHex, 'hex')]), format: 'der', type: 'spki' });
+    return crypto.verify(null, kpTranscriptRef(kp), edPub, Buffer.from(kp.sigHex, 'hex'));
+  } catch { return false; }
+}
+
+function cloneNodesRef(nodes) {
+  return nodes.map((n) => (!n ? null : n.kind === 'leaf' ? { ...n } : { ...n, unmergedLeaves: [...(n.unmergedLeaves ?? [])] }));
+}
+function computeTreeHashRef(leafCount, nodes) {
+  const parts = [Buffer.from('NT98-TREEKEM-RATCHET-TREE-V1', 'utf8'), be32(leafCount)];
+  const w = nodeWidth(leafCount);
+  for (let i = 0; i < w; i++) {
+    const n = nodes[i] ?? null;
+    parts.push(be32(i));
+    if (!n) parts.push(Buffer.from([0]));
+    else if (n.kind === 'leaf') {
+      const hb = Buffer.from(n.handle, 'utf8');
+      parts.push(Buffer.from([1]), be32(n.leafIndex), be16(hb.length), hb, Buffer.from(n.ed25519PubHex, 'hex'), b64uDec(n.hpkePubB64Url));
+    } else {
+      parts.push(Buffer.from([2]), b64uDec(n.hpkePubB64Url), be32(n.unmergedLeaves.length), ...n.unmergedLeaves.map((l) => be32(l)));
+    }
+  }
+  return sha256(...parts);
+}
+function groupContextBytesRef(groupId, epoch, treeHash, confirmedTranscriptHash) {
+  const gid = Buffer.from(groupId, 'utf8');
+  return Buffer.concat([Buffer.from('NT98-TREEKEM-GROUP-CONTEXT-V1', 'utf8'), be16(0x0001), be16(gid.length), gid, be64(epoch), treeHash, confirmedTranscriptHash]);
+}
+function proposalsDigestRef(proposals) {
+  const parts = [Buffer.from('NT98-TREEKEM-PROPOSALS-V1', 'utf8'), be32(proposals.length)];
+  for (const p of proposals) {
+    if (p.kind === 'update') parts.push(Buffer.from([1]));
+    else if (p.kind === 'remove') {
+      const hb = Buffer.from(cleanRefHandle(p.removedHandle), 'utf8');
+      parts.push(Buffer.from([2]), be32(p.removedLeafIndex ?? 0xffffffff), be16(hb.length), hb);
+    } else {
+      parts.push(Buffer.from([3]), be32(p.leafIndex ?? 0xffffffff), kpTranscriptRef(p.keyPackage), Buffer.from(p.keyPackage.sigHex, 'hex'));
+    }
+  }
+  return sha256(...parts);
+}
+function confirmedTranscriptRef(prevHash, groupId, targetEpoch, committerLeafIndex, proposals, newLeafPubB64, updatePathPubs) {
+  const gid = Buffer.from(groupId, 'utf8');
+  const up = [be32(updatePathPubs.length)];
+  for (const u of updatePathPubs) up.push(be32(u.parentNodeIndex), b64uDec(u.hpkePubB64Url));
+  return sha256(
+    Buffer.from('NT98-TREEKEM-TRANSCRIPT-V1', 'utf8'), prevHash, be16(gid.length), gid, be64(targetEpoch),
+    be32(committerLeafIndex), proposalsDigestRef(proposals), b64uDec(newLeafPubB64), ...up,
+  );
+}
+function deriveScheduleFromJoinerRef(joinerSecret, gcHash, ctHash) {
+  const epochSec = mlsExpandWithLabelRef(joinerSecret, 'epoch', gcHash, 32);
+  const epochRootSecret = mlsDeriveSecretRef(epochSec, 'exporter');
+  const confirmKey = mlsDeriveSecretRef(epochSec, 'confirm');
+  const nextInitSecret = mlsDeriveSecretRef(epochSec, 'init');
+  const confirmationTag = createHmac('sha256', confirmKey).update(ctHash).digest();
+  return { joinerSecret, epochRootSecret, nextInitSecret, confirmationTag };
+}
+function commitSigTranscriptRef(b) {
+  const upParts = [be32(b.updatePath.length)];
+  for (const n of b.updatePath) {
+    upParts.push(be32(n.parentNodeIndex), be32(n.copathNodeIndex), b64uDec(n.hpkePubB64Url), be32(n.encryptedPathSecrets.length));
+    for (const ct of n.encryptedPathSecrets) upParts.push(be32(ct.targetNodeIndex), b64uDec(ct.hpkeEncB64Url), b64uDec(ct.ciphertextB64Url));
+  }
+  return Buffer.concat([
+    Buffer.from('nt98-treekem-commit-sig-v1|', 'utf8'), Buffer.from(b.groupId, 'utf8'), be64(b.prevEpoch), be64(b.epoch),
+    be32(b.committerLeafIndex), Buffer.from(cleanRefHandle(b.committerHandle), 'utf8'), Buffer.from(b.committerEd25519PubHex, 'hex'),
+    proposalsDigestRef(b.proposals), b64uDec(b.newCommitterLeafHpkePubB64Url), sha256(...upParts), be32(b.leafCount),
+    Buffer.from(b.treeHashHex, 'hex'), Buffer.from(b.confirmedTranscriptHashHex, 'hex'),
+    Buffer.from(b.groupContextHashHex, 'hex'), Buffer.from(b.confirmationTagHex, 'hex'), be64(b.issuedAtMs),
+  ]);
+}
+function welcomeSigTranscriptRef(w) {
+  return Buffer.concat([
+    Buffer.from('nt98-treekem-welcome-sig-v1|', 'utf8'), Buffer.from(w.groupId, 'utf8'), be64(w.epoch),
+    Buffer.from(cleanRefHandle(w.recipientHandle), 'utf8'), be32(w.recipientLeafIndex), Buffer.from(w.recipientEd25519PubHex, 'hex'),
+    b64uDec(w.recipientInitHpkePubB64Url), be32(w.committerLeafIndex), Buffer.from(cleanRefHandle(w.committerHandle), 'utf8'),
+    Buffer.from(w.committerEd25519PubHex, 'hex'), b64uDec(w.hpkeEncB64Url), b64uDec(w.encryptedGroupSecretsB64Url),
+    be32(w.leafCount), Buffer.from(w.treeHashHex, 'hex'), Buffer.from(w.confirmedTranscriptHashHex, 'hex'),
+    Buffer.from(w.groupContextHashHex, 'hex'), Buffer.from(w.confirmationTagHex, 'hex'), be64(w.issuedAtMs),
+  ]);
+}
+function applyProposalsRef(baseNodes, baseLeafCount, committerLeafIndex, proposals) {
+  const nodes = cloneNodesRef(baseNodes);
+  let leafCount = baseLeafCount;
+  while (nodes.length < nodeWidth(leafCount)) nodes.push(null);
+  const normalizedProposals = [];
+  const addedMembers = [];
+  const removedLeafIndices = new Set();
+  for (const p of proposals.filter((x) => x.kind === 'update')) normalizedProposals.push({ kind: p.kind });
+  for (const rem of proposals.filter((x) => x.kind === 'remove')) {
+    const h = cleanRefHandle(rem.removedHandle);
+    let idx = typeof rem.removedLeafIndex === 'number' ? rem.removedLeafIndex : -1;
+    if (idx < 0) {
+      for (let l = 0; l < leafCount; l++) if (nodes[2 * l]?.kind === 'leaf' && cleanRefHandle(nodes[2 * l].handle) === h) { idx = l; break; }
+    }
+    if (idx < 0 || idx >= leafCount || !nodes[2 * idx] || idx === committerLeafIndex) throw new Error('Invalid Remove proposal');
+    const evictedHandle = nodes[2 * idx].handle;
+    blankLeafAndDirectPath(nodes, leafCount, idx);
+    removedLeafIndices.add(idx);
+    normalizedProposals.push({ kind: 'remove', removedLeafIndex: idx, removedHandle: evictedHandle });
+  }
+  for (const add of proposals.filter((x) => x.kind === 'add')) {
+    if (!verifyRefTreeKemKeyPackage(add.keyPackage)) throw new Error('Invalid Add KeyPackage');
+    const h = cleanRefHandle(add.keyPackage.handle);
+    const ed = add.keyPackage.ed25519PubHex.toLowerCase();
+    for (let l = 0; l < leafCount; l++) {
+      if (nodes[2 * l]?.kind === 'leaf' && cleanRefHandle(nodes[2 * l].handle) === h) {
+        if (l === committerLeafIndex) throw new Error('Committer already active');
+        blankLeafAndDirectPath(nodes, leafCount, l);
+        removedLeafIndices.add(l);
+      }
+    }
+    let idx = typeof add.leafIndex === 'number' ? add.leafIndex : -1;
+    if (idx >= 0) {
+      if (idx >= leafCount) { leafCount = idx + 1; while (nodes.length < nodeWidth(leafCount)) nodes.push(null); }
+      if (nodes[2 * idx] !== null) throw new Error('Requested leaf occupied');
+    } else {
+      for (let l = 0; l < leafCount; l++) if (nodes[2 * l] === null) { idx = l; break; }
+      if (idx < 0) { idx = leafCount++; while (nodes.length < nodeWidth(leafCount)) nodes.push(null); }
+    }
+    const kp = { ...add.keyPackage, handle: h, ed25519PubHex: ed, sigHex: add.keyPackage.sigHex.toLowerCase() };
+    nodes[2 * idx] = { kind: 'leaf', leafIndex: idx, handle: h, ed25519PubHex: ed, hpkePubB64Url: kp.leafHpkePubB64Url, kpSigHex: kp.sigHex };
+    for (const anc of directPath(idx, leafCount)) {
+      if (nodes[anc]?.kind === 'parent' && !nodes[anc].unmergedLeaves.includes(idx)) {
+        nodes[anc].unmergedLeaves.push(idx);
+        nodes[anc].unmergedLeaves.sort((a, b) => a - b);
+      }
+    }
+    addedMembers.push({ leafIndex: idx, keyPackage: kp });
+    normalizedProposals.push({ kind: 'add', leafIndex: idx, keyPackage: kp });
+  }
+  return { nodes, leafCount, normalizedProposals, addedMembers, removedLeafIndices };
+}
+
+export function initRefTreeKemGroup(groupId, creatorKp, creatorKm) {
+  if (!verifyRefTreeKemKeyPackage(creatorKp)) throw new Error('Invalid creator KeyPackage');
+  const h = cleanRefHandle(creatorKp.handle);
+  const ed = creatorKp.ed25519PubHex.toLowerCase();
+  const nodes = [{ kind: 'leaf', leafIndex: 0, handle: h, ed25519PubHex: ed, hpkePubB64Url: creatorKp.leafHpkePubB64Url, kpSigHex: creatorKp.sigHex.toLowerCase() }];
+  const treeHash = computeTreeHashRef(1, nodes);
+  const ctHash = sha256(Buffer.from('NT98-TREEKEM-GENESIS-V1|', 'utf8'), Buffer.from(groupId, 'utf8'), be64(1), treeHash);
+  const gcHash = sha256(groupContextBytesRef(groupId, 1, treeHash, ctHash));
+  const joiner = hkdfExtractRef(randomBytes(32), randomBytes(32));
+  const sched = deriveScheduleFromJoinerRef(joiner, gcHash, ctHash);
+  return {
+    epochRootSecret: sched.epochRootSecret,
+    session: {
+      version: 'nt98-treekem-session-v1', groupId, epoch: 1, localLeafIndex: 0, localHandle: h, localEd25519PubHex: ed,
+      removed: false, leafCount: 1, nodes, treeHashHex: treeHash.toString('hex'),
+      confirmedTranscriptHashHex: ctHash.toString('hex'), groupContextHashHex: gcHash.toString('hex'),
+      epochRootSecretB64Url: b64uEnc(sched.epochRootSecret), initSecretB64Url: b64uEnc(sched.nextInitSecret),
+      localNodePrivByIndex: { '0': creatorKm.leafHpkePrivB64Url },
+    },
+  };
+}
+
+export function createRefTreeKemCommit(session, proposals, committerKm, signHexFn) {
+  const committerLeafIndex = session.localLeafIndex;
+  const committerNode = session.nodes[2 * committerLeafIndex];
+  const { nodes: postNodes, leafCount, normalizedProposals, addedMembers } = applyProposalsRef(session.nodes, session.leafCount, committerLeafIndex, proposals);
+  const freshLeaf = hpkeDeriveKeyPairRef(randomBytes(32));
+  const newLeafPubB64 = b64uEnc(freshLeaf.pub);
+  postNodes[2 * committerLeafIndex] = { ...committerNode, hpkePubB64Url: newLeafPubB64 };
+  const dPath = directPath(committerLeafIndex, leafCount);
+  const cPath = copath(committerLeafIndex, leafCount);
+  for (const pIdx of dPath) postNodes[pIdx] = null;
+  const resTree = cloneNodesRef(postNodes);
+
+  const nextLocalPriv = { [String(2 * committerLeafIndex)]: b64uEnc(freshLeaf.priv) };
+  const pathSecrets = [];
+  const updatePathPubs = [];
+  let commitSecret;
+  if (dPath.length === 0) {
+    commitSecret = mlsDeriveSecretRef(randomBytes(32), 'path');
+  } else {
+    let ps = randomBytes(32);
+    for (let i = 0; i < dPath.length; i++) {
+      if (i > 0) ps = mlsDeriveSecretRef(ps, 'path');
+      pathSecrets.push(Buffer.from(ps));
+      const pair = hpkeDeriveKeyPairRef(mlsDeriveSecretRef(ps, 'node'));
+      const pubB64 = b64uEnc(pair.pub);
+      postNodes[dPath[i]] = { kind: 'parent', nodeIndex: dPath[i], hpkePubB64Url: pubB64, unmergedLeaves: [] };
+      nextLocalPriv[String(dPath[i])] = b64uEnc(pair.priv);
+      updatePathPubs.push({ parentNodeIndex: dPath[i], copathNodeIndex: cPath[i], hpkePubB64Url: pubB64 });
+    }
+    commitSecret = mlsDeriveSecretRef(pathSecrets[pathSecrets.length - 1], 'path');
+  }
+
+  const nextEpoch = session.epoch + 1;
+  const treeHash = computeTreeHashRef(leafCount, postNodes);
+  const ctHash = confirmedTranscriptRef(Buffer.from(session.confirmedTranscriptHashHex, 'hex'), session.groupId, nextEpoch, committerLeafIndex, normalizedProposals, newLeafPubB64, updatePathPubs);
+  const gcBytes = groupContextBytesRef(session.groupId, nextEpoch, treeHash, ctHash);
+  const gcHash = sha256(gcBytes);
+  const sched = deriveScheduleFromJoinerRef(hkdfExtractRef(b64uDec(session.initSecretB64Url), commitSecret), gcHash, ctHash);
+
+  const addedLeafNodeSet = new Set(addedMembers.map((m) => 2 * m.leafIndex));
+  const hpkeInfo = Buffer.concat([Buffer.from('MLS 1.0 UpdatePathNode', 'utf8'), gcBytes]);
+  const gid = Buffer.from(session.groupId, 'utf8');
+  const updatePath = [];
+  for (let i = 0; i < dPath.length; i++) {
+    const targets = resolveTreeNode(resTree, leafCount, cPath[i]).filter((t) => !addedLeafNodeSet.has(t));
+    const encryptedPathSecrets = targets.map((tIdx) => {
+      const aad = Buffer.concat([Buffer.from('nt98-treekem-upn-v1', 'utf8'), be16(gid.length), gid, be64(nextEpoch), be32(dPath[i]), be32(tIdx)]);
+      const s = hpkeSealBaseRef(b64uDec(resTree[tIdx].hpkePubB64Url), hpkeInfo, aad, pathSecrets[i]);
+      return { targetNodeIndex: tIdx, hpkeEncB64Url: b64uEnc(s.enc), ciphertextB64Url: b64uEnc(s.ciphertext) };
+    });
+    updatePath.push({ parentNodeIndex: dPath[i], copathNodeIndex: cPath[i], hpkePubB64Url: updatePathPubs[i].hpkePubB64Url, encryptedPathSecrets });
+  }
+
+  const issuedAtMs = Date.now();
+  const treeHashHex = treeHash.toString('hex');
+  const confirmedTranscriptHashHex = ctHash.toString('hex');
+  const groupContextHashHex = gcHash.toString('hex');
+  const confirmationTagHex = sched.confirmationTag.toString('hex');
+  const unsignedCommit = {
+    version: 'nt98-treekem-commit-v1', groupId: session.groupId, prevEpoch: session.epoch, epoch: nextEpoch,
+    committerLeafIndex, committerHandle: committerNode.handle, committerEd25519PubHex: committerNode.ed25519PubHex,
+    proposals: normalizedProposals, newCommitterLeafHpkePubB64Url: newLeafPubB64, updatePath, leafCount,
+    treeHashHex, confirmedTranscriptHashHex, groupContextHashHex, confirmationTagHex, issuedAtMs,
+  };
+  const commit = { ...unsignedCommit, sigHex: signHexFn(commitSigTranscriptRef(unsignedCommit)).toLowerCase() };
+
+  const welcomes = addedMembers.map((added) => {
+    const addedDSet = new Set(directPath(added.leafIndex, leafCount));
+    const lcaIdx = dPath.findIndex((p) => addedDSet.has(p));
+    const secretPayload = JSON.stringify({
+      joinerSecretB64Url: b64uEnc(sched.joinerSecret),
+      lcaNodeIndex: lcaIdx >= 0 ? dPath[lcaIdx] : null,
+      lcaPathSecretB64Url: lcaIdx >= 0 ? b64uEnc(pathSecrets[lcaIdx]) : null,
+    });
+    const wInfo = Buffer.concat([Buffer.from('MLS 1.0 Welcome', 'utf8'), gid, be64(nextEpoch), be32(added.leafIndex)]);
+    const wAad = Buffer.concat([Buffer.from('nt98-treekem-welcome-aad-v1', 'utf8'), gid, be64(nextEpoch), be32(added.leafIndex), treeHash, gcHash]);
+    const sealed = hpkeSealBaseRef(b64uDec(added.keyPackage.initHpkePubB64Url), wInfo, wAad, Buffer.from(secretPayload, 'utf8'));
+    const unsignedWelcome = {
+      version: 'nt98-treekem-welcome-v1', groupId: session.groupId, epoch: nextEpoch,
+      recipientHandle: added.keyPackage.handle, recipientLeafIndex: added.leafIndex,
+      recipientEd25519PubHex: added.keyPackage.ed25519PubHex, recipientInitHpkePubB64Url: added.keyPackage.initHpkePubB64Url,
+      committerLeafIndex, committerHandle: committerNode.handle, committerEd25519PubHex: committerNode.ed25519PubHex,
+      hpkeEncB64Url: b64uEnc(sealed.enc), encryptedGroupSecretsB64Url: b64uEnc(sealed.ciphertext),
+      leafCount, nodes: cloneNodesRef(postNodes), treeHashHex, confirmedTranscriptHashHex, groupContextHashHex, confirmationTagHex, issuedAtMs,
+    };
+    return { ...unsignedWelcome, sigHex: signHexFn(welcomeSigTranscriptRef(unsignedWelcome)).toLowerCase() };
+  });
+
+  return {
+    commit,
+    welcomes,
+    epochRootSecret: sched.epochRootSecret,
+    nextSession: {
+      version: 'nt98-treekem-session-v1', groupId: session.groupId, epoch: nextEpoch,
+      localLeafIndex: committerLeafIndex, localHandle: session.localHandle, localEd25519PubHex: session.localEd25519PubHex,
+      removed: false, leafCount, nodes: postNodes, treeHashHex, confirmedTranscriptHashHex, groupContextHashHex,
+      epochRootSecretB64Url: b64uEnc(sched.epochRootSecret), initSecretB64Url: b64uEnc(sched.nextInitSecret),
+      localNodePrivByIndex: nextLocalPriv,
+    },
+  };
+}
+
+export function applyRefTreeKemCommit(session, commit, localKm) {
+  if (commit.version !== 'nt98-treekem-commit-v1' || commit.groupId !== session.groupId) throw new Error('Commit header mismatch');
+  if (commit.prevEpoch !== session.epoch || commit.epoch !== session.epoch + 1) throw new Error('Commit epoch mismatch');
+  const committerNode = session.nodes[2 * commit.committerLeafIndex];
+  if (!committerNode || committerNode.kind !== 'leaf') throw new Error('Invalid committer leaf');
+  const edPub = crypto.createPublicKey({ key: Buffer.concat([ED25519_SPKI_DER_PREFIX, Buffer.from(committerNode.ed25519PubHex, 'hex')]), format: 'der', type: 'spki' });
+  const { sigHex, ...unsignedCommit } = commit;
+  if (!crypto.verify(null, commitSigTranscriptRef(unsignedCommit), edPub, Buffer.from(sigHex, 'hex'))) {
+    throw new Error('Commit Ed25519 signature invalid');
+  }
+  const { nodes: postNodes, leafCount, normalizedProposals, removedLeafIndices } = applyProposalsRef(session.nodes, session.leafCount, commit.committerLeafIndex, commit.proposals);
+  postNodes[2 * commit.committerLeafIndex] = { ...committerNode, hpkePubB64Url: commit.newCommitterLeafHpkePubB64Url };
+  const dPath = directPath(commit.committerLeafIndex, leafCount);
+  for (const pIdx of dPath) postNodes[pIdx] = null;
+  const resTree = cloneNodesRef(postNodes);
+  for (let i = 0; i < dPath.length; i++) {
+    postNodes[dPath[i]] = { kind: 'parent', nodeIndex: dPath[i], hpkePubB64Url: commit.updatePath[i].hpkePubB64Url, unmergedLeaves: [] };
+  }
+  const treeHash = computeTreeHashRef(leafCount, postNodes);
+  if (treeHash.toString('hex') !== commit.treeHashHex.toLowerCase()) throw new Error('Commit treeHash mismatch');
+  const ctHash = confirmedTranscriptRef(Buffer.from(session.confirmedTranscriptHashHex, 'hex'), session.groupId, commit.epoch, commit.committerLeafIndex, normalizedProposals, commit.newCommitterLeafHpkePubB64Url, commit.updatePath);
+  const gcBytes = groupContextBytesRef(session.groupId, commit.epoch, treeHash, ctHash);
+  const gcHash = sha256(gcBytes);
+  if (gcHash.toString('hex') !== commit.groupContextHashHex.toLowerCase()) throw new Error('Commit groupContextHash mismatch');
+
+  if (removedLeafIndices.has(session.localLeafIndex)) {
+    return {
+      wasRemoved: true,
+      epochRootSecret: Buffer.alloc(0),
+      nextSession: { ...session, epoch: commit.epoch, localLeafIndex: -1, removed: true, leafCount, nodes: postNodes, epochRootSecretB64Url: '', initSecretB64Url: '', localNodePrivByIndex: {} },
+    };
+  }
+
+  const myLeafNode = 2 * session.localLeafIndex;
+  const myDPath = directPath(session.localLeafIndex, leafCount);
+  const myNodes = new Set([myLeafNode, ...myDPath]);
+  const lcaStep = dPath.findIndex((p) => myNodes.has(p));
+  if (lcaStep < 0) throw new Error('No LCA found');
+
+  const hpkeInfo = Buffer.concat([Buffer.from('MLS 1.0 UpdatePathNode', 'utf8'), gcBytes]);
+  const gid = Buffer.from(session.groupId, 'utf8');
+  let lcaPs = null;
+  for (const entry of commit.updatePath[lcaStep].encryptedPathSecrets) {
+    if (!myNodes.has(entry.targetNodeIndex)) continue;
+    const privB64 = session.localNodePrivByIndex[String(entry.targetNodeIndex)] ?? (entry.targetNodeIndex === myLeafNode ? localKm.leafHpkePrivB64Url : null);
+    if (!privB64) continue;
+    const priv = b64uDec(privB64);
+    if (b64uEnc(x25519PubFromPrivRef(priv)) !== resTree[entry.targetNodeIndex]?.hpkePubB64Url) continue;
+    const aad = Buffer.concat([Buffer.from('nt98-treekem-upn-v1', 'utf8'), be16(gid.length), gid, be64(commit.epoch), be32(dPath[lcaStep]), be32(entry.targetNodeIndex)]);
+    lcaPs = hpkeOpenBaseRef(b64uDec(entry.hpkeEncB64Url), priv, hpkeInfo, aad, b64uDec(entry.ciphertextB64Url));
+    break;
+  }
+  if (!lcaPs) throw new Error('TreeKEM UpdatePath decryption failed: local node excluded');
+
+  const nextLocalPriv = {};
+  for (const nIdx of [myLeafNode, ...myDPath]) {
+    if (nIdx === dPath[lcaStep]) break;
+    const existing = session.localNodePrivByIndex[String(nIdx)] ?? (nIdx === myLeafNode ? localKm.leafHpkePrivB64Url : null);
+    if (existing && postNodes[nIdx] && b64uEnc(x25519PubFromPrivRef(b64uDec(existing))) === postNodes[nIdx].hpkePubB64Url) {
+      nextLocalPriv[String(nIdx)] = existing;
+    }
+  }
+  let curPs = lcaPs;
+  for (let i = lcaStep; i < dPath.length; i++) {
+    if (i > lcaStep) curPs = mlsDeriveSecretRef(curPs, 'path');
+    const pair = hpkeDeriveKeyPairRef(mlsDeriveSecretRef(curPs, 'node'));
+    if (b64uEnc(pair.pub) !== commit.updatePath[i].hpkePubB64Url) throw new Error('Ancestor pub mismatch');
+    nextLocalPriv[String(dPath[i])] = b64uEnc(pair.priv);
+  }
+  const commitSecret = mlsDeriveSecretRef(curPs, 'path');
+  const sched = deriveScheduleFromJoinerRef(hkdfExtractRef(b64uDec(session.initSecretB64Url), commitSecret), gcHash, ctHash);
+  if (!timingSafeEqual(sched.confirmationTag, Buffer.from(commit.confirmationTagHex, 'hex'))) {
+    throw new Error('Commit confirmationTag mismatch');
+  }
+  return {
+    wasRemoved: false,
+    epochRootSecret: sched.epochRootSecret,
+    nextSession: {
+      version: 'nt98-treekem-session-v1', groupId: session.groupId, epoch: commit.epoch,
+      localLeafIndex: session.localLeafIndex, localHandle: session.localHandle, localEd25519PubHex: session.localEd25519PubHex,
+      removed: false, leafCount, nodes: postNodes, treeHashHex: treeHash.toString('hex'),
+      confirmedTranscriptHashHex: ctHash.toString('hex'), groupContextHashHex: gcHash.toString('hex'),
+      epochRootSecretB64Url: b64uEnc(sched.epochRootSecret), initSecretB64Url: b64uEnc(sched.nextInitSecret),
+      localNodePrivByIndex: nextLocalPriv,
+    },
+  };
+}
+
+export function joinRefTreeKemWelcome(welcome, localKm) {
+  if (welcome.version !== 'nt98-treekem-welcome-v1') throw new Error('Invalid Welcome version');
+  const nodes = cloneNodesRef(welcome.nodes);
+  const treeHash = computeTreeHashRef(welcome.leafCount, nodes);
+  if (treeHash.toString('hex') !== welcome.treeHashHex.toLowerCase()) throw new Error('Welcome treeHash mismatch');
+  const committerNode = nodes[2 * welcome.committerLeafIndex];
+  const edPub = crypto.createPublicKey({ key: Buffer.concat([ED25519_SPKI_DER_PREFIX, Buffer.from(committerNode.ed25519PubHex, 'hex')]), format: 'der', type: 'spki' });
+  const { sigHex, ...unsignedWelcome } = welcome;
+  if (!crypto.verify(null, welcomeSigTranscriptRef(unsignedWelcome), edPub, Buffer.from(sigHex, 'hex'))) {
+    throw new Error('Welcome Ed25519 signature invalid');
+  }
+  const ctHash = Buffer.from(welcome.confirmedTranscriptHashHex, 'hex');
+  const gcHash = sha256(groupContextBytesRef(welcome.groupId, welcome.epoch, treeHash, ctHash));
+  const gid = Buffer.from(welcome.groupId, 'utf8');
+  const wInfo = Buffer.concat([Buffer.from('MLS 1.0 Welcome', 'utf8'), gid, be64(welcome.epoch), be32(welcome.recipientLeafIndex)]);
+  const wAad = Buffer.concat([Buffer.from('nt98-treekem-welcome-aad-v1', 'utf8'), gid, be64(welcome.epoch), be32(welcome.recipientLeafIndex), treeHash, gcHash]);
+  const pt = hpkeOpenBaseRef(b64uDec(welcome.hpkeEncB64Url), b64uDec(localKm.initHpkePrivB64Url), wInfo, wAad, b64uDec(welcome.encryptedGroupSecretsB64Url));
+  const parsed = JSON.parse(pt.toString('utf8'));
+  const localPriv = { [String(2 * welcome.recipientLeafIndex)]: localKm.leafHpkePrivB64Url };
+  if (parsed.lcaNodeIndex !== null && parsed.lcaPathSecretB64Url) {
+    const myDPath = directPath(welcome.recipientLeafIndex, welcome.leafCount);
+    const start = myDPath.indexOf(parsed.lcaNodeIndex);
+    let ps = b64uDec(parsed.lcaPathSecretB64Url);
+    for (let i = start; i < myDPath.length; i++) {
+      if (i > start) ps = mlsDeriveSecretRef(ps, 'path');
+      const pair = hpkeDeriveKeyPairRef(mlsDeriveSecretRef(ps, 'node'));
+      localPriv[String(myDPath[i])] = b64uEnc(pair.priv);
+    }
+  }
+  const sched = deriveScheduleFromJoinerRef(b64uDec(parsed.joinerSecretB64Url), gcHash, ctHash);
+  if (!timingSafeEqual(sched.confirmationTag, Buffer.from(welcome.confirmationTagHex, 'hex'))) {
+    throw new Error('Welcome confirmationTag mismatch');
+  }
+  return {
+    epochRootSecret: sched.epochRootSecret,
+    session: {
+      version: 'nt98-treekem-session-v1', groupId: welcome.groupId, epoch: welcome.epoch,
+      localLeafIndex: welcome.recipientLeafIndex, localHandle: cleanRefHandle(localKm.handle), localEd25519PubHex: localKm.ed25519PubHex.toLowerCase(),
+      removed: false, leafCount: welcome.leafCount, nodes, treeHashHex: treeHash.toString('hex'),
+      confirmedTranscriptHashHex: ctHash.toString('hex'), groupContextHashHex: gcHash.toString('hex'),
+      epochRootSecretB64Url: b64uEnc(sched.epochRootSecret), initSecretB64Url: b64uEnc(sched.nextInitSecret),
+      localNodePrivByIndex: localPriv,
+    },
+  };
+}
+
 // ───────────────────── nt98_acl_tree RBAC (0xF998) ─────────────────────
 export const Role = Object.freeze({ Member: 0, Speaker: 1, ChannelMod: 2, Admin: 3, ServerOwner: 4 });
 export const Perm = Object.freeze({
@@ -523,10 +1087,22 @@ export class Nt98LiveClient extends EventEmitter {
     Object.assign(this, { baseUrl, handle, leaf, groupRoot, epoch, channelId });
     this.nonce = randomBytes(12).toString('hex');
     this.seq = 0n; this.receiver = new DatagramReceiver();
-    this.keyCache = new Map(); this.stream = null; this.sig = crypto.generateKeyPairSync('ed25519');
+    this.keyCache = new Map(); this.epochRoots = new Map(); this.stream = null; this.sig = crypto.generateKeyPairSync('ed25519');
     this.log = [];
   }
-  keys(epoch) { let k = this.keyCache.get(epoch); if (!k) { k = deriveEpochKeys(this.groupRoot, epoch); this.keyCache.set(epoch, k); } return k; }
+  installTreeKemEpochRoot(epoch, epochRootSecret) {
+    this.epochRoots.set(Number(epoch), Buffer.from(epochRootSecret));
+    this.keyCache.delete(Number(epoch));
+  }
+  keys(epoch) {
+    let k = this.keyCache.get(epoch);
+    if (!k) {
+      const root = this.epochRoots.get(Number(epoch)) ?? this.groupRoot;
+      k = deriveEpochKeys(root, epoch);
+      this.keyCache.set(epoch, k);
+    }
+    return k;
+  }
   get tag() { return this.keys(this.epoch).routeTagHex; }
   get tags() { return [this.keys(this.epoch).routeTagHex, this.keys(this.epoch + 1).routeTagHex]; } // current + next epoch (no rotation gap)
 

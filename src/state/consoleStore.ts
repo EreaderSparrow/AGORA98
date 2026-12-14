@@ -13,7 +13,7 @@
    - Real Local File & Drag-Drop Zero-Cache Chunked E2EE P2P + 0ms Auto-Vanish
    ========================================================================== */
 
-import { batch, createEffect, createMemo, createRoot, createSignal, on } from 'solid-js';
+import { type Accessor, batch, createEffect, createMemo, createRoot, createSignal, on } from 'solid-js';
 import { checkAppUpdate } from '../bridge/autoUpdater';
 import {
   DEVICE_STORAGE_KEY,
@@ -41,6 +41,12 @@ import {
   P2P_SLIDING_WINDOW,
   type P2pControlMsg,
   type SwarmKeys,
+  type TreeKemCommitBundle,
+  type TreeKemGroupSession,
+  type TreeKemKeyPackage,
+  type TreeKemLocalKeyMaterial,
+  type TreeKemProposal,
+  type TreeKemWelcomeBundle,
   type WorkspaceControlPayload,
   b64urlEncode,
   consumeStartupInviteFromLocation,
@@ -499,11 +505,180 @@ function persistUserPreferences(prefs: UserPreferences): void {
   }
 }
 
+const ECO_MODE_STORAGE_KEY = 'nt98.eco_mode.v1';
+
+export type EcoModePreference = 'auto' | 'on' | 'off';
+
+interface HardwareEcoProfileLike {
+  totalRamMb?: number;
+  logicalCores?: number;
+  recommendedEcoMode?: boolean;
+}
+
+function evaluateEcoProfileRecommendation(profile: HardwareEcoProfileLike | null | undefined): boolean {
+  if (!profile || typeof profile !== 'object') return false;
+  if (profile.recommendedEcoMode === true) return true;
+  if (typeof profile.totalRamMb === 'number' && profile.totalRamMb > 0 && profile.totalRamMb <= 8600) {
+    return true;
+  }
+  if (typeof profile.logicalCores === 'number' && profile.logicalCores > 0 && profile.logicalCores <= 4) {
+    return true;
+  }
+  return false;
+}
+
+function detectInitialHardwareEcoRecommended(): boolean {
+  if (typeof window !== 'undefined') {
+    try {
+      const androidBridge = (
+        window as unknown as {
+          __NT98_ANDROID__?: { getHardwareEcoProfileJson?: () => string };
+        }
+      ).__NT98_ANDROID__;
+      if (typeof androidBridge?.getHardwareEcoProfileJson === 'function') {
+        const parsed = JSON.parse(androidBridge.getHardwareEcoProfileJson()) as HardwareEcoProfileLike;
+        if (evaluateEcoProfileRecommendation(parsed)) return true;
+      }
+    } catch {
+      /* fall through to WebView navigator metrics */
+    }
+  }
+  if (typeof navigator !== 'undefined') {
+    const nav = navigator as Navigator & { deviceMemory?: number };
+    if (typeof nav.deviceMemory === 'number' && nav.deviceMemory > 0 && nav.deviceMemory <= 8) {
+      return true;
+    }
+    if (
+      typeof nav.hardwareConcurrency === 'number' &&
+      nav.hardwareConcurrency > 0 &&
+      nav.hardwareConcurrency <= 4
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function loadInitialEcoModePreference(): EcoModePreference {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(ECO_MODE_STORAGE_KEY);
+      if (raw === 'auto' || raw === 'on' || raw === 'off') return raw;
+    } catch {
+      /* ignore */
+    }
+  }
+  return 'auto';
+}
+
+const [ecoModePreferenceSignal, setEcoModePreferenceSignal] = createSignal<EcoModePreference>(
+  loadInitialEcoModePreference(),
+);
+const [hardwareEcoRecommended, setHardwareEcoRecommended] = createSignal<boolean>(
+  detectInitialHardwareEcoRecommended(),
+);
+
+export const ecoModePreference: Accessor<EcoModePreference> = ecoModePreferenceSignal;
+
+export const ecoLowRamMode: Accessor<boolean> = () => {
+  const pref = ecoModePreferenceSignal();
+  if (pref === 'on') return true;
+  if (pref === 'off') return false;
+  return hardwareEcoRecommended();
+};
+
+let onEcoModeActivatedHook: (() => void) | null = null;
+
+function applyEcoModeAttributeToDocument(active = ecoLowRamMode()): void {
+  if (typeof document === 'undefined' || !document.documentElement) return;
+  const root = document.documentElement as HTMLElement & {
+    dataset?: Record<string, string>;
+    setAttribute?: (name: string, value: string) => void;
+  };
+  const val = active ? '1' : '0';
+  try {
+    if (!root.dataset) {
+      (root as unknown as { dataset: Record<string, string> }).dataset = {};
+    }
+    if (root.dataset) {
+      root.dataset.nt98Eco = val;
+    }
+  } catch {
+    /* non-extensible mock documentElement */
+  }
+  try {
+    root.setAttribute?.('data-nt98-eco', val);
+  } catch {
+    /* ignore */
+  }
+}
+
+function syncEcoModeRuntimeState(): void {
+  const active = ecoLowRamMode();
+  applyEcoModeAttributeToDocument(active);
+  if (typeof relayClient !== 'undefined' && relayClient) {
+    relayClient.setEcoLowRamMode(active);
+  }
+  if (active && onEcoModeActivatedHook) {
+    onEcoModeActivatedHook();
+  }
+}
+
+export function setEcoModePreference(pref: 'auto' | 'on' | 'off'): void {
+  const valid: EcoModePreference = pref === 'on' || pref === 'off' ? pref : 'auto';
+  setEcoModePreferenceSignal(valid);
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(ECO_MODE_STORAGE_KEY, valid);
+      scheduleIdentityVaultSync();
+    } catch {
+      /* ignore */
+    }
+  }
+  syncEcoModeRuntimeState();
+}
+
+async function refreshNativeHardwareEcoProfile(): Promise<void> {
+  // Re-evaluate navigator metrics first (supports runtime / test overrides)
+  const navDetected = detectInitialHardwareEcoRecommended();
+  if (navDetected !== hardwareEcoRecommended()) {
+    setHardwareEcoRecommended(navDetected);
+    syncEcoModeRuntimeState();
+  }
+  if (typeof window === 'undefined') return;
+  try {
+    const w = window as unknown as {
+      __TAURI_INTERNALS__?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> };
+      __TAURI__?: { core?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> } };
+    };
+    const invokeFn = w.__TAURI_INTERNALS__?.invoke ?? w.__TAURI__?.core?.invoke;
+    if (typeof invokeFn === 'function') {
+      const profile = (await invokeFn('get_hardware_eco_profile')) as HardwareEcoProfileLike | null;
+      if (profile && typeof profile === 'object') {
+        const recommended = evaluateEcoProfileRecommendation(profile) || navDetected;
+        setHardwareEcoRecommended(recommended);
+        syncEcoModeRuntimeState();
+      }
+    }
+  } catch {
+    /* Tauri command unavailable in browser/older native build — navigator detection remains authoritative */
+  }
+}
+
+/**
+ * Dynamic lazy loader for `virtualQaInspector.ts` (217 KB) — NEVER statically imported into
+ * the production boot bundle; loaded on demand ONLY when QA probe hooks are explicitly requested.
+ */
+export async function loadVirtualQaInspectorOnDemand(): Promise<unknown> {
+  return import('../bridge/virtualQaInspector');
+}
+
 function applyPreferencesToDocument(prefs: UserPreferences): void {
-  if (typeof document === 'undefined') return;
+  if (typeof document === 'undefined' || !document.documentElement) return;
   const root = document.documentElement;
   root.setAttribute('data-theme', prefs.themePreset);
   root.setAttribute('data-accent', prefs.accentIntensity);
+  applyEcoModeAttributeToDocument();
   root.style.setProperty('--nt98-ui-scale', String(clampUiScale(prefs.uiScale)));
   root.style.setProperty(
     '--nt98-chat-font-size',
@@ -531,6 +706,7 @@ const INITIAL_PREFS = loadInitialPreferences();
 applyPreferencesToDocument(INITIAL_PREFS);
 
 const relayClient = new LiveRelayClient(INITIAL_HANDLE);
+relayClient.setEcoLowRamMode(ecoLowRamMode());
 let sframeRing = new SFrameKeyRing();
 let localIdentityBundle: DeterministicIdentityBundle | null = null;
 
@@ -3766,6 +3942,7 @@ export function openFriendDm(handle: string): void {
   }
   void syncExportersAndSFrameRing(dmId, dmEpochs()[dmId] ?? 1);
   void refreshChannelTransfers(dmId);
+  hydrateChannelHistoryOnOpen(dmId, dmId);
   void loadChannelHistory(dmId, dmId);
   if (isFriendAccepted(peer)) {
     requestChannelHistory(dmId, dmId, true);
@@ -4576,8 +4753,60 @@ export function voiceRoomOccupants(voiceRoomId: string): PresenceMemberState[] {
    ========================================================================== */
 
 const HISTORY_CAP = 200;
+const ECO_INACTIVE_HISTORY_CAP = 120;
+const ECO_EAGER_HYDRATE_CHANNEL_BUDGET = 16;
 const HISTORY_SYNC_COUNT = 50;
 const HISTORY_SYNC_CHUNK = 12;
+
+const ecoTrimmedChannelIds = new Set<string>();
+const channelHistoryLruOrder: string[] = [];
+
+function touchChannelHistoryLru(channelId: string): void {
+  if (!channelId) return;
+  const idx = channelHistoryLruOrder.indexOf(channelId);
+  if (idx >= 0) channelHistoryLruOrder.splice(idx, 1);
+  channelHistoryLruOrder.push(channelId);
+  if (channelHistoryLruOrder.length > 256) {
+    channelHistoryLruOrder.splice(0, channelHistoryLruOrder.length - 256);
+  }
+}
+
+function isChannelActiveInUi(channelId: string): boolean {
+  if (!channelId) return false;
+  const curDm = activeDmId();
+  if (curDm) {
+    if (channelId === curDm) return true;
+  } else if (channelId === activeChannelId()) {
+    return true;
+  }
+  return poppedOutWindows().some((w) => w.targetId === channelId);
+}
+
+function inMemoryHistoryCapForChannel(channelId: string): number {
+  return ecoLowRamMode() && !isChannelActiveInUi(channelId)
+    ? ECO_INACTIVE_HISTORY_CAP
+    : HISTORY_CAP;
+}
+
+function trimInactiveChannelsForEcoMode(newlyActiveChannelId?: string): void {
+  if (!ecoLowRamMode()) return;
+  setMessagesByChannel((prev) => {
+    let changed = false;
+    const next: Record<string, ConsoleHistoricMessage[]> = { ...prev };
+    for (const [chId, list] of Object.entries(prev)) {
+      if (!Array.isArray(list) || list.length <= ECO_INACTIVE_HISTORY_CAP) continue;
+      if (chId === newlyActiveChannelId || isChannelActiveInUi(chId)) continue;
+      next[chId] = list.slice(-ECO_INACTIVE_HISTORY_CAP);
+      ecoTrimmedChannelIds.add(chId);
+      changed = true;
+    }
+    return changed ? next : prev;
+  });
+}
+
+onEcoModeActivatedHook = () => {
+  trimInactiveChannelsForEcoMode();
+};
 
 let dmServerOf: Record<string, string> = {};
 
@@ -4629,14 +4858,35 @@ function scheduleHistorySave(channelId: string): void {
 async function persistChannelHistory(serverId: string, channelId: string): Promise<void> {
   const secret = workspaceSecretForHistory(serverId);
   if (!secret) return;
-  const list = (messagesByChannel()[channelId] ?? [])
+  let list = (messagesByChannel()[channelId] ?? [])
     .filter(
       (m) =>
         m.senderHandle !== 'agora98' && !m.id.startsWith('welcome') && !m.id.startsWith('peer-msg-'),
     )
-    .slice(-HISTORY_CAP)
     .map((m) => ({ ...m, justCommittedUpward: false }));
   try {
+    if (ecoTrimmedChannelIds.has(channelId)) {
+      const existingBlob = localStorage.getItem(historyStorageKey(serverId, channelId));
+      if (existingBlob) {
+        const prevArr = await decryptHistorySnapshot<Partial<ConsoleHistoricMessage>>(
+          secret,
+          channelId,
+          existingBlob,
+        ).catch(() => [] as Partial<ConsoleHistoricMessage>[]);
+        if (Array.isArray(prevArr) && prevArr.length > 0) {
+          const byId = new Map<string, ConsoleHistoricMessage>();
+          for (const raw of prevArr) {
+            const norm = normalizeLoadedMessage(channelId, raw);
+            if (norm) byId.set(norm.id, norm);
+          }
+          for (const curMsg of list) {
+            byId.set(curMsg.id, curMsg);
+          }
+          list = [...byId.values()].sort((a, b) => a.committedAtMs - b.committedAtMs);
+        }
+      }
+    }
+    list = list.slice(-HISTORY_CAP);
     if (list.length === 0) {
       localStorage.removeItem(historyStorageKey(serverId, channelId));
       return;
@@ -4649,7 +4899,11 @@ async function persistChannelHistory(serverId: string, channelId: string): Promi
   }
 }
 
-function mergeChannelMessages(channelId: string, incoming: ConsoleHistoricMessage[]): number {
+function mergeChannelMessages(
+  channelId: string,
+  incoming: ConsoleHistoricMessage[],
+  opts?: { skipSave?: boolean },
+): number {
   if (incoming.length === 0) return 0;
   backfillMembersFromChannelMessages(channelId, incoming);
   const existing = messagesByChannel()[channelId] ?? [];
@@ -4661,14 +4915,19 @@ function mergeChannelMessages(channelId: string, incoming: ConsoleHistoricMessag
     fresh.push(m);
   }
   if (fresh.length === 0) return 0;
+  const cap = inMemoryHistoryCapForChannel(channelId);
   setMessagesByChannel((prev) => {
     const cur = prev[channelId] ?? [];
-    const merged = [...cur, ...fresh]
-      .sort((a, b) => a.committedAtMs - b.committedAtMs)
-      .slice(-HISTORY_CAP);
+    const sorted = [...cur, ...fresh].sort((a, b) => a.committedAtMs - b.committedAtMs);
+    if (sorted.length > cap && cap < HISTORY_CAP) {
+      ecoTrimmedChannelIds.add(channelId);
+    }
+    const merged = sorted.slice(-cap);
     return { ...prev, [channelId]: merged };
   });
-  scheduleHistorySave(channelId);
+  if (!opts?.skipSave) {
+    scheduleHistorySave(channelId);
+  }
   return fresh.length;
 }
 
@@ -4705,21 +4964,61 @@ async function loadChannelHistory(serverId: string, channelId: string): Promise<
     const msgs = (Array.isArray(arr) ? arr : [])
       .map((m) => normalizeLoadedMessage(channelId, m))
       .filter((m): m is ConsoleHistoricMessage => m !== null);
-    mergeChannelMessages(channelId, msgs);
+    if (isChannelActiveInUi(channelId)) {
+      ecoTrimmedChannelIds.delete(channelId);
+    }
+    mergeChannelMessages(channelId, msgs, { skipSave: true });
   } catch {
     /* corrupt or foreign-key blob: ignore */
   }
 }
 
+function hydrateChannelHistoryOnOpen(serverId: string | null, channelId: string): void {
+  if (!channelId) return;
+  touchChannelHistoryLru(channelId);
+  if (ecoLowRamMode()) {
+    trimInactiveChannelsForEcoMode(channelId);
+  }
+  const resolvedSrv = serverId ?? serverIdOfChannel(channelId);
+  if (!resolvedSrv) return;
+  if (ecoTrimmedChannelIds.has(channelId) || (messagesByChannel()[channelId]?.length ?? 0) <= ECO_INACTIVE_HISTORY_CAP) {
+    void loadChannelHistory(resolvedSrv, channelId);
+  }
+}
+
 function loadAllPersistedHistories(): Promise<void> {
   const tasks: Promise<void>[] = [];
+  const eco = ecoLowRamMode();
+  const activeSrv = activeServerId();
+  const activeCh = activeChannelId();
+  const activeDm = activeDmId();
+  let eagerCount = 0;
+
   for (const srv of servers()) {
-    for (const ch of srv.textChannels) tasks.push(loadChannelHistory(srv.id, ch.id));
+    for (const ch of srv.textChannels) {
+      const isPriority = ch.id === activeCh || srv.id === activeSrv;
+      if (!eco || isPriority || eagerCount < ECO_EAGER_HYDRATE_CHANNEL_BUDGET) {
+        if (!isPriority) eagerCount++;
+        tasks.push(loadChannelHistory(srv.id, ch.id));
+      } else {
+        ecoTrimmedChannelIds.add(ch.id);
+      }
+    }
   }
   for (const t of dmThreadsAll()) {
-    tasks.push(loadChannelHistory(t.id, t.id));
+    const isPriority = t.id === activeDm;
+    if (!eco || isPriority || eagerCount < ECO_EAGER_HYDRATE_CHANNEL_BUDGET) {
+      if (!isPriority) eagerCount++;
+      tasks.push(loadChannelHistory(t.id, t.id));
+    } else {
+      ecoTrimmedChannelIds.add(t.id);
+    }
   }
-  return Promise.all(tasks).then(() => undefined);
+  return Promise.all(tasks).then(() => {
+    if (ecoLowRamMode()) {
+      trimInactiveChannelsForEcoMode();
+    }
+  });
 }
 
 const lastHistoryRequestAt = new Map<string, number>();
@@ -5350,6 +5649,7 @@ export function openOrCreateDm(peerHandle: string, peerDisplayName?: string): vo
   }
   void syncExportersAndSFrameRing(dmId, dmEpochs()[dmId] ?? 1);
   void refreshChannelTransfers(dmId);
+  hydrateChannelHistoryOnOpen(dmId, dmId);
   void loadChannelHistory(dmId, dmId);
   // Sync DM history strictly over pairwise `ws-ctrl:dm:<a>:<b>` — NEVER `ws-ctrl:<serverId>`!
   if (isFriendAccepted(peer)) {
@@ -7152,6 +7452,16 @@ export async function joinWorkspaceFromInviteUri(
   }
 }
 
+const lastTreeKemKpAnnounceAt = new Map<string, number>();
+
+function announceWorkspaceTreeKemKeyPackageThrottled(serverId: string, force = false): void {
+  if (!serverId || isInternalNonServerWorkspaceId(serverId) || !relayClient.isLive(serverId)) return;
+  const now = Date.now();
+  if (!force && now - (lastTreeKemKpAnnounceAt.get(serverId) ?? 0) < 25_000) return;
+  lastTreeKemKpAnnounceAt.set(serverId, now);
+  void relayClient.announceTreeKemKeyPackage(serverId).catch(() => null);
+}
+
 export function selectServer(serverId: string): void {
   const target = servers().find((s) => s.id === serverId);
   if (!target) return;
@@ -7164,6 +7474,9 @@ export function selectServer(serverId: string): void {
     if (firstCh) setActiveChannelId(firstCh.id);
     setPeerLiveStreams({});
   });
+  if (firstCh) {
+    hydrateChannelHistoryOnOpen(serverId, firstCh.id);
+  }
   const prof = userProfile();
   upsertServerMember(serverId, {
     handle: prof.handle,
@@ -7188,10 +7501,12 @@ export function selectServer(serverId: string): void {
       await relayClient.flushSubscription().catch(() => false);
     }
     broadcastPresence(serverId, true);
+    announceWorkspaceTreeKemKeyPackageThrottled(serverId);
     requestAllHistories(serverId, true);
   })();
   scheduleTransientTimer(() => {
     broadcastPresence(serverId, true);
+    announceWorkspaceTreeKemKeyPackageThrottled(serverId);
     requestAllHistories(serverId, true);
   }, 1800);
 }
@@ -7206,6 +7521,7 @@ export function selectChannel(channelId: string): void {
     setActiveChannelId(channelId);
     setPeerLiveStreams({});
   });
+  hydrateChannelHistoryOnOpen(srv?.id ?? null, channelId);
   relayClient.setFocus({ active: channelId });
   if (ch) void syncExportersAndSFrameRing(ch.id, ch.mlsEpoch);
   void refreshChannelTransfers(channelId);
@@ -7303,9 +7619,22 @@ export async function rotateCurrentChannelEpoch(forceAuthorizedDemo = false): Pr
 
   let nextEpoch = ch.mlsEpoch + 1;
   if (relayClient.isLive()) {
-    const res = await relayClient.sendCommit(ch.id, activeServer().treeKemLeaves);
+    const useTreeKem =
+      relayClient.isTreeKemActive(ch.id) ||
+      (Boolean(wsId) && relayClient.getWorkspacePeerTreeKemKeyPackages(wsId).length > 0);
+    const res = await relayClient.sendCommit(
+      ch.id,
+      activeServer().treeKemLeaves,
+      useTreeKem
+        ? {
+            proposals: [{ kind: 'update' }],
+            enableTreeKem: true,
+            autoIncludeKnownWorkspacePeers: true,
+          }
+        : undefined,
+    );
     nextEpoch = res.epoch;
-    if (res.conflict) {
+    if (res.conflict && !res.ok) {
       pushRbacLog(
         'INFO',
         actor,
@@ -7317,8 +7646,8 @@ export async function rotateCurrentChannelEpoch(forceAuthorizedDemo = false): Pr
       pushRbacLog(
         'AUTHORIZED',
         actor,
-        `MLS Commit E#${nextEpoch}`,
-        `O(log ${activeServer().treeKemLeaves}) = ${treePathNodes(activeServer().treeKemLeaves)} TreeKEM path nodes committed via Blind Relay`,
+        res.rebased ? `MLS Rebased Commit E#${nextEpoch}` : `MLS Commit E#${nextEpoch}`,
+        `O(log ${activeServer().treeKemLeaves}) = ${treePathNodes(activeServer().treeKemLeaves)} TreeKEM path nodes committed via Blind Relay${res.treekemCommit ? ' [RFC 9420 UpdatePath]' : ''}`,
         false,
       );
     }
@@ -7333,7 +7662,7 @@ export async function rotateCurrentChannelEpoch(forceAuthorizedDemo = false): Pr
     );
   }
 
-  setChannelEpochInState(ch.id, nextEpoch);
+  await setChannelEpochInState(ch.id, nextEpoch);
   const dto = await ipcGetRuntimeTelemetry();
   setRuntimeTelemetry({
     ...dto,
@@ -7343,6 +7672,67 @@ export async function rotateCurrentChannelEpoch(forceAuthorizedDemo = false): Pr
   if (cryptoModalOpen() && relayClient.isLive()) {
     void refreshRelayInspect();
   }
+}
+
+export async function kickServerMember(
+  targetHandle: string,
+  serverId = activeServer().id,
+): Promise<{ ok: boolean; epoch?: number; error?: string }> {
+  const cleanTarget = sanitizeHandle(targetHandle);
+  const actor = localHandle();
+  if (!cleanTarget || cleanTarget === actor) {
+    return { ok: false, error: 'Invalid target handle for member expulsion' };
+  }
+  const srv = servers().find((s) => s.id === serverId);
+  if (!srv) {
+    return { ok: false, error: 'Target server workspace not found' };
+  }
+  const verdict = verifyCommitAuthorization(actor, { type: 'RemoveMember', target: cleanTarget }, srv.id);
+  if (!verdict.ok) {
+    pushRbacLog('PERMISSION_DENIED', actor, `RemoveMember(@${cleanTarget})`, verdict.error, false);
+    return { ok: false, error: verdict.error };
+  }
+
+  let latestEpoch = activeChannel().mlsEpoch;
+  if (relayClient.isLive(srv.id)) {
+    for (const ch of srv.textChannels) {
+      const commitRes = await relayClient.kickMemberWithTreeKem(
+        ch.id,
+        cleanTarget,
+        srv.treeKemLeaves,
+        { autoIncludeKnownWorkspacePeers: true },
+      );
+      if (commitRes.ok) {
+        latestEpoch = commitRes.epoch;
+        await setChannelEpochInState(ch.id, commitRes.epoch);
+      }
+    }
+  }
+
+  setMemberDirectoryByServer((prev) => {
+    const dir = prev[srv.id];
+    if (!dir || !(cleanTarget in dir)) return prev;
+    const nextDir = { ...dir };
+    delete nextDir[cleanTarget];
+    return { ...prev, [srv.id]: nextDir };
+  });
+  setPresenceByServer((prev) => {
+    const pMap = prev[srv.id];
+    if (!pMap || !(cleanTarget in pMap)) return prev;
+    const nextMap = { ...pMap };
+    delete nextMap[cleanTarget];
+    return { ...prev, [srv.id]: nextMap };
+  });
+  scheduleServerDirectorySave(srv.id);
+
+  pushRbacLog(
+    'AUTHORIZED',
+    actor,
+    `TreeKEM Remove(@${cleanTarget}) -> E#${latestEpoch}`,
+    `${verdict.summary} — blanked leaf & rotated RFC 9420 UpdatePath`,
+    false,
+  );
+  return { ok: true, epoch: latestEpoch };
 }
 
 /* ==========================================================================
@@ -8007,12 +8397,15 @@ function appendHistoricMessage(channelId: string, msg: ConsoleHistoricMessage): 
       });
     }
   }
+  const cap = inMemoryHistoryCapForChannel(channelId);
   setMessagesByChannel((prev) => {
     const existing = prev[channelId] ?? [];
     if (existing.some((m) => m.id === msg.id)) return prev;
-    const nextList = [...existing, msg]
-      .sort((a, b) => a.committedAtMs - b.committedAtMs)
-      .slice(-HISTORY_CAP);
+    const sorted = [...existing, msg].sort((a, b) => a.committedAtMs - b.committedAtMs);
+    if (sorted.length > cap && cap < HISTORY_CAP) {
+      ecoTrimmedChannelIds.add(channelId);
+    }
+    const nextList = sorted.slice(-cap);
     return { ...prev, [channelId]: nextList };
   });
   scheduleHistorySave(channelId);
@@ -9239,6 +9632,7 @@ relayClient.setHandlers({
           const targetWs = req.workspaceId || srvId;
           replyPresenceSoon(targetWs);
           if (!isInternalNonServerWorkspaceId(targetWs)) {
+            announceWorkspaceTreeKemKeyPackageThrottled(targetWs);
             broadcastMemberRosterSync(targetWs, true);
             resyncCustomChannelsToPeers(targetWs);
             proactivelyPushServerHistories(targetWs);
@@ -9376,13 +9770,60 @@ relayClient.setHandlers({
     pushRbacLog(
       c.authorized ? 'AUTHORIZED' : 'PERMISSION_DENIED',
       c.from ?? 'peer',
-      `Remote Commit E#${c.epoch}`,
+      c.wasRemoved ? `TreeKEM Expelled E#${c.epoch}` : `Remote Commit E#${c.epoch}`,
       c.detail,
       true,
     );
-    if (c.authorized) {
+    if (c.authorized && !c.wasRemoved) {
       void setChannelEpochInState(c.groupId, c.epoch);
     }
+  },
+
+  onTreeKemWelcome: ({ groupId, epoch, from }) => {
+    pushRbacLog(
+      'AUTHORIZED',
+      from ?? 'peer',
+      `TreeKEM Welcome E#${epoch}`,
+      `Joined RFC 9420 RatchetTree session for ${groupId}`,
+      true,
+    );
+    void setChannelEpochInState(groupId, epoch);
+  },
+
+  onTreeKemExpelled: ({ groupId, epoch, by, reason }) => {
+    const expelledSrvId = serverIdOfChannel(groupId);
+    const activeMediaSrv = mediaServer();
+    if (
+      isMediaPrimaryGroup(groupId) ||
+      (expelledSrvId && activeMediaSrv.id === expelledSrvId)
+    ) {
+      resetSframeRingState();
+      if (callActive() && connectedVoiceRoomId() && !connectedVoiceRoomId()!.startsWith('dm:')) {
+        void leaveVoiceRoom();
+      }
+      setRuntimeTelemetry((prev) => ({
+        ...prev,
+        sframe_key_ring_epochs: [],
+      }));
+    }
+    setPeerLiveStreams((prev) => {
+      let changed = false;
+      const copy = { ...prev };
+      for (const [k, stream] of Object.entries(copy)) {
+        if (stream.channelId === groupId) {
+          delete copy[Number(k)];
+          changed = true;
+        }
+      }
+      return changed ? copy : prev;
+    });
+    pushRbacLog(
+      'AUTHORIZED',
+      by ?? 'owner',
+      `TreeKEM Forward Exclusion E#${epoch}`,
+      reason,
+      true,
+    );
   },
 
   onRbac: (r) => {
@@ -9592,6 +10033,15 @@ export function initConsoleRuntime(): () => void {
   let runtimeDisposed = false;
 
   applyPreferencesToDocument(userPrefs());
+  syncEcoModeRuntimeState();
+  void refreshNativeHardwareEcoProfile();
+  if (typeof globalThis !== 'undefined') {
+    (
+      globalThis as unknown as {
+        __NT98_LOAD_QA_INSPECTOR__?: () => Promise<unknown>;
+      }
+    ).__NT98_LOAD_QA_INSPECTOR__ = loadVirtualQaInspectorOnDemand;
+  }
   void ipcSetCloseToTrayEnabled(closeToTrayEnabled());
   void ipcEnforceDesktopMinWindowSize();
   syncMediaQualityToWebRtcMesh();
@@ -10941,6 +11391,12 @@ export function cancelSecondDevicePairing(): void {
 export {
   type ParsedSecondDevicePairUri,
   type SecondDeviceSealedEnvelopeV1,
+  type TreeKemCommitBundle,
+  type TreeKemGroupSession,
+  type TreeKemKeyPackage,
+  type TreeKemLocalKeyMaterial,
+  type TreeKemProposal,
+  type TreeKemWelcomeBundle,
   clearInMemoryVaultSeeds,
   parseSecondDevicePairUri,
   tryParseSecondDevicePairUri,
@@ -10987,6 +11443,7 @@ export {
   updateCheckState,
   updateChecking,
   localHandle,
+  messagesByChannel,
   servers,
   activeServerId,
   activeChannelId,

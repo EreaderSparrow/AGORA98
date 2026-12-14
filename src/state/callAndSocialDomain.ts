@@ -784,6 +784,27 @@ export function deriveLocalIdentityBundle(secretSeedHex: string): Promise<Determ
   const cached = identityBundleCache.get(key);
   if (cached) return cached;
 
+  const trimIdentityCacheIfNeeded = () => {
+    while (identityBundleCache.size > 32) {
+      const oldestKey = identityBundleCache.keys().next().value;
+      if (!oldestKey) break;
+      const evictedPromise = identityBundleCache.get(oldestKey);
+      identityBundleCache.delete(oldestKey);
+      void evictedPromise
+        ?.then((evicted) => {
+          const stillReferenced = [...identityBundleCache.values()].some((p) => p === evictedPromise);
+          if (!stillReferenced && fallbackOwnedBundles.delete(evicted)) {
+            try {
+              evicted.dhPrivateKeyBytes?.fill(0);
+            } catch {
+              /* ignore */
+            }
+          }
+        })
+        .catch(() => undefined);
+    }
+  };
+
   const bridgeFn = (
     relayBridge as unknown as {
       deriveIdentityKeyBundle?: (seedHex: string) => Promise<DeterministicIdentityBundle>;
@@ -795,10 +816,12 @@ export function deriveLocalIdentityBundle(secretSeedHex: string): Promise<Determ
     : fallbackDeriveIdentityBundle(secretSeedHex)
   ).then((bundle) => {
     identityBundleCache.set(bundle.secretSeedHex, Promise.resolve(bundle));
+    trimIdentityCacheIfNeeded();
     return bundle;
   });
 
   identityBundleCache.set(key, promise);
+  trimIdentityCacheIfNeeded();
   return promise;
 }
 

@@ -2,6 +2,8 @@ package io.nt98.console
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.ActivityManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -15,18 +17,30 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
+import android.media.ImageReader
 import android.media.Ringtone
 import android.media.RingtoneManager
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.Settings
@@ -41,6 +55,8 @@ import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.Keep
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
@@ -68,6 +84,7 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -164,6 +181,130 @@ class MainActivity : TauriActivity() {
   @Volatile
   private var lastOtaStatusJson: String = """{"phase":"idle"}"""
 
+  /* ========================================================================
+     Native MediaProjection + AudioPlaybackCapture (Echo-Excluded) State
+     ======================================================================== */
+
+  private data class PendingScreenCaptureRequest(
+    val sessionId: String,
+    val width: Int,
+    val height: Int,
+    val fps: Int,
+    val captureAudio: Boolean,
+    val dpi: Int
+  )
+
+  private class PcmRingBuffer(private val capacityBytes: Int) {
+    private val buf = ByteArray(capacityBytes)
+    private var head: Int = 0
+    private var size: Int = 0
+
+    @Synchronized
+    fun write(src: ByteArray, length: Int) {
+      val alignedLen = length and 3.inv()
+      if (alignedLen <= 0) return
+      if (alignedLen >= capacityBytes) {
+        val srcStart = alignedLen - capacityBytes
+        System.arraycopy(src, srcStart, buf, 0, capacityBytes)
+        head = 0
+        size = capacityBytes
+        return
+      }
+      val overflow = (size + alignedLen) - capacityBytes
+      if (overflow > 0) {
+        // Keep stereo 16-bit 4-byte frame alignment when dropping oldest samples.
+        val drop = (overflow + 3) and 3.inv()
+        head = (head + drop) % capacityBytes
+        size = (size - drop).coerceAtLeast(0)
+      }
+      val writePos = (head + size) % capacityBytes
+      val firstPart = minOf(alignedLen, capacityBytes - writePos)
+      System.arraycopy(src, 0, buf, writePos, firstPart)
+      val remaining = alignedLen - firstPart
+      if (remaining > 0) {
+        System.arraycopy(src, firstPart, buf, 0, remaining)
+      }
+      size += alignedLen
+    }
+
+    @Synchronized
+    fun drain(): ByteArray {
+      val alignedCount = size and 3.inv()
+      if (alignedCount <= 0) return EMPTY_BYTES
+      val out = ByteArray(alignedCount)
+      val firstPart = minOf(alignedCount, capacityBytes - head)
+      System.arraycopy(buf, head, out, 0, firstPart)
+      val remaining = alignedCount - firstPart
+      if (remaining > 0) {
+        System.arraycopy(buf, 0, out, firstPart, remaining)
+      }
+      head = (head + alignedCount) % capacityBytes
+      size -= alignedCount
+      return out
+    }
+
+    @Synchronized
+    fun clear() {
+      head = 0
+      size = 0
+    }
+  }
+
+  private val captureLifecycleLock = Any()
+  private val captureFrameLock = Any()
+  private val captureSessionSeq = AtomicLong(0L)
+  private val capturePcmRing = PcmRingBuffer(CAPTURE_AUDIO_RING_BYTES)
+  private val audioCaptureRunning = AtomicBoolean(false)
+
+  @Volatile
+  private var pendingScreenCaptureRequest: PendingScreenCaptureRequest? = null
+
+  @Volatile
+  private var nativeScreenCaptureActive: Boolean = false
+
+  @Volatile
+  private var activeCaptureSessionId: String? = null
+
+  @Volatile
+  private var activeCaptureWidth: Int = 0
+
+  @Volatile
+  private var activeCaptureHeight: Int = 0
+
+  @Volatile
+  private var activeCaptureFps: Int = 30
+
+  @Volatile
+  private var activeCaptureAudioEnabled: Boolean = false
+
+  private var activeMediaProjection: MediaProjection? = null
+  private var activeMediaProjectionCallback: MediaProjection.Callback? = null
+  private var activeVirtualDisplay: VirtualDisplay? = null
+  private var activeImageReader: ImageReader? = null
+  private var captureHandlerThread: HandlerThread? = null
+  private var captureHandler: Handler? = null
+  private var activeAudioRecord: AudioRecord? = null
+  private var audioCaptureThread: Thread? = null
+
+  // Pre-allocated double buffers & 64x64 tile-delta hashes (freed immediately on stop)
+  private var captureWriteBuffer: ByteArray? = null
+  private var captureReadyBuffer: ByteArray? = null
+  private var captureReadyByteLen: Int = 0
+  private var captureLatestFrameSeq: Long = 0L
+  private var captureLatestDirtyRatioBp: Int = 0
+  private var captureSkippedStaticFrames: Long = 0L
+  private var captureLatestCpuUs: Long = 0L
+  private var capturePrevTileHashes: LongArray? = null
+  private var captureCurrTileHashes: LongArray? = null
+  private var captureHasPrevFrame: Boolean = false
+  private var captureLastAcceptedFrameNs: Long = 0L
+  private var captureMinFrameIntervalNs: Long = 33_333_333L
+
+  private val mediaProjectionLauncher: ActivityResultLauncher<Intent> =
+    registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+      handleMediaProjectionActivityResult(result.resultCode, result.data)
+    }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge(
       statusBarStyle = SystemBarStyle.dark(Color.BLACK),
@@ -252,7 +393,14 @@ class MainActivity : TauriActivity() {
       (!Nt98VoiceForegroundService.isActive || !Nt98VoiceForegroundService.isUsingMicrophoneType)
     ) {
       pendingVoiceFgsUpgradeOnMicGrant = false
-      Nt98VoiceForegroundService.start(this, activeCallTitle)
+      val keepMediaProjection = nativeScreenCaptureActive &&
+        Nt98VoiceForegroundService.isUsingMediaProjectionType
+      Nt98VoiceForegroundService.start(
+        this,
+        activeCallTitle,
+        screenShare = keepMediaProjection,
+        hasMediaProjection = keepMediaProjection
+      )
     }
     appWebView?.let { wv ->
       wv.onResume()
@@ -266,6 +414,11 @@ class MainActivity : TauriActivity() {
     super.onPause()
     // Keep WebRTC RTP, AudioWorklet, ring timers, and ICE timers alive when backgrounded or screen-off during an active or ringing call.
     if (callActive || callRinging) {
+      appWebView?.let { wv ->
+        wv.onResume()
+        wv.resumeTimers()
+      }
+    } else if (nativeScreenCaptureActive) {
       appWebView?.let { wv ->
         wv.onResume()
         wv.resumeTimers()
@@ -284,6 +437,7 @@ class MainActivity : TauriActivity() {
     // and all WebRTC/WebAudio engines are destroyed—always tear down FGS, WakeLock/WifiLock,
     // open P2P targets, and the OTA executor to prevent orphaned services and resource leaks.
     if (isFinishing && !isChangingConfigurations) {
+      stopNativeScreenAudioCaptureInternal(notifyWebView = false, reason = "activity_destroy")
       abortAllOpenP2pTargets()
       updateCallActiveState(false, "")
       runCatching { otaExecutor.shutdown() }
@@ -352,7 +506,14 @@ class MainActivity : TauriActivity() {
         !Nt98VoiceForegroundService.isUsingMicrophoneType)
     ) {
       pendingVoiceFgsUpgradeOnMicGrant = false
-      Nt98VoiceForegroundService.start(this, activeCallTitle)
+      val keepMediaProjection = nativeScreenCaptureActive &&
+        Nt98VoiceForegroundService.isUsingMediaProjectionType
+      Nt98VoiceForegroundService.start(
+        this,
+        activeCallTitle,
+        screenShare = keepMediaProjection,
+        hasMediaProjection = keepMediaProjection
+      )
     }
     if (micIdx >= 0) {
       dispatchPermissionResultToWebView(
@@ -511,6 +672,7 @@ class MainActivity : TauriActivity() {
   }
 
   private fun handleNativeNotificationDisconnect() {
+    stopNativeScreenAudioCaptureInternal(notifyWebView = true, reason = "notification_disconnect")
     updateCallActiveState(false, "")
     runOnUiThread {
       appWebView?.evaluateJavascript(
@@ -697,7 +859,14 @@ class MainActivity : TauriActivity() {
       val cleanTitle = title.trim().ifEmpty { "NT98 E2EE Call" }
       activeCallTitle = cleanTitle
       pendingVoiceFgsUpgradeOnMicGrant = !hasRecordAudioPermission()
-      Nt98VoiceForegroundService.start(this, cleanTitle)
+      val keepMediaProjection = nativeScreenCaptureActive &&
+        Nt98VoiceForegroundService.isUsingMediaProjectionType
+      Nt98VoiceForegroundService.start(
+        this,
+        cleanTitle,
+        screenShare = keepMediaProjection,
+        hasMediaProjection = keepMediaProjection
+      )
       runOnUiThread {
         appWebView?.let { wv ->
           wv.onResume()
@@ -706,7 +875,9 @@ class MainActivity : TauriActivity() {
       }
     } else {
       pendingVoiceFgsUpgradeOnMicGrant = false
-      Nt98VoiceForegroundService.stop(this)
+      if (!nativeScreenCaptureActive) {
+        Nt98VoiceForegroundService.stop(this)
+      }
       audioManager?.let { am ->
         runCatching {
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -1979,6 +2150,731 @@ class MainActivity : TauriActivity() {
   }
 
   /* ========================================================================
+     Native OS Screen + Isolated App/Game Audio Capture (MediaProjection +
+     AudioPlaybackCapture Excluding NT98 UID) & Hardware Eco Profiler
+     ======================================================================== */
+
+  private fun queryDisplayDimensionsAndDpi(): Triple<Int, Int, Int> {
+    val dpi = resources.displayMetrics.densityDpi.coerceAtLeast(160)
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      val bounds = windowManager.currentWindowMetrics.bounds
+      Triple(
+        bounds.width().coerceAtLeast(320),
+        bounds.height().coerceAtLeast(240),
+        dpi
+      )
+    } else {
+      val dm = resources.displayMetrics
+      Triple(
+        dm.widthPixels.coerceAtLeast(320),
+        dm.heightPixels.coerceAtLeast(240),
+        dpi
+      )
+    }
+  }
+
+  private fun resolveCaptureDimensions(reqW: Int, reqH: Int, dispW: Int, dispH: Int): Pair<Int, Int> {
+    val maxLong = if (reqW > 0 && reqH > 0) maxOf(reqW, reqH).coerceIn(320, 3840) else 1280
+    val maxShort = if (reqW > 0 && reqH > 0) minOf(reqW, reqH).coerceIn(180, 2160) else 720
+    val boxW = if (dispW >= dispH) maxLong else maxShort
+    val boxH = if (dispW >= dispH) maxShort else maxLong
+    val scale = minOf(
+      1.0,
+      boxW.toDouble() / dispW.coerceAtLeast(1).toDouble(),
+      boxH.toDouble() / dispH.coerceAtLeast(1).toDouble()
+    )
+    val w = ((dispW * scale).toInt().coerceIn(160, 3840)) and 1.inv()
+    val h = ((dispH * scale).toInt().coerceIn(160, 2160)) and 1.inv()
+    return Pair(w.coerceAtLeast(160), h.coerceAtLeast(160))
+  }
+
+  private fun dispatchScreenCaptureStateToWebView(detail: JSONObject) {
+    val payload = detail.toString()
+    val js = "window.dispatchEvent(new CustomEvent('nt98:android-screen-capture-state',{detail:$payload}));"
+    runOnUiThread {
+      appWebView?.evaluateJavascript(js, null)
+    }
+  }
+
+  internal fun listNativeCaptureTargetsJsonInternal(): String {
+    val (dispW, dispH, _) = queryDisplayDimensionsAndDpi()
+    val target = JSONObject().apply {
+      put("id", "display:android-main")
+      put("kind", "display")
+      put("title", "Android Screen + App Audio (Echo-Excluded)")
+      put("appName", "Android System")
+      put("pid", JSONObject.NULL)
+      put("width", dispW)
+      put("height", dispH)
+      put("supportsIsolatedAudio", true)
+      put("backend", "MediaProjection+AudioPlaybackCapture")
+    }
+    return JSONArray().put(target).toString()
+  }
+
+  internal fun startNativeScreenAudioCaptureInternal(
+    width: Int,
+    height: Int,
+    fps: Int,
+    captureAudio: Boolean
+  ): String {
+    val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+    if (mpm == null) {
+      return JSONObject().apply {
+        put("ok", false)
+        put("status", "error")
+        put("error", "MediaProjectionManager unavailable on this Android device")
+      }.toString()
+    }
+
+    // Android 14+ forbids reusing MediaProjection consent tokens; cleanly stop any prior session first.
+    stopNativeScreenAudioCaptureInternal(notifyWebView = false, reason = "restarting")
+
+    val (dispW, dispH, dpi) = queryDisplayDimensionsAndDpi()
+    val (clampedW, clampedH) = resolveCaptureDimensions(width, height, dispW, dispH)
+    val clampedFps = (if (fps > 0) fps else 30).coerceIn(5, 60)
+    val sessionId = "android-mp-${System.currentTimeMillis()}-${captureSessionSeq.incrementAndGet()}"
+
+    val request = PendingScreenCaptureRequest(
+      sessionId = sessionId,
+      width = clampedW,
+      height = clampedH,
+      fps = clampedFps,
+      captureAudio = captureAudio,
+      dpi = dpi
+    )
+    synchronized(captureLifecycleLock) {
+      pendingScreenCaptureRequest = request
+      activeCaptureSessionId = sessionId
+      activeCaptureWidth = clampedW
+      activeCaptureHeight = clampedH
+      activeCaptureFps = clampedFps
+      activeCaptureAudioEnabled = false
+    }
+
+    runOnUiThread {
+      runCatching {
+        val consentIntent = mpm.createScreenCaptureIntent()
+        mediaProjectionLauncher.launch(consentIntent)
+      }.onFailure { err ->
+        Log.e(TAG, "Failed launching MediaProjection consent intent: $err")
+        synchronized(captureLifecycleLock) {
+          if (pendingScreenCaptureRequest?.sessionId == sessionId) {
+            pendingScreenCaptureRequest = null
+          }
+        }
+        dispatchScreenCaptureStateToWebView(
+          JSONObject().apply {
+            put("ok", false)
+            put("status", "error")
+            put("sessionId", sessionId)
+            put("error", "Unable to launch Android screen capture prompt: ${err.message}")
+          }
+        )
+      }
+    }
+
+    return JSONObject().apply {
+      put("ok", true)
+      put("status", "pending_permission")
+      put("sessionId", sessionId)
+      put("actualWidth", clampedW)
+      put("actualHeight", clampedH)
+      put("targetFps", clampedFps)
+      put("audioActive", false)
+      put("audioSampleRate", CAPTURE_AUDIO_SAMPLE_RATE)
+      put("audioChannels", CAPTURE_AUDIO_CHANNELS)
+      put("backend", "MediaProjection+AudioPlaybackCapture")
+      put("note", "Awaiting Android MediaProjection user consent")
+    }.toString()
+  }
+
+  private fun handleMediaProjectionActivityResult(resultCode: Int, data: Intent?) {
+    val req = synchronized(captureLifecycleLock) {
+      val pending = pendingScreenCaptureRequest
+      pendingScreenCaptureRequest = null
+      pending
+    } ?: return
+
+    if (resultCode != Activity.RESULT_OK || data == null) {
+      dispatchScreenCaptureStateToWebView(
+        JSONObject().apply {
+          put("ok", false)
+          put("status", "denied")
+          put("sessionId", req.sessionId)
+          put("error", "User declined Android screen capture consent")
+        }
+      )
+      return
+    }
+
+    // CRITICAL Android 14/15/16 sequence:
+    // 1. User granted consent (`RESULT_OK`).
+    // 2. Upgrade Nt98VoiceForegroundService with `hasMediaProjection = true` and WAIT for
+    //    `ServiceCompat.startForeground(..., FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)` to finish.
+    // 3. ONLY THEN invoke `MediaProjectionManager.getMediaProjection(resultCode, data)`.
+    val fgsTitle = if (callActive) activeCallTitle else "NT98 Screen & Audio Share"
+    Nt98VoiceForegroundService.startForMediaProjection(this, fgsTitle) { fgsReady ->
+      if (!fgsReady) {
+        dispatchScreenCaptureStateToWebView(
+          JSONObject().apply {
+            put("ok", false)
+            put("status", "error")
+            put("sessionId", req.sessionId)
+            put("error", "Foreground service failed to enter mediaProjection type")
+          }
+        )
+        return@startForMediaProjection
+      }
+      beginMediaProjectionSessionInternal(req, resultCode, data)
+    }
+  }
+
+  private fun beginMediaProjectionSessionInternal(
+    req: PendingScreenCaptureRequest,
+    resultCode: Int,
+    data: Intent
+  ) {
+    val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+    if (mpm == null) {
+      dispatchScreenCaptureStateToWebView(
+        JSONObject().apply {
+          put("ok", false)
+          put("status", "error")
+          put("sessionId", req.sessionId)
+          put("error", "MediaProjectionManager unavailable")
+        }
+      )
+      return
+    }
+
+    var audioStarted = false
+    var audioNote = ""
+    val startedOk = synchronized(captureLifecycleLock) {
+      runCatching {
+        val projection = mpm.getMediaProjection(resultCode, data)
+          ?: error("MediaProjectionManager.getMediaProjection returned null")
+
+        val thread = HandlerThread("nt98-screen-capture").apply { start() }
+        val handler = Handler(thread.looper)
+
+        val callback = object : MediaProjection.Callback() {
+          override fun onStop() {
+            Log.i(TAG, "MediaProjection stopped by system for session ${req.sessionId}")
+            stopNativeScreenAudioCaptureInternal(notifyWebView = true, reason = "system_revoked")
+          }
+        }
+        // Mandatory on Android 14+ BEFORE createVirtualDisplay()!
+        projection.registerCallback(callback, handler)
+
+        val frameBytes = req.width * req.height * 4
+        val tilesX = (req.width + CAPTURE_TILE_SIZE - 1) / CAPTURE_TILE_SIZE
+        val tilesY = (req.height + CAPTURE_TILE_SIZE - 1) / CAPTURE_TILE_SIZE
+        val totalTiles = (tilesX * tilesY).coerceAtLeast(1)
+
+        synchronized(captureFrameLock) {
+          captureWriteBuffer = ByteArray(frameBytes)
+          captureReadyBuffer = ByteArray(frameBytes)
+          captureReadyByteLen = 0
+          captureLatestFrameSeq = 0L
+          captureLatestDirtyRatioBp = 0
+          captureSkippedStaticFrames = 0L
+          captureLatestCpuUs = 0L
+          capturePrevTileHashes = LongArray(totalTiles)
+          captureCurrTileHashes = LongArray(totalTiles)
+          captureHasPrevFrame = false
+          captureLastAcceptedFrameNs = 0L
+          captureMinFrameIntervalNs = (1_000_000_000L / req.fps.coerceIn(5, 60)).coerceAtLeast(16_000_000L)
+        }
+        capturePcmRing.clear()
+
+        val imageReader = ImageReader.newInstance(
+          req.width,
+          req.height,
+          PixelFormat.RGBA_8888,
+          2
+        )
+        imageReader.setOnImageAvailableListener({ reader ->
+          onCaptureImageAvailable(reader)
+        }, handler)
+
+        val virtualDisplay = projection.createVirtualDisplay(
+          "nt98-screen-capture",
+          req.width,
+          req.height,
+          req.dpi,
+          DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+          imageReader.surface,
+          null,
+          handler
+        )
+
+        activeMediaProjection = projection
+        activeMediaProjectionCallback = callback
+        activeImageReader = imageReader
+        activeVirtualDisplay = virtualDisplay
+        captureHandlerThread = thread
+        captureHandler = handler
+        activeCaptureSessionId = req.sessionId
+        activeCaptureWidth = req.width
+        activeCaptureHeight = req.height
+        activeCaptureFps = req.fps
+        nativeScreenCaptureActive = true
+
+        if (req.captureAudio) {
+          val (ok, note) = startAudioPlaybackCaptureLocked(projection)
+          audioStarted = ok
+          audioNote = note
+        }
+        activeCaptureAudioEnabled = audioStarted
+        true
+      }.onFailure { err ->
+        Log.e(TAG, "Failed initializing MediaProjection session ${req.sessionId}: $err", err)
+        dispatchScreenCaptureStateToWebView(
+          JSONObject().apply {
+            put("ok", false)
+            put("status", "error")
+            put("sessionId", req.sessionId)
+            put("error", "MediaProjection startup failed: ${err.message ?: err.javaClass.simpleName}")
+          }
+        )
+      }.getOrDefault(false)
+    }
+
+    if (!startedOk) {
+      stopNativeScreenAudioCaptureInternal(notifyWebView = false, reason = "startup_failed")
+      return
+    }
+
+    dispatchScreenCaptureStateToWebView(
+      JSONObject().apply {
+        put("ok", true)
+        put("status", "active")
+        put("sessionId", req.sessionId)
+        put("actualWidth", req.width)
+        put("actualHeight", req.height)
+        put("targetFps", req.fps)
+        put("audioActive", audioStarted)
+        put("audioSampleRate", CAPTURE_AUDIO_SAMPLE_RATE)
+        put("audioChannels", CAPTURE_AUDIO_CHANNELS)
+        put("backend", "MediaProjection+AudioPlaybackCapture")
+        if (audioNote.isNotEmpty()) put("note", audioNote)
+      }
+    )
+  }
+
+  @SuppressLint("MissingPermission")
+  private fun startAudioPlaybackCaptureLocked(projection: MediaProjection): Pair<Boolean, String> {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+      return Pair(false, "AudioPlaybackCapture requires Android 10 (API 29)+")
+    }
+    if (!hasRecordAudioPermission()) {
+      return Pair(false, "RECORD_AUDIO permission not granted; video-only capture active")
+    }
+    return runCatching {
+      val playbackConfig = AudioPlaybackCaptureConfiguration.Builder(projection)
+        .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+        .addMatchingUsage(AudioAttributes.USAGE_GAME)
+        .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+        .excludeUid(Process.myUid())
+        .build()
+
+      val audioFormat = AudioFormat.Builder()
+        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+        .setSampleRate(CAPTURE_AUDIO_SAMPLE_RATE)
+        .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+        .build()
+
+      val minBufBytes = AudioRecord.getMinBufferSize(
+        CAPTURE_AUDIO_SAMPLE_RATE,
+        AudioFormat.CHANNEL_IN_STEREO,
+        AudioFormat.ENCODING_PCM_16BIT
+      ).coerceAtLeast(CAPTURE_AUDIO_CHUNK_BYTES)
+
+      val record = AudioRecord.Builder()
+        .setAudioFormat(audioFormat)
+        .setBufferSizeInBytes(maxOf(minBufBytes * 2, CAPTURE_AUDIO_CHUNK_BYTES * 4))
+        .setAudioPlaybackCaptureConfig(playbackConfig)
+        .build()
+
+      if (record.state != AudioRecord.STATE_INITIALIZED) {
+        runCatching { record.release() }
+        return Pair(false, "AudioRecord failed to initialize for AudioPlaybackCapture")
+      }
+
+      record.startRecording()
+      activeAudioRecord = record
+      audioCaptureRunning.set(true)
+
+      val thread = Thread({
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+        val readBuf = ByteArray(CAPTURE_AUDIO_CHUNK_BYTES)
+        while (audioCaptureRunning.get()) {
+          val n = runCatching {
+            record.read(readBuf, 0, readBuf.size, AudioRecord.READ_BLOCKING)
+          }.getOrDefault(-1)
+          if (n > 0) {
+            capturePcmRing.write(readBuf, n)
+          } else if (n < 0) {
+            break
+          }
+        }
+      }, "nt98-playback-audio").apply {
+        isDaemon = true
+        start()
+      }
+      audioCaptureThread = thread
+      Pair(true, "AudioPlaybackCapture active (48kHz stereo, NT98 UID excluded)")
+    }.getOrElse { err ->
+      Log.w(TAG, "AudioPlaybackCapture unavailable; continuing video-only: $err")
+      Pair(false, "AudioPlaybackCapture unavailable: ${err.message ?: err.javaClass.simpleName}")
+    }
+  }
+
+  private fun onCaptureImageAvailable(reader: ImageReader) {
+    val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return
+    val startNs = System.nanoTime()
+    try {
+      if (!nativeScreenCaptureActive) return
+      if (captureLastAcceptedFrameNs != 0L &&
+        (startNs - captureLastAcceptedFrameNs) < captureMinFrameIntervalNs
+      ) {
+        return
+      }
+      val planes = image.planes
+      if (planes.isEmpty()) return
+      val plane = planes[0]
+      val buffer = plane.buffer ?: return
+      val width = image.width
+      val height = image.height
+      if (width <= 0 || height <= 0) return
+
+      val pixelStride = plane.pixelStride
+      val rowStride = plane.rowStride
+      val limit = buffer.limit()
+      val requiredMinBytes = (height - 1) * rowStride + width * pixelStride
+      if (pixelStride < 4 || rowStride < width * pixelStride || limit < requiredMinBytes) {
+        return
+      }
+
+      val tilesX = (width + CAPTURE_TILE_SIZE - 1) / CAPTURE_TILE_SIZE
+      val tilesY = (height + CAPTURE_TILE_SIZE - 1) / CAPTURE_TILE_SIZE
+      val totalTiles = (tilesX * tilesY).coerceAtLeast(1)
+
+      val currHashes = captureCurrTileHashes?.takeIf { it.size == totalTiles }
+        ?: LongArray(totalTiles).also { captureCurrTileHashes = it }
+      val prevHashes = capturePrevTileHashes?.takeIf { it.size == totalTiles }
+        ?: LongArray(totalTiles).also {
+          capturePrevTileHashes = it
+          captureHasPrevFrame = false
+        }
+
+      var dirtyTiles = 0
+      var tileIdx = 0
+      for (ty in 0 until tilesY) {
+        val y0 = ty * CAPTURE_TILE_SIZE
+        val y1 = minOf(height, y0 + CAPTURE_TILE_SIZE)
+        for (tx in 0 until tilesX) {
+          val x0 = tx * CAPTURE_TILE_SIZE
+          val x1 = minOf(width, x0 + CAPTURE_TILE_SIZE)
+          var hash = FNV_OFFSET_BASIS_64
+          var y = y0
+          while (y < y1) {
+            val rowBase = y * rowStride
+            var x = x0
+            while (x < x1) {
+              val off = rowBase + x * pixelStride
+              if (off + 4 <= limit) {
+                val px = buffer.getInt(off).toLong() and 0xFFFFFFFFL
+                hash = (hash xor px) * FNV_PRIME_64
+              }
+              x += CAPTURE_TILE_SAMPLE_STRIDE
+            }
+            y += CAPTURE_TILE_SAMPLE_STRIDE
+          }
+          currHashes[tileIdx] = hash
+          if (!captureHasPrevFrame || prevHashes[tileIdx] != hash) {
+            dirtyTiles += 1
+          }
+          tileIdx += 1
+        }
+      }
+
+      captureLastAcceptedFrameNs = startNs
+      val dirtyRatioBp = ((dirtyTiles.toLong() * 10_000L) / totalTiles.toLong()).toInt().coerceIn(0, 10_000)
+
+      // Static-screen zero-alloc fast path: skip RGBA copy & base64 allocation completely.
+      if (captureHasPrevFrame && dirtyTiles == 0) {
+        val elapsedUs = ((System.nanoTime() - startNs) / 1_000L).coerceAtLeast(1L)
+        synchronized(captureFrameLock) {
+          captureSkippedStaticFrames += 1L
+          captureLatestCpuUs = elapsedUs
+        }
+        return
+      }
+
+      System.arraycopy(currHashes, 0, prevHashes, 0, totalTiles)
+      captureHasPrevFrame = true
+
+      val rowBytes = width * 4
+      val frameBytes = rowBytes * height
+      val writeBuf = captureWriteBuffer?.takeIf { it.size == frameBytes }
+        ?: ByteArray(frameBytes).also { captureWriteBuffer = it }
+
+      if (pixelStride == 4 && rowStride == rowBytes) {
+        buffer.position(0)
+        buffer.get(writeBuf, 0, frameBytes)
+      } else if (pixelStride == 4) {
+        for (y in 0 until height) {
+          buffer.position(y * rowStride)
+          buffer.get(writeBuf, y * rowBytes, rowBytes)
+        }
+      } else {
+        var dst = 0
+        for (y in 0 until height) {
+          val rowBase = y * rowStride
+          for (x in 0 until width) {
+            val off = rowBase + x * pixelStride
+            writeBuf[dst++] = buffer.get(off)
+            writeBuf[dst++] = buffer.get(off + 1)
+            writeBuf[dst++] = buffer.get(off + 2)
+            writeBuf[dst++] = buffer.get(off + 3)
+          }
+        }
+      }
+
+      val elapsedUs = ((System.nanoTime() - startNs) / 1_000L).coerceAtLeast(1L)
+      synchronized(captureFrameLock) {
+        val oldReady = captureReadyBuffer
+        captureReadyBuffer = writeBuf
+        captureWriteBuffer = if (oldReady != null && oldReady.size == frameBytes) {
+          oldReady
+        } else {
+          ByteArray(frameBytes)
+        }
+        captureReadyByteLen = frameBytes
+        captureLatestFrameSeq += 1L
+        captureLatestDirtyRatioBp = dirtyRatioBp
+        captureLatestCpuUs = elapsedUs
+      }
+    } catch (err: Throwable) {
+      Log.w(TAG, "ImageReader frame processing error: $err")
+    } finally {
+      runCatching { image.close() }
+    }
+  }
+
+  internal fun pollNativeScreenAudioPacketInternal(lastFrameSeq: Long): String {
+    val pcmBytes = if (nativeScreenCaptureActive) capturePcmRing.drain() else EMPTY_BYTES
+    val audioFrames = pcmBytes.size / 4
+    val audioB64: Any = if (pcmBytes.isNotEmpty()) {
+      Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
+    } else {
+      JSONObject.NULL
+    }
+
+    if (!nativeScreenCaptureActive) {
+      val pending = pendingScreenCaptureRequest
+      val status = if (pending != null) "pending_permission" else "stopped"
+      return JSONObject().apply {
+        put("status", status)
+        put("frameSeq", lastFrameSeq)
+        put("width", activeCaptureWidth)
+        put("height", activeCaptureHeight)
+        put("format", "rgba8")
+        put("dirtyRatioBp", 0)
+        put("frameBase64", JSONObject.NULL)
+        put("audioPcmS16LeBase64", JSONObject.NULL)
+        put("audioFrames", 0)
+        put("skippedStaticFrames", 0L)
+        put("captureCpuUs", 0L)
+      }.toString()
+    }
+
+    val width = activeCaptureWidth
+    val height = activeCaptureHeight
+    var status = "unchanged"
+    var frameSeq: Long
+    var dirtyRatioBp = 0
+    var frameB64: Any = JSONObject.NULL
+    var skippedStatic: Long
+    var cpuUs: Long
+
+    synchronized(captureFrameLock) {
+      frameSeq = captureLatestFrameSeq
+      skippedStatic = captureSkippedStaticFrames
+      cpuUs = captureLatestCpuUs
+      val readyBuf = captureReadyBuffer
+      if (readyBuf != null && captureReadyByteLen > 0 && captureLatestFrameSeq > lastFrameSeq) {
+        status = "frame"
+        dirtyRatioBp = captureLatestDirtyRatioBp
+        frameB64 = Base64.encodeToString(readyBuf, 0, captureReadyByteLen, Base64.NO_WRAP)
+      }
+    }
+
+    return JSONObject().apply {
+      put("status", status)
+      put("frameSeq", frameSeq)
+      put("width", width)
+      put("height", height)
+      put("format", "rgba8")
+      put("dirtyRatioBp", dirtyRatioBp)
+      put("frameBase64", frameB64)
+      put("audioPcmS16LeBase64", audioB64)
+      put("audioFrames", audioFrames)
+      put("skippedStaticFrames", skippedStatic)
+      put("captureCpuUs", cpuUs)
+    }.toString()
+  }
+
+  internal fun stopNativeScreenAudioCaptureInternal(
+    notifyWebView: Boolean = true,
+    reason: String = "stopped"
+  ): Boolean {
+    var hadActiveOrPending: Boolean
+    var stoppedSessionId: String?
+    var audioRecordToRelease: AudioRecord?
+    var audioThreadToJoin: Thread?
+    var virtualDisplayToRelease: VirtualDisplay?
+    var imageReaderToClose: ImageReader?
+    var projectionToStop: MediaProjection?
+    var callbackToUnregister: MediaProjection.Callback?
+    var handlerThreadToQuit: HandlerThread?
+
+    synchronized(captureLifecycleLock) {
+      hadActiveOrPending = nativeScreenCaptureActive || pendingScreenCaptureRequest != null
+      stoppedSessionId = activeCaptureSessionId ?: pendingScreenCaptureRequest?.sessionId
+      nativeScreenCaptureActive = false
+      pendingScreenCaptureRequest = null
+      activeCaptureAudioEnabled = false
+      activeCaptureSessionId = null
+
+      audioCaptureRunning.set(false)
+      audioRecordToRelease = activeAudioRecord
+      activeAudioRecord = null
+      audioThreadToJoin = audioCaptureThread
+      audioCaptureThread = null
+
+      virtualDisplayToRelease = activeVirtualDisplay
+      activeVirtualDisplay = null
+      imageReaderToClose = activeImageReader
+      activeImageReader = null
+      projectionToStop = activeMediaProjection
+      activeMediaProjection = null
+      callbackToUnregister = activeMediaProjectionCallback
+      activeMediaProjectionCallback = null
+      handlerThreadToQuit = captureHandlerThread
+      captureHandlerThread = null
+      captureHandler = null
+    }
+
+    audioRecordToRelease?.let { rec ->
+      runCatching {
+        if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+          rec.stop()
+        }
+      }
+      runCatching { rec.release() }
+    }
+    audioThreadToJoin?.let { t ->
+      runCatching { t.join(250L) }
+    }
+    capturePcmRing.clear()
+
+    virtualDisplayToRelease?.let { vd ->
+      runCatching { vd.release() }
+    }
+    imageReaderToClose?.let { reader ->
+      runCatching { reader.setOnImageAvailableListener(null, null) }
+      runCatching { reader.close() }
+    }
+    projectionToStop?.let { proj ->
+      callbackToUnregister?.let { cb ->
+        runCatching { proj.unregisterCallback(cb) }
+      }
+      runCatching { proj.stop() }
+    }
+    handlerThreadToQuit?.let { ht ->
+      runCatching { ht.quitSafely() }
+    }
+
+    synchronized(captureFrameLock) {
+      captureWriteBuffer = null
+      captureReadyBuffer = null
+      captureReadyByteLen = 0
+      capturePrevTileHashes = null
+      captureCurrTileHashes = null
+      captureHasPrevFrame = false
+      captureLatestFrameSeq = 0L
+      captureLatestDirtyRatioBp = 0
+      captureSkippedStaticFrames = 0L
+      captureLatestCpuUs = 0L
+      captureLastAcceptedFrameNs = 0L
+    }
+
+    // Downgrade or stop FGS cleanly: never keep MEDIA_PROJECTION active after capture ends.
+    if (Nt98VoiceForegroundService.isUsingMediaProjectionType) {
+      if (callActive) {
+        Nt98VoiceForegroundService.start(
+          this,
+          activeCallTitle,
+          screenShare = false,
+          hasMediaProjection = false
+        )
+      } else {
+        Nt98VoiceForegroundService.stop(this)
+      }
+    }
+
+    if (notifyWebView && hadActiveOrPending) {
+      dispatchScreenCaptureStateToWebView(
+        JSONObject().apply {
+          put("ok", true)
+          put("status", "stopped")
+          if (!stoppedSessionId.isNullOrEmpty()) put("sessionId", stoppedSessionId)
+          put("reason", reason)
+        }
+      )
+    }
+    return hadActiveOrPending
+  }
+
+  internal fun getHardwareEcoProfileJsonInternal(): String {
+    val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+    val memInfo = ActivityManager.MemoryInfo()
+    val totalRamMb: Long = runCatching {
+      if (am != null) {
+        am.getMemoryInfo(memInfo)
+        (memInfo.totalMem / (1024L * 1024L)).coerceAtLeast(512L)
+      } else {
+        4096L
+      }
+    }.getOrDefault(4096L)
+
+    val logicalCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+    val isLowRamDevice = runCatching { am?.isLowRamDevice == true }.getOrDefault(false)
+    val recommendedEcoMode = isLowRamDevice || totalRamMb <= 8600L || logicalCores <= 4
+    val maxRecommendedDecodeFps = when {
+      isLowRamDevice || totalRamMb <= 4096L || logicalCores <= 2 -> 24
+      recommendedEcoMode -> 30
+      else -> 60
+    }
+    val chatDomWindowSize = when {
+      isLowRamDevice || totalRamMb <= 4096L -> 50
+      recommendedEcoMode -> 80
+      else -> 120
+    }
+
+    return JSONObject().apply {
+      put("totalRamMb", totalRamMb)
+      put("logicalCores", logicalCores)
+      put("recommendedEcoMode", recommendedEcoMode)
+      put("maxRecommendedDecodeFps", maxRecommendedDecodeFps)
+      put("chatDomWindowSize", chatDomWindowSize)
+    }.toString()
+  }
+
+  /* ========================================================================
      JavaScript Interface (`window.__NT98_ANDROID__`)
      ======================================================================== */
 
@@ -2146,6 +3042,33 @@ class MainActivity : TauriActivity() {
     @Keep
     @JavascriptInterface
     fun getLastOtaStatusJson(): String = activity.lastOtaStatusJson
+
+    @Keep
+    @JavascriptInterface
+    fun listNativeCaptureTargetsJson(): String = activity.listNativeCaptureTargetsJsonInternal()
+
+    @Keep
+    @JavascriptInterface
+    fun startNativeScreenAudioCapture(
+      width: Int,
+      height: Int,
+      fps: Int,
+      captureAudio: Boolean
+    ): String = activity.startNativeScreenAudioCaptureInternal(width, height, fps, captureAudio)
+
+    @Keep
+    @JavascriptInterface
+    fun pollNativeScreenAudioPacket(lastFrameSeq: Long): String =
+      activity.pollNativeScreenAudioPacketInternal(lastFrameSeq)
+
+    @Keep
+    @JavascriptInterface
+    fun stopNativeScreenAudioCapture(): Boolean =
+      activity.stopNativeScreenAudioCaptureInternal(notifyWebView = true, reason = "user_stopped")
+
+    @Keep
+    @JavascriptInterface
+    fun getHardwareEcoProfileJson(): String = activity.getHardwareEcoProfileJsonInternal()
   }
 
   internal fun areNotificationsEnabledInternal(): Boolean {
@@ -2355,6 +3278,17 @@ class MainActivity : TauriActivity() {
     private const val MAX_RELEASE_TEXT_BYTES = 256 * 1024
     private const val MAX_OTA_REDIRECTS = 6
     private const val PENDING_INSTALL_DEBOUNCE_MS = 500L
+    private const val CAPTURE_AUDIO_SAMPLE_RATE = 48_000
+    private const val CAPTURE_AUDIO_CHANNELS = 2
+    // 200ms bounded stereo 16-bit PCM ring buffer: 48,000 * 0.200 * 2ch * 2bytes = 38,400 bytes
+    private const val CAPTURE_AUDIO_RING_BYTES = (CAPTURE_AUDIO_SAMPLE_RATE * CAPTURE_AUDIO_CHANNELS * 2) / 5
+    // 20ms stereo 16-bit read chunk: 960 stereo frames = 3,840 bytes
+    private const val CAPTURE_AUDIO_CHUNK_BYTES = (CAPTURE_AUDIO_SAMPLE_RATE / 50) * CAPTURE_AUDIO_CHANNELS * 2
+    private const val CAPTURE_TILE_SIZE = 64
+    private const val CAPTURE_TILE_SAMPLE_STRIDE = 8
+    private const val FNV_OFFSET_BASIS_64 = -3750763034362895579L // 0xcbf29ce484222325
+    private const val FNV_PRIME_64 = 1099511628211L // 0x100000001b3
+    private val EMPTY_BYTES = ByteArray(0)
     private const val EXPECTED_RELEASE_CERT_SHA256 =
       "b4c9a60d2e0d2942ffe513bb152b7e9ab76d59eb000cffedf929fbcb12f12d3e"
     private val HEX_CHARS = charArrayOf(

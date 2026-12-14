@@ -17,16 +17,19 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 
 /**
- * Keeps NT98 voice (WebRTC + E2EE audio transport) alive while backgrounded or screen-off.
+ * Keeps NT98 voice (WebRTC + E2EE audio transport) and optional MediaProjection screen/audio
+ * capture alive while backgrounded or screen-off.
  *
- * On Android 14/15 (`targetSdk = 35`), uses `ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE`
+ * On Android 14/15/16 (`targetSdk = 35`), uses `ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE`
  * when `RECORD_AUDIO` is granted and falls back to `ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK`
- * for listen-only or pre-mic-grant calls (never `CONNECTED_DEVICE` or `MEDIA_PROJECTION` without
- * active OS tokens). Stops cleanly on `onTaskRemoved` and returns `START_NOT_STICKY` so WakeLock
- * and WifiLock are never orphaned after swipe-away destroys the WebView.
+ * for listen-only or pre-mic-grant calls. NEVER includes `FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION`
+ * unless `EXTRA_HAS_MEDIA_PROJECTION` is explicitly `true` (passed strictly AFTER the user grants
+ * `MediaProjection` consent with `Activity.RESULT_OK`). Stops cleanly on `onTaskRemoved` and
+ * returns `START_NOT_STICKY` so WakeLock and WifiLock are never orphaned after swipe-away.
  */
 class Nt98VoiceForegroundService : Service() {
 
@@ -67,40 +70,78 @@ class Nt98VoiceForegroundService : Service() {
             ?.takeIf { it.isNotBlank() }
             ?: "NT98 voice connected"
 
+        // CRITICAL Android 14/15/16 safety: NEVER include FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        // unless MainActivity explicitly received RESULT_OK from MediaProjectionManager consent.
+        val hasMediaProjection = intent.getBooleanExtra(EXTRA_HAS_MEDIA_PROJECTION, false)
+
         val hasMicPermission = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
 
-        val fgsType = if (hasMicPermission) {
+        val baseFgsType = if (hasMicPermission) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         } else {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
         }
 
-        val started = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    buildNotification(callTitle),
-                    fgsType
-                )
-            } else {
-                startForeground(NOTIFICATION_ID, buildNotification(callTitle))
-            }
+        val requestedFgsType = if (hasMediaProjection && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            baseFgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        } else {
+            baseFgsType
+        }
+
+        val notification = buildNotification(callTitle, hasMediaProjection)
+        var effectiveMicType = hasMicPermission
+        var effectiveMediaProjectionType = false
+
+        var started = runCatching {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notification,
+                requestedFgsType
+            )
+            effectiveMediaProjectionType = hasMediaProjection
         }.onFailure { err ->
-            Log.e(TAG, "Failed to enter foreground call mode (hasMic=$hasMicPermission): $err")
+            Log.e(
+                TAG,
+                "Failed to enter foreground mode (hasMic=$hasMicPermission, hasMediaProjection=$hasMediaProjection): $err"
+            )
         }.isSuccess
+
+        // Fallback if combining MICROPHONE + MEDIA_PROJECTION is rejected on an OEM ROM while
+        // user explicitly granted MediaProjection consent: retry with MEDIA_PROJECTION alone.
+        if (!started && hasMediaProjection && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            started = runCatching {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+                effectiveMicType = false
+                effectiveMediaProjectionType = true
+            }.onFailure { err ->
+                Log.e(TAG, "Fallback MEDIA_PROJECTION-only startForeground failed: $err")
+            }.isSuccess
+        }
 
         if (!started) {
             isActive = false
             isUsingMicrophoneType = false
+            isUsingMediaProjectionType = false
+            notifyMediaProjectionReady(false)
             stopSelf()
             return START_NOT_STICKY
         }
 
         isActive = true
-        isUsingMicrophoneType = hasMicPermission
+        isUsingMicrophoneType = effectiveMicType
+        isUsingMediaProjectionType = effectiveMediaProjectionType
+        if (hasMediaProjection) {
+            notifyMediaProjectionReady(effectiveMediaProjectionType)
+        }
         acquireLocks()
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -179,6 +220,8 @@ class Nt98VoiceForegroundService : Service() {
     private fun stopSelfCleanly(callStopSelf: Boolean = true) {
         isActive = false
         isUsingMicrophoneType = false
+        isUsingMediaProjectionType = false
+        notifyMediaProjectionReady(false)
         runCatching { nativeOnServiceStopped() }
         releaseLocks()
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
@@ -200,7 +243,7 @@ class Nt98VoiceForegroundService : Service() {
         }
     }
 
-    private fun buildNotification(title: String): Notification {
+    private fun buildNotification(title: String, hasMediaProjection: Boolean = false): Notification {
         val open = (packageManager.getLaunchIntentForPackage(packageName)
             ?: Intent().setClassName(this, "io.nt98.console.MainActivity")).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -217,9 +260,14 @@ class Nt98VoiceForegroundService : Service() {
             Intent(this, Nt98VoiceForegroundService::class.java).setAction(ACTION_USER_DISCONNECT),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val contentText = if (hasMediaProjection) {
+            "End-to-end encrypted · Sharing screen & app audio"
+        } else {
+            "End-to-end encrypted"
+        }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
-            .setContentText("End-to-end encrypted")
+            .setContentText(contentText)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .setCategory(Notification.CATEGORY_CALL)
@@ -233,6 +281,7 @@ class Nt98VoiceForegroundService : Service() {
         const val ACTION_STOP = "dev.nt98.console.action.STOP_VOICE"
         const val ACTION_USER_DISCONNECT = "dev.nt98.console.action.USER_DISCONNECT_VOICE"
         const val EXTRA_SCREEN_SHARE = "screen_share"
+        const val EXTRA_HAS_MEDIA_PROJECTION = "has_media_projection"
         const val EXTRA_CALL_TITLE = "call_title"
         private const val CHANNEL_ID = "nt98_voice"
         private const val NOTIFICATION_ID = 9801
@@ -246,7 +295,25 @@ class Nt98VoiceForegroundService : Service() {
         var isUsingMicrophoneType: Boolean = false
 
         @Volatile
+        var isUsingMediaProjectionType: Boolean = false
+
+        @Volatile
         var onUserDisconnectRequested: (() -> Unit)? = null
+
+        private val mediaProjectionReadyLock = Any()
+        private var pendingMediaProjectionReadyCallback: ((Boolean) -> Unit)? = null
+
+        private fun notifyMediaProjectionReady(ready: Boolean) {
+            val cb = synchronized(mediaProjectionReadyLock) {
+                val c = pendingMediaProjectionReadyCallback
+                pendingMediaProjectionReadyCallback = null
+                c
+            }
+            if (cb != null) {
+                runCatching { cb.invoke(ready) }
+                    .onFailure { Log.w(TAG, "onMediaProjectionForegroundReady callback failed: $it") }
+            }
+        }
 
         init {
             runCatching { System.loadLibrary("nt98_console_lib") }
@@ -255,11 +322,13 @@ class Nt98VoiceForegroundService : Service() {
         fun start(
             context: Context,
             title: String = "NT98 voice connected",
-            screenShare: Boolean = false
+            screenShare: Boolean = false,
+            hasMediaProjection: Boolean = false
         ): Boolean {
             val intent = Intent(context, Nt98VoiceForegroundService::class.java)
                 .putExtra(EXTRA_CALL_TITLE, title)
-                .putExtra(EXTRA_SCREEN_SHARE, screenShare)
+                .putExtra(EXTRA_SCREEN_SHARE, screenShare || hasMediaProjection)
+                .putExtra(EXTRA_HAS_MEDIA_PROJECTION, hasMediaProjection)
             return runCatching {
                 context.startForegroundService(intent)
                 true
@@ -268,7 +337,34 @@ class Nt98VoiceForegroundService : Service() {
             }.getOrDefault(false)
         }
 
+        /**
+         * Starts/upgrades the foreground service with `FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION`
+         * strictly AFTER the user has granted `MediaProjection` consent (`Activity.RESULT_OK`),
+         * invoking `onReady(true)` only once `ServiceCompat.startForeground` has completed so
+         * `MediaProjectionManager.getMediaProjection()` never races on Android 14/15/16.
+         */
+        fun startForMediaProjection(
+            context: Context,
+            title: String = "NT98 screen & audio share",
+            onReady: (Boolean) -> Unit
+        ): Boolean {
+            synchronized(mediaProjectionReadyLock) {
+                pendingMediaProjectionReadyCallback = onReady
+            }
+            val dispatched = start(
+                context = context,
+                title = title,
+                screenShare = true,
+                hasMediaProjection = true
+            )
+            if (!dispatched) {
+                notifyMediaProjectionReady(false)
+            }
+            return dispatched
+        }
+
         fun stop(context: Context) {
+            notifyMediaProjectionReady(false)
             runCatching {
                 context.stopService(Intent(context, Nt98VoiceForegroundService::class.java))
             }.onFailure { Log.w(TAG, "Unable to stop Nt98VoiceForegroundService: $it") }

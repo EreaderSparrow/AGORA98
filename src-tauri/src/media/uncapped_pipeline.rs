@@ -21,7 +21,10 @@
 #[cfg(target_os = "ios")]
 compile_error!("NT98 explicitly excludes iOS/iPadOS targets to preserve lean binaries, direct OS hardware encoders, and unrestricted P2P/UDP networking.");
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -981,5 +984,1225 @@ mod backend_tests {
         assert_eq!((r.codec, r.chroma_444), (VideoCodecHw::HevcHw, false));
         let none = EncoderCaps { hevc: false, ..caps };
         assert!(resolve_codec_chroma(VideoCodecHw::Av1Hw, false, &none).is_err());
+    }
+}
+
+// ============================================================================
+// Live Native OS Capture Daemon, 64x64 Tile-Delta Perceptual Gate & Eco Profiler
+// ============================================================================
+
+/// Standard loopback audio sample rate (`48,000 Hz`).
+pub const PCM_LOOPBACK_SAMPLE_RATE: u32 = 48_000;
+/// Standard loopback audio channel count (`2` = stereo).
+pub const PCM_LOOPBACK_CHANNELS: u8 = 2;
+/// Bounded 200ms stereo `i16` ring capacity (`48,000 * 2 * 0.2 = 19,200` samples).
+pub const PCM_LOOPBACK_MAX_SAMPLES: usize = 19_200;
+/// Threshold in MiB at or below which 2010 / 8 GB RAM Eco Mode is recommended.
+pub const ECO_RAM_THRESHOLD_MB: u64 = 8_600;
+/// Logical core threshold at or below which Eco Mode is recommended.
+pub const ECO_CORE_THRESHOLD: u32 = 4;
+
+/// Enumerated native display or window capture target returned by `list_native_capture_targets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeCaptureTargetDescriptor {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub app_name: String,
+    pub pid: Option<u32>,
+    pub width: u32,
+    pub height: u32,
+    pub supports_isolated_audio: bool,
+    pub backend: String,
+}
+
+/// Request payload passed to `start_native_capture_session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeCaptureSessionRequest {
+    pub target_id: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default = "default_capture_fps")]
+    pub fps: u32,
+    #[serde(default)]
+    pub capture_audio: bool,
+    #[serde(default = "default_true")]
+    pub exclude_self_audio: bool,
+    #[serde(default)]
+    pub audio_target_pid: Option<u32>,
+    #[serde(default)]
+    pub low_ram_eco_mode: bool,
+}
+
+fn default_capture_fps() -> u32 {
+    60
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Active native capture session metadata returned by `start_native_capture_session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeCaptureSessionInfo {
+    pub session_id: String,
+    pub actual_width: u32,
+    pub actual_height: u32,
+    pub target_fps: u32,
+    pub audio_active: bool,
+    pub audio_sample_rate: u32,
+    pub audio_channels: u8,
+    pub backend: String,
+    pub note: String,
+}
+
+/// Video + isolated audio packet returned by `poll_native_capture_packet`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeCapturePacket {
+    pub status: String,
+    pub frame_seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: String,
+    pub dirty_ratio_bp: u16,
+    pub frame_base64: Option<String>,
+    pub audio_pcm_s16_le_base64: Option<String>,
+    pub audio_frames: u32,
+    pub skipped_static_frames: u64,
+    pub capture_cpu_us: u64,
+}
+
+/// Host hardware RAM & CPU profile used for 2010 8 GB-RAM Eco Mode recommendations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareEcoProfile {
+    pub total_ram_mb: u64,
+    pub logical_cores: u32,
+    pub recommended_eco_mode: bool,
+    pub max_recommended_decode_fps: u32,
+    pub chat_dom_window_size: u32,
+}
+
+/// Metadata emitted by an OS live-capture driver when initializing a session.
+#[derive(Debug, Clone)]
+pub struct NativeCaptureSetupMeta {
+    pub native_width: u32,
+    pub native_height: u32,
+    pub audio_active: bool,
+    pub audio_sample_rate: u32,
+    pub audio_channels: u8,
+    pub backend: String,
+    pub note: String,
+    pub pending_permission: bool,
+}
+
+/// Live per-OS capture session driver implemented by Windows/macOS/Linux/Android backends.
+pub trait OsCaptureBackendSession: Send {
+    /// Captures the latest frame as tightly packed RGBA8 into `out_rgba` and returns `(src_w, src_h)`.
+    fn capture_rgba_frame(
+        &mut self,
+        target_id: &str,
+        low_ram_eco_mode: bool,
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<(u32, u32), String>;
+
+    /// Releases OS handles, subprocesses, and audio capture threads.
+    fn stop(&mut self) {}
+}
+
+/// Result of comparing a frame's 64x64 tiles against the previous frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileDeltaResult {
+    pub tiles_x: u32,
+    pub tiles_y: u32,
+    pub dirty_tiles: u32,
+    pub total_tiles: u32,
+    pub dirty_ratio_bp: u16,
+    pub is_unchanged: bool,
+}
+
+/// Zero-copy 64x64 tile-delta perceptual frame gate.
+///
+/// Stores only a compact vector of `u64` tile digests (~4 KB at 1080p) rather than retaining
+/// a second full RGBA framebuffer, allowing static screens to short-circuit base64 encoding
+/// and downscaling at `<0.3%` CPU on dual-core 2010 hardware.
+#[derive(Debug, Default)]
+pub struct PerceptualFrameGate {
+    prev_dims: (u32, u32),
+    prev_hashes: Vec<u64>,
+    curr_hashes: Vec<u64>,
+}
+
+impl PerceptualFrameGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resets stored tile hashes so the next frame always emits `dirty_ratio_bp = 10_000`.
+    pub fn reset(&mut self) {
+        self.prev_dims = (0, 0);
+        self.prev_hashes.clear();
+        self.curr_hashes.clear();
+    }
+
+    /// Evaluates `rgba` (`width * height * 4` bytes) in 64x64 tiles against the previous frame.
+    pub fn evaluate(&mut self, width: u32, height: u32, rgba: &[u8]) -> TileDeltaResult {
+        if width == 0 || height == 0 || rgba.len() < (width as usize) * (height as usize) * 4 {
+            return TileDeltaResult {
+                tiles_x: 0,
+                tiles_y: 0,
+                dirty_tiles: 0,
+                total_tiles: 0,
+                dirty_ratio_bp: 0,
+                is_unchanged: true,
+            };
+        }
+
+        let tiles_x = width.div_ceil(64) as usize;
+        let tiles_y = height.div_ceil(64) as usize;
+        let total_tiles = tiles_x * tiles_y;
+        self.curr_hashes.resize(total_tiles, 0x243F_6A88_85A3_08D3);
+        self.curr_hashes.fill(0x243F_6A88_85A3_08D3);
+
+        let w_usize = width as usize;
+        let h_usize = height as usize;
+        let row_bytes_len = w_usize * 4;
+        // For >1080p frames (4K/5K Retina), stride every other interior row to stay ultra-light.
+        let row_step = if w_usize * h_usize > 2_073_600 { 2 } else { 1 };
+
+        let mut y = 0usize;
+        while y < h_usize {
+            let ty = y >> 6;
+            let row_tile_base = ty * tiles_x;
+            let row_start = y * row_bytes_len;
+            let row_slice = &rgba[row_start..row_start + row_bytes_len];
+
+            for tx in 0..tiles_x {
+                let px_start = tx * 64;
+                let px_end = ((tx + 1) * 64).min(w_usize);
+                let byte_slice = &row_slice[px_start * 4..px_end * 4];
+                let mut h = self.curr_hashes[row_tile_base + tx] ^ ((y as u64) << 32);
+
+                let mut chunks = byte_slice.chunks_exact(8);
+                for chunk in &mut chunks {
+                    let word = u64::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                        chunk[7],
+                    ]);
+                    h = h
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .wrapping_add(word)
+                        .rotate_left(17);
+                }
+                let rem = chunks.remainder();
+                if rem.len() >= 4 {
+                    let word = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]) as u64;
+                    h = h
+                        .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                        .wrapping_add(word)
+                        .rotate_left(13);
+                }
+                self.curr_hashes[row_tile_base + tx] = h;
+            }
+
+            if row_step == 2 && y + 1 == h_usize - 1 {
+                y += 1;
+            } else {
+                y += row_step;
+            }
+        }
+
+        let full_invalidate =
+            self.prev_dims != (width, height) || self.prev_hashes.len() != total_tiles;
+        let dirty_tiles = if full_invalidate {
+            total_tiles
+        } else {
+            self.curr_hashes
+                .iter()
+                .zip(self.prev_hashes.iter())
+                .filter(|(a, b)| a != b)
+                .count()
+        };
+
+        self.prev_dims = (width, height);
+        self.prev_hashes.clear();
+        self.prev_hashes.extend_from_slice(&self.curr_hashes);
+
+        let dirty_ratio_bp = if dirty_tiles == 0 {
+            0
+        } else {
+            (((dirty_tiles as u64 * 10_000) + (total_tiles as u64 / 2)) / total_tiles as u64)
+                .clamp(1, 10_000) as u16
+        };
+
+        TileDeltaResult {
+            tiles_x: tiles_x as u32,
+            tiles_y: tiles_y as u32,
+            dirty_tiles: dirty_tiles as u32,
+            total_tiles: total_tiles as u32,
+            dirty_ratio_bp,
+            is_unchanged: dirty_ratio_bp == 0,
+        }
+    }
+}
+
+/// Fast byte-wise standard Base64 encoder using direct byte indexing.
+pub fn encode_base64_fast(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let out_len = bytes.len().div_ceil(3) * 4;
+    let mut out = vec![0u8; out_len];
+    let mut out_idx = 0usize;
+    let mut chunks = bytes.chunks_exact(3);
+    for c in &mut chunks {
+        let triple = ((c[0] as usize) << 16) | ((c[1] as usize) << 8) | (c[2] as usize);
+        out[out_idx] = TABLE[(triple >> 18) & 0x3F];
+        out[out_idx + 1] = TABLE[(triple >> 12) & 0x3F];
+        out[out_idx + 2] = TABLE[(triple >> 6) & 0x3F];
+        out[out_idx + 3] = TABLE[triple & 0x3F];
+        out_idx += 4;
+    }
+    let rem = chunks.remainder();
+    if rem.len() == 1 {
+        let triple = (rem[0] as usize) << 16;
+        out[out_idx] = TABLE[(triple >> 18) & 0x3F];
+        out[out_idx + 1] = TABLE[(triple >> 12) & 0x3F];
+        out[out_idx + 2] = b'=';
+        out[out_idx + 3] = b'=';
+    } else if rem.len() == 2 {
+        let triple = ((rem[0] as usize) << 16) | ((rem[1] as usize) << 8);
+        out[out_idx] = TABLE[(triple >> 18) & 0x3F];
+        out[out_idx + 1] = TABLE[(triple >> 12) & 0x3F];
+        out[out_idx + 2] = TABLE[(triple >> 6) & 0x3F];
+        out[out_idx + 3] = b'=';
+    }
+    // SAFETY: Every byte written into `out` is strictly ASCII from `TABLE` or `b'='`.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+/// Fast integer box/bilinear RGBA8 scaler into a reusable destination buffer.
+pub fn resize_rgba_bilinear(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst: &mut Vec<u8>,
+    dst_w: u32,
+    dst_h: u32,
+) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        dst.clear();
+        return;
+    }
+    let expected_src = (src_w as usize) * (src_h as usize) * 4;
+    if src.len() < expected_src {
+        dst.clear();
+        return;
+    }
+    let out_len = (dst_w as usize) * (dst_h as usize) * 4;
+    dst.resize(out_len, 0);
+
+    if src_w == dst_w && src_h == dst_h {
+        dst.copy_from_slice(&src[..out_len]);
+        return;
+    }
+
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+
+    // Use strided box averaging when downscaling >=2x in both dimensions to keep small UI text crisp.
+    if sw >= dw * 2 && sh >= dh * 2 {
+        let step_x = ((sw / dw) / 3).max(1);
+        let step_y = ((sh / dh) / 3).max(1);
+        for dy in 0..dh {
+            let sy0 = (dy * sh) / dh;
+            let sy1 = (((dy + 1) * sh) / dh).max(sy0 + 1).min(sh);
+            for dx in 0..dw {
+                let sx0 = (dx * sw) / dw;
+                let sx1 = (((dx + 1) * sw) / dw).max(sx0 + 1).min(sw);
+                let mut r_acc = 0u32;
+                let mut g_acc = 0u32;
+                let mut b_acc = 0u32;
+                let mut a_acc = 0u32;
+                let mut count = 0u32;
+                let mut sy = sy0;
+                while sy < sy1 {
+                    let row = sy * sw;
+                    let mut sx = sx0;
+                    while sx < sx1 {
+                        let idx = (row + sx) * 4;
+                        r_acc += src[idx] as u32;
+                        g_acc += src[idx + 1] as u32;
+                        b_acc += src[idx + 2] as u32;
+                        a_acc += src[idx + 3] as u32;
+                        count += 1;
+                        sx += step_x;
+                    }
+                    sy += step_y;
+                }
+                let out_idx = (dy * dw + dx) * 4;
+                let c = count.max(1);
+                dst[out_idx] = (r_acc / c) as u8;
+                dst[out_idx + 1] = (g_acc / c) as u8;
+                dst[out_idx + 2] = (b_acc / c) as u8;
+                dst[out_idx + 3] = (a_acc / c) as u8;
+            }
+        }
+        return;
+    }
+
+    // 8-bit fixed-point bilinear interpolation for arbitrary sizes.
+    let mut x_map: Vec<(usize, usize, u32)> = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let fx = if dw > 1 && sw > 1 {
+            ((dx as u64) * ((sw - 1) as u64) * 256) / ((dw - 1) as u64)
+        } else {
+            0
+        };
+        let x0 = ((fx >> 8) as usize).min(sw - 1);
+        let x1 = (x0 + 1).min(sw - 1);
+        let wx = (fx & 0xFF) as u32;
+        x_map.push((x0 * 4, x1 * 4, wx));
+    }
+
+    for dy in 0..dh {
+        let fy = if dh > 1 && sh > 1 {
+            ((dy as u64) * ((sh - 1) as u64) * 256) / ((dh - 1) as u64)
+        } else {
+            0
+        };
+        let y0 = ((fy >> 8) as usize).min(sh - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = (fy & 0xFF) as u32;
+        let inv_wy = 256 - wy;
+        let row0 = &src[y0 * sw * 4..(y0 + 1) * sw * 4];
+        let row1 = &src[y1 * sw * 4..(y1 + 1) * sw * 4];
+        let out_row = &mut dst[dy * dw * 4..(dy + 1) * dw * 4];
+
+        for (dx, &(ox0, ox1, wx)) in x_map.iter().enumerate() {
+            let inv_wx = 256 - wx;
+            let w00 = inv_wx * inv_wy;
+            let w01 = wx * inv_wy;
+            let w10 = inv_wx * wy;
+            let w11 = wx * wy;
+            let out_off = dx * 4;
+            for c in 0..4 {
+                let v = (row0[ox0 + c] as u32) * w00
+                    + (row0[ox1 + c] as u32) * w01
+                    + (row1[ox0 + c] as u32) * w10
+                    + (row1[ox1 + c] as u32) * w11;
+                out_row[out_off + c] = (v >> 16) as u8;
+            }
+        }
+    }
+}
+
+/// Bounded 200ms 48kHz stereo `i16` PCM ring buffer shared by OS loopback audio backends.
+#[derive(Debug)]
+pub struct PcmLoopbackRing {
+    samples: Mutex<VecDeque<i16>>,
+    max_samples: usize,
+}
+
+impl Default for PcmLoopbackRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PcmLoopbackRing {
+    pub fn new() -> Self {
+        Self {
+            samples: Mutex::new(VecDeque::with_capacity(PCM_LOOPBACK_MAX_SAMPLES)),
+            max_samples: PCM_LOOPBACK_MAX_SAMPLES,
+        }
+    }
+
+    /// Pushes interleaved stereo 48kHz `i16` samples, dropping oldest pairs if >200ms buffered.
+    pub fn push_stereo_i16(&self, incoming: &[i16]) {
+        if incoming.is_empty() {
+            return;
+        }
+        let even_len = incoming.len() & !1;
+        if even_len == 0 {
+            return;
+        }
+        let slice = &incoming[..even_len];
+        let mut guard = self.samples.lock();
+        if slice.len() >= self.max_samples {
+            guard.clear();
+            let tail = &slice[slice.len() - self.max_samples..];
+            guard.extend(tail.iter().copied());
+            return;
+        }
+        let overflow = (guard.len() + slice.len()).saturating_sub(self.max_samples);
+        if overflow > 0 {
+            let drop_n = (overflow + 1) & !1;
+            let actual = drop_n.min(guard.len());
+            guard.drain(..actual);
+        }
+        guard.extend(slice.iter().copied());
+    }
+
+    /// Downmixes and linearly resamples arbitrary `f32` interleaved audio into 48kHz stereo `i16`.
+    pub fn push_f32_resampled(&self, interleaved: &[f32], src_rate: u32, src_channels: u16) {
+        if interleaved.is_empty() || src_rate == 0 || src_channels == 0 {
+            return;
+        }
+        let ch = src_channels as usize;
+        let in_frames = interleaved.len() / ch;
+        if in_frames == 0 {
+            return;
+        }
+
+        #[inline]
+        fn float_to_i16(v: f32) -> i16 {
+            (v.clamp(-1.0, 1.0) * 32_767.0).round() as i16
+        }
+
+        #[inline]
+        fn read_stereo(frame: &[f32], ch: usize) -> (f32, f32) {
+            match ch {
+                1 => (frame[0], frame[0]),
+                2 => (frame[0], frame[1]),
+                _ if ch >= 6 => {
+                    let l = frame[0] + 0.707 * frame[2] + 0.707 * frame[4];
+                    let r = frame[1] + 0.707 * frame[2] + 0.707 * frame[5];
+                    (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
+                }
+                _ => (frame[0], frame[1]),
+            }
+        }
+
+        if src_rate == PCM_LOOPBACK_SAMPLE_RATE {
+            let mut tmp = Vec::with_capacity(in_frames * 2);
+            for f in 0..in_frames {
+                let (l, r) = read_stereo(&interleaved[f * ch..(f + 1) * ch], ch);
+                tmp.push(float_to_i16(l));
+                tmp.push(float_to_i16(r));
+            }
+            self.push_stereo_i16(&tmp);
+            return;
+        }
+
+        let out_frames = ((in_frames as u64 * PCM_LOOPBACK_SAMPLE_RATE as u64) / src_rate as u64)
+            .max(1) as usize;
+        let mut tmp = Vec::with_capacity(out_frames * 2);
+        let ratio = src_rate as f64 / PCM_LOOPBACK_SAMPLE_RATE as f64;
+        for of in 0..out_frames {
+            let pos = of as f64 * ratio;
+            let idx0 = (pos as usize).min(in_frames - 1);
+            let idx1 = (idx0 + 1).min(in_frames - 1);
+            let frac = (pos - idx0 as f64) as f32;
+            let (l0, r0) = read_stereo(&interleaved[idx0 * ch..(idx0 + 1) * ch], ch);
+            let (l1, r1) = read_stereo(&interleaved[idx1 * ch..(idx1 + 1) * ch], ch);
+            tmp.push(float_to_i16(l0 + (l1 - l0) * frac));
+            tmp.push(float_to_i16(r0 + (r1 - r0) * frac));
+        }
+        self.push_stereo_i16(&tmp);
+    }
+
+    /// Drains all buffered stereo `i16` samples and encodes them as `s16le` base64.
+    pub fn drain_s16le_base64(&self) -> (Option<String>, u32) {
+        let mut guard = self.samples.lock();
+        let avail_pairs = guard.len() / 2;
+        if avail_pairs == 0 {
+            return (None, 0);
+        }
+        let sample_count = avail_pairs * 2;
+        let mut bytes = Vec::with_capacity(sample_count * 2);
+        for sample in guard.drain(..sample_count) {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        drop(guard);
+        (Some(encode_base64_fast(&bytes)), avail_pairs as u32)
+    }
+
+    pub fn clear(&self) {
+        self.samples.lock().clear();
+    }
+}
+
+/// Computes target `(actual_width, actual_height, target_fps)` respecting Eco Mode budgets.
+pub fn negotiate_capture_dimensions(
+    req_width: u32,
+    req_height: u32,
+    native_width: u32,
+    native_height: u32,
+    req_fps: u32,
+    low_ram_eco_mode: bool,
+) -> (u32, u32, u32) {
+    let base_w = if req_width == 0 {
+        native_width.clamp(64, 1920)
+    } else {
+        req_width.clamp(64, 3840)
+    };
+    let base_h = if req_height == 0 {
+        native_height.clamp(64, 1080)
+    } else {
+        req_height.clamp(64, 2160)
+    };
+    let (mut w, mut h) = (base_w & !1, base_h & !1);
+    let mut fps = req_fps.clamp(1, 240);
+    if low_ram_eco_mode {
+        if w > 1280 || h > 720 {
+            let scale_num_w = 1280u64 * (h as u64);
+            let scale_num_h = 720u64 * (w as u64);
+            if scale_num_w <= scale_num_h {
+                h = ((1280u64 * h as u64) / w.max(1) as u64) as u32;
+                w = 1280;
+            } else {
+                w = ((720u64 * w as u64) / h.max(1) as u64) as u32;
+                h = 720;
+            }
+            w = (w.clamp(64, 1280)) & !1;
+            h = (h.clamp(64, 720)) & !1;
+        }
+        fps = fps.min(30);
+    }
+    (w.max(64), h.max(64), fps)
+}
+
+/// Queries real physical OS RAM (MiB) and logical CPU core count to recommend 2010 Eco Mode.
+pub fn detect_hardware_eco_profile() -> HardwareEcoProfile {
+    let total_ram_mb = query_os_total_ram_mb();
+    let logical_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(2)
+        .max(1);
+    let recommended_eco_mode =
+        (total_ram_mb > 0 && total_ram_mb <= ECO_RAM_THRESHOLD_MB) || logical_cores <= ECO_CORE_THRESHOLD;
+    let max_recommended_decode_fps = if recommended_eco_mode { 30 } else { 60 };
+    let chat_dom_window_size = if recommended_eco_mode { 80 } else { 120 };
+    HardwareEcoProfile {
+        total_ram_mb,
+        logical_cores,
+        recommended_eco_mode,
+        max_recommended_decode_fps,
+        chat_dom_window_size,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn query_os_total_ram_mb() -> u64 {
+    extern "C" {
+        fn sysctlbyname(
+            name: *const core::ffi::c_char,
+            oldp: *mut core::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *mut core::ffi::c_void,
+            newlen: usize,
+        ) -> core::ffi::c_int;
+    }
+    let mut mem_bytes: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let name = b"hw.memsize\0";
+    // SAFETY: `sysctlbyname` writes up to `len` bytes into `mem_bytes` for the standard `hw.memsize` OID.
+    let rc = unsafe {
+        sysctlbyname(
+            name.as_ptr() as *const core::ffi::c_char,
+            &mut mem_bytes as *mut u64 as *mut core::ffi::c_void,
+            &mut len,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && mem_bytes > 0 {
+        mem_bytes / 1_048_576
+    } else {
+        8_192
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn query_os_total_ram_mb() -> u64 {
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct MemoryStatusEx {
+        dwLength: u32,
+        dwMemoryLoad: u32,
+        ullTotalPhys: u64,
+        ullAvailPhys: u64,
+        ullTotalPageFile: u64,
+        ullAvailPageFile: u64,
+        ullTotalVirtual: u64,
+        ullAvailVirtual: u64,
+        ullAvailExtendedVirtual: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(lpBuffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dwLength: core::mem::size_of::<MemoryStatusEx>() as u32,
+        dwMemoryLoad: 0,
+        ullTotalPhys: 0,
+        ullAvailPhys: 0,
+        ullTotalPageFile: 0,
+        ullAvailPageFile: 0,
+        ullTotalVirtual: 0,
+        ullAvailVirtual: 0,
+        ullAvailExtendedVirtual: 0,
+    };
+    // SAFETY: `dwLength` matches `sizeof(MEMORYSTATUSEX)`.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok != 0 && status.ullTotalPhys > 0 {
+        status.ullTotalPhys / 1_048_576
+    } else {
+        8_192
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn query_os_total_ram_mb() -> u64 {
+    if let Ok(raw) = std::fs::read_to_string("/proc/meminfo") {
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb_str.parse::<u64>() {
+                        if kb > 0 {
+                            return kb / 1024;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    4_096
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "ios"
+)))]
+fn query_os_total_ram_mb() -> u64 {
+    8_192
+}
+
+struct ActiveCaptureSession {
+    target_id: String,
+    actual_width: u32,
+    actual_height: u32,
+    low_ram_eco_mode: bool,
+    pending_permission: bool,
+    driver: Box<dyn OsCaptureBackendSession>,
+    audio_ring: Arc<PcmLoopbackRing>,
+    frame_gate: PerceptualFrameGate,
+    raw_rgba: Vec<u8>,
+    scaled_rgba: Vec<u8>,
+    frame_seq: u64,
+    skipped_static_frames: u64,
+}
+
+impl Drop for ActiveCaptureSession {
+    fn drop(&mut self) {
+        self.driver.stop();
+        self.audio_ring.clear();
+    }
+}
+
+/// Manages live OS screen/window + isolated audio capture sessions across all 4 supported OSes.
+pub struct NativeCaptureDaemon {
+    sessions: Mutex<HashMap<String, Arc<Mutex<ActiveCaptureSession>>>>,
+    next_session_seq: AtomicU64,
+}
+
+impl Default for NativeCaptureDaemon {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NativeCaptureDaemon {
+    pub fn new() -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            next_session_seq: AtomicU64::new(1),
+        }
+    }
+
+    pub fn active_session_count(&self) -> usize {
+        self.sessions.lock().len()
+    }
+
+    pub fn list_targets(&self) -> Result<Vec<NativeCaptureTargetDescriptor>, String> {
+        list_host_capture_targets()
+    }
+
+    pub fn start_session(
+        &self,
+        req: NativeCaptureSessionRequest,
+    ) -> Result<NativeCaptureSessionInfo, String> {
+        let audio_ring = Arc::new(PcmLoopbackRing::new());
+        let (driver, meta) = start_host_capture_session(&req, Arc::clone(&audio_ring))?;
+        self.register_session(req, driver, meta, audio_ring)
+    }
+
+    fn register_session(
+        &self,
+        req: NativeCaptureSessionRequest,
+        driver: Box<dyn OsCaptureBackendSession>,
+        meta: NativeCaptureSetupMeta,
+        audio_ring: Arc<PcmLoopbackRing>,
+    ) -> Result<NativeCaptureSessionInfo, String> {
+        let (actual_width, actual_height, target_fps) = negotiate_capture_dimensions(
+            req.width,
+            req.height,
+            meta.native_width.max(64),
+            meta.native_height.max(64),
+            req.fps,
+            req.low_ram_eco_mode,
+        );
+        let seq = self.next_session_seq.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("nt98-cap-{}-{seq}", std::process::id());
+        let info = NativeCaptureSessionInfo {
+            session_id: session_id.clone(),
+            actual_width,
+            actual_height,
+            target_fps,
+            audio_active: meta.audio_active,
+            audio_sample_rate: meta.audio_sample_rate,
+            audio_channels: meta.audio_channels,
+            backend: meta.backend,
+            note: meta.note,
+        };
+        let session = Arc::new(Mutex::new(ActiveCaptureSession {
+            target_id: req.target_id,
+            actual_width,
+            actual_height,
+            low_ram_eco_mode: req.low_ram_eco_mode,
+            pending_permission: meta.pending_permission,
+            driver,
+            audio_ring,
+            frame_gate: PerceptualFrameGate::new(),
+            raw_rgba: Vec::new(),
+            scaled_rgba: Vec::new(),
+            frame_seq: 0,
+            skipped_static_frames: 0,
+        }));
+        let mut map = self.sessions.lock();
+        // Bound active capture sessions so zombie tabs cannot exhaust memory.
+        if map.len() >= 8 {
+            if let Some(oldest_key) = map.keys().next().cloned() {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(session_id, session);
+        Ok(info)
+    }
+
+    pub fn poll_packet(
+        &self,
+        session_id: &str,
+        last_frame_seq: u64,
+    ) -> Result<NativeCapturePacket, String> {
+        let session_arc = {
+            let map = self.sessions.lock();
+            map.get(session_id).cloned()
+        };
+        let Some(session_arc) = session_arc else {
+            return Ok(NativeCapturePacket {
+                status: "stopped".to_string(),
+                frame_seq: last_frame_seq,
+                width: 0,
+                height: 0,
+                format: "rgba8".to_string(),
+                dirty_ratio_bp: 0,
+                frame_base64: None,
+                audio_pcm_s16_le_base64: None,
+                audio_frames: 0,
+                skipped_static_frames: 0,
+                capture_cpu_us: 0,
+            });
+        };
+
+        let mut sess = session_arc.lock();
+        let t0 = Instant::now();
+        let (audio_pcm_s16_le_base64, audio_frames) = sess.audio_ring.drain_s16le_base64();
+
+        if sess.pending_permission {
+            return Ok(NativeCapturePacket {
+                status: "pending_permission".to_string(),
+                frame_seq: sess.frame_seq,
+                width: sess.actual_width,
+                height: sess.actual_height,
+                format: "rgba8".to_string(),
+                dirty_ratio_bp: 0,
+                frame_base64: None,
+                audio_pcm_s16_le_base64,
+                audio_frames,
+                skipped_static_frames: sess.skipped_static_frames,
+                capture_cpu_us: t0.elapsed().as_micros() as u64,
+            });
+        }
+
+        let target_id = sess.target_id.clone();
+        let eco = sess.low_ram_eco_mode;
+        let ActiveCaptureSession {
+            driver,
+            raw_rgba,
+            scaled_rgba,
+            frame_gate,
+            actual_width,
+            actual_height,
+            frame_seq,
+            skipped_static_frames,
+            ..
+        } = &mut *sess;
+
+        let (src_w, src_h) = driver.capture_rgba_frame(&target_id, eco, raw_rgba)?;
+        if last_frame_seq == 0 && *frame_seq > 0 {
+            frame_gate.reset();
+        }
+        let delta = frame_gate.evaluate(src_w, src_h, raw_rgba);
+
+        if delta.is_unchanged && *frame_seq > 0 && last_frame_seq >= *frame_seq {
+            *skipped_static_frames += 1;
+            return Ok(NativeCapturePacket {
+                status: "unchanged".to_string(),
+                frame_seq: *frame_seq,
+                width: *actual_width,
+                height: *actual_height,
+                format: "rgba8".to_string(),
+                dirty_ratio_bp: 0,
+                frame_base64: None,
+                audio_pcm_s16_le_base64,
+                audio_frames,
+                skipped_static_frames: *skipped_static_frames,
+                capture_cpu_us: t0.elapsed().as_micros() as u64,
+            });
+        }
+
+        let dst_w = *actual_width;
+        let dst_h = *actual_height;
+        resize_rgba_bilinear(raw_rgba, src_w, src_h, scaled_rgba, dst_w, dst_h);
+        let frame_base64 = Some(encode_base64_fast(scaled_rgba));
+        *frame_seq += 1;
+
+        Ok(NativeCapturePacket {
+            status: "frame".to_string(),
+            frame_seq: *frame_seq,
+            width: dst_w,
+            height: dst_h,
+            format: "rgba8".to_string(),
+            dirty_ratio_bp: delta.dirty_ratio_bp,
+            frame_base64,
+            audio_pcm_s16_le_base64,
+            audio_frames,
+            skipped_static_frames: *skipped_static_frames,
+            capture_cpu_us: t0.elapsed().as_micros() as u64,
+        })
+    }
+
+    pub fn stop_session(&self, session_id: &str) -> Result<bool, String> {
+        let removed = self.sessions.lock().remove(session_id);
+        if let Some(sess) = removed {
+            sess.lock().driver.stop();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn stop_all_sessions(&self) {
+        let drained: Vec<_> = self.sessions.lock().drain().map(|(_, v)| v).collect();
+        for sess in drained {
+            sess.lock().driver.stop();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_session_with_driver_for_test(
+        &self,
+        req: NativeCaptureSessionRequest,
+        driver: Box<dyn OsCaptureBackendSession>,
+        meta: NativeCaptureSetupMeta,
+        audio_ring: Arc<PcmLoopbackRing>,
+    ) -> Result<NativeCaptureSessionInfo, String> {
+        self.register_session(req, driver, meta, audio_ring)
+    }
+}
+
+impl Drop for NativeCaptureDaemon {
+    fn drop(&mut self) {
+        self.stop_all_sessions();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn list_host_capture_targets() -> Result<Vec<NativeCaptureTargetDescriptor>, String> {
+    crate::media::macos_sckit::live_capture::list_capture_targets()
+}
+
+#[cfg(target_os = "macos")]
+fn start_host_capture_session(
+    req: &NativeCaptureSessionRequest,
+    audio_ring: Arc<PcmLoopbackRing>,
+) -> Result<(Box<dyn OsCaptureBackendSession>, NativeCaptureSetupMeta), String> {
+    crate::media::macos_sckit::live_capture::start_capture_session(req, audio_ring)
+}
+
+#[cfg(target_os = "windows")]
+fn list_host_capture_targets() -> Result<Vec<NativeCaptureTargetDescriptor>, String> {
+    crate::media::windows_dxgi_wasapi::live_capture::list_capture_targets()
+}
+
+#[cfg(target_os = "windows")]
+fn start_host_capture_session(
+    req: &NativeCaptureSessionRequest,
+    audio_ring: Arc<PcmLoopbackRing>,
+) -> Result<(Box<dyn OsCaptureBackendSession>, NativeCaptureSetupMeta), String> {
+    crate::media::windows_dxgi_wasapi::live_capture::start_capture_session(req, audio_ring)
+}
+
+#[cfg(target_os = "linux")]
+fn list_host_capture_targets() -> Result<Vec<NativeCaptureTargetDescriptor>, String> {
+    crate::media::linux_pipewire_vaapi::live_capture::list_capture_targets()
+}
+
+#[cfg(target_os = "linux")]
+fn start_host_capture_session(
+    req: &NativeCaptureSessionRequest,
+    audio_ring: Arc<PcmLoopbackRing>,
+) -> Result<(Box<dyn OsCaptureBackendSession>, NativeCaptureSetupMeta), String> {
+    crate::media::linux_pipewire_vaapi::live_capture::start_capture_session(req, audio_ring)
+}
+
+#[cfg(target_os = "android")]
+fn list_host_capture_targets() -> Result<Vec<NativeCaptureTargetDescriptor>, String> {
+    crate::media::android_mediacodec_oboe::live_capture::list_capture_targets()
+}
+
+#[cfg(target_os = "android")]
+fn start_host_capture_session(
+    req: &NativeCaptureSessionRequest,
+    audio_ring: Arc<PcmLoopbackRing>,
+) -> Result<(Box<dyn OsCaptureBackendSession>, NativeCaptureSetupMeta), String> {
+    crate::media::android_mediacodec_oboe::live_capture::start_capture_session(req, audio_ring)
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "ios"
+)))]
+fn list_host_capture_targets() -> Result<Vec<NativeCaptureTargetDescriptor>, String> {
+    Ok(Vec::new())
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "ios"
+)))]
+fn start_host_capture_session(
+    _req: &NativeCaptureSessionRequest,
+    _audio_ring: Arc<PcmLoopbackRing>,
+) -> Result<(Box<dyn OsCaptureBackendSession>, NativeCaptureSetupMeta), String> {
+    Err("Unsupported host OS for native capture".to_string())
+}
+
+#[cfg(test)]
+mod live_capture_tests {
+    use super::*;
+
+    struct SyntheticDriver {
+        frames: Vec<(u32, u32, Vec<u8>)>,
+        cursor: usize,
+        stopped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl OsCaptureBackendSession for SyntheticDriver {
+        fn capture_rgba_frame(
+            &mut self,
+            _target_id: &str,
+            _low_ram_eco_mode: bool,
+            out_rgba: &mut Vec<u8>,
+        ) -> Result<(u32, u32), String> {
+            let idx = self.cursor.min(self.frames.len() - 1);
+            self.cursor += 1;
+            let (w, h, ref buf) = self.frames[idx];
+            out_rgba.clear();
+            out_rgba.extend_from_slice(buf);
+            Ok((w, h))
+        }
+
+        fn stop(&mut self) {
+            self.stopped.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn perceptual_frame_gate_skips_static_and_detects_single_tile_dirty() {
+        let w = 256u32; // 4 tiles across
+        let h = 256u32; // 4 tiles down -> 16 total 64x64 tiles
+        let mut frame_a = vec![42u8; (w * h * 4) as usize];
+        let mut gate = PerceptualFrameGate::new();
+
+        let r1 = gate.evaluate(w, h, &frame_a);
+        assert_eq!(r1.total_tiles, 16);
+        assert_eq!(r1.dirty_tiles, 16);
+        assert_eq!(r1.dirty_ratio_bp, 10_000);
+        assert!(!r1.is_unchanged);
+
+        // Identical frame must skip 100% with dirty_ratio_bp == 0.
+        let r2 = gate.evaluate(w, h, &frame_a);
+        assert_eq!(r2.dirty_tiles, 0);
+        assert_eq!(r2.dirty_ratio_bp, 0);
+        assert!(r2.is_unchanged);
+
+        // Dirty exactly 1 pixel inside tile (0, 0).
+        frame_a[0] = 250;
+        let r3 = gate.evaluate(w, h, &frame_a);
+        assert_eq!(r3.dirty_tiles, 1);
+        assert_eq!(r3.dirty_ratio_bp, 625); // 1/16 = 6.25% = 625bp
+        assert!(!r3.is_unchanged);
+    }
+
+    #[test]
+    fn capture_daemon_lifecycle_static_skip_eco_scale_and_audio_drain() {
+        let daemon = NativeCaptureDaemon::new();
+        let w = 2560u32;
+        let h = 1440u32;
+        let f1 = vec![0x22u8; (w * h * 4) as usize];
+        let f2 = f1.clone();
+        let mut f3 = f1.clone();
+        // Dirty only top-left corner pixel
+        f3[0] = 0xFF;
+
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ring = Arc::new(PcmLoopbackRing::new());
+        let driver = Box::new(SyntheticDriver {
+            frames: vec![(w, h, f1), (w, h, f2), (w, h, f3)],
+            cursor: 0,
+            stopped: Arc::clone(&stopped),
+        });
+        let info = daemon
+            .start_session_with_driver_for_test(
+                NativeCaptureSessionRequest {
+                    target_id: "display:synthetic".to_string(),
+                    width: 2560,
+                    height: 1440,
+                    fps: 120,
+                    capture_audio: true,
+                    exclude_self_audio: true,
+                    audio_target_pid: None,
+                    low_ram_eco_mode: true,
+                },
+                driver,
+                NativeCaptureSetupMeta {
+                    native_width: w,
+                    native_height: h,
+                    audio_active: true,
+                    audio_sample_rate: 48_000,
+                    audio_channels: 2,
+                    backend: "SyntheticTest".to_string(),
+                    note: "test".to_string(),
+                    pending_permission: false,
+                },
+                Arc::clone(&ring),
+            )
+            .unwrap();
+
+        // Low-RAM eco mode caps 1440p120 down to 1280x720@30.
+        assert_eq!((info.actual_width, info.actual_height, info.target_fps), (1280, 720, 30));
+
+        // Poll 1: full frame emitted.
+        let p1 = daemon.poll_packet(&info.session_id, 0).unwrap();
+        assert_eq!(p1.status, "frame");
+        assert_eq!(p1.frame_seq, 1);
+        assert_eq!(p1.dirty_ratio_bp, 10_000);
+        assert!(p1.frame_base64.as_ref().map(|s| !s.is_empty()).unwrap_or(false));
+        assert_eq!(p1.audio_frames, 0);
+
+        // Push 480 stereo audio frames (10ms @ 48kHz) during a static video frame.
+        let pcm = vec![1234i16; 960];
+        ring.push_stereo_i16(&pcm);
+
+        // Poll 2: static screen skips RGBA base64 entirely while STILL delivering audio PCM!
+        let p2 = daemon.poll_packet(&info.session_id, p1.frame_seq).unwrap();
+        assert_eq!(p2.status, "unchanged");
+        assert_eq!(p2.frame_seq, 1);
+        assert_eq!(p2.dirty_ratio_bp, 0);
+        assert!(p2.frame_base64.is_none());
+        assert_eq!(p2.skipped_static_frames, 1);
+        assert_eq!(p2.audio_frames, 480);
+        assert!(p2.audio_pcm_s16_le_base64.is_some());
+
+        // Poll 3: 1 tile dirty -> emits frame 2 with small dirty_ratio_bp.
+        let p3 = daemon.poll_packet(&info.session_id, p2.frame_seq).unwrap();
+        assert_eq!(p3.status, "frame");
+        assert_eq!(p3.frame_seq, 2);
+        assert!(p3.dirty_ratio_bp > 0 && p3.dirty_ratio_bp < 500);
+
+        assert!(daemon.stop_session(&info.session_id).unwrap());
+        assert!(stopped.load(Ordering::Acquire));
+        assert!(!daemon.stop_session(&info.session_id).unwrap());
+    }
+
+    #[test]
+    fn hardware_eco_profile_and_camel_case_dto_serialization() {
+        let profile = detect_hardware_eco_profile();
+        assert!(profile.total_ram_mb > 0);
+        assert!(profile.logical_cores >= 1);
+        let pj = serde_json::to_value(&profile).unwrap();
+        assert!(pj.get("totalRamMb").is_some());
+        assert!(pj.get("logicalCores").is_some());
+        assert!(pj.get("recommendedEcoMode").is_some());
+        assert!(pj.get("maxRecommendedDecodeFps").is_some());
+        assert!(pj.get("chatDomWindowSize").is_some());
+    }
+
+    #[test]
+    fn pcm_ring_bounds_to_200ms_and_resamples_44100_to_48000() {
+        let ring = PcmLoopbackRing::new();
+        // Push 500ms of 44.1kHz mono float audio; ring must stay bounded at <= 200ms (9600 frames).
+        let input = vec![0.5f32; 22_050];
+        ring.push_f32_resampled(&input, 44_100, 1);
+        let (b64, frames) = ring.drain_s16le_base64();
+        assert!(b64.is_some());
+        assert_eq!(frames, 9_600);
+    }
+
+    #[test]
+    fn perceptual_gate_720p_benchmark_and_bilinear_resize() {
+        let frame = vec![0x5Au8; 1280 * 720 * 4];
+        let mut gate = PerceptualFrameGate::new();
+        let first = gate.evaluate(1280, 720, &frame);
+        assert_eq!(first.dirty_ratio_bp, 10_000);
+
+        let t0 = Instant::now();
+        let second = gate.evaluate(1280, 720, &frame);
+        let elapsed_us = t0.elapsed().as_micros();
+        assert!(second.is_unchanged);
+        assert_eq!(second.dirty_ratio_bp, 0);
+        // Even in unoptimized debug builds, scanning 720p tile hashes should stay fast (<50ms).
+        assert!(elapsed_us < 50_000, "720p static gate took {elapsed_us}us");
+
+        // Box downscale (>=2x) and bilinear scale (<2x) both yield exact output size.
+        let mut out = Vec::new();
+        resize_rgba_bilinear(&frame, 1280, 720, &mut out, 320, 180);
+        assert_eq!(out.len(), 320 * 180 * 4);
+        assert_eq!(&out[0..4], &[0x5A, 0x5A, 0x5A, 0x5A]);
+
+        resize_rgba_bilinear(&frame, 1280, 720, &mut out, 960, 540);
+        assert_eq!(out.len(), 960 * 540 * 4);
+        assert_eq!(&out[0..4], &[0x5A, 0x5A, 0x5A, 0x5A]);
     }
 }

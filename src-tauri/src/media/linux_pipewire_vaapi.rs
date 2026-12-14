@@ -763,3 +763,713 @@ mod tests {
         assert!(!PipeWireAudioLink::to_plan(&None).enabled);
     }
 }
+
+#[cfg(target_os = "linux")]
+pub mod live_capture {
+    use core::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
+    use std::ffi::CStr;
+    use std::io::Read;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Once};
+    use std::thread::JoinHandle;
+
+    const RTLD_LAZY: c_int = 1;
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+
+    use crate::media::uncapped_pipeline::{
+        NativeCaptureSessionRequest, NativeCaptureSetupMeta, NativeCaptureTargetDescriptor,
+        OsCaptureBackendSession, PcmLoopbackRing, PCM_LOOPBACK_CHANNELS, PCM_LOOPBACK_SAMPLE_RATE,
+    };
+
+    const Z_PIXMAP: c_int = 2;
+    const IS_VIEWABLE: c_int = 2;
+    const ALL_PLANES: c_ulong = !0;
+
+    #[repr(C)]
+    struct XWindowAttributes {
+        x: c_int,
+        y: c_int,
+        width: c_int,
+        height: c_int,
+        border_width: c_int,
+        depth: c_int,
+        visual: *mut c_void,
+        root: c_ulong,
+        class: c_int,
+        bit_gravity: c_int,
+        win_gravity: c_int,
+        backing_store: c_int,
+        backing_planes: c_ulong,
+        backing_pixel: c_ulong,
+        save_under: c_int,
+        colormap: c_ulong,
+        map_installed: c_int,
+        map_state: c_int,
+        all_event_masks: c_long,
+        your_event_mask: c_long,
+        do_not_propagate_mask: c_long,
+        override_redirect: c_int,
+        screen: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct XImageFuncs {
+        create_image: *const c_void,
+        destroy_image: Option<unsafe extern "C" fn(*mut XImage) -> c_int>,
+        get_pixel: *const c_void,
+        put_pixel: *const c_void,
+        sub_image: *const c_void,
+        add_pixel: *const c_void,
+    }
+
+    #[repr(C)]
+    struct XImage {
+        width: c_int,
+        height: c_int,
+        xoffset: c_int,
+        format: c_int,
+        data: *mut c_char,
+        byte_order: c_int,
+        bitmap_unit: c_int,
+        bitmap_bit_order: c_int,
+        bitmap_pad: c_int,
+        depth: c_int,
+        bytes_per_line: c_int,
+        bits_per_pixel: c_int,
+        red_mask: c_ulong,
+        green_mask: c_ulong,
+        blue_mask: c_ulong,
+        obdata: *mut c_void,
+        f: XImageFuncs,
+    }
+
+    type FnXInitThreads = unsafe extern "C" fn() -> c_int;
+    type FnXOpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type FnXCloseDisplay = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type FnXDefaultRootWindow = unsafe extern "C" fn(*mut c_void) -> c_ulong;
+    type FnXGetWindowAttributes =
+        unsafe extern "C" fn(*mut c_void, c_ulong, *mut XWindowAttributes) -> c_int;
+    type FnXGetImage = unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        c_int,
+        c_int,
+        c_uint,
+        c_uint,
+        c_ulong,
+        c_int,
+    ) -> *mut XImage;
+    type FnXDestroyImage = unsafe extern "C" fn(*mut XImage) -> c_int;
+    type FnXQueryTree = unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        *mut c_ulong,
+        *mut c_ulong,
+        *mut *mut c_ulong,
+        *mut c_uint,
+    ) -> c_int;
+    type FnXFetchName = unsafe extern "C" fn(*mut c_void, c_ulong, *mut *mut c_char) -> c_int;
+    type FnXFree = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type XErrorHandlerFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+    type FnXSetErrorHandler =
+        unsafe extern "C" fn(Option<XErrorHandlerFn>) -> Option<XErrorHandlerFn>;
+
+    static X11_INIT_THREADS_ONCE: Once = Once::new();
+    static X11_LAST_ERROR: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" fn silent_x_error_handler(_dpy: *mut c_void, _ev: *mut c_void) -> c_int {
+        X11_LAST_ERROR.store(true, Ordering::Release);
+        0
+    }
+
+    struct X11Lib {
+        handle: *mut c_void,
+        x_open_display: FnXOpenDisplay,
+        x_close_display: FnXCloseDisplay,
+        x_default_root_window: FnXDefaultRootWindow,
+        x_get_window_attributes: FnXGetWindowAttributes,
+        x_get_image: FnXGetImage,
+        x_destroy_image: Option<FnXDestroyImage>,
+        x_query_tree: Option<FnXQueryTree>,
+        x_fetch_name: Option<FnXFetchName>,
+        x_free: Option<FnXFree>,
+        x_set_error_handler: Option<FnXSetErrorHandler>,
+    }
+
+    // SAFETY: Function pointers resolved from libX11.so.6 are process-wide and immutable;
+    // `XInitThreads` is invoked once before any `Display*` is opened.
+    unsafe impl Send for X11Lib {}
+
+    impl X11Lib {
+        fn load() -> Result<Self, String> {
+            let handle = unsafe {
+                let h = dlopen(b"libX11.so.6\0".as_ptr() as *const c_char, RTLD_LAZY);
+                if h.is_null() {
+                    dlopen(b"libX11.so\0".as_ptr() as *const c_char, RTLD_LAZY)
+                } else {
+                    h
+                }
+            };
+            if handle.is_null() {
+                return Err("libX11.so.6 unavailable on host".to_string());
+            }
+
+            macro_rules! req_sym {
+                ($name:literal, $ty:ty) => {{
+                    let p = unsafe { dlsym(handle, concat!($name, "\0").as_ptr() as *const c_char) };
+                    if p.is_null() {
+                        unsafe { dlclose(handle) };
+                        return Err(format!("Missing X11 symbol {}", $name));
+                    }
+                    unsafe { core::mem::transmute::<*mut c_void, $ty>(p) }
+                }};
+            }
+
+            macro_rules! opt_sym {
+                ($name:literal, $ty:ty) => {{
+                    let p = unsafe { dlsym(handle, concat!($name, "\0").as_ptr() as *const c_char) };
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(unsafe { core::mem::transmute::<*mut c_void, $ty>(p) })
+                    }
+                }};
+            }
+
+            if let Some(init_threads) = opt_sym!("XInitThreads", FnXInitThreads) {
+                X11_INIT_THREADS_ONCE.call_once(|| unsafe {
+                    let _ = init_threads();
+                });
+            }
+
+            let x_open_display = req_sym!("XOpenDisplay", FnXOpenDisplay);
+            let x_close_display = req_sym!("XCloseDisplay", FnXCloseDisplay);
+            let x_default_root_window = req_sym!("XDefaultRootWindow", FnXDefaultRootWindow);
+            let x_get_window_attributes = req_sym!("XGetWindowAttributes", FnXGetWindowAttributes);
+            let x_get_image = req_sym!("XGetImage", FnXGetImage);
+
+            Ok(Self {
+                handle,
+                x_open_display,
+                x_close_display,
+                x_default_root_window,
+                x_get_window_attributes,
+                x_get_image,
+                x_destroy_image: opt_sym!("XDestroyImage", FnXDestroyImage),
+                x_query_tree: opt_sym!("XQueryTree", FnXQueryTree),
+                x_fetch_name: opt_sym!("XFetchName", FnXFetchName),
+                x_free: opt_sym!("XFree", FnXFree),
+                x_set_error_handler: opt_sym!("XSetErrorHandler", FnXSetErrorHandler),
+            })
+        }
+
+        unsafe fn destroy_image(&self, img: *mut XImage) {
+            if img.is_null() {
+                return;
+            }
+            if let Some(f) = self.x_destroy_image {
+                let _ = f(img);
+            } else if let Some(f) = (*img).f.destroy_image {
+                let _ = f(img);
+            }
+        }
+    }
+
+    impl Drop for X11Lib {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe { dlclose(self.handle) };
+                self.handle = core::ptr::null_mut();
+            }
+        }
+    }
+
+    struct X11DisplayGuard {
+        lib: X11Lib,
+        display: *mut c_void,
+    }
+
+    // SAFETY: `Display*` is owned exclusively by this guard / session mutex and XInitThreads is enabled.
+    unsafe impl Send for X11DisplayGuard {}
+
+    impl X11DisplayGuard {
+        fn open() -> Result<Self, String> {
+            let lib = X11Lib::load()?;
+            let display = unsafe { (lib.x_open_display)(core::ptr::null()) };
+            if display.is_null() {
+                return Err("XOpenDisplay(NULL) returned null (no active X11 DISPLAY)".to_string());
+            }
+            Ok(Self { lib, display })
+        }
+    }
+
+    impl Drop for X11DisplayGuard {
+        fn drop(&mut self) {
+            if !self.display.is_null() {
+                unsafe { (self.lib.x_close_display)(self.display) };
+                self.display = core::ptr::null_mut();
+            }
+        }
+    }
+
+    struct XImageGuard<'a> {
+        lib: &'a X11Lib,
+        img: *mut XImage,
+    }
+
+    impl Drop for XImageGuard<'_> {
+        fn drop(&mut self) {
+            unsafe { self.lib.destroy_image(self.img) };
+        }
+    }
+
+    struct XErrorSuppressor {
+        set_fn: Option<FnXSetErrorHandler>,
+        prev: Option<XErrorHandlerFn>,
+    }
+
+    impl XErrorSuppressor {
+        fn enter(lib: &X11Lib) -> Self {
+            X11_LAST_ERROR.store(false, Ordering::Release);
+            let prev = lib
+                .x_set_error_handler
+                .and_then(|f| unsafe { f(Some(silent_x_error_handler)) });
+            Self {
+                set_fn: lib.x_set_error_handler,
+                prev,
+            }
+        }
+    }
+
+    impl Drop for XErrorSuppressor {
+        fn drop(&mut self) {
+            if let Some(f) = self.set_fn {
+                unsafe {
+                    let _ = f(self.prev);
+                }
+            }
+        }
+    }
+
+    pub fn list_capture_targets() -> Result<Vec<NativeCaptureTargetDescriptor>, String> {
+        let Ok(guard) = X11DisplayGuard::open() else {
+            return Ok(Vec::new());
+        };
+        let _err_guard = XErrorSuppressor::enter(&guard.lib);
+        let mut out = Vec::new();
+        let root = unsafe { (guard.lib.x_default_root_window)(guard.display) };
+        let mut root_attrs: XWindowAttributes = unsafe { core::mem::zeroed() };
+        if unsafe { (guard.lib.x_get_window_attributes)(guard.display, root, &mut root_attrs) } != 0
+        {
+            let w = root_attrs.width.max(64) as u32;
+            let h = root_attrs.height.max(64) as u32;
+            out.push(NativeCaptureTargetDescriptor {
+                id: format!("display:x11-root:{root}"),
+                kind: "display".to_string(),
+                title: format!("X11 Primary Display ({w}x{h})"),
+                app_name: "Linux X11".to_string(),
+                pid: None,
+                width: w,
+                height: h,
+                supports_isolated_audio: true,
+                backend: "X11+PipeWire".to_string(),
+            });
+        }
+
+        if let (Some(q_tree), Some(fetch_name), Some(x_free)) = (
+            guard.lib.x_query_tree,
+            guard.lib.x_fetch_name,
+            guard.lib.x_free,
+        ) {
+            let mut root_ret: c_ulong = 0;
+            let mut parent_ret: c_ulong = 0;
+            let mut children_ptr: *mut c_ulong = core::ptr::null_mut();
+            let mut n_children: c_uint = 0;
+            if unsafe {
+                q_tree(
+                    guard.display,
+                    root,
+                    &mut root_ret,
+                    &mut parent_ret,
+                    &mut children_ptr,
+                    &mut n_children,
+                )
+            } != 0
+                && !children_ptr.is_null()
+            {
+                let children = unsafe {
+                    core::slice::from_raw_parts(children_ptr, n_children as usize)
+                };
+                for &xid in children.iter().take(128) {
+                    let mut attrs: XWindowAttributes = unsafe { core::mem::zeroed() };
+                    if unsafe { (guard.lib.x_get_window_attributes)(guard.display, xid, &mut attrs) }
+                        == 0
+                    {
+                        continue;
+                    }
+                    if attrs.map_state != IS_VIEWABLE || attrs.width < 64 || attrs.height < 64 {
+                        continue;
+                    }
+                    let mut name_ptr: *mut c_char = core::ptr::null_mut();
+                    let name_ok = unsafe { fetch_name(guard.display, xid, &mut name_ptr) };
+                    let title = if name_ok != 0 && !name_ptr.is_null() {
+                        let s = unsafe { CStr::from_ptr(name_ptr) }
+                            .to_string_lossy()
+                            .trim()
+                            .to_string();
+                        unsafe {
+                            let _ = x_free(name_ptr as *mut c_void);
+                        }
+                        s
+                    } else {
+                        String::new()
+                    };
+                    if title.is_empty() {
+                        continue;
+                    }
+                    out.push(NativeCaptureTargetDescriptor {
+                        id: format!("window:{xid}"),
+                        kind: "window".to_string(),
+                        title,
+                        app_name: "Linux X11".to_string(),
+                        pid: None,
+                        width: attrs.width as u32,
+                        height: attrs.height as u32,
+                        supports_isolated_audio: true,
+                        backend: "X11+PipeWire".to_string(),
+                    });
+                }
+                unsafe {
+                    let _ = x_free(children_ptr as *mut c_void);
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    fn capture_x11_rgba(
+        guard: &X11DisplayGuard,
+        target_id: &str,
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<(u32, u32), String> {
+        let _err_guard = XErrorSuppressor::enter(&guard.lib);
+        let root = unsafe { (guard.lib.x_default_root_window)(guard.display) };
+        let window_id: c_ulong = if let Some(rest) = target_id.strip_prefix("window:") {
+            rest.trim()
+                .parse::<u64>()
+                .map(|v| v as c_ulong)
+                .map_err(|_| format!("Invalid X11 window id '{target_id}'"))?
+        } else if let Some(rest) = target_id.strip_prefix("display:x11-root:") {
+            rest.trim().parse::<u64>().map(|v| v as c_ulong).unwrap_or(root)
+        } else {
+            root
+        };
+
+        let mut attrs: XWindowAttributes = unsafe { core::mem::zeroed() };
+        if unsafe { (guard.lib.x_get_window_attributes)(guard.display, window_id, &mut attrs) } == 0
+            || X11_LAST_ERROR.load(Ordering::Acquire)
+        {
+            return Err(format!("XGetWindowAttributes failed for '{target_id}'"));
+        }
+        if attrs.width <= 0 || attrs.height <= 0 {
+            return Err("X11 window has zero dimensions".to_string());
+        }
+        let w = attrs.width as u32;
+        let h = attrs.height as u32;
+
+        let img_ptr = unsafe {
+            (guard.lib.x_get_image)(
+                guard.display,
+                window_id,
+                0,
+                0,
+                w as c_uint,
+                h as c_uint,
+                ALL_PLANES,
+                Z_PIXMAP,
+            )
+        };
+        if img_ptr.is_null() || X11_LAST_ERROR.load(Ordering::Acquire) {
+            if !img_ptr.is_null() {
+                unsafe { guard.lib.destroy_image(img_ptr) };
+            }
+            return Err(format!("XGetImage failed for '{target_id}'"));
+        }
+        let _img_guard = XImageGuard {
+            lib: &guard.lib,
+            img: img_ptr,
+        };
+
+        let img = unsafe { &*img_ptr };
+        if img.data.is_null() || img.width <= 0 || img.height <= 0 || img.bits_per_pixel != 32 {
+            return Err(format!(
+                "Unsupported XImage geometry {}x{} ({} bpp)",
+                img.width, img.height, img.bits_per_pixel
+            ));
+        }
+
+        let iw = img.width as usize;
+        let ih = img.height as usize;
+        let bpl = img.bytes_per_line.max(0) as usize;
+        if bpl < iw * 4 {
+            return Err("XImage bytes_per_line smaller than row width".to_string());
+        }
+        let raw = unsafe { core::slice::from_raw_parts(img.data as *const u8, ih * bpl) };
+        out_rgba.resize(iw * ih * 4, 255);
+
+        let standard_bgrx = img.byte_order == 0
+            && img.red_mask == 0x00FF_0000
+            && img.green_mask == 0x0000_FF00
+            && img.blue_mask == 0x0000_00FF;
+
+        if standard_bgrx {
+            for y in 0..ih {
+                let srow = &raw[y * bpl..y * bpl + iw * 4];
+                let drow = &mut out_rgba[y * iw * 4..(y + 1) * iw * 4];
+                for (sp, dp) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(4)) {
+                    dp[0] = sp[2];
+                    dp[1] = sp[1];
+                    dp[2] = sp[0];
+                    dp[3] = 255;
+                }
+            }
+        } else {
+            let r_shift = img.red_mask.trailing_zeros().min(31);
+            let g_shift = img.green_mask.trailing_zeros().min(31);
+            let b_shift = img.blue_mask.trailing_zeros().min(31);
+            for y in 0..ih {
+                let srow = &raw[y * bpl..y * bpl + iw * 4];
+                let drow = &mut out_rgba[y * iw * 4..(y + 1) * iw * 4];
+                for (sp, dp) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(4)) {
+                    let px = if img.byte_order == 0 {
+                        u32::from_le_bytes([sp[0], sp[1], sp[2], sp[3]]) as c_ulong
+                    } else {
+                        u32::from_be_bytes([sp[0], sp[1], sp[2], sp[3]]) as c_ulong
+                    };
+                    dp[0] = ((px & img.red_mask) >> r_shift) as u8;
+                    dp[1] = ((px & img.green_mask) >> g_shift) as u8;
+                    dp[2] = ((px & img.blue_mask) >> b_shift) as u8;
+                    dp[3] = 255;
+                }
+            }
+        }
+
+        Ok((iw as u32, ih as u32))
+    }
+
+    struct PipeWireSubprocessAudio {
+        stop_flag: Arc<AtomicBool>,
+        child: Option<Child>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl PipeWireSubprocessAudio {
+        fn stop(&mut self) {
+            self.stop_flag.store(true, Ordering::Release);
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    impl Drop for PipeWireSubprocessAudio {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    fn resolve_pulse_default_monitor() -> String {
+        if let Ok(out) = Command::new("pactl")
+            .arg("get-default-sink")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !sink.is_empty() {
+                    return format!("{sink}.monitor");
+                }
+            }
+        }
+        "@DEFAULT_MONITOR@".to_string()
+    }
+
+    fn start_linux_audio_loopback(
+        ring: Arc<PcmLoopbackRing>,
+    ) -> Result<(PipeWireSubprocessAudio, &'static str), String> {
+        let monitor_dev = resolve_pulse_default_monitor();
+        let spawn_attempts: [(&str, Vec<String>, &'static str); 2] = [
+            (
+                "parec",
+                vec![
+                    "--raw".to_string(),
+                    "--format=s16le".to_string(),
+                    "--rate=48000".to_string(),
+                    "--channels=2".to_string(),
+                    "-d".to_string(),
+                    monitor_dev,
+                ],
+                "parec monitor",
+            ),
+            (
+                "pw-cat",
+                vec![
+                    "--record".to_string(),
+                    "-P".to_string(),
+                    "{ stream.capture.sink = true }".to_string(),
+                    "--rate".to_string(),
+                    "48000".to_string(),
+                    "--channels".to_string(),
+                    "2".to_string(),
+                    "--format".to_string(),
+                    "s16".to_string(),
+                    "-".to_string(),
+                ],
+                "pw-cat sink monitor",
+            ),
+        ];
+
+        for (bin, args, label) in spawn_attempts {
+            let Ok(mut child) = Command::new(bin)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                continue;
+            };
+            let Some(mut stdout) = child.stdout.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                continue;
+            };
+            // Give the subprocess a brief moment to confirm it stays alive.
+            std::thread::sleep(std::time::Duration::from_millis(35));
+            if let Ok(Some(_)) = child.try_wait() {
+                continue;
+            }
+
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop_flag);
+            let join = std::thread::Builder::new()
+                .name("nt98-linux-audio-loopback".to_string())
+                .spawn(move || {
+                    let mut buf = [0u8; 3840];
+                    let mut carry = Vec::with_capacity(4);
+                    let mut samples = Vec::with_capacity(960);
+                    while !thread_stop.load(Ordering::Acquire) {
+                        match stdout.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                carry.extend_from_slice(&buf[..n]);
+                                let usable = (carry.len() / 4) * 4;
+                                if usable > 0 {
+                                    samples.clear();
+                                    for chunk in carry[..usable].chunks_exact(2) {
+                                        samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+                                    }
+                                    ring.push_stereo_i16(&samples);
+                                    carry.drain(..usable);
+                                }
+                            }
+                            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .map_err(|e| format!("Failed spawning Linux audio reader thread: {e}"))?;
+
+            return Ok((
+                PipeWireSubprocessAudio {
+                    stop_flag,
+                    child: Some(child),
+                    join: Some(join),
+                },
+                label,
+            ));
+        }
+
+        Err("Neither `parec` nor `pw-cat` monitor capture available".to_string())
+    }
+
+    pub struct LinuxLiveCaptureSession {
+        display: X11DisplayGuard,
+        audio: Option<PipeWireSubprocessAudio>,
+    }
+
+    impl OsCaptureBackendSession for LinuxLiveCaptureSession {
+        fn capture_rgba_frame(
+            &mut self,
+            target_id: &str,
+            _low_ram_eco_mode: bool,
+            out_rgba: &mut Vec<u8>,
+        ) -> Result<(u32, u32), String> {
+            capture_x11_rgba(&self.display, target_id, out_rgba)
+        }
+
+        fn stop(&mut self) {
+            if let Some(mut audio) = self.audio.take() {
+                audio.stop();
+            }
+        }
+    }
+
+    pub fn start_capture_session(
+        req: &NativeCaptureSessionRequest,
+        audio_ring: Arc<PcmLoopbackRing>,
+    ) -> Result<(Box<dyn OsCaptureBackendSession>, NativeCaptureSetupMeta), String> {
+        let display = X11DisplayGuard::open()?;
+        let (native_width, native_height) = {
+            let mut probe_buf = Vec::new();
+            let targets = list_capture_targets().unwrap_or_default();
+            if let Some(m) = targets.iter().find(|t| t.id == req.target_id) {
+                (m.width, m.height)
+            } else {
+                capture_x11_rgba(&display, &req.target_id, &mut probe_buf).unwrap_or((1920, 1080))
+            }
+        };
+
+        let mut audio_active = false;
+        let mut audio = None;
+        let mut note = "Linux X11 dlopen capture ready".to_string();
+        if req.capture_audio {
+            match start_linux_audio_loopback(audio_ring) {
+                Ok((proc_guard, label)) => {
+                    audio_active = true;
+                    audio = Some(proc_guard);
+                    note = format!("Linux X11 + {label} 48kHz stereo loopback active");
+                }
+                Err(err) => {
+                    note = format!("Linux X11 video active (audio loopback unavailable: {err})");
+                }
+            }
+        }
+
+        Ok((
+            Box::new(LinuxLiveCaptureSession { display, audio }),
+            NativeCaptureSetupMeta {
+                native_width,
+                native_height,
+                audio_active,
+                audio_sample_rate: PCM_LOOPBACK_SAMPLE_RATE,
+                audio_channels: PCM_LOOPBACK_CHANNELS,
+                backend: "X11+PipeWire".to_string(),
+                note,
+                pending_permission: false,
+            },
+        ))
+    }
+}

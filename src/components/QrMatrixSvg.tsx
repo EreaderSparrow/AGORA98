@@ -327,19 +327,26 @@ function buildQrMatrix(text: string): { size: number; modules: Uint8Array } | nu
     }
 
     const fmt = bchFormatBits(maskId);
+    // ISO/IEC 18004 Copy 1 (around top-left finder):
+    // Vertical col 8: rows 0..5 -> bits 0..5, row 7 -> bit 6, row 8 -> bit 7
     for (let i = 0; i <= 5; i += 1) {
-      const dark = ((fmt >> i) & 1) === 1;
-      mat[8 * size + i] = dark ? 1 : 0;
-      mat[(size - 1 - i) * size + 8] = dark ? 1 : 0;
+      mat[i * size + 8] = ((fmt >> i) & 1) === 1 ? 1 : 0;
     }
-    mat[8 * size + 7] = ((fmt >> 6) & 1) === 1 ? 1 : 0;
+    mat[7 * size + 8] = ((fmt >> 6) & 1) === 1 ? 1 : 0;
     mat[8 * size + 8] = ((fmt >> 7) & 1) === 1 ? 1 : 0;
-    mat[7 * size + 8] = ((fmt >> 8) & 1) === 1 ? 1 : 0;
-    mat[(size - 7) * size + 8] = ((fmt >> 6) & 1) === 1 ? 1 : 0;
-    for (let i = 7; i < 15; i += 1) {
-      const dark = ((fmt >> i) & 1) === 1;
-      mat[8 * size + (size - 15 + i)] = dark ? 1 : 0;
-      if (i >= 9) mat[(14 - i) * size + 8] = dark ? 1 : 0;
+    // Horizontal row 8: col 7 -> bit 8, cols 5..0 -> bits 9..14 (MSB at (8, 0))
+    mat[8 * size + 7] = ((fmt >> 8) & 1) === 1 ? 1 : 0;
+    for (let i = 9; i < 15; i += 1) {
+      mat[8 * size + (14 - i)] = ((fmt >> i) & 1) === 1 ? 1 : 0;
+    }
+    // ISO/IEC 18004 Copy 2 (top-right horizontal + bottom-left vertical):
+    // Horizontal row 8: cols size-1 down to size-8 -> bits 0..7
+    for (let i = 0; i < 8; i += 1) {
+      mat[8 * size + (size - 1 - i)] = ((fmt >> i) & 1) === 1 ? 1 : 0;
+    }
+    // Vertical col 8: rows size-7 up to size-1 -> bits 8..14 (MSB at (size-1, 8))
+    for (let i = 8; i < 15; i += 1) {
+      mat[(size - 15 + i) * size + 8] = ((fmt >> i) & 1) === 1 ? 1 : 0;
     }
 
     let score = 0;
@@ -396,6 +403,14 @@ function buildQrMatrix(text: string): { size: number; modules: Uint8Array } | nu
   return { size, modules: best.mat };
 }
 
+export function encodeQrTextToMatrix(
+  text: string,
+): { size: number; modules: Uint8Array } | null {
+  const val = (text ?? '').trim();
+  if (!val) return null;
+  return buildQrMatrix(val);
+}
+
 export const QrMatrixSvg: Component<{
   value: string;
   sizePx?: number;
@@ -410,7 +425,7 @@ export const QrMatrixSvg: Component<{
   const svgPath = createMemo(() => {
     const q = qr();
     if (!q) return '';
-    const quiet = 3;
+    const quiet = 4;
     const parts: string[] = [];
     for (let r = 0; r < q.size; r += 1) {
       for (let c = 0; c < q.size; c += 1) {
@@ -422,7 +437,7 @@ export const QrMatrixSvg: Component<{
     return parts.join('');
   });
 
-  const viewBoxDim = () => (qr()?.size ?? 21) + 6;
+  const viewBoxDim = () => (qr()?.size ?? 21) + 8;
   const px = () => props.sizePx ?? 168;
 
   return (

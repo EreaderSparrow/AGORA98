@@ -68,6 +68,7 @@ import type {
 } from '../types/nt98';
 import { MediaStreamVideo } from './MediaStreamVideo';
 import { Nt98Icon } from './Nt98Icons';
+import { isDocumentHidden, isEcoModeActive } from './ecoModeHelper';
 import {
   closePeerAudioMenu,
   getPeerAudioPref,
@@ -1273,10 +1274,11 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
 
   // Consistent 0..100% live sound meter computed identically for EVERY participant (local & remote)
   const participantAudioPct = (m: PresenceMemberState): number => {
-    if (m.micMuted) return 0;
+    if (m.micMuted || isDocumentHidden()) return 0;
+    const quantize = (pct: number) => (isEcoModeActive() ? Math.round(pct / 5) * 5 : pct);
     if (m.handle === localHandle()) {
       if (!liveVoiceStats().active) return 0;
-      return levelToPct(Math.max(liveVoiceStats().rmsL, liveVoiceStats().rmsR));
+      return quantize(levelToPct(Math.max(liveVoiceStats().rmsL, liveVoiceStats().rmsR)));
     }
     const peerPref = getPeerAudioPref(m.handle);
     if (peerPref.muted || peerPref.volumePct <= 0) return 0;
@@ -1285,8 +1287,8 @@ export const LiveVoiceScreenDeck: Component<LiveVoiceScreenDeckProps> = (props) 
       remoteVoicePeers()[m.handle]?.rms ?? 0,
       webrtcCallTelemetry().peers[m.handle]?.rxAudioLevel ?? 0,
     );
-    if (raw > 1e-5) return levelToPct(raw * gainScale);
-    return m.speaking ? Math.min(100, Math.round(36 * gainScale)) : 0;
+    if (raw > 1e-5) return quantize(levelToPct(raw * gainScale));
+    return m.speaking ? quantize(Math.min(100, Math.round(36 * gainScale))) : 0;
   };
 
   const stageInner = () => (

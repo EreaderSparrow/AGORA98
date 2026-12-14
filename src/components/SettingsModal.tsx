@@ -23,6 +23,12 @@ import { MediaStreamVideo } from './MediaStreamVideo';
 import { QrMatrixSvg } from './QrMatrixSvg';
 import { QrScannerInput } from './QrScannerInput';
 import {
+  type EcoModePreference,
+  getEcoModePreference,
+  isEcoModeActive,
+  setEcoModePref,
+} from './ecoModeHelper';
+import {
   RELAY_PRESET_URLS,
   activeChannel,
   activeMlsExporters,
@@ -648,6 +654,21 @@ export const SettingsModal: Component = () => {
     };
     window.addEventListener('nt98:apk-update-progress', onApkProgress);
     window.addEventListener('nt98:update-install-feedback', onUpdateInstallFeedback);
+    // Hydrate any pre-mount feedback dispatched while lazy SettingsModal chunk was loading
+    const winCache = window as unknown as {
+      __NT98_LAST_UPDATE_INSTALL_FEEDBACK__?: {
+        ok: boolean;
+        verifiedSha256: boolean;
+        actionTaken: string;
+      } | null;
+      __NT98_LAST_APK_PROGRESS__?: ApkUpdateProgressDetail | null;
+    };
+    if (winCache.__NT98_LAST_UPDATE_INSTALL_FEEDBACK__) {
+      setInstallFeedback(winCache.__NT98_LAST_UPDATE_INSTALL_FEEDBACK__);
+    }
+    if (winCache.__NT98_LAST_APK_PROGRESS__) {
+      setApkProgress(winCache.__NT98_LAST_APK_PROGRESS__);
+    }
     onCleanup(() => {
       window.removeEventListener('nt98:apk-update-progress', onApkProgress);
       window.removeEventListener('nt98:update-install-feedback', onUpdateInstallFeedback);
@@ -1201,13 +1222,29 @@ export const SettingsModal: Component = () => {
     setDeviceStatusNote(null);
     try {
       const ds = deviceState();
+      let lastVuCommitMs = 0;
+      let lastRms = -1;
+      let lastPeak = -1;
       const stopFn = await deviceManager.startMicTest(
         ds.micDeviceId,
         ds.inputGainPct,
         useLoopback,
         (rmsPct, peakPct) => {
-          setMicRmsPct(Math.max(0, Math.min(100, Math.round(rmsPct))));
-          setMicPeakPct(Math.max(0, Math.min(100, Math.round(peakPct))));
+          // Pause VU meter updates while document is hidden to avoid background compositor wakeups
+          if (typeof document !== 'undefined' && document.hidden) return;
+          const eco = isEcoModeActive();
+          const now = Date.now();
+          const nextRms = Math.max(0, Math.min(100, Math.round(rmsPct)));
+          const nextPeak = Math.max(0, Math.min(100, Math.round(peakPct)));
+          // Skip redundant signal writes when silent and already zeroed
+          if (nextRms === 0 && nextPeak === 0 && lastRms === 0 && lastPeak === 0) return;
+          // Throttle meter repaints to ~10 Hz in 2010 Eco Mode
+          if (eco && nextRms > 0 && now - lastVuCommitMs < 100) return;
+          lastVuCommitMs = now;
+          lastRms = nextRms;
+          lastPeak = nextPeak;
+          setMicRmsPct(nextRms);
+          setMicPeakPct(nextPeak);
         },
       );
       stopMicTestFn = stopFn;
@@ -4795,6 +4832,79 @@ export const SettingsModal: Component = () => {
                       >
                         Reduce UI Animations: {userPrefs().reduceAnimations ? 'ON' : 'OFF'}
                       </button>
+
+                      <button
+                        type="button"
+                        class={`win98-btn ${isEcoModeActive() ? 'win98-btn-green is-active' : ''}`}
+                        style={mobileActionBtnStyle()}
+                        aria-pressed={isEcoModeActive()}
+                        data-testid="nt98-eco-mode-toggle"
+                        onClick={() => setEcoModePref(isEcoModeActive() ? 'off' : 'on')}
+                        data-tip-title="Eco / Low-RAM Mode (2010 Hardware Diet)"
+                        data-tip="Disable animated CSS transitions/glows, throttle VU meters when silent/hidden, and cap inactive RAM on 8GB / dual-core machines."
+                      >
+                        Eco / Low-RAM Mode (2010 Hardware Diet): {isEcoModeActive() ? 'ON' : 'OFF'}
+                      </button>
+                    </div>
+
+                    {/* 2010 Hardware Diet Policy Selector (Auto / Force ON / Force OFF) */}
+                    <div
+                      class="win98-inset"
+                      style={{
+                        padding: '8px 10px',
+                        'background-color': 'var(--nt98-ui-bg)',
+                        display: 'flex',
+                        'flex-direction': 'column',
+                        gap: '6px',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          'align-items': 'center',
+                          'justify-content': 'space-between',
+                          gap: '8px',
+                          'flex-wrap': 'wrap',
+                        }}
+                      >
+                        <strong style={{ 'font-size': '0.76rem', color: 'var(--nt98-ui-text)' }}>
+                          Eco / Low-RAM Mode (2010 Hardware Diet) Policy
+                        </strong>
+                        <span
+                          class={`nt98-badge ${isEcoModeActive() ? 'nt98-badge-green' : ''}`}
+                          data-testid="nt98-eco-mode-status"
+                        >
+                          {isEcoModeActive() ? 'ACTIVE' : 'STANDARD'} · {getEcoModePreference().toUpperCase()}
+                        </span>
+                      </div>
+                      <div style={{ 'font-size': '0.7rem', color: 'var(--nt98-ui-muted)' }}>
+                        Auto-enables on ≤8 GB RAM or ≤4-core systems: disables CSS glows/transitions,
+                        windows chat DOM to 80 rows with offscreen paint skipping, and throttles idle VU meters.
+                      </div>
+                      <div class="nt98-chip-row">
+                        <For
+                          each={
+                            [
+                              { id: 'auto', label: 'Auto (≤8GB / ≤4-Core)' },
+                              { id: 'on', label: 'Always ON' },
+                              { id: 'off', label: 'OFF (Full Effects)' },
+                            ] as ReadonlyArray<{ id: EcoModePreference; label: string }>
+                          }
+                        >
+                          {(opt) => (
+                            <button
+                              type="button"
+                              class={`win98-btn ${getEcoModePreference() === opt.id ? 'win98-btn-green is-active' : ''}`}
+                              style={mobileActionBtnStyle()}
+                              aria-pressed={getEcoModePreference() === opt.id}
+                              data-testid={`nt98-eco-pref-${opt.id}`}
+                              onClick={() => setEcoModePref(opt.id)}
+                            >
+                              {opt.label}
+                            </button>
+                          )}
+                        </For>
+                      </div>
                     </div>
 
                     {/* Desktop-Only Close-to-Tray vs Android Zero-Overhead Audio Priority Guidance */}

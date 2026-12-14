@@ -66,11 +66,42 @@ function memberInitials(displayName: string, handle: string): string {
   return src.slice(0, 2).toUpperCase();
 }
 
+const CHAT_DOM_WINDOW_STEP = 80;
+
 export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
   let logScrollRef: HTMLDivElement | undefined;
   let inputRef: HTMLInputElement | undefined;
   let fileInputRef: HTMLInputElement | undefined;
   const [dragHovering, setDragHovering] = createSignal(false);
+  const [visibleWindowCount, setVisibleWindowCount] = createSignal<number>(CHAT_DOM_WINDOW_STEP);
+  let lastOlderExpandMs = 0;
+
+  const hiddenOlderCount = createMemo(() =>
+    Math.max(0, activeChannelMessages().length - visibleWindowCount()),
+  );
+  const visibleChannelMessages = createMemo(() => {
+    const all = activeChannelMessages();
+    const cap = visibleWindowCount();
+    return all.length > cap ? all.slice(all.length - cap) : all;
+  });
+
+  const loadOlderMessages = () => {
+    if (hiddenOlderCount() <= 0) return;
+    const el = logScrollRef;
+    const prevScrollHeight = el?.scrollHeight ?? 0;
+    const prevScrollTop = el?.scrollTop ?? 0;
+    stickToBottom = false;
+    setVisibleWindowCount((n) => n + CHAT_DOM_WINDOW_STEP);
+    if (el) {
+      queueMicrotask(() => {
+        const delta = el.scrollHeight - prevScrollHeight;
+        if (delta > 0) {
+          el.scrollTop = prevScrollTop + delta;
+        }
+        receiptObserver.reobserveAll();
+      });
+    }
+  };
 
   const receiptObserver = createViewportReceiptObserver((channelId, messageId, ratioBp) => {
     void notifyMessageViewportIntersected(channelId, messageId, false, ratioBp);
@@ -104,6 +135,7 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
     if (chId !== lastScrollChannelId) {
       lastScrollChannelId = chId;
       stickToBottom = true;
+      setVisibleWindowCount(CHAT_DOM_WINDOW_STEP);
     }
     if ((count >= 0 || transferCount >= 0) && logScrollRef) {
       const shouldScroll = stickToBottom;
@@ -353,6 +385,13 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
         onScroll={(e) => {
           const el = e.currentTarget;
           stickToBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 72;
+          if (el.scrollTop <= 24 && hiddenOlderCount() > 0) {
+            const now = Date.now();
+            if (now - lastOlderExpandMs >= 160) {
+              lastOlderExpandMs = now;
+              loadOlderMessages();
+            }
+          }
         }}
       >
         <div class="nt98-log-motd">
@@ -364,11 +403,24 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
           drop any file here for direct zero-cache sharing.
         </div>
 
-        <For each={activeChannelMessages()}>
+        <Show when={hiddenOlderCount() > 0}>
+          <div class="nt98-load-older-bar">
+            <button
+              type="button"
+              class="win98-btn nt98-load-older-btn"
+              data-testid="nt98-load-older-messages"
+              onClick={loadOlderMessages}
+            >
+              ▲ Load older messages ({hiddenOlderCount()} hidden)
+            </button>
+          </div>
+        </Show>
+
+        <For each={visibleChannelMessages()}>
           {(msg, idx) => (
             <div
               ref={(el) => observeMessageRow(el, msg.channelId, msg.id)}
-              class={`nt98-msg-row ${msg.justCommittedUpward ? 'is-committing-upward' : ''}`}
+              class={`nt98-msg-row nt98-log-entry ${msg.justCommittedUpward ? 'is-committing-upward' : ''}`}
             >
               <div class="nt98-msg-main">
                 <span class="nt98-msg-ts">[{msg.timestampHms}]</span>
@@ -394,7 +446,7 @@ export const ConsoleViewport: Component<{ hideHeader?: boolean }> = (props) => {
 
                     <div
                       class="nt98-receipt-tooltip"
-                      classList={{ 'is-below': idx() < 2 && activeChannelMessages().length > 2 }}
+                      classList={{ 'is-below': idx() < 2 && visibleChannelMessages().length > 2 }}
                       role="tooltip"
                     >
                       <div class="nt98-receipt-tooltip-title">Seen On Screen (Encrypted)</div>

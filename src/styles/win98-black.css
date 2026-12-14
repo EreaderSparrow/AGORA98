@@ -55,7 +55,7 @@ body,
   text-rendering: geometricPrecision;
 }
 
-/* Gaming Tray Suspension or Reduce-Motion Mode */
+/* Gaming Tray Suspension, Reduce-Motion & 2010 Low-RAM Eco Mode */
 .nt98-tray-suspended,
 .nt98-tray-suspended *,
 .nt98-tray-suspended *::before,
@@ -63,9 +63,42 @@ body,
 .nt98-reduce-motion,
 .nt98-reduce-motion *,
 .nt98-reduce-motion *::before,
-.nt98-reduce-motion *::after {
+.nt98-reduce-motion *::after,
+html[data-nt98-eco='1'],
+html[data-nt98-eco='1'] *,
+html[data-nt98-eco='1'] *::before,
+html[data-nt98-eco='1'] *::after,
+.nt98-eco-mode,
+.nt98-eco-mode *,
+.nt98-eco-mode *::before,
+.nt98-eco-mode *::after {
   animation-play-state: paused !important;
   transition: none !important;
+}
+
+html[data-nt98-eco='1'] *,
+html[data-nt98-eco='1'] *::before,
+html[data-nt98-eco='1'] *::after,
+.nt98-eco-mode *,
+.nt98-eco-mode *::before,
+.nt98-eco-mode *::after {
+  animation: none !important;
+  will-change: auto !important;
+  text-shadow: none !important;
+}
+
+html[data-nt98-eco='1'] .nt98-commit-flight-ghost,
+.nt98-eco-mode .nt98-commit-flight-ghost {
+  display: none !important;
+}
+
+html[data-nt98-eco='1'] .nt98-dot,
+html[data-nt98-eco='1'] .nt98-speaking-ring,
+html[data-nt98-eco='1'] .nt98-member-row.is-speaking,
+.nt98-eco-mode .nt98-dot,
+.nt98-eco-mode .nt98-speaking-ring,
+.nt98-eco-mode .nt98-member-row.is-speaking {
+  box-shadow: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1242,13 +1275,28 @@ select.nt98-select.nt98-user-dock-presence-select:hover {
   font-size: 11px;
 }
 
-.nt98-msg-row {
+.nt98-load-older-bar {
+  display: flex;
+  justify-content: center;
+  padding: 4px 0 6px 0;
+}
+
+.nt98-load-older-btn {
+  font-size: 11px;
+  padding: 2px 10px;
+  color: var(--nt98-ui-text);
+}
+
+.nt98-msg-row,
+.nt98-log-entry {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: 10px;
   padding: 3px 5px;
   border-bottom: 1px solid #0f0f0f;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 36px;
 }
 
 .nt98-msg-row:hover {

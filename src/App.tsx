@@ -4,16 +4,16 @@ import {
   For,
   type JSX,
   Show,
+  Suspense,
   createMemo,
   createSignal,
+  lazy,
   onCleanup,
   onMount,
 } from 'solid-js';
 import { parsePopoutQuery } from './bridge/popoutWindowManager';
 import { isMacOsPlatform, isTauriRuntime } from './bridge/tauriIpc';
 import { ConsoleViewport, RightDockPanel } from './components/ConsoleViewport';
-import { CryptoInspectorModal } from './components/CryptoInspectorModal';
-import { GettingStartedModal } from './components/GettingStartedModal';
 import { GuildRail } from './components/GuildRail';
 import { HomeHubView } from './components/HomeHubView';
 import { IncomingCallBanner } from './components/IncomingCallBanner';
@@ -24,21 +24,16 @@ import {
 } from './components/LiveVoiceScreenDeck';
 import { RemoteVoiceAudioSinks } from './components/MediaStreamVideo';
 import { MenuBar } from './components/MenuBar';
-import { MobileAppShell } from './components/MobileAppShell';
 import { InAppNotificationToasts } from './components/NotificationMuteMenu';
 import { Nt98Icon } from './components/Nt98Icons';
 import { PanelSplitter } from './components/PanelSplitter';
-import { PopoutShell } from './components/PopoutShell';
-import { ProfileSetupModal } from './components/ProfileSetupModal';
-import { RelaySettingsModal } from './components/RelaySettingsModal';
 import { ServerSidebar } from './components/ServerSidebar';
-import { SettingsModal } from './components/SettingsModal';
 import { StatusBar } from './components/StatusBar';
 import { TitleBar } from './components/TitleBar';
-import { UncappedScreenShareModal } from './components/UncappedScreenShareModal';
 import { UserProfileHardwareDock } from './components/UserProfileHardwareDock';
 import { Win98Tooltip } from './components/Win98Tooltip';
 import { WindowResizeGrips } from './components/WindowResizeGrips';
+import { isEcoModeActive, syncEcoDatasetOnBoot } from './components/ecoModeHelper';
 import {
   computeDockedChatStyle,
   computeDockedStageStyle,
@@ -51,7 +46,9 @@ import {
   closeGettingStartedModal,
   closeSettingsModal,
   crispPixelMode,
+  cryptoModalOpen,
   dockBackOsWindow,
+  gettingStartedModalOpen,
   hasAnyServer,
   initConsoleRuntime,
   isMobileViewport,
@@ -60,19 +57,51 @@ import {
   normalizeColumnOrder,
   openGettingStartedModal,
   poppedOutWindows,
+  profileSetupModalOpen,
+  relayModalOpen,
   scaledMinBounds,
+  screenShareModalOpen,
   setCryptoModalOpen,
   setHoverStatusHint,
   setProfileSetupModalOpen,
   setRelayModalOpen,
   setScreenShareModalOpen,
   setUiScale,
+  settingsModalOpen,
   traySuspended,
   uiScale,
   updateLayoutConfig,
   userPrefs,
 } from './state/consoleStore';
 import type { WorkspaceColumnId } from './types/nt98';
+
+/* Code-split heavy platform shells & dialogs (keeps initial desktop JS well under 500 kB) */
+const MobileAppShell = lazy(() =>
+  import('./components/MobileAppShell').then((m) => ({ default: m.MobileAppShell })),
+);
+const PopoutShell = lazy(() =>
+  import('./components/PopoutShell').then((m) => ({ default: m.PopoutShell })),
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+);
+const GettingStartedModal = lazy(() =>
+  import('./components/GettingStartedModal').then((m) => ({ default: m.GettingStartedModal })),
+);
+const UncappedScreenShareModal = lazy(() =>
+  import('./components/UncappedScreenShareModal').then((m) => ({
+    default: m.UncappedScreenShareModal,
+  })),
+);
+const CryptoInspectorModal = lazy(() =>
+  import('./components/CryptoInspectorModal').then((m) => ({ default: m.CryptoInspectorModal })),
+);
+const RelaySettingsModal = lazy(() =>
+  import('./components/RelaySettingsModal').then((m) => ({ default: m.RelaySettingsModal })),
+);
+const ProfileSetupModal = lazy(() =>
+  import('./components/ProfileSetupModal').then((m) => ({ default: m.ProfileSetupModal })),
+);
 
 const SLOT_NAMES = ['left', 'middle', 'right'] as const;
 
@@ -85,7 +114,27 @@ const MainConsoleApp: Component = () => {
   const [qaBanner, setQaBanner] = createSignal<string | null>(null);
 
   onMount(() => {
+    syncEcoDatasetOnBoot();
     const dispose = initConsoleRuntime();
+
+    // Cache pre-mount OTA progress / update feedback events so lazy SettingsModal always hydrates them
+    const onApkProgressCache = (ev: Event) => {
+      const detail = (ev as CustomEvent<unknown>).detail;
+      if (detail && typeof detail === 'object') {
+        (window as unknown as { __NT98_LAST_APK_PROGRESS__?: unknown }).__NT98_LAST_APK_PROGRESS__ =
+          detail;
+      }
+    };
+    const onUpdateFeedbackCache = (ev: Event) => {
+      const detail = (ev as CustomEvent<unknown>).detail;
+      if (detail && typeof detail === 'object') {
+        (
+          window as unknown as { __NT98_LAST_UPDATE_INSTALL_FEEDBACK__?: unknown }
+        ).__NT98_LAST_UPDATE_INSTALL_FEEDBACK__ = detail;
+      }
+    };
+    window.addEventListener('nt98:apk-update-progress', onApkProgressCache);
+    window.addEventListener('nt98:update-install-feedback', onUpdateFeedbackCache);
 
     // Automated WebView Virtual Call & Media Telemetry Harness (`?autotest=webrtc`)
     if (typeof window !== 'undefined') {
@@ -179,6 +228,8 @@ const MainConsoleApp: Component = () => {
     window.addEventListener('keydown', onGlobalKeyDown);
     onCleanup(() => {
       window.removeEventListener('keydown', onGlobalKeyDown);
+      window.removeEventListener('nt98:apk-update-progress', onApkProgressCache);
+      window.removeEventListener('nt98:update-install-feedback', onUpdateFeedbackCache);
       dispose();
     });
   });
@@ -709,7 +760,7 @@ const MainConsoleApp: Component = () => {
       crispPixelMode() ? 'nt98-crisp-pixel' : 'nt98-smoothed-font'
     } ${traySuspended() ? 'nt98-tray-suspended' : ''} ${
       userPrefs().reduceAnimations ? 'nt98-reduce-motion' : ''
-    }`;
+    } ${isEcoModeActive() ? 'nt98-eco-mode' : ''}`;
 
   return (
     <main
@@ -763,7 +814,14 @@ const MainConsoleApp: Component = () => {
       <IncomingCallBanner />
       <InAppNotificationToasts />
 
-      <Show when={!isMobileViewport()} fallback={<MobileAppShell />}>
+      <Show
+        when={!isMobileViewport()}
+        fallback={
+          <Suspense fallback={null}>
+            <MobileAppShell />
+          </Suspense>
+        }
+      >
         <TitleBar />
         <MenuBar />
 
@@ -807,74 +865,95 @@ const MainConsoleApp: Component = () => {
       {/* Managed hidden <audio> sinks for incoming WebRTC voice (always mounted on desktop & mobile) */}
       <RemoteVoiceAudioSinks />
 
-      {/* Modals & Onboarding (each isolated in an ErrorBoundary so a dialog fault never crashes the console) */}
+      {/* Modals & Onboarding (code-split via Solid lazy() + Suspense + isolated ErrorBoundary) */}
       {(
         [
-          { name: 'Settings', close: closeSettingsModal, render: () => <SettingsModal /> },
-          { name: 'Getting Started', close: closeGettingStartedModal, render: () => <GettingStartedModal /> },
+          {
+            name: 'Settings',
+            open: settingsModalOpen,
+            close: closeSettingsModal,
+            render: () => <SettingsModal />,
+          },
+          {
+            name: 'Getting Started',
+            open: gettingStartedModalOpen,
+            close: closeGettingStartedModal,
+            render: () => <GettingStartedModal />,
+          },
           {
             name: 'Screen Share',
+            open: screenShareModalOpen,
             close: () => setScreenShareModalOpen(false),
             render: () => <UncappedScreenShareModal />,
           },
           {
             name: 'Crypto Inspector',
+            open: cryptoModalOpen,
             close: () => setCryptoModalOpen(false),
             render: () => <CryptoInspectorModal />,
           },
           {
             name: 'Relay Settings',
+            open: relayModalOpen,
             close: () => setRelayModalOpen(false),
             render: () => <RelaySettingsModal />,
           },
           {
             name: 'Profile Setup',
+            open: profileSetupModalOpen,
             close: () => setProfileSetupModalOpen(false),
             render: () => <ProfileSetupModal />,
           },
-        ] as ReadonlyArray<{ name: string; close: () => void; render: () => JSX.Element }>
+        ] as ReadonlyArray<{
+          name: string;
+          open: () => boolean;
+          close: () => void;
+          render: () => JSX.Element;
+        }>
       ).map((entry) => (
-        <ErrorBoundary
-          fallback={(err, reset) => (
-            <div class="nt98-modal-backdrop" role="alertdialog" aria-modal="true" aria-label={`${entry.name} Error`}>
-              <div class="nt98-modal-window win98-outset" style={{ 'max-width': '420px', width: '92%' }}>
-                <div class="nt98-modal-titlebar">
-                  <span class="nt98-modal-title">{entry.name} — Dialog Recovery</span>
-                </div>
-                <div style={{ padding: '12px', display: 'flex', 'flex-direction': 'column', gap: '10px' }}>
-                  <div style={{ 'font-size': '12px', color: 'var(--nt98-ui-text)' }}>
-                    The {entry.name} dialog encountered an unexpected error and was isolated to protect your session.
+        <Show when={entry.open()}>
+          <ErrorBoundary
+            fallback={(err, reset) => (
+              <div class="nt98-modal-backdrop" role="alertdialog" aria-modal="true" aria-label={`${entry.name} Error`}>
+                <div class="nt98-modal-window win98-outset" style={{ 'max-width': '420px', width: '92%' }}>
+                  <div class="nt98-modal-titlebar">
+                    <span class="nt98-modal-title">{entry.name} — Dialog Recovery</span>
                   </div>
-                  <code
-                    class="win98-inset"
-                    style={{
-                      padding: '6px 8px',
-                      'font-size': '11px',
-                      color: 'var(--nt98-danger-text, #ff6b6b)',
-                      'word-break': 'break-word',
-                    }}
-                  >
-                    {err instanceof Error ? err.message : String(err)}
-                  </code>
-                  <div style={{ display: 'flex', gap: '8px', 'justify-content': 'flex-end' }}>
-                    <button
-                      type="button"
-                      class="win98-btn win98-btn-primary"
-                      onClick={() => {
-                        entry.close();
-                        reset();
+                  <div style={{ padding: '12px', display: 'flex', 'flex-direction': 'column', gap: '10px' }}>
+                    <div style={{ 'font-size': '12px', color: 'var(--nt98-ui-text)' }}>
+                      The {entry.name} dialog encountered an unexpected error and was isolated to protect your session.
+                    </div>
+                    <code
+                      class="win98-inset"
+                      style={{
+                        padding: '6px 8px',
+                        'font-size': '11px',
+                        color: 'var(--nt98-danger-text, #ff6b6b)',
+                        'word-break': 'break-word',
                       }}
                     >
-                      Close &amp; Recover
-                    </button>
+                      {err instanceof Error ? err.message : String(err)}
+                    </code>
+                    <div style={{ display: 'flex', gap: '8px', 'justify-content': 'flex-end' }}>
+                      <button
+                        type="button"
+                        class="win98-btn win98-btn-primary"
+                        onClick={() => {
+                          entry.close();
+                          reset();
+                        }}
+                      >
+                        Close &amp; Recover
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
-            </div>
-          )}
-        >
-          {entry.render()}
-        </ErrorBoundary>
+            )}
+          >
+            <Suspense fallback={null}>{entry.render()}</Suspense>
+          </ErrorBoundary>
+        </Show>
       ))}
 
       {/* Universal Hover Tooltip Overlay */}
@@ -919,7 +998,9 @@ export const App: Component = () => {
           </main>
         )}
       >
-        <PopoutShell kind={popout.kind} targetId={popout.targetId} title={popout.title} />
+        <Suspense fallback={null}>
+          <PopoutShell kind={popout.kind} targetId={popout.targetId} title={popout.title} />
+        </Suspense>
       </ErrorBoundary>
     );
   }

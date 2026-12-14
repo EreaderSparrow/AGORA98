@@ -8,7 +8,6 @@
      streaming, and UncappedMediaEngine.
    ========================================================================== */
 
-import { invoke } from '@tauri-apps/api/core';
 import {
   APP_VERSION,
   type AppUpdateCheckResult,
@@ -30,6 +29,44 @@ import {
   type ViewportRenderReceipt,
 } from '../types/nt98';
 import { checkAppUpdate, setupLocalPrivateRelay } from './autoUpdater';
+
+type TauriInvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+let cachedTauriInvoke: TauriInvokeFn | null = null;
+
+async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const internals =
+    typeof window !== 'undefined'
+      ? (window as unknown as { __TAURI_INTERNALS__?: { invoke?: TauriInvokeFn } }).__TAURI_INTERNALS__
+      : undefined;
+  if (internals && typeof internals.invoke === 'function' && !cachedTauriInvoke) {
+    try {
+      const core = await import('@tauri-apps/api/core');
+      if (typeof core.invoke === 'function') {
+        cachedTauriInvoke = core.invoke as TauriInvokeFn;
+      }
+    } catch {
+      return internals.invoke<T>(cmd, args);
+    }
+  }
+  if (!cachedTauriInvoke) {
+    try {
+      const core = await import('@tauri-apps/api/core');
+      if (typeof core.invoke === 'function') {
+        cachedTauriInvoke = core.invoke as TauriInvokeFn;
+      }
+    } catch {
+      if (internals && typeof internals.invoke === 'function') {
+        return internals.invoke<T>(cmd, args);
+      }
+      throw new Error('Tauri invoke runtime unavailable');
+    }
+  }
+  const fn = cachedTauriInvoke;
+  if (!fn) {
+    throw new Error('Tauri invoke runtime unavailable');
+  }
+  return fn<T>(cmd, args);
+}
 
 export const DESKTOP_MIN_WINDOW_WIDTH = 960;
 export const DESKTOP_MIN_WINDOW_HEIGHT = 600;
@@ -532,6 +569,65 @@ export async function ipcGetPlatformMediaCapabilities(): Promise<PlatformMediaCa
 export async function ipcConfigureUncappedScreenshare(
   config: UncappedScreenShareConfig,
 ): Promise<MediaTelemetrySnapshot> {
+  const extCfg = config as UncappedScreenShareConfig & {
+    captureBackend?: 'auto' | 'native_daemon' | 'webview_display_media';
+    nativeTargetId?: string | null;
+    audioTargetPid?: number | null;
+  };
+  if (
+    extCfg &&
+    (extCfg.captureBackend !== undefined ||
+      extCfg.nativeTargetId !== undefined ||
+      extCfg.audioTargetPid !== undefined ||
+      typeof extCfg.audio_loopback === 'object')
+  ) {
+    const g = globalThis as unknown as {
+      __NT98_NATIVE_CAPTURE_SELECTION__?: {
+        captureBackend: 'auto' | 'native_daemon' | 'webview_display_media';
+        nativeTargetId: string | null;
+        audioTargetPid?: number | null;
+      };
+    };
+    const prev = g.__NT98_NATIVE_CAPTURE_SELECTION__ ?? {
+      captureBackend: 'auto' as const,
+      nativeTargetId: null,
+      audioTargetPid: null,
+    };
+    const loopbackPid =
+      typeof extCfg.audio_loopback === 'object' &&
+      extCfg.audio_loopback !== null &&
+      'WindowsWasapiProcessLoopback' in extCfg.audio_loopback
+        ? extCfg.audio_loopback.WindowsWasapiProcessLoopback.target_pid
+        : undefined;
+    const nextSel = {
+      captureBackend:
+        extCfg.captureBackend === 'native_daemon' ||
+        extCfg.captureBackend === 'webview_display_media' ||
+        extCfg.captureBackend === 'auto'
+          ? extCfg.captureBackend
+          : prev.captureBackend,
+      nativeTargetId:
+        extCfg.captureBackend === 'webview_display_media'
+          ? null
+          : extCfg.nativeTargetId !== undefined
+            ? String(extCfg.nativeTargetId ?? '').trim() || null
+            : prev.nativeTargetId,
+      audioTargetPid:
+        extCfg.audioTargetPid !== undefined
+          ? extCfg.audioTargetPid
+          : loopbackPid !== undefined
+            ? loopbackPid
+            : prev.audioTargetPid ?? null,
+    };
+    g.__NT98_NATIVE_CAPTURE_SELECTION__ = nextSel;
+    if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
+      try {
+        localStorage.setItem('nt98.native_capture.v1', JSON.stringify(nextSel));
+      } catch {
+        /* ignore storage quota */
+      }
+    }
+  }
   if (isTauriRuntime()) {
     const snap = await invoke<MediaTelemetrySnapshot>('configure_uncapped_screenshare', {
       config,
@@ -1173,4 +1269,555 @@ export async function ipcSetWindowClickThrough(
     ignore: Boolean(ignore),
     ...(alwaysOnTop !== undefined ? { alwaysOnTop: Boolean(alwaysOnTop) } : {}),
   });
+}
+
+/* ==========================================================================
+   Phase 11 (v0.5.5) — Native OS Screen/Window + Isolated Audio Capture Daemon
+   & 2010 8GB-RAM Hardware Eco Profiler (Desktop Tauri Rust + Android Kotlin)
+   ========================================================================== */
+
+export interface NativeCaptureTargetDescriptor {
+  id: string;
+  kind: 'display' | 'window' | 'application' | string;
+  title: string;
+  appName: string;
+  pid: number | null;
+  width: number;
+  height: number;
+  supportsIsolatedAudio: boolean;
+  supportsAudio?: boolean;
+  backend: string;
+}
+
+export interface NativeCaptureSessionRequest {
+  targetId: string;
+  width: number;
+  height: number;
+  fps: number;
+  captureAudio: boolean;
+  excludeSelfAudio?: boolean;
+  audioTargetPid?: number | null;
+  lowRamEcoMode?: boolean;
+}
+
+export interface NativeCaptureSessionInfo {
+  sessionId: string;
+  actualWidth: number;
+  actualHeight: number;
+  targetFps: number;
+  audioActive: boolean;
+  audioSampleRate: number;
+  audioChannels: number;
+  backend: string;
+  note: string;
+}
+
+export interface NativeCapturePacket {
+  status: 'frame' | 'unchanged' | 'pending' | 'stopped' | 'error' | string;
+  frameSeq: number;
+  width: number;
+  height: number;
+  format: 'rgba8' | 'bgra8' | 'jpeg' | 'bmp' | 'png' | string;
+  dirtyRatioBp: number;
+  frameBase64: string | null;
+  audioPcmS16LeBase64: string | null;
+  audioFrames: number;
+  skippedStaticFrames: number;
+  captureCpuUs: number;
+}
+
+export interface HardwareEcoProfile {
+  totalRamMb: number;
+  logicalCores: number;
+  recommendedEcoMode: boolean;
+  maxRecommendedDecodeFps: number;
+  chatDomWindowSize: number;
+}
+
+interface Nt98AndroidCaptureBridge {
+  listNativeCaptureTargetsJson?: () => string;
+  startNativeScreenAudioCapture?: (
+    width: number,
+    height: number,
+    fps: number,
+    captureAudio: boolean,
+  ) => string;
+  pollNativeScreenAudioPacket?: (lastFrameSeq: number) => string;
+  stopNativeScreenAudioCapture?: () => boolean;
+  getHardwareEcoProfileJson?: () => string;
+}
+
+function getAndroidCaptureBridge(): Nt98AndroidCaptureBridge | null {
+  if (typeof globalThis === 'undefined') return null;
+  const g = globalThis as unknown as {
+    __NT98_ANDROID__?: Nt98AndroidCaptureBridge;
+    window?: { __NT98_ANDROID__?: Nt98AndroidCaptureBridge };
+  };
+  const candidate = g.__NT98_ANDROID__ ?? g.window?.__NT98_ANDROID__;
+  return candidate && typeof candidate === 'object' ? candidate : null;
+}
+
+export function isNativeCaptureRuntimeAvailable(): boolean {
+  const androidBridge = getAndroidCaptureBridge();
+  if (androidBridge && typeof androidBridge.startNativeScreenAudioCapture === 'function') {
+    return true;
+  }
+  return isTauriRuntime();
+}
+
+function normalizeTargetDescriptor(raw: unknown): NativeCaptureTargetDescriptor | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const id = String(r.id ?? '').trim();
+  if (!id) return null;
+  const kind = String(r.kind ?? 'display').trim() || 'display';
+  const title = String(r.title ?? id).trim() || id;
+  const appName = String(r.appName ?? r.app_name ?? '').trim();
+  const rawPid = r.pid;
+  const pid = typeof rawPid === 'number' && Number.isFinite(rawPid) && rawPid > 0 ? Math.trunc(rawPid) : null;
+  const width = Math.max(0, Math.trunc(Number(r.width ?? 0) || 0));
+  const height = Math.max(0, Math.trunc(Number(r.height ?? 0) || 0));
+  const supportsIsolatedAudio = Boolean(
+    r.supportsIsolatedAudio ?? r.supports_isolated_audio ?? r.supportsAudio ?? false,
+  );
+  const backend = String(r.backend ?? 'NativeOS').trim() || 'NativeOS';
+  return {
+    id,
+    kind,
+    title,
+    appName,
+    pid,
+    width,
+    height,
+    supportsIsolatedAudio,
+    supportsAudio: supportsIsolatedAudio,
+    backend,
+  };
+}
+
+function normalizeCaptureSessionInfo(
+  raw: unknown,
+  req: NativeCaptureSessionRequest,
+): NativeCaptureSessionInfo | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (r.ok === false || r.status === 'error' || r.status === 'denied' || r.status === 'cancelled') {
+    return null;
+  }
+  const sessionId = String(r.sessionId ?? r.session_id ?? '').trim();
+  if (!sessionId) return null;
+  return {
+    sessionId,
+    actualWidth: Math.max(2, Math.trunc(Number(r.actualWidth ?? r.actual_width ?? r.width ?? req.width) || req.width)),
+    actualHeight: Math.max(
+      2,
+      Math.trunc(Number(r.actualHeight ?? r.actual_height ?? r.height ?? req.height) || req.height),
+    ),
+    targetFps: Math.max(1, Math.trunc(Number(r.targetFps ?? r.target_fps ?? r.fps ?? req.fps) || req.fps)),
+    audioActive: Boolean(r.audioActive ?? r.audio_active ?? req.captureAudio),
+    audioSampleRate: Math.max(
+      8000,
+      Math.trunc(Number(r.audioSampleRate ?? r.audio_sample_rate ?? 48000) || 48000),
+    ),
+    audioChannels: Math.max(1, Math.min(2, Math.trunc(Number(r.audioChannels ?? r.audio_channels ?? 2) || 2))),
+    backend: String(r.backend ?? 'NativeCaptureDaemon').trim() || 'NativeCaptureDaemon',
+    note: String(r.note ?? '').trim(),
+  };
+}
+
+function normalizeCapturePacket(raw: unknown): NativeCapturePacket | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const status = String(r.status ?? 'unchanged').trim() || 'unchanged';
+  const frameBase64Raw = r.frameBase64 ?? r.frame_base64;
+  const audioBase64Raw =
+    r.audioPcmS16LeBase64 ?? r.audio_pcm_s16_le_base64 ?? r.audio_pcm_s16le_base64;
+  return {
+    status,
+    frameSeq: Math.max(0, Math.trunc(Number(r.frameSeq ?? r.frame_seq ?? 0) || 0)),
+    width: Math.max(0, Math.trunc(Number(r.width ?? 0) || 0)),
+    height: Math.max(0, Math.trunc(Number(r.height ?? 0) || 0)),
+    format: String(r.format ?? 'rgba8').trim().toLowerCase() || 'rgba8',
+    dirtyRatioBp: Math.max(0, Math.min(10_000, Math.trunc(Number(r.dirtyRatioBp ?? r.dirty_ratio_bp ?? 0) || 0))),
+    frameBase64: typeof frameBase64Raw === 'string' && frameBase64Raw.length > 0 ? frameBase64Raw : null,
+    audioPcmS16LeBase64: typeof audioBase64Raw === 'string' && audioBase64Raw.length > 0 ? audioBase64Raw : null,
+    audioFrames: Math.max(0, Math.trunc(Number(r.audioFrames ?? r.audio_frames ?? 0) || 0)),
+    skippedStaticFrames: Math.max(
+      0,
+      Math.trunc(Number(r.skippedStaticFrames ?? r.skipped_static_frames ?? 0) || 0),
+    ),
+    captureCpuUs: Math.max(0, Math.trunc(Number(r.captureCpuUs ?? r.capture_cpu_us ?? 0) || 0)),
+  };
+}
+
+function buildBrowserFallbackEcoProfile(): HardwareEcoProfile {
+  const nav =
+    typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { deviceMemory?: number })
+      : undefined;
+  const logicalCores = Math.max(1, Math.trunc(Number(nav?.hardwareConcurrency ?? 4) || 4));
+  const memGb = typeof nav?.deviceMemory === 'number' && Number.isFinite(nav.deviceMemory) && nav.deviceMemory > 0
+    ? nav.deviceMemory
+    : null;
+  const totalRamMb = memGb !== null ? Math.round(memGb * 1024) : logicalCores <= 4 ? 8192 : 16384;
+  const recommendedEcoMode = totalRamMb <= 8600 || logicalCores <= 4;
+  return {
+    totalRamMb,
+    logicalCores,
+    recommendedEcoMode,
+    maxRecommendedDecodeFps: recommendedEcoMode ? 30 : 60,
+    chatDomWindowSize: recommendedEcoMode ? 80 : 160,
+  };
+}
+
+function normalizeHardwareEcoProfile(raw: unknown): HardwareEcoProfile {
+  const fallback = buildBrowserFallbackEcoProfile();
+  if (!raw || typeof raw !== 'object') return fallback;
+  const r = raw as Record<string, unknown>;
+  const totalRamMb = Math.max(
+    512,
+    Math.trunc(Number(r.totalRamMb ?? r.total_ram_mb ?? fallback.totalRamMb) || fallback.totalRamMb),
+  );
+  const logicalCores = Math.max(
+    1,
+    Math.trunc(Number(r.logicalCores ?? r.logical_cores ?? fallback.logicalCores) || fallback.logicalCores),
+  );
+  const recommendedEcoMode =
+    typeof (r.recommendedEcoMode ?? r.recommended_eco_mode) === 'boolean'
+      ? Boolean(r.recommendedEcoMode ?? r.recommended_eco_mode)
+      : totalRamMb <= 8600 || logicalCores <= 4;
+  return {
+    totalRamMb,
+    logicalCores,
+    recommendedEcoMode,
+    maxRecommendedDecodeFps: Math.max(
+      10,
+      Math.trunc(
+        Number(r.maxRecommendedDecodeFps ?? r.max_recommended_decode_fps ?? (recommendedEcoMode ? 30 : 60)) ||
+          (recommendedEcoMode ? 30 : 60),
+      ),
+    ),
+    chatDomWindowSize: Math.max(
+      40,
+      Math.trunc(
+        Number(r.chatDomWindowSize ?? r.chat_dom_window_size ?? (recommendedEcoMode ? 80 : 160)) ||
+          (recommendedEcoMode ? 80 : 160),
+      ),
+    ),
+  };
+}
+
+export async function ipcListNativeCaptureTargets(): Promise<NativeCaptureTargetDescriptor[]> {
+  const androidBridge = getAndroidCaptureBridge();
+  if (androidBridge && typeof androidBridge.listNativeCaptureTargetsJson === 'function') {
+    try {
+      const parsed = JSON.parse(androidBridge.listNativeCaptureTargetsJson()) as unknown;
+      if (Array.isArray(parsed)) {
+        const list = parsed
+          .map(normalizeTargetDescriptor)
+          .filter((item): item is NativeCaptureTargetDescriptor => item !== null);
+        if (list.length > 0) return list;
+      }
+    } catch {
+      /* fall through to Tauri desktop invoke if available */
+    }
+  }
+  if (isTauriRuntime()) {
+    try {
+      const rawList = await invoke<unknown[]>('list_native_capture_targets');
+      if (Array.isArray(rawList)) {
+        return rawList
+          .map(normalizeTargetDescriptor)
+          .filter((item): item is NativeCaptureTargetDescriptor => item !== null);
+      }
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+async function awaitAndroidMediaProjectionConsent(
+  androidBridge: Nt98AndroidCaptureBridge,
+  pendingSessionId: string,
+  req: NativeCaptureSessionRequest,
+  timeoutMs = 30_000,
+): Promise<NativeCaptureSessionInfo | null> {
+  return new Promise<NativeCaptureSessionInfo | null>((resolve, reject) => {
+    let settled = false;
+    let pollTimer: ReturnType<typeof globalThis.setInterval> | null = null;
+    let timeoutTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (pollTimer !== null) {
+        globalThis.clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (timeoutTimer !== null) {
+        globalThis.clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('nt98:android-screen-capture-state', onCaptureState as EventListener);
+      }
+    };
+
+    const finishResolve = (val: NativeCaptureSessionInfo | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(val);
+    };
+
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const makeNotAllowedError = (msg: string): Error => {
+      try {
+        if (typeof DOMException === 'function') return new DOMException(msg, 'NotAllowedError');
+      } catch {
+        /* fallback */
+      }
+      const err = new Error(msg);
+      err.name = 'NotAllowedError';
+      return err;
+    };
+
+    const onCaptureState = (ev: Event) => {
+      const detail = (ev as CustomEvent<Record<string, unknown>>)?.detail;
+      if (!detail || typeof detail !== 'object') return;
+      const st = String(detail.status ?? '').trim().toLowerCase();
+      if (st === 'denied' || st === 'cancelled' || st === 'canceled' || detail.granted === false) {
+        finishReject(makeNotAllowedError('Android MediaProjection screen capture permission denied'));
+        return;
+      }
+      if (st === 'error' || detail.ok === false) {
+        finishResolve(null);
+        return;
+      }
+      if (st === 'active' || st === 'started' || st === 'granted' || st === 'ready' || detail.granted === true) {
+        const normalized = normalizeCaptureSessionInfo(
+          {
+            sessionId: detail.sessionId ?? pendingSessionId,
+            ...detail,
+            backend: detail.backend ?? 'MediaProjection+AudioPlaybackCapture',
+          },
+          req,
+        );
+        if (normalized) {
+          finishResolve(normalized);
+        }
+      }
+    };
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('nt98:android-screen-capture-state', onCaptureState as EventListener);
+    }
+
+    if (typeof androidBridge.pollNativeScreenAudioPacket === 'function') {
+      pollTimer = globalThis.setInterval(() => {
+        try {
+          const pktRaw = JSON.parse(androidBridge.pollNativeScreenAudioPacket!(0)) as Record<string, unknown> | null;
+          if (!pktRaw || typeof pktRaw !== 'object') return;
+          const st = String(pktRaw.status ?? '').trim().toLowerCase();
+          if (st === 'denied' || st === 'cancelled') {
+            finishReject(makeNotAllowedError('Android MediaProjection screen capture permission denied'));
+            return;
+          }
+          if (st === 'frame' || st === 'unchanged' || st === 'active' || st === 'ready') {
+            finishResolve(
+              normalizeCaptureSessionInfo(
+                {
+                  sessionId: pktRaw.sessionId ?? pendingSessionId,
+                  actualWidth: pktRaw.width ?? req.width,
+                  actualHeight: pktRaw.height ?? req.height,
+                  targetFps: req.fps,
+                  audioActive: req.captureAudio,
+                  audioSampleRate: 48000,
+                  audioChannels: 2,
+                  backend: 'MediaProjection+AudioPlaybackCapture',
+                  note: 'Android MediaProjection + AudioPlaybackCapture active',
+                },
+                req,
+              ),
+            );
+          }
+        } catch {
+          /* wait for user prompt response */
+        }
+      }, 150);
+      (pollTimer as unknown as { unref?: () => void })?.unref?.();
+    }
+
+    timeoutTimer = globalThis.setTimeout(() => {
+      finishResolve(null);
+    }, timeoutMs);
+    (timeoutTimer as unknown as { unref?: () => void })?.unref?.();
+  });
+}
+
+export async function ipcStartNativeCaptureSession(
+  req: NativeCaptureSessionRequest,
+): Promise<NativeCaptureSessionInfo | null> {
+  const ecoAttr =
+    typeof document !== 'undefined' && document.documentElement?.dataset?.nt98Eco === '1';
+  const normalizedReq = {
+    targetId: String(req.targetId || 'display:primary').trim() || 'display:primary',
+    width: Math.max(64, Math.trunc(Number(req.width) || 1920)),
+    height: Math.max(64, Math.trunc(Number(req.height) || 1080)),
+    fps: Math.max(1, Math.min(360, Math.trunc(Number(req.fps) || 60))),
+    captureAudio: Boolean(req.captureAudio),
+    excludeSelfAudio: req.excludeSelfAudio ?? true,
+    audioTargetPid:
+      typeof req.audioTargetPid === 'number' && Number.isFinite(req.audioTargetPid) && req.audioTargetPid > 0
+        ? Math.trunc(req.audioTargetPid)
+        : null,
+    lowRamEcoMode: Boolean(req.lowRamEcoMode ?? ecoAttr),
+  };
+
+  const androidBridge = getAndroidCaptureBridge();
+  if (androidBridge && typeof androidBridge.startNativeScreenAudioCapture === 'function') {
+    const rawStr = androidBridge.startNativeScreenAudioCapture(
+      normalizedReq.width,
+      normalizedReq.height,
+      normalizedReq.fps,
+      normalizedReq.captureAudio,
+    );
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = JSON.parse(rawStr) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== 'object') return null;
+    const status = String(parsed.status ?? '').trim().toLowerCase();
+    if (status === 'denied' || status === 'cancelled') {
+      const err = new Error('Android MediaProjection permission denied');
+      err.name = 'NotAllowedError';
+      throw err;
+    }
+    if (status === 'pending_permission' || parsed.pending === true) {
+      const pendingId = String(parsed.sessionId ?? 'android-mp-0').trim() || 'android-mp-0';
+      return awaitAndroidMediaProjectionConsent(androidBridge, pendingId, normalizedReq);
+    }
+    return normalizeCaptureSessionInfo(
+      {
+        sessionId: parsed.sessionId ?? 'android-mp-active',
+        ...parsed,
+        backend: parsed.backend ?? 'MediaProjection+AudioPlaybackCapture',
+      },
+      normalizedReq,
+    );
+  }
+
+  if (isTauriRuntime()) {
+    try {
+      const raw = await invoke<unknown>('start_native_capture_session', {
+        config: normalizedReq,
+        req: normalizedReq,
+        request: normalizedReq,
+      });
+      return normalizeCaptureSessionInfo(raw, normalizedReq);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export async function ipcPollNativeCapturePacket(
+  sessionId: string,
+  lastFrameSeq: number,
+): Promise<NativeCapturePacket | null> {
+  const safeSeq = Math.max(0, Math.trunc(Number(lastFrameSeq) || 0));
+  const androidBridge = getAndroidCaptureBridge();
+  if (androidBridge && typeof androidBridge.pollNativeScreenAudioPacket === 'function') {
+    try {
+      const raw = JSON.parse(androidBridge.pollNativeScreenAudioPacket(safeSeq)) as unknown;
+      return normalizeCapturePacket(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (isTauriRuntime()) {
+    const cleanId = String(sessionId ?? '').trim();
+    if (!cleanId) return null;
+    try {
+      const raw = await invoke<unknown>('poll_native_capture_packet', {
+        sessionId: cleanId,
+        lastFrameSeq: safeSeq,
+        session_id: cleanId,
+        last_frame_seq: safeSeq,
+      });
+      return normalizeCapturePacket(raw);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export async function ipcStopNativeCaptureSession(sessionId: string): Promise<boolean> {
+  const androidBridge = getAndroidCaptureBridge();
+  if (androidBridge && typeof androidBridge.stopNativeScreenAudioCapture === 'function') {
+    try {
+      return Boolean(androidBridge.stopNativeScreenAudioCapture());
+    } catch {
+      return false;
+    }
+  }
+  if (isTauriRuntime()) {
+    const cleanId = String(sessionId ?? '').trim();
+    if (!cleanId) return false;
+    try {
+      return Boolean(
+        await invoke<boolean>('stop_native_capture_session', {
+          sessionId: cleanId,
+          session_id: cleanId,
+        }),
+      );
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export async function ipcGetHardwareEcoProfile(): Promise<HardwareEcoProfile> {
+  const androidBridge = getAndroidCaptureBridge();
+  if (androidBridge && typeof androidBridge.getHardwareEcoProfileJson === 'function') {
+    try {
+      const raw = JSON.parse(androidBridge.getHardwareEcoProfileJson()) as unknown;
+      return normalizeHardwareEcoProfile(raw);
+    } catch {
+      /* fall through */
+    }
+  }
+  if (isTauriRuntime()) {
+    try {
+      const raw = await invoke<unknown>('get_hardware_eco_profile');
+      return normalizeHardwareEcoProfile(raw);
+    } catch {
+      return buildBrowserFallbackEcoProfile();
+    }
+  }
+  return buildBrowserFallbackEcoProfile();
+}
+
+if (typeof globalThis !== 'undefined') {
+  (
+    globalThis as unknown as {
+      __NT98_LIST_NATIVE_CAPTURE_TARGETS__?: typeof ipcListNativeCaptureTargets;
+      __NT98_GET_HARDWARE_ECO_PROFILE__?: typeof ipcGetHardwareEcoProfile;
+    }
+  ).__NT98_LIST_NATIVE_CAPTURE_TARGETS__ = ipcListNativeCaptureTargets;
+  (
+    globalThis as unknown as {
+      __NT98_GET_HARDWARE_ECO_PROFILE__?: typeof ipcGetHardwareEcoProfile;
+    }
+  ).__NT98_GET_HARDWARE_ECO_PROFILE__ = ipcGetHardwareEcoProfile;
 }

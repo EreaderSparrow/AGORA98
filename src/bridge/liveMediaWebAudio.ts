@@ -35,6 +35,8 @@ import {
   fromUtf8,
   utf8,
 } from './liveRelayClient';
+import { type NativeCaptureActivitySample, NativeOsCaptureClient } from './nativeCaptureClient';
+import { isNativeCaptureRuntimeAvailable } from './tauriIpc';
 import { isAnyWebRtcPeerMeshActive, type WebRtcPeerMesh } from './webrtcPeerMesh';
 
 export type WebRtcRelayMeshHandle = Pick<
@@ -49,6 +51,13 @@ export type WebRtcRelayMeshHandle = Pick<
     totalTxKbps?: number;
     peers?: Record<string, { txVideoBitrateKbps?: number; txFps?: number; txWidth?: number; txHeight?: number }>;
   }>;
+  reportCaptureFrameActivity?: (sample: {
+    dirtyRatioBp: number;
+    width?: number;
+    height?: number;
+    frameSeq?: number;
+    tsMs?: number;
+  }) => void;
 };
 
 /**
@@ -2805,6 +2814,118 @@ export class RemoteVoicePlayer {
    Screen share engine (real getDisplayMedia + zero double-encode + telemetry)
    -------------------------------------------------------------------------- */
 
+export type ScreenCaptureBackendMode = 'auto' | 'native_daemon' | 'webview_display_media';
+
+export interface NativeCaptureSelectionPrefs {
+  captureBackend: ScreenCaptureBackendMode;
+  nativeTargetId: string | null;
+  audioTargetPid?: number | null;
+}
+
+export const NATIVE_CAPTURE_PREFS_STORAGE_KEY = 'nt98.native_capture.v1';
+
+let inMemoryNativeCapturePrefs: NativeCaptureSelectionPrefs = {
+  captureBackend: 'auto',
+  nativeTargetId: null,
+  audioTargetPid: null,
+};
+
+export function getPreferredNativeCaptureSelection(): NativeCaptureSelectionPrefs {
+  if (typeof globalThis !== 'undefined') {
+    const g = globalThis as unknown as {
+      __NT98_NATIVE_CAPTURE_SELECTION__?: Partial<NativeCaptureSelectionPrefs>;
+    };
+    if (g.__NT98_NATIVE_CAPTURE_SELECTION__ && typeof g.__NT98_NATIVE_CAPTURE_SELECTION__ === 'object') {
+      const sel = g.__NT98_NATIVE_CAPTURE_SELECTION__;
+      const rawBackend = sel.captureBackend;
+      return {
+        captureBackend:
+          rawBackend === 'native_daemon' || rawBackend === 'webview_display_media' || rawBackend === 'auto'
+            ? rawBackend
+            : inMemoryNativeCapturePrefs.captureBackend,
+        nativeTargetId:
+          typeof sel.nativeTargetId === 'string' && sel.nativeTargetId.trim().length > 0
+            ? sel.nativeTargetId.trim()
+            : null,
+        audioTargetPid:
+          typeof sel.audioTargetPid === 'number' && Number.isFinite(sel.audioTargetPid) ? sel.audioTargetPid : null,
+      };
+    }
+  }
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(NATIVE_CAPTURE_PREFS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<NativeCaptureSelectionPrefs>;
+        if (parsed && typeof parsed === 'object') {
+          const b = parsed.captureBackend;
+          return {
+            captureBackend:
+              b === 'native_daemon' || b === 'webview_display_media' || b === 'auto' ? b : 'auto',
+            nativeTargetId:
+              typeof parsed.nativeTargetId === 'string' && parsed.nativeTargetId.trim().length > 0
+                ? parsed.nativeTargetId.trim()
+                : null,
+            audioTargetPid:
+              typeof parsed.audioTargetPid === 'number' && Number.isFinite(parsed.audioTargetPid)
+                ? parsed.audioTargetPid
+                : null,
+          };
+        }
+      }
+    } catch {
+      /* ignore restricted storage */
+    }
+  }
+  return { ...inMemoryNativeCapturePrefs };
+}
+
+export function setPreferredNativeCaptureSelection(patch: Partial<NativeCaptureSelectionPrefs>): NativeCaptureSelectionPrefs {
+  const prev = getPreferredNativeCaptureSelection();
+  const b = patch.captureBackend;
+  const next: NativeCaptureSelectionPrefs = {
+    captureBackend:
+      b === 'native_daemon' || b === 'webview_display_media' || b === 'auto' ? b : prev.captureBackend,
+    nativeTargetId:
+      patch.nativeTargetId !== undefined
+        ? typeof patch.nativeTargetId === 'string' && patch.nativeTargetId.trim().length > 0
+          ? patch.nativeTargetId.trim()
+          : null
+        : prev.nativeTargetId,
+    audioTargetPid:
+      patch.audioTargetPid !== undefined
+        ? typeof patch.audioTargetPid === 'number' && Number.isFinite(patch.audioTargetPid)
+          ? patch.audioTargetPid
+          : null
+        : prev.audioTargetPid,
+  };
+  inMemoryNativeCapturePrefs = next;
+  if (typeof globalThis !== 'undefined') {
+    (
+      globalThis as unknown as {
+        __NT98_NATIVE_CAPTURE_SELECTION__?: NativeCaptureSelectionPrefs;
+      }
+    ).__NT98_NATIVE_CAPTURE_SELECTION__ = next;
+  }
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(NATIVE_CAPTURE_PREFS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      /* ignore */
+    }
+  }
+  return next;
+}
+
+if (typeof globalThis !== 'undefined') {
+  const g = globalThis as unknown as {
+    __NT98_SET_NATIVE_CAPTURE_SELECTION__?: typeof setPreferredNativeCaptureSelection;
+    __NT98_GET_NATIVE_CAPTURE_SELECTION__?: typeof getPreferredNativeCaptureSelection;
+  };
+  g.__NT98_SET_NATIVE_CAPTURE_SELECTION__ = setPreferredNativeCaptureSelection;
+  g.__NT98_GET_NATIVE_CAPTURE_SELECTION__ = getPreferredNativeCaptureSelection;
+}
+
 export interface ScreenStartConfig {
   width: number;
   height: number;
@@ -2814,6 +2935,10 @@ export interface ScreenStartConfig {
   allowSyntheticFallback?: boolean;
   relayBaseUrl?: string | null;
   webrtcMesh?: WebRtcRelayMeshHandle | null;
+  captureBackend?: ScreenCaptureBackendMode;
+  nativeTargetId?: string | null;
+  audioTargetPid?: number | null;
+  lowRamEcoMode?: boolean;
 }
 
 export interface ScreenEngineEvents {
@@ -2827,18 +2952,24 @@ export interface ScreenEngineEvents {
 export interface ScreenStartResult {
   stream: MediaStream;
   source: 'DISPLAY' | 'CANVAS-FALLBACK';
+  captureBackendUsed?: 'native_daemon' | 'webview_display_media' | 'synthetic_canvas';
   note: string;
   width: number;
   height: number;
   codecLabel: string;
 }
 
-export function canCaptureSystemAudio(): boolean {
+export function canWebViewCaptureSystemAudio(): boolean {
   if (typeof navigator === 'undefined') return false;
   const ua = typeof navigator.userAgent === 'string' ? navigator.userAgent : '';
   if (/Android/i.test(ua)) return false;
   if (typeof navigator.mediaDevices?.getDisplayMedia !== 'function') return false;
   return /\b(Chrome|Chromium|Edg)\//i.test(ua);
+}
+
+export function canCaptureSystemAudio(): boolean {
+  if (isNativeCaptureRuntimeAvailable()) return true;
+  return canWebViewCaptureSystemAudio();
 }
 
 function detectPreferredWebRtcVideoCodecLabel(): string {
@@ -2847,6 +2978,7 @@ function detectPreferredWebRtcVideoCodecLabel(): string {
       const caps = RTCRtpSender.getCapabilities('video');
       const mimes = (caps?.codecs ?? []).map((c) => String(c.mimeType ?? '').toUpperCase());
       if (mimes.some((m) => m.includes('AV1'))) return 'AV1';
+      if (mimes.some((m) => m.includes('HEVC') || m.includes('H265'))) return 'HEVC';
       if (mimes.some((m) => m.includes('VP9'))) return 'VP9';
       if (mimes.some((m) => m.includes('H264'))) return 'H264';
       if (mimes.some((m) => m.includes('VP8'))) return 'VP8';
@@ -2860,9 +2992,11 @@ function detectPreferredWebRtcVideoCodecLabel(): string {
 export class ScreenShareEngine {
   stream: MediaStream | null = null;
   source: 'DISPLAY' | 'CANVAS-FALLBACK' | 'IDLE' = 'IDLE';
+  captureBackendUsed: 'native_daemon' | 'webview_display_media' | 'synthetic_canvas' | 'idle' = 'idle';
   private ev: ScreenEngineEvents;
   private video: HTMLVideoElement | null = null;
   private canvas: HTMLCanvasElement | null = null;
+  private nativeCaptureClient: NativeOsCaptureClient | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private thumbTimer: ReturnType<typeof setInterval> | null = null;
   private loopTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2888,6 +3022,10 @@ export class ScreenShareEngine {
 
   get active(): boolean {
     return !this.stopped;
+  }
+
+  getNativeCaptureClient(): NativeOsCaptureClient | null {
+    return this.nativeCaptureClient;
   }
 
   bindWebRtcMesh(mesh: WebRtcRelayMeshHandle | null, relayBaseUrl?: string | null): void {
@@ -2933,12 +3071,12 @@ export class ScreenShareEngine {
         globalThis.clearInterval(this.thumbTimer);
         this.thumbTimer = null;
       }
-      // On Windows WebView2 / Chromium, tear down any redundant 4K60 offscreen counter <video> once WebRTC RTP owns capture!
-      if (this.isChromiumWebRtcZeroCopyEligible() && this.video !== null) {
+      // On Windows WebView2 / Chromium (or Native Daemon where canvas already drives noteFrame), tear down redundant counter <video>
+      if ((this.isChromiumWebRtcZeroCopyEligible() || this.nativeCaptureClient !== null) && this.video !== null) {
         this.teardownCounterVideo();
       }
     } else {
-      if (this.video === null && this.stream && this.source === 'DISPLAY') {
+      if (this.video === null && this.nativeCaptureClient === null && this.stream && this.source === 'DISPLAY') {
         this.attachVideoCounter(this.stream);
       }
       if (this.thumbTimer === null) {
@@ -2949,8 +3087,14 @@ export class ScreenShareEngine {
 
   /** Must be called directly from the click handler so getDisplayMedia keeps transient activation. */
   async start(cfg: ScreenStartConfig): Promise<ScreenStartResult> {
-    // Idempotent re-entry cleanup (C4): stop any previous timers, offscreen counter <video>, or tracks synchronously
-    if (!this.stopped || this.statsTimer !== null || this.thumbTimer !== null || this.stream !== null) {
+    // Idempotent re-entry cleanup (C4): stop any previous timers, offscreen counter <video>, native daemon, or tracks synchronously
+    if (
+      !this.stopped ||
+      this.statsTimer !== null ||
+      this.thumbTimer !== null ||
+      this.stream !== null ||
+      this.nativeCaptureClient !== null
+    ) {
       this.stop();
     }
     this.cfg = cfg;
@@ -2974,127 +3118,206 @@ export class ScreenShareEngine {
     const hasNativeDisplayMedia =
       typeof navigator !== 'undefined' &&
       typeof navigator.mediaDevices?.getDisplayMedia === 'function';
-    try {
-      if (!hasNativeDisplayMedia) {
-        throw new Error(
-          isAndroidRuntime
-            ? 'getDisplayMedia screen capture is unsupported on Android WebView'
-            : 'getDisplayMedia unavailable on this platform',
-        );
-      }
-      const videoConstraints: MediaTrackConstraints = {
-        width: { ideal: cfg.width },
-        height: { ideal: cfg.height },
-        frameRate: cfg.fps >= 60 ? { ideal: cfg.fps } : { ideal: cfg.fps, max: cfg.fps },
-      };
-      const wantAudio = Boolean(cfg.shareSystemAudio);
+
+    const savedSel = getPreferredNativeCaptureSelection();
+    const resolvedBackend: ScreenCaptureBackendMode =
+      cfg.captureBackend ?? savedSel.captureBackend ?? 'auto';
+    const resolvedNativeTargetId = String(cfg.nativeTargetId ?? savedSel.nativeTargetId ?? '').trim();
+    const resolvedAudioPid = cfg.audioTargetPid ?? savedSel.audioTargetPid ?? null;
+    const wantAudio = Boolean(cfg.shareSystemAudio);
+    const nativeRuntimeReady = isNativeCaptureRuntimeAvailable();
+
+    const shouldTryNativeDaemon =
+      resolvedBackend === 'native_daemon' ||
+      (resolvedBackend === 'auto' &&
+        nativeRuntimeReady &&
+        (resolvedNativeTargetId.length > 0 ||
+          !hasNativeDisplayMedia ||
+          (wantAudio && !canWebViewCaptureSystemAudio())));
+
+    if (shouldTryNativeDaemon) {
+      const client = new NativeOsCaptureClient();
       try {
-        stream = await navigator.mediaDevices.getDisplayMedia({
-          video: videoConstraints,
-          audio: wantAudio
-            ? ({
-                echoCancellation: false,
-                noiseSuppression: false,
-                autoGainControl: false,
-                suppressLocalAudioPlayback: false,
-                channelCount: { ideal: 2 },
-                sampleRate: { ideal: 48000 },
-              } as MediaTrackConstraints)
-            : false,
-          ...(wantAudio
-            ? {
-                systemAudio: 'include',
-                windowAudio: 'system',
-                surfaceSwitching: 'include',
-                selfBrowserSurface: 'exclude',
-                monitorTypeSurfaces: 'include',
-              }
-            : {
-                surfaceSwitching: 'include',
-                selfBrowserSurface: 'exclude',
-              }),
-        } as MediaStreamConstraints);
-      } catch (displayErr) {
-        const errName = (displayErr as Error)?.name ?? '';
-        // If user explicitly cancelled the OS picker, never re-prompt!
-        if (!wantAudio || errName === 'NotAllowedError' || errName === 'AbortError') {
-          throw displayErr;
+        const nativeRes = await client.start({
+          targetId: resolvedNativeTargetId || null,
+          width: cfg.width,
+          height: cfg.height,
+          fps: cfg.fps,
+          captureAudio: wantAudio,
+          excludeSelfAudio: true,
+          audioTargetPid: resolvedAudioPid,
+          lowRamEcoMode: cfg.lowRamEcoMode,
+          onFrame: (info) => {
+            if (!this.stopped && this.nativeCaptureClient === client) {
+              this.noteFrame(info.width, info.height, info.tsMs);
+            }
+          },
+          onActivity: (sample: NativeCaptureActivitySample) => {
+            if (!this.stopped && this.nativeCaptureClient === client) {
+              this.webrtcMesh?.reportCaptureFrameActivity?.({
+                dirtyRatioBp: sample.dirtyRatioBp,
+                width: sample.width,
+                height: sample.height,
+                frameSeq: sample.frameSeq,
+                tsMs: sample.tsMs,
+              });
+            }
+          },
+          onEnded: () => {
+            if (!this.stopped) this.ev.onEnded();
+          },
+        });
+
+        if (nativeRes) {
+          this.nativeCaptureClient = client;
+          this.source = 'DISPLAY';
+          this.captureBackendUsed = 'native_daemon';
+          this.stream = nativeRes.stream;
+          this.canvas = client.getCanvas();
+          stream = nativeRes.stream;
+          note = nativeRes.note;
+        } else {
+          await client.stop().catch(() => undefined);
         }
-        // Tier 2 fallback: some WebViews reject extended audio constraint dictionaries in getDisplayMedia — retry with `audio: true`
+      } catch (nativeErr) {
+        await client.stop().catch(() => undefined);
+        const errName = (nativeErr as Error)?.name ?? '';
+        // If user explicitly denied Android MediaProjection consent and there is no WebView getDisplayMedia, surface immediately
+        if (!hasNativeDisplayMedia && (errName === 'NotAllowedError' || errName === 'AbortError')) {
+          this.stopped = true;
+          this.source = 'IDLE';
+          this.captureBackendUsed = 'idle';
+          throw nativeErr;
+        }
+        /* otherwise fall back cleanly to WebView getDisplayMedia below */
+      }
+    }
+
+    if (!stream) {
+      try {
+        if (!hasNativeDisplayMedia) {
+          throw new Error(
+            isAndroidRuntime
+              ? 'getDisplayMedia screen capture is unsupported on Android WebView'
+              : 'getDisplayMedia unavailable on this platform',
+          );
+        }
+        const videoConstraints: MediaTrackConstraints = {
+          width: { ideal: cfg.width },
+          height: { ideal: cfg.height },
+          frameRate: cfg.fps >= 60 ? { ideal: cfg.fps } : { ideal: cfg.fps, max: cfg.fps },
+        };
         try {
           stream = await navigator.mediaDevices.getDisplayMedia({
             video: videoConstraints,
-            audio: true,
+            audio: wantAudio
+              ? ({
+                  echoCancellation: false,
+                  noiseSuppression: false,
+                  autoGainControl: false,
+                  suppressLocalAudioPlayback: false,
+                  channelCount: { ideal: 2 },
+                  sampleRate: { ideal: 48000 },
+                } as MediaTrackConstraints)
+              : false,
+            ...(wantAudio
+              ? {
+                  systemAudio: 'include',
+                  windowAudio: 'system',
+                  surfaceSwitching: 'include',
+                  selfBrowserSurface: 'exclude',
+                  monitorTypeSurfaces: 'include',
+                }
+              : {
+                  surfaceSwitching: 'include',
+                  selfBrowserSurface: 'exclude',
+                }),
           } as MediaStreamConstraints);
-        } catch (audioTrueErr) {
-          const secondName = (audioTrueErr as Error)?.name ?? '';
-          if (secondName === 'NotAllowedError' || secondName === 'AbortError') {
-            throw audioTrueErr;
+        } catch (displayErr) {
+          const errName = (displayErr as Error)?.name ?? '';
+          // If user explicitly cancelled the OS picker, never re-prompt!
+          if (!wantAudio || errName === 'NotAllowedError' || errName === 'AbortError') {
+            throw displayErr;
           }
-          // Tier 3 fallback: OS/WebView does not support display audio capture at all -> fall back to video-only
-          stream = await navigator.mediaDevices.getDisplayMedia({
-            video: videoConstraints,
-            audio: false,
-          } as MediaStreamConstraints);
-        }
-      }
-      this.source = 'DISPLAY';
-      const t = stream.getVideoTracks()[0];
-      // macOS WKWebView ScreenCaptureKit often ignores initial getDisplayMedia width/height/frameRate until applyConstraints is called on the live track
-      try {
-        await t.applyConstraints({
-          width: { ideal: cfg.width },
-          height: { ideal: cfg.height },
-          frameRate: { ideal: cfg.fps },
-        });
-      } catch {
-        /* OS capture surface kept native dimensions/refresh */
-      }
-      // Configure captured system/window audio tracks for raw stereo fullband game/music soundshare (zero AEC/NS/AGC ducking!)
-      const audioTracks = stream.getAudioTracks?.() ?? [];
-      for (const aTrack of audioTracks) {
-        if ('contentHint' in aTrack) {
+          // Tier 2 fallback: some WebViews reject extended audio constraint dictionaries in getDisplayMedia — retry with `audio: true`
           try {
-            (aTrack as MediaStreamTrack & { contentHint: string }).contentHint = 'music';
-          } catch {
-            /* ignore */
+            stream = await navigator.mediaDevices.getDisplayMedia({
+              video: videoConstraints,
+              audio: true,
+            } as MediaStreamConstraints);
+          } catch (audioTrueErr) {
+            const secondName = (audioTrueErr as Error)?.name ?? '';
+            if (secondName === 'NotAllowedError' || secondName === 'AbortError') {
+              throw audioTrueErr;
+            }
+            // Tier 3 fallback: OS/WebView does not support display audio capture at all -> fall back to video-only
+            stream = await navigator.mediaDevices.getDisplayMedia({
+              video: videoConstraints,
+              audio: false,
+            } as MediaStreamConstraints);
           }
         }
-        if (typeof aTrack.applyConstraints === 'function') {
-          await aTrack
-            .applyConstraints({
-              echoCancellation: false,
-              noiseSuppression: false,
-              autoGainControl: false,
-            })
-            .catch(() => undefined);
+        this.source = 'DISPLAY';
+        this.captureBackendUsed = 'webview_display_media';
+        const t = stream.getVideoTracks()[0];
+        // macOS WKWebView ScreenCaptureKit often ignores initial getDisplayMedia width/height/frameRate until applyConstraints is called on the live track
+        try {
+          await t.applyConstraints({
+            width: { ideal: cfg.width },
+            height: { ideal: cfg.height },
+            frameRate: { ideal: cfg.fps },
+          });
+        } catch {
+          /* OS capture surface kept native dimensions/refresh */
         }
+        // Configure captured system/window audio tracks for raw stereo fullband game/music soundshare (zero AEC/NS/AGC ducking!)
+        const audioTracks = stream.getAudioTracks?.() ?? [];
+        for (const aTrack of audioTracks) {
+          if ('contentHint' in aTrack) {
+            try {
+              (aTrack as MediaStreamTrack & { contentHint: string }).contentHint = 'music';
+            } catch {
+              /* ignore */
+            }
+          }
+          if (typeof aTrack.applyConstraints === 'function') {
+            await aTrack
+              .applyConstraints({
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
+              })
+              .catch(() => undefined);
+          }
+        }
+        t.addEventListener('ended', () => {
+          if (!this.stopped) this.ev.onEnded();
+        });
+        const s = t.getSettings();
+        const hasAudioTrack = audioTracks.length > 0;
+        note = `OS capture ${s.width ?? '?'}x${s.height ?? '?'} @ ${Math.round(s.frameRate ?? 0)} fps${hasAudioTrack ? ' + System Audio' : wantAudio ? ' (OS surface returned video-only)' : ''} (requested ${cfg.width}x${cfg.height} @ ${cfg.fps})`;
+        this.stream = stream;
+        if (!(this.isChromiumWebRtcZeroCopyEligible() && this.isThumbFallbackDisabled())) {
+          this.attachVideoCounter(stream);
+        }
+      } catch (e) {
+        const name = (e as Error)?.name ?? 'Error';
+        if (!cfg.allowSyntheticFallback || (hasNativeDisplayMedia && (name === 'NotAllowedError' || name === 'AbortError'))) {
+          this.stopped = true;
+          this.source = 'IDLE';
+          this.captureBackendUsed = 'idle';
+          throw e;
+        }
+        this.source = 'CANVAS-FALLBACK';
+        this.captureBackendUsed = 'synthetic_canvas';
+        note = `Lab screen fallback (${name}) — animated ${cfg.fps} fps canvas telemetry stream`;
+        stream = this.startCanvasStream(cfg);
+        this.stream = stream;
       }
-      t.addEventListener('ended', () => {
-        if (!this.stopped) this.ev.onEnded();
-      });
-      const s = t.getSettings();
-      const hasAudioTrack = audioTracks.length > 0;
-      note = `OS capture ${s.width ?? '?'}x${s.height ?? '?'} @ ${Math.round(s.frameRate ?? 0)} fps${hasAudioTrack ? ' + System Audio' : wantAudio ? ' (OS surface returned video-only)' : ''} (requested ${cfg.width}x${cfg.height} @ ${cfg.fps})`;
-      this.stream = stream;
-      if (!(this.isChromiumWebRtcZeroCopyEligible() && this.isThumbFallbackDisabled())) {
-        this.attachVideoCounter(stream);
-      }
-    } catch (e) {
-      const name = (e as Error)?.name ?? 'Error';
-      if (!cfg.allowSyntheticFallback || (hasNativeDisplayMedia && (name === 'NotAllowedError' || name === 'AbortError'))) {
-        this.stopped = true;
-        this.source = 'IDLE';
-        throw e;
-      }
-      this.source = 'CANVAS-FALLBACK';
-      note = `Lab screen fallback (${name}) — animated ${cfg.fps} fps canvas telemetry stream`;
-      stream = this.startCanvasStream(cfg);
-      this.stream = stream;
     }
 
     const vt = stream.getVideoTracks()[0];
-    const st = vt.getSettings();
+    const st = vt?.getSettings?.() ?? {};
     const width = this.canvas?.width ?? st.width ?? cfg.width;
     const height = this.canvas?.height ?? st.height ?? cfg.height;
     // Zero MediaRecorder double-encode: WebRTC PeerMesh hardware RTP encoder owns the single encode pass!
@@ -3106,7 +3329,16 @@ export class ScreenShareEngine {
     }, 1000);
     // Only run the 2fps HTTP JPEG fallback loop when WebRTC PeerMesh / TURN is NOT active!
     this.syncThumbLoopState();
-    return { stream, source: this.source as 'DISPLAY' | 'CANVAS-FALLBACK', note, width, height, codecLabel };
+    return {
+      stream,
+      source: this.source as 'DISPLAY' | 'CANVAS-FALLBACK',
+      captureBackendUsed:
+        this.captureBackendUsed === 'idle' ? 'webview_display_media' : this.captureBackendUsed,
+      note,
+      width,
+      height,
+      codecLabel,
+    };
   }
 
   async applyConfig(cfg: ScreenStartConfig): Promise<void> {
@@ -3116,6 +3348,14 @@ export class ScreenShareEngine {
     }
     if (cfg.relayBaseUrl !== undefined) {
       this.webrtcMesh?.setRelayBaseUrl(cfg.relayBaseUrl);
+    }
+    if (this.nativeCaptureClient && this.nativeCaptureClient.active) {
+      this.nativeCaptureClient.updateConfig({
+        fps: cfg.fps,
+        ...(cfg.shareSystemAudio !== undefined ? { captureAudio: Boolean(cfg.shareSystemAudio) } : {}),
+      });
+      this.syncThumbLoopState();
+      return;
     }
     this.syncThumbLoopState();
     const activeStream = this.stream;
@@ -3145,7 +3385,7 @@ export class ScreenShareEngine {
         }
       } else if (
         this.source === 'DISPLAY' &&
-        canCaptureSystemAudio() &&
+        canWebViewCaptureSystemAudio() &&
         typeof navigator !== 'undefined' &&
         typeof navigator.mediaDevices?.getDisplayMedia === 'function'
       ) {
@@ -3492,7 +3732,9 @@ export class ScreenShareEngine {
       this.thumbCanvas.height = 144;
     }
     const g = this.thumbCanvas.getContext('2d');
-    if (!g) return;
+    if (!g || typeof g.drawImage !== 'function' || typeof this.thumbCanvas.toBlob !== 'function') {
+      return;
+    }
     g.drawImage(srcEl, 0, 0, 256, 144);
     this.thumbCanvas.toBlob(
       (b) => {
@@ -3514,6 +3756,11 @@ export class ScreenShareEngine {
     if (this.thumbTimer !== null) globalThis.clearInterval(this.thumbTimer);
     if (this.loopTimer !== null) globalThis.clearTimeout(this.loopTimer);
     this.statsTimer = this.thumbTimer = this.loopTimer = null;
+    if (this.nativeCaptureClient) {
+      const prevClient = this.nativeCaptureClient;
+      this.nativeCaptureClient = null;
+      void prevClient.stop().catch(() => undefined);
+    }
     this.stream?.getTracks().forEach((t) => t.stop());
     this.teardownCounterVideo();
     this.stream = null;
@@ -3521,5 +3768,6 @@ export class ScreenShareEngine {
     this.lastMeasuredBitrateKbps = 0;
     this.statsCollectInFlight = false;
     this.source = 'IDLE';
+    this.captureBackendUsed = 'idle';
   }
 }

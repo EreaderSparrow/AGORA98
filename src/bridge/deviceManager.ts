@@ -58,6 +58,16 @@ interface Nt98AndroidNativeBridge {
   listAudioRoutes?: () => string;
   getAudioRoute?: () => string;
   setAudioRoute?: (route: string) => string;
+  listNativeCaptureTargetsJson?: () => string;
+  startNativeScreenAudioCapture?: (
+    width: number,
+    height: number,
+    fps: number,
+    captureAudio: boolean,
+  ) => string;
+  pollNativeScreenAudioPacket?: (lastFrameSeq: number) => string;
+  stopNativeScreenAudioCapture?: () => boolean;
+  getHardwareEcoProfileJson?: () => string;
 }
 
 const VALID_AUDIO_ROUTES: ReadonlyArray<AudioOutputRouteId> = ['speaker', 'earpiece', 'bluetooth'] as const;
@@ -71,6 +81,11 @@ function getAndroidBridge(): Nt98AndroidNativeBridge | null {
   if (typeof window === 'undefined') return null;
   const w = window as unknown as { __NT98_ANDROID__?: Nt98AndroidNativeBridge };
   return w.__NT98_ANDROID__ && typeof w.__NT98_ANDROID__ === 'object' ? w.__NT98_ANDROID__ : null;
+}
+
+export function hasAndroidNativeScreenCapture(): boolean {
+  const bridge = getAndroidBridge();
+  return Boolean(bridge && typeof bridge.startNativeScreenAudioCapture === 'function');
 }
 
 function parseAndroidRouteString(raw: unknown): AudioOutputRouteId | null {
@@ -829,6 +844,7 @@ export class HardwareDeviceManager {
 
       const sampleMeter = () => {
         if (stopped) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
         activeAnalyser.getFloatTimeDomainData(timeData);
         let sumSq = 0;
         let peak = 0;
@@ -1276,13 +1292,19 @@ export class HardwareDeviceManager {
     canvas.width = cw;
     canvas.height = ch;
 
-    const ctx = canvas.getContext('2d', { alpha: false });
+    const ctx =
+      (canvas.getContext('2d', {
+        alpha: false,
+        desynchronized: true,
+      } as CanvasRenderingContext2DSettings) as CanvasRenderingContext2D | null) ??
+      canvas.getContext('2d', { alpha: false });
     const stream = canvas.captureStream(fps);
     let stopped = false;
     let frame = 0;
 
     const drawFrame = () => {
       if (stopped || !ctx) return;
+      if (typeof document !== 'undefined' && document.hidden && frame > 0) return;
       frame += 1;
       const t = frame / Math.max(1, fps);
 

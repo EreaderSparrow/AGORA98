@@ -211,6 +211,17 @@ type PopoutWireMessage =
       childId: string;
       kind?: PopoutPanelKind;
       targetId?: string;
+      width?: number;
+      height?: number;
+      hidden?: boolean;
+    }
+  | {
+      msgType: 'child-viewport';
+      windowLabel: string;
+      childId: string;
+      width: number;
+      height: number;
+      hidden: boolean;
     }
   | { msgType: 'child-bye'; windowLabel: string; childId: string }
   | {
@@ -248,12 +259,134 @@ interface HostChildLoopbackPeer {
   windowLabel: string;
   kind: PopoutPanelKind | null;
   targetId: string | null;
+  width: number;
+  height: number;
+  hidden: boolean;
   pc: RTCPeerConnection;
   sendersByTile: Map<string, RTCRtpSender[]>;
   negotiating: boolean;
   renegotiateQueued: boolean;
   remoteDescSet: boolean;
   pendingIce: RTCIceCandidateInit[];
+}
+
+export interface PopoutLoopbackEncodingBudget {
+  maxBitrate: number;
+  maxFramerate: number;
+  scaleResolutionDownBy: number;
+  startBitrateKbps: number;
+  minBitrateKbps: number;
+  maxBitrateKbps: number;
+}
+
+export function isPopoutEcoLowRamMode(): boolean {
+  if (typeof document !== 'undefined' && document.documentElement?.dataset) {
+    const attr = document.documentElement.dataset.nt98Eco;
+    if (attr === '1') return true;
+    if (attr === '0') return false;
+  }
+  if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
+    try {
+      const pref = localStorage.getItem('nt98.eco_mode.v1');
+      if (pref === 'on') return true;
+      if (pref === 'off') return false;
+    } catch {
+      /* ignore */
+    }
+  }
+  if (typeof navigator !== 'undefined') {
+    const nav = navigator as Navigator & { deviceMemory?: number };
+    if (typeof nav.deviceMemory === 'number' && nav.deviceMemory > 0 && nav.deviceMemory <= 8) {
+      return true;
+    }
+    if (typeof nav.hardwareConcurrency === 'number' && nav.hardwareConcurrency > 0 && nav.hardwareConcurrency <= 4) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Proportional Popout Loopback Diet (v0.5.5):
+ * Never wastes a 40 Mbps 4K120 GPU encode+decode pass over 127.0.0.1 loopback
+ * for a small 640x420 PiP tile or 960x580 stage popout (and throttles to 30fps
+ * in 2010 8GB-RAM Eco Mode, or 5fps / 250 kbps when minimized/occluded).
+ */
+export function computePopoutLoopbackEncodingBudget(params: {
+  windowWidth: number;
+  windowHeight: number;
+  trackWidth?: number;
+  trackHeight?: number;
+  trackFps?: number;
+  ecoLowRamMode?: boolean;
+  occluded?: boolean;
+  devicePixelRatio?: number;
+}): PopoutLoopbackEncodingBudget {
+  if (params.occluded) {
+    return {
+      maxBitrate: 250_000,
+      maxFramerate: 5,
+      scaleResolutionDownBy: 4.0,
+      startBitrateKbps: 200,
+      minBitrateKbps: 150,
+      maxBitrateKbps: 250,
+    };
+  }
+
+  const eco = Boolean(params.ecoLowRamMode);
+  const rawDpr =
+    typeof params.devicePixelRatio === 'number' && Number.isFinite(params.devicePixelRatio) && params.devicePixelRatio > 0
+      ? params.devicePixelRatio
+      : typeof window !== 'undefined' && typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1.0;
+  const dpr = eco ? 1.0 : Math.max(1.0, Math.min(1.5, rawDpr));
+
+  const winW = Math.max(320, Math.round(params.windowWidth || 640));
+  const winH = Math.max(240, Math.round(params.windowHeight || 420));
+  const targetW = Math.round(winW * dpr);
+  const targetH = Math.round(winH * dpr);
+
+  const srcW = typeof params.trackWidth === 'number' && params.trackWidth > 0 ? params.trackWidth : 0;
+  const srcH = typeof params.trackHeight === 'number' && params.trackHeight > 0 ? params.trackHeight : 0;
+
+  let scaleResolutionDownBy = 1.0;
+  if (srcW > 0 && srcH > 0) {
+    const rawScale = Math.min(srcW / targetW, srcH / targetH);
+    if (rawScale > 1.05) {
+      scaleResolutionDownBy = Number(Math.min(4.0, Math.max(1.0, rawScale)).toFixed(2));
+    }
+  }
+
+  const effW = srcW > 0 ? srcW / scaleResolutionDownBy : targetW;
+  const effH = srcH > 0 ? srcH / scaleResolutionDownBy : targetH;
+  const effPixels = effW * effH;
+
+  const srcFps = typeof params.trackFps === 'number' && params.trackFps > 0 ? params.trackFps : 60;
+  const maxFramerate = eco ? 30 : Math.min(60, Math.max(30, Math.round(srcFps)));
+
+  let maxBitrate: number;
+  if (effPixels <= 640 * 480) {
+    maxBitrate = eco ? 1_200_000 : 1_800_000;
+  } else if (effPixels <= 960 * 580) {
+    maxBitrate = eco ? 1_800_000 : 2_600_000;
+  } else if (effPixels <= 1280 * 720) {
+    maxBitrate = eco ? 2_400_000 : 3_600_000;
+  } else if (effPixels <= 1920 * 1080) {
+    maxBitrate = eco ? 4_200_000 : 6_500_000;
+  } else {
+    maxBitrate = eco ? 6_000_000 : 10_000_000;
+  }
+
+  const maxBitrateKbps = Math.round(maxBitrate / 1000);
+  return {
+    maxBitrate,
+    maxFramerate,
+    scaleResolutionDownBy,
+    startBitrateKbps: Math.max(400, Math.round(maxBitrateKbps * 0.6)),
+    minBitrateKbps: Math.max(250, Math.round(maxBitrateKbps * 0.25)),
+    maxBitrateKbps,
+  };
 }
 
 function inferPopoutSpecFromLabel(windowLabel: string): { kind: PopoutPanelKind; targetSlug: string } | null {
@@ -306,7 +439,10 @@ export class PopoutWindowManager {
   private tauriWindows = new Map<string, TauriWebviewWindowLike>();
   private browserWindows = new Map<string, Window>();
   private browserWatchers = new Map<string, ReturnType<typeof setInterval>>();
-  private popoutSpecs = new Map<string, { kind: PopoutPanelKind; targetId: string }>();
+  private popoutSpecs = new Map<
+    string,
+    { kind: PopoutPanelKind; targetId: string; width?: number; height?: number }
+  >();
   private activeStreams = new Map<string, MediaStream>();
   private hostPeers = new Map<string, HostChildLoopbackPeer>();
 
@@ -384,9 +520,15 @@ export class PopoutWindowManager {
 
     if (msg.msgType === 'child-ready' && typeof msg.childId === 'string' && typeof msg.windowLabel === 'string') {
       const cleanLbl = normalizePopoutWindowLabel(msg.windowLabel);
+      const prevSpec = this.popoutSpecs.get(cleanLbl);
       if (isPopoutPanelKind(msg.kind)) {
         const nextTarget = typeof msg.targetId === 'string' && msg.targetId.trim() ? msg.targetId.trim() : 'main';
-        this.popoutSpecs.set(cleanLbl, { kind: msg.kind, targetId: nextTarget });
+        this.popoutSpecs.set(cleanLbl, {
+          kind: msg.kind,
+          targetId: nextTarget,
+          width: typeof msg.width === 'number' && msg.width > 0 ? msg.width : prevSpec?.width,
+          height: typeof msg.height === 'number' && msg.height > 0 ? msg.height : prevSpec?.height,
+        });
       }
       if (this.lastSnapshot) {
         this.postHostMessage({ msgType: 'snapshot', snapshot: this.lastSnapshot });
@@ -396,7 +538,30 @@ export class PopoutWindowManager {
         cleanLbl,
         isPopoutPanelKind(msg.kind) ? msg.kind : undefined,
         typeof msg.targetId === 'string' ? msg.targetId : undefined,
+        typeof msg.width === 'number' && msg.width > 0 ? msg.width : undefined,
+        typeof msg.height === 'number' && msg.height > 0 ? msg.height : undefined,
+        Boolean(msg.hidden),
       );
+      return;
+    }
+
+    if (msg.msgType === 'child-viewport' && typeof msg.childId === 'string') {
+      const peer = this.hostPeers.get(msg.childId);
+      if (!peer) return;
+      const nextW = typeof msg.width === 'number' && msg.width > 0 ? Math.round(msg.width) : peer.width;
+      const nextH = typeof msg.height === 'number' && msg.height > 0 ? Math.round(msg.height) : peer.height;
+      const nextHidden = Boolean(msg.hidden);
+      if (peer.width !== nextW || peer.height !== nextH || peer.hidden !== nextHidden) {
+        peer.width = nextW;
+        peer.height = nextH;
+        peer.hidden = nextHidden;
+        const spec = this.popoutSpecs.get(peer.windowLabel);
+        if (spec) {
+          spec.width = nextW;
+          spec.height = nextH;
+        }
+        this.retuneHostPeerVideoSenders(peer);
+      }
       return;
     }
 
@@ -509,6 +674,9 @@ export class PopoutWindowManager {
     windowLabel: string,
     explicitKind?: PopoutPanelKind,
     explicitTargetId?: string,
+    explicitWidth?: number,
+    explicitHeight?: number,
+    explicitHidden?: boolean,
   ): void {
     if (typeof RTCPeerConnection === 'undefined') return;
     this.disposeHostLoopbackPeer(childId);
@@ -520,6 +688,9 @@ export class PopoutWindowManager {
       (explicitTargetId && explicitTargetId.trim()) ||
       stored?.targetId ||
       (inferred?.targetSlug ? inferred.targetSlug : null);
+    const defaults = defaultDimensionsForKind(resolvedKind ?? 'tile');
+    const resolvedWidth = Math.max(320, Math.round(explicitWidth ?? stored?.width ?? defaults.width));
+    const resolvedHeight = Math.max(240, Math.round(explicitHeight ?? stored?.height ?? defaults.height));
 
     const pc = new RTCPeerConnection({ iceServers: [] });
     const peer: HostChildLoopbackPeer = {
@@ -527,6 +698,9 @@ export class PopoutWindowManager {
       windowLabel,
       kind: resolvedKind,
       targetId: resolvedTarget,
+      width: resolvedWidth,
+      height: resolvedHeight,
+      hidden: Boolean(explicitHidden),
       pc,
       sendersByTile: new Map(),
       negotiating: false,
@@ -630,7 +804,24 @@ export class PopoutWindowManager {
     }
   }
 
-  private mungeLoopbackVideoSdp(sdp: string): string {
+  private computeBudgetForPeerTrack(
+    peer?: HostChildLoopbackPeer,
+    track?: MediaStreamTrack | null,
+  ): PopoutLoopbackEncodingBudget {
+    const settings = typeof track?.getSettings === 'function' ? track.getSettings() : undefined;
+    const defaults = defaultDimensionsForKind(peer?.kind ?? 'tile');
+    return computePopoutLoopbackEncodingBudget({
+      windowWidth: peer?.width ?? defaults.width,
+      windowHeight: peer?.height ?? defaults.height,
+      trackWidth: typeof settings?.width === 'number' ? settings.width : undefined,
+      trackHeight: typeof settings?.height === 'number' ? settings.height : undefined,
+      trackFps: typeof settings?.frameRate === 'number' ? settings.frameRate : undefined,
+      ecoLowRamMode: isPopoutEcoLowRamMode(),
+      occluded: Boolean(peer?.hidden),
+    });
+  }
+
+  private mungeLoopbackVideoSdp(sdp: string, peer?: HostChildLoopbackPeer): string {
     if (typeof sdp !== 'string' || sdp.length === 0) return sdp;
     const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
     const lines = sdp.split(/\r?\n/);
@@ -640,7 +831,18 @@ export class PopoutWindowManager {
       if (m) videoPts.add(m[1]);
     }
     if (videoPts.size === 0) return sdp;
-    const bweParams = 'x-google-start-bitrate=20000;x-google-min-bitrate=5000;x-google-max-bitrate=40000';
+    let firstTrack: MediaStreamTrack | null = null;
+    if (peer) {
+      for (const senders of peer.sendersByTile.values()) {
+        const found = senders.find((s) => s.track && s.track.kind === 'video');
+        if (found?.track) {
+          firstTrack = found.track;
+          break;
+        }
+      }
+    }
+    const budget = this.computeBudgetForPeerTrack(peer, firstTrack);
+    const bweParams = `x-google-start-bitrate=${budget.startBitrateKbps};x-google-min-bitrate=${budget.minBitrateKbps};x-google-max-bitrate=${budget.maxBitrateKbps}`;
     const seenFmtp = new Set<string>();
     const out: string[] = [];
     for (const l of lines) {
@@ -715,7 +917,7 @@ export class PopoutWindowManager {
           replaceOps.push(
             sender
               .replaceTrack(nextTrack)
-              .then(() => this.tuneLoopbackVideoSender(sender))
+              .then(() => this.tuneLoopbackVideoSender(sender, peer))
               .catch(() => undefined),
           );
         }
@@ -762,7 +964,7 @@ export class PopoutWindowManager {
           added.push(sender);
           if (!track.kind || track.kind === 'video') {
             this.applyLoopbackHardwareCodecPreferences(peer.pc, sender);
-            void this.tuneLoopbackVideoSender(sender);
+            void this.tuneLoopbackVideoSender(sender, peer);
           }
         } catch {
           /* ignore duplicate track */
@@ -780,11 +982,14 @@ export class PopoutWindowManager {
   }
 
   /**
-   * WebKit-safe loopback sender tuning (Seam 6): never fabricates `encodings = [{}]` when empty,
+   * WebKit-safe loopback sender tuning (Seam 6) + Proportional Popout Loopback Diet (v0.5.5):
+   * never fabricates `encodings = [{}]` when empty, scales `maxBitrate` & `scaleResolutionDownBy`
+   * proportionally to popout dimensions (30fps cap in 2010 Eco Mode, 5fps/250kbps when occluded),
    * and retries without `degradationPreference` if `WKWebView` rejects unsupported dictionary fields.
    */
-  private async tuneLoopbackVideoSender(sender: RTCRtpSender): Promise<void> {
+  private async tuneLoopbackVideoSender(sender: RTCRtpSender, peer?: HostChildLoopbackPeer): Promise<void> {
     if (typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') return;
+    const budget = this.computeBudgetForPeerTrack(peer, sender.track);
     try {
       const params = sender.getParameters() as RTCRtpSendParameters & {
         degradationPreference?: RTCDegradationPreference;
@@ -794,10 +999,10 @@ export class PopoutWindowManager {
       }
       const enc = params.encodings[0] as RTCRtpEncodingParameters & { maxFramerate?: number };
       const origEncKeys = new Set(Object.keys(enc));
-      params.degradationPreference = 'maintain-framerate';
-      enc.maxFramerate = 120;
-      enc.maxBitrate = 40_000_000;
-      enc.scaleResolutionDownBy = 1.0;
+      params.degradationPreference = peer?.hidden ? 'maintain-resolution' : 'balanced';
+      enc.maxFramerate = budget.maxFramerate;
+      enc.maxBitrate = budget.maxBitrate;
+      enc.scaleResolutionDownBy = budget.scaleResolutionDownBy;
       try {
         await sender.setParameters(params);
       } catch {
@@ -813,9 +1018,9 @@ export class PopoutWindowManager {
         for (const k of Object.keys(retryEnc)) {
           if (!allowedKeys.has(k)) delete retryEnc[k];
         }
-        retryEnc.maxFramerate = 120;
-        retryEnc.maxBitrate = 40_000_000;
-        retryEnc.scaleResolutionDownBy = 1.0;
+        retryEnc.maxFramerate = budget.maxFramerate;
+        retryEnc.maxBitrate = budget.maxBitrate;
+        retryEnc.scaleResolutionDownBy = budget.scaleResolutionDownBy;
         await sender.setParameters(retryParams);
       }
     } catch {
@@ -827,7 +1032,7 @@ export class PopoutWindowManager {
     for (const senders of peer.sendersByTile.values()) {
       for (const sender of senders) {
         if (sender.track?.kind === 'video') {
-          void this.tuneLoopbackVideoSender(sender);
+          void this.tuneLoopbackVideoSender(sender, peer);
         }
       }
     }
@@ -842,7 +1047,7 @@ export class PopoutWindowManager {
     peer.negotiating = true;
     try {
       const offer = await peer.pc.createOffer();
-      const mungedOfferSdp = offer.sdp ? this.mungeLoopbackVideoSdp(offer.sdp) : '';
+      const mungedOfferSdp = offer.sdp ? this.mungeLoopbackVideoSdp(offer.sdp, peer) : '';
       peer.remoteDescSet = false;
       try {
         if (mungedOfferSdp && mungedOfferSdp !== offer.sdp) {
@@ -865,7 +1070,7 @@ export class PopoutWindowManager {
         this.postHostMessage({
           msgType: 'loopback-sdp-offer',
           toChildId: peer.childId,
-          sdp: this.mungeLoopbackVideoSdp(localSdp),
+          sdp: this.mungeLoopbackVideoSdp(localSdp, peer),
           trackMap,
         });
       }
@@ -905,10 +1110,10 @@ export class PopoutWindowManager {
     height?: number;
   }): Promise<{ mode: 'tauri' | 'browser' | 'inline-fallback'; windowLabel: string }> {
     const windowLabel = buildPopoutWindowLabel(spec.kind, spec.targetId);
-    this.popoutSpecs.set(windowLabel, { kind: spec.kind, targetId: spec.targetId });
     const defaults = defaultDimensionsForKind(spec.kind);
     const width = Math.max(420, Math.round(spec.width ?? defaults.width));
     const height = Math.max(300, Math.round(spec.height ?? defaults.height));
+    this.popoutSpecs.set(windowLabel, { kind: spec.kind, targetId: spec.targetId, width, height });
     const query = `popout=${encodeURIComponent(spec.kind)}&target=${encodeURIComponent(spec.targetId)}&title=${encodeURIComponent(spec.title)}&label=${encodeURIComponent(windowLabel)}`;
     const tauriUrl = `index.html?${query}`;
 
@@ -1481,18 +1686,72 @@ export class PopoutWindowManager {
       }
     };
 
+    let viewportDebounceTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+    const readChildViewport = (): { width: number; height: number; hidden: boolean } => {
+      const w =
+        typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 0
+          ? Math.round(window.innerWidth)
+          : 0;
+      const h =
+        typeof window !== 'undefined' && typeof window.innerHeight === 'number' && window.innerHeight > 0
+          ? Math.round(window.innerHeight)
+          : 0;
+      const hid = typeof document !== 'undefined' && Boolean(document.hidden);
+      return { width: w, height: h, hidden: hid };
+    };
+
+    const emitChildViewport = (): void => {
+      if (disposed || !childChannel) return;
+      const vp = readChildViewport();
+      try {
+        childChannel.postMessage({
+          msgType: 'child-viewport',
+          windowLabel: cleanLabel,
+          childId,
+          width: vp.width,
+          height: vp.height,
+          hidden: vp.hidden,
+        } satisfies PopoutWireMessage);
+      } catch {
+        /* ignore */
+      }
+    };
+
+    const onChildResize = (): void => {
+      if (disposed) return;
+      if (viewportDebounceTimer !== null) globalThis.clearTimeout(viewportDebounceTimer);
+      viewportDebounceTimer = globalThis.setTimeout(() => {
+        viewportDebounceTimer = null;
+        emitChildViewport();
+      }, 180);
+      (viewportDebounceTimer as unknown as { unref?: () => void })?.unref?.();
+    };
+
+    const onChildVisibilityChange = (): void => {
+      if (disposed) return;
+      emitChildViewport();
+    };
+
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('beforeunload', onBeforeUnload);
+      window.addEventListener('resize', onChildResize);
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onChildVisibilityChange);
     }
 
-    // Announce readiness so host immediately pushes current snapshot + negotiates 60fps loopback streams
+    // Announce readiness so host immediately pushes current snapshot + negotiates proportional loopback streams
     try {
       const querySpec = parsePopoutQuery();
+      const initVp = readChildViewport();
       childChannel?.postMessage({
         msgType: 'child-ready',
         windowLabel: cleanLabel,
         childId,
         ...(querySpec ? { kind: querySpec.kind, targetId: querySpec.targetId } : {}),
+        ...(initVp.width > 0 ? { width: initVp.width } : {}),
+        ...(initVp.height > 0 ? { height: initVp.height } : {}),
+        hidden: initVp.hidden,
       } satisfies PopoutWireMessage);
       sendAction('request-sync', querySpec ? { kind: querySpec.kind, targetId: querySpec.targetId } : undefined);
     } catch {
@@ -1504,8 +1763,16 @@ export class PopoutWindowManager {
       dispose: () => {
         if (disposed) return;
         disposed = true;
+        if (viewportDebounceTimer !== null) {
+          globalThis.clearTimeout(viewportDebounceTimer);
+          viewportDebounceTimer = null;
+        }
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
           window.removeEventListener('beforeunload', onBeforeUnload);
+          window.removeEventListener('resize', onChildResize);
+        }
+        if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+          document.removeEventListener('visibilitychange', onChildVisibilityChange);
         }
         try {
           childChannel?.postMessage({

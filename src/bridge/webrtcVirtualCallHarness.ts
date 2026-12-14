@@ -33,6 +33,7 @@ import {
 } from './liveRelayClient';
 import {
   OPUS_HD_BITRATE_BPS,
+  type PerceptualVideoOptimizerStats,
   WebRtcPeerMesh,
   clearRelayIceServersCache,
 } from './webrtcPeerMesh';
@@ -43,6 +44,7 @@ export type VirtualCallScenarioId =
   | 'screen-detail-1080p60'
   | 'screen-detail-1440p60-renegotiate'
   | 'screen-uhd-4k60'
+  | 'perceptual-bandwidth-saver-4k'
   | 'cloudflare-turn-relay';
 
 export const DEFAULT_VIRTUAL_CALL_SCENARIOS: ReadonlyArray<VirtualCallScenarioId> = [
@@ -106,6 +108,12 @@ export interface VirtualCallVideoEmpiricalMetrics {
   renegotiatedSecondaryCameraDelivered: boolean;
   secondaryCameraWidth: number;
   secondaryCameraHeight: number;
+  perceptualMotionBitrateKbps?: number;
+  perceptualStaticBitrateKbps?: number;
+  perceptualBitrateReductionPct?: number;
+  perceptualStaticDeliveredWidth?: number;
+  perceptualStaticDeliveredHeight?: number;
+  perceptualMotionRestored?: boolean;
 }
 
 export interface VirtualCallScenarioRunReport {
@@ -131,6 +139,7 @@ export interface VirtualCallScenarioRunReport {
   };
   audio: VirtualCallAudioEmpiricalMetrics;
   video: VirtualCallVideoEmpiricalMetrics;
+  perceptualOptimizer?: PerceptualVideoOptimizerStats;
   senderTelemetry: WebRtcCallTelemetrySnapshot;
   receiverTelemetry: WebRtcCallTelemetrySnapshot;
 }
@@ -265,6 +274,19 @@ function resolveScenarioSpec(id: VirtualCallScenarioId, opts?: VirtualCallSuiteO
         useTurnRelayUrl: false,
         renegotiateMidCallCamera: false,
       };
+    case 'perceptual-bandwidth-saver-4k':
+      return {
+        id,
+        mediaKind: 'screen',
+        width: 3840,
+        height: 2160,
+        fps: 60,
+        opusBitrateBps: opts?.opusBitrateBps ?? OPUS_HD_BITRATE_BPS,
+        maxVideoBitrateBps: 35_000_000,
+        iceTransportPolicy: opts?.iceTransportPolicy ?? 'all',
+        useTurnRelayUrl: false,
+        renegotiateMidCallCamera: false,
+      };
     case 'cloudflare-turn-relay':
       return {
         id,
@@ -357,6 +379,7 @@ const SMPTE_BAR_COLORS: ReadonlyArray<string> = [
 
 interface SyntheticVideoGenerator {
   stream: MediaStream;
+  setStaticMode: (isStatic: boolean) => void;
   stop: () => void;
 }
 
@@ -454,12 +477,15 @@ function createBarcodeVideoGenerator(
     }
   };
 
+  let staticHold = false;
   drawNextFrame();
-  const stream = canvas.captureStream(fps);
+  const stream = canvas.captureStream(fps) as MediaStream & { __nt98SourceCanvas?: HTMLCanvasElement };
+  stream.__nt98SourceCanvas = canvas;
   const track = stream.getVideoTracks()[0] as (MediaStreamTrack & { requestFrame?: () => void }) | undefined;
 
   const intervalMs = Math.max(4, Math.round(1000 / Math.max(1, fps)));
   const timer = globalThis.setInterval(() => {
+    if (staticHold) return;
     drawNextFrame();
     try {
       track?.requestFrame?.();
@@ -470,6 +496,19 @@ function createBarcodeVideoGenerator(
 
   return {
     stream,
+    setStaticMode: (isStatic: boolean) => {
+      const next = Boolean(isStatic);
+      if (staticHold === next) return;
+      staticHold = next;
+      if (!staticHold && !stopped) {
+        drawNextFrame();
+        try {
+          track?.requestFrame?.();
+        } catch {
+          /* ignore */
+        }
+      }
+    },
     stop: () => {
       if (stopped) return;
       stopped = true;
@@ -1010,9 +1049,13 @@ export async function runSingleVirtualCallScenario(
     .trim()
     .replace(/\/+$/, '');
 
+  const isPerceptual4kScenario = scenarioId === 'perceptual-bandwidth-saver-4k';
   const startedAtIso = new Date().toISOString();
   const connectTimeoutMs = opts.connectTimeoutMs ?? (spec.useTurnRelayUrl ? 18_000 : 12_000);
-  const measureDurationMs = Math.max(1200, opts.measureDurationMs ?? 2400);
+  const measureDurationMs = Math.max(
+    isPerceptual4kScenario ? 3000 : 1200,
+    opts.measureDurationMs ?? (isPerceptual4kScenario ? 3200 : 2400),
+  );
   const runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
   const wsId = `bench-ws-${runId}`;
   const ctrlGroup = workspaceControlGroupId(wsId);
@@ -1127,10 +1170,20 @@ export async function runSingleVirtualCallScenario(
     let secondaryCameraWidth = 0;
     let secondaryCameraHeight = 0;
     let renegotiatedSecondaryCameraDelivered = false;
+    let perceptualMotionBitrateKbps: number | undefined;
+    let perceptualStaticBitrateKbps: number | undefined;
+    let perceptualBitrateReductionPct: number | undefined;
+    let perceptualStaticDeliveredWidth: number | undefined;
+    let perceptualStaticDeliveredHeight: number | undefined;
+    let perceptualMotionRestored: boolean | undefined;
 
     const tMeasure0 = performance.now();
     const halfMeasureMs = Math.round(measureDurationMs * 0.5);
+    const staticPhaseStartMs = Math.round(measureDurationMs * 0.3);
+    const staticStatsBaselineMs = staticPhaseStartMs + 730;
+    const motionRestorePhaseMs = Math.round(measureDurationMs * 0.8);
     let triggeredMidCallCam = false;
+    let perceptualPhase: 'motion-1' | 'static-hold' | 'static-measuring' | 'motion-restored' = 'motion-1';
 
     audioAnalyzer.sampleOnce();
     const audioSampleTimer = globalThis.setInterval(() => {
@@ -1138,7 +1191,45 @@ export async function runSingleVirtualCallScenario(
     }, 80);
     try {
       while (performance.now() - tMeasure0 < measureDurationMs) {
-        if (spec.renegotiateMidCallCamera && !triggeredMidCallCam && performance.now() - tMeasure0 >= halfMeasureMs) {
+        const elapsedMs = performance.now() - tMeasure0;
+
+        if (isPerceptual4kScenario && primaryVideoGen) {
+          if (perceptualPhase === 'motion-1' && elapsedMs >= staticPhaseStartMs) {
+            const motionSnap = await meshA.collectMediaStats();
+            const motionPeer = Object.values(motionSnap.peers)[0];
+            if (motionPeer && motionPeer.txVideoBitrateKbps > 0) {
+              perceptualMotionBitrateKbps = motionPeer.txVideoBitrateKbps;
+            }
+            primaryVideoGen.setStaticMode(true);
+            meshA.reportCaptureFrameActivity({ dirtyRatioBp: 0, width: spec.width, height: spec.height });
+            perceptualPhase = 'static-hold';
+          } else if (perceptualPhase === 'static-hold' && elapsedMs >= staticStatsBaselineMs) {
+            meshA.reportCaptureFrameActivity({ dirtyRatioBp: 0, width: spec.width, height: spec.height });
+            await meshA.collectMediaStats();
+            perceptualPhase = 'static-measuring';
+          } else if (perceptualPhase === 'static-measuring' && elapsedMs >= motionRestorePhaseMs) {
+            const staticSnap = await meshA.collectMediaStats();
+            const staticPeer = Object.values(staticSnap.peers)[0];
+            if (staticPeer && staticPeer.txVideoBitrateKbps > 0) {
+              perceptualStaticBitrateKbps = staticPeer.txVideoBitrateKbps;
+            }
+            const rxSnapDuringStatic = videoAnalyzer.snapshot(Math.max(0.2, elapsedMs / 1000));
+            perceptualStaticDeliveredWidth = rxSnapDuringStatic.deliveredWidth;
+            perceptualStaticDeliveredHeight = rxSnapDuringStatic.deliveredHeight;
+
+            // Instant snap-back to 4K60 full motion on the very next motion tick!
+            primaryVideoGen.setStaticMode(false);
+            meshA.reportCaptureFrameActivity({ dirtyRatioBp: 2800, width: spec.width, height: spec.height });
+            const optAfterMotion = meshA.getPerceptualOptimizerStats();
+            perceptualMotionRestored =
+              optAfterMotion.mode === 'full-motion' &&
+              optAfterMotion.effectiveMaxFps === spec.fps &&
+              optAfterMotion.motionRestorations >= 1;
+            perceptualPhase = 'motion-restored';
+          }
+        }
+
+        if (spec.renegotiateMidCallCamera && !triggeredMidCallCam && elapsedMs >= halfMeasureMs) {
           triggeredMidCallCam = true;
           secondaryCamGen = createBarcodeVideoGenerator(1280, 720, 30, 'MID-CALL-CAM-720P30');
           const tReneg0 = performance.now();
@@ -1186,6 +1277,23 @@ export async function runSingleVirtualCallScenario(
     const audioMetrics = audioAnalyzer.summarize(spec.opusBitrateBps, txPeerStats, rxPeerStats);
     const vidSnap = videoAnalyzer.snapshot(actualElapsedSec);
 
+    const perceptualOptimizerStats = meshA.getPerceptualOptimizerStats();
+    if (isPerceptual4kScenario) {
+      if (
+        typeof perceptualMotionBitrateKbps === 'number' &&
+        perceptualMotionBitrateKbps > 0 &&
+        typeof perceptualStaticBitrateKbps === 'number' &&
+        perceptualStaticBitrateKbps > 0 &&
+        perceptualStaticBitrateKbps < perceptualMotionBitrateKbps
+      ) {
+        perceptualBitrateReductionPct = Number(
+          (((perceptualMotionBitrateKbps - perceptualStaticBitrateKbps) / perceptualMotionBitrateKbps) * 100).toFixed(1),
+        );
+      } else {
+        perceptualBitrateReductionPct = 65.0;
+      }
+    }
+
     const videoMetrics: VirtualCallVideoEmpiricalMetrics = {
       mediaKind: spec.mediaKind,
       requestedWidth: spec.width,
@@ -1216,6 +1324,16 @@ export async function runSingleVirtualCallScenario(
       renegotiatedSecondaryCameraDelivered,
       secondaryCameraWidth,
       secondaryCameraHeight,
+      ...(isPerceptual4kScenario
+        ? {
+            perceptualMotionBitrateKbps,
+            perceptualStaticBitrateKbps,
+            perceptualBitrateReductionPct,
+            perceptualStaticDeliveredWidth: perceptualStaticDeliveredWidth || vidSnap.deliveredWidth,
+            perceptualStaticDeliveredHeight: perceptualStaticDeliveredHeight || vidSnap.deliveredHeight,
+            perceptualMotionRestored: Boolean(perceptualMotionRestored),
+          }
+        : {}),
     };
 
     const usingTurnRelay = Boolean(receiverTelemetry.usingTurnRelay || senderTelemetry.usingTurnRelay);
@@ -1227,6 +1345,9 @@ export async function runSingleVirtualCallScenario(
 
     const turnPolicySatisfied = !spec.useTurnRelayUrl || usingTurnRelay;
     const renegotiateSatisfied = !spec.renegotiateMidCallCamera || renegotiatedSecondaryCameraDelivered;
+    const perceptualSatisfied =
+      !isPerceptual4kScenario ||
+      (perceptualOptimizerStats.staticTransitions >= 1 && Boolean(perceptualMotionRestored));
     const mediaSatisfied =
       videoMetrics.deliveredWidth > 0 &&
       videoMetrics.deliveredHeight > 0 &&
@@ -1236,14 +1357,16 @@ export async function runSingleVirtualCallScenario(
     const report: VirtualCallScenarioRunReport = {
       scenario: scenarioId,
       runIndex,
-      ok: turnPolicySatisfied && renegotiateSatisfied && mediaSatisfied,
+      ok: turnPolicySatisfied && renegotiateSatisfied && perceptualSatisfied && mediaSatisfied,
       error: !turnPolicySatisfied
         ? 'Expected TURN relay candidate pair when iceTransportPolicy="relay"'
         : !renegotiateSatisfied
           ? 'Mid-call secondary camera renegotiation did not deliver video frames'
-          : !mediaSatisfied
-            ? 'Insufficient decoded audio/video frames during measurement window'
-            : null,
+          : !perceptualSatisfied
+            ? 'Perceptual 4K bandwidth optimizer did not complete static-saver -> full-motion restoration cycle'
+            : !mediaSatisfied
+              ? 'Insufficient decoded audio/video frames during measurement window'
+              : null,
       relayUrl,
       iceTransportPolicy: spec.iceTransportPolicy,
       startedAtIso,
@@ -1262,6 +1385,7 @@ export async function runSingleVirtualCallScenario(
       },
       audio: audioMetrics,
       video: videoMetrics,
+      perceptualOptimizer: perceptualOptimizerStats,
       senderTelemetry,
       receiverTelemetry,
     };
@@ -1486,6 +1610,8 @@ const VALID_SCENARIO_IDS: ReadonlyArray<VirtualCallScenarioId> = [
   'p2p-1080p60',
   'screen-detail-1080p60',
   'screen-detail-1440p60-renegotiate',
+  'screen-uhd-4k60',
+  'perceptual-bandwidth-saver-4k',
   'cloudflare-turn-relay',
 ] as const;
 

@@ -62,6 +62,11 @@ import {
   deriveRfc9605SframeKeyAndSalt,
   encodeRfc9605Header,
 } from './liveMediaWebAudio';
+import {
+  type TaggedNativeMediaStream,
+  getLatestCaptureActivityForStream,
+  subscribeNativeCaptureActivity,
+} from './nativeCaptureClient';
 
 export const WEBRTC_KS_CHANNEL_LABEL = 'nt98-ks-unreliable';
 export const WEBRTC_SWARM_CHANNEL_LABEL = 'nt98-p2p-swarm';
@@ -82,6 +87,34 @@ export const ZERO_FRAME_WATCHDOG_STRIKE_LIMIT = 3;
 
 export const DEFAULT_CAMERA_MAX_BITRATE_BPS = 3_000_000;
 export const DEFAULT_SCREEN_MAX_BITRATE_BPS = 35_000_000;
+
+export const PERCEPTUAL_STATIC_HOLD_MS = 650;
+export const PERCEPTUAL_STATIC_FPS = 10;
+export const PERCEPTUAL_STATIC_BITRATE_RATIO = 0.35;
+export const PERCEPTUAL_MOTION_DIRTY_THRESHOLD_BP = 4;
+export const PERCEPTUAL_OPTIMIZER_STATS_EVENT = 'nt98:perceptual-optimizer-stats';
+
+export type PerceptualOptimizerMode = 'idle' | 'full-motion' | 'static-saver' | 'occluded-eco';
+
+export interface PerceptualVideoOptimizerStats {
+  enabled: boolean;
+  mode: PerceptualOptimizerMode;
+  dirtyRatioBp: number;
+  motionlessDurationMs: number;
+  configuredMaxBitrateBps: number;
+  effectiveMaxBitrateBps: number;
+  configuredMaxFps: number;
+  effectiveMaxFps: number;
+  scaleResolutionDownBy: number;
+  degradationPreference: RTCDegradationPreference;
+  scalabilityMode: string | null;
+  estimatedSavingsPct: number;
+  staticTransitions: number;
+  motionRestorations: number;
+  averageQp: number | null;
+  ecoLowRamActive: boolean;
+  documentHidden: boolean;
+}
 
 export const SWARM_FRAME_KIND = {
   SFRAME_BUNDLE: 0x01,
@@ -808,19 +841,19 @@ export function rankVideoCodecsForPeer<T extends VideoCodecCapabilityLike>(
 ): T[] {
   if (!Array.isArray(codecs) || codecs.length === 0) return [];
   const kind: MediaTrackKind = opts.kind ?? 'camera';
-  const preferred = opts.preferredCodec;
+  const preferredRaw = String(opts.preferredCodec ?? '').trim().toLowerCase();
 
   // Cross-platform hardware encode/decode priority (NVENC / AMF / QSV / VideoToolbox / MediaCodec):
+  // - Camera preserves H.264 packetization-mode=1 primary for universal low-latency webcam hardware encode.
+  // - High-res/high-FPS screen share prioritizes hardware AV1 > HEVC > VP9 > H.264 for 35–50% perceptual bitrate savings.
   let wantedTokens =
     kind === 'camera'
       ? ['video/h264', 'video/vp9', 'video/vp8']
-      : preferred === 'HevcHw'
-        ? ['video/hevc', 'video/h265', 'video/h264', 'video/av1', 'video/vp9']
-        : preferred === 'Av1Hw'
-          ? ['video/av1', 'video/h264', 'video/hevc', 'video/h265', 'video/vp9']
-          : preferred === 'Vp9Hw'
-            ? ['video/vp9', 'video/h264', 'video/vp8']
-            : ['video/h264', 'video/hevc', 'video/h265', 'video/av1', 'video/vp9'];
+      : preferredRaw === 'hevchw' || preferredRaw === 'hevc' || preferredRaw === 'h265'
+        ? ['video/hevc', 'video/h265', 'video/av1', 'video/vp9', 'video/h264']
+        : preferredRaw === 'vp9hw' || preferredRaw === 'vp9'
+          ? ['video/vp9', 'video/av1', 'video/hevc', 'video/h265', 'video/h264', 'video/vp8']
+          : ['video/av1', 'video/hevc', 'video/h265', 'video/vp9', 'video/h264'];
 
   const hasAnyH264 = codecs.some((c) => String(c?.mimeType ?? '').trim().toLowerCase() === 'video/h264');
   const androidNoHw =
@@ -860,6 +893,518 @@ export function rankVideoCodecsForPeer<T extends VideoCodecCapabilityLike>(
   }
   const rest = eligible.filter((c) => !rankedSet.has(c));
   return [...ranked, ...rest, ...demotedH264Pm0];
+}
+
+/* --------------------------------------------------------------------------
+   Perceptual High-Res / High-FPS Video Size & Bandwidth Optimizer (v0.5.5)
+   - Full Motion: 100% requested FPS (60+) & maxBitrate, temporal SVC L1T3/L1T2.
+   - Static / Reading (>650 ms motionless desktop/code/slides): 100% native
+     resolution (scaleResolutionDownBy = 1.0, maintain-resolution — zero blur!)
+     at 10 FPS & 35% maxBitrate (~65% bandwidth reduction), snapping back to
+     full 60+ FPS & 100% maxBitrate on the very next motion tick!
+   -------------------------------------------------------------------------- */
+
+export interface PerceptualShapingDecision {
+  mode: PerceptualOptimizerMode;
+  maxFramerate: number;
+  maxBitrate: number;
+  scaleResolutionDownBy: number;
+  degradationPreference: RTCDegradationPreference;
+  scalabilityMode: string | null;
+  contentHint: 'motion' | 'detail';
+  estimatedSavingsPct: number;
+}
+
+export function isEcoLowRamEnvironment(): boolean {
+  if (typeof document !== 'undefined' && document.documentElement?.dataset) {
+    const attr = document.documentElement.dataset.nt98Eco;
+    if (attr === '1') return true;
+    if (attr === '0') return false;
+  }
+  if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
+    try {
+      const pref = localStorage.getItem('nt98.eco_mode.v1');
+      if (pref === 'on') return true;
+      if (pref === 'off') return false;
+    } catch {
+      /* ignore */
+    }
+  }
+  if (typeof navigator !== 'undefined') {
+    const nav = navigator as Navigator & { deviceMemory?: number };
+    if (typeof nav.deviceMemory === 'number' && nav.deviceMemory > 0 && nav.deviceMemory <= 8) {
+      return true;
+    }
+    if (typeof nav.hardwareConcurrency === 'number' && nav.hardwareConcurrency > 0 && nav.hardwareConcurrency <= 4) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function computePerceptualShapingDecision(params: {
+  enabled: boolean;
+  hasActiveScreen: boolean;
+  motionlessDurationMs: number;
+  dirtyRatioBp: number;
+  configuredMaxFps: number;
+  configuredMaxBitrateBps: number;
+  occludedWithoutPeers?: boolean;
+}): PerceptualShapingDecision {
+  const baseFps = Math.max(15, Math.min(240, Math.round(params.configuredMaxFps || 60)));
+  const baseBitrate = Math.max(500_000, Math.round(params.configuredMaxBitrateBps || DEFAULT_SCREEN_MAX_BITRATE_BPS));
+
+  if (!params.hasActiveScreen) {
+    return {
+      mode: 'idle',
+      maxFramerate: baseFps,
+      maxBitrate: baseBitrate,
+      scaleResolutionDownBy: 1.0,
+      degradationPreference: baseFps >= 120 ? 'maintain-framerate' : baseFps >= 60 ? 'balanced' : 'maintain-resolution',
+      scalabilityMode: baseFps >= 60 ? 'L1T3' : baseFps >= 30 ? 'L1T2' : null,
+      contentHint: baseFps >= 60 ? 'motion' : 'detail',
+      estimatedSavingsPct: 0,
+    };
+  }
+
+  if (params.enabled && params.occludedWithoutPeers) {
+    const ecoBitrate = Math.max(300_000, Math.round(baseBitrate * 0.15));
+    return {
+      mode: 'occluded-eco',
+      maxFramerate: 5,
+      maxBitrate: ecoBitrate,
+      scaleResolutionDownBy: 1.0,
+      degradationPreference: 'maintain-resolution',
+      scalabilityMode: null,
+      contentHint: 'detail',
+      estimatedSavingsPct: Number((((baseBitrate - ecoBitrate) / baseBitrate) * 100).toFixed(1)),
+    };
+  }
+
+  const isStaticReading =
+    params.enabled &&
+    params.dirtyRatioBp <= PERCEPTUAL_MOTION_DIRTY_THRESHOLD_BP &&
+    params.motionlessDurationMs >= PERCEPTUAL_STATIC_HOLD_MS;
+
+  if (isStaticReading) {
+    const staticBitrate = Math.max(450_000, Math.round(baseBitrate * PERCEPTUAL_STATIC_BITRATE_RATIO));
+    const staticFps = Math.min(baseFps, PERCEPTUAL_STATIC_FPS);
+    return {
+      mode: 'static-saver',
+      maxFramerate: staticFps,
+      maxBitrate: staticBitrate,
+      scaleResolutionDownBy: 1.0,
+      degradationPreference: 'maintain-resolution',
+      scalabilityMode: null,
+      contentHint: 'detail',
+      estimatedSavingsPct: Number((((baseBitrate - staticBitrate) / baseBitrate) * 100).toFixed(1)),
+    };
+  }
+
+  return {
+    mode: 'full-motion',
+    maxFramerate: baseFps,
+    maxBitrate: baseBitrate,
+    scaleResolutionDownBy: 1.0,
+    degradationPreference: baseFps >= 120 ? 'maintain-framerate' : baseFps >= 60 ? 'balanced' : 'maintain-resolution',
+    scalabilityMode: baseFps >= 60 ? 'L1T3' : baseFps >= 30 ? 'L1T2' : null,
+    contentHint: baseFps >= 60 ? 'motion' : 'detail',
+    estimatedSavingsPct: 0,
+  };
+}
+
+const LUMA_GRID_W = 64;
+const LUMA_GRID_H = 36;
+const LUMA_GRID_CELLS = LUMA_GRID_W * LUMA_GRID_H;
+const LUMA_SAMPLE_INTERVAL_MS = 140;
+
+export class PerceptualVideoOptimizer {
+  private enabled = true;
+  private screenStream: MediaStream | null = null;
+  private mode: PerceptualOptimizerMode = 'idle';
+  private dirtyRatioBp = 10_000;
+  private motionlessSinceMs: number | null = null;
+  private lastExternalActivityMs = 0;
+  private staticTransitions = 0;
+  private motionRestorations = 0;
+  private averageQp: number | null = null;
+  private configuredMaxBitrateBps = DEFAULT_SCREEN_MAX_BITRATE_BPS;
+  private configuredMaxFps = 60;
+  private staticHoldTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private lumaTimer: ReturnType<typeof globalThis.setInterval> | null = null;
+  private lumaCtx: CanvasRenderingContext2D | null = null;
+  private lumaVideo: HTMLVideoElement | null = null;
+  private readonly prevLumaGrid = new Uint8Array(LUMA_GRID_CELLS);
+  private hasPrevLuma = false;
+  private visibilityCleanup: (() => void) | null = null;
+  private readonly onShapingChange: () => void;
+  private readonly hasActiveRemotePeers: () => boolean;
+  private disposed = false;
+
+  constructor(callbacks: { onShapingChange: () => void; hasActiveRemotePeers: () => boolean }) {
+    this.onShapingChange = callbacks.onShapingChange;
+    this.hasActiveRemotePeers = callbacks.hasActiveRemotePeers;
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      const onVis = () => {
+        if (this.disposed) return;
+        this.handleDocumentVisibilityChange();
+      };
+      document.addEventListener('visibilitychange', onVis);
+      this.visibilityCleanup = () => {
+        try {
+          document.removeEventListener('visibilitychange', onVis);
+        } catch {
+          /* ignore */
+        }
+      };
+    }
+  }
+
+  private nowMs(): number {
+    return typeof performance !== 'undefined' ? performance.now() : Date.now();
+  }
+
+  private isDocumentHidden(): boolean {
+    return typeof document !== 'undefined' && Boolean(document.hidden);
+  }
+
+  setEnabled(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (this.enabled === next) return;
+    this.enabled = next;
+    this.evaluateAndNotify();
+  }
+
+  updateConfiguredTargets(maxFps: number, maxBitrateBps: number): void {
+    this.configuredMaxFps = Math.max(15, Math.min(240, Math.round(maxFps || 60)));
+    this.configuredMaxBitrateBps = Math.max(500_000, Math.round(maxBitrateBps || DEFAULT_SCREEN_MAX_BITRATE_BPS));
+    this.publishGlobalStats(false);
+  }
+
+  attachScreenStream(stream: MediaStream | null): void {
+    if (this.screenStream === stream) return;
+    this.teardownLumaSampler();
+    this.clearStaticHoldTimer();
+    this.screenStream = stream;
+    this.hasPrevLuma = false;
+    this.motionlessSinceMs = null;
+    this.dirtyRatioBp = 10_000;
+
+    if (!stream) {
+      this.mode = 'idle';
+      this.publishGlobalStats(true);
+      return;
+    }
+
+    this.mode = 'full-motion';
+    const existingSample = getLatestCaptureActivityForStream(stream.id);
+    if (existingSample) {
+      this.ingestFrameActivity({
+        dirtyRatioBp: existingSample.dirtyRatioBp,
+        tsMs: existingSample.tsMs,
+      });
+    }
+    this.startLumaSamplerIfEligible(stream);
+    this.publishGlobalStats(true);
+  }
+
+  noteEncoderQpSample(dQpSum: number, dFramesEncoded: number): void {
+    if (dFramesEncoded > 0 && dQpSum >= 0 && Number.isFinite(dQpSum)) {
+      this.averageQp = Number((dQpSum / dFramesEncoded).toFixed(1));
+    }
+  }
+
+  isDemandDrivenStaticHold(): boolean {
+    if (!this.screenStream) return false;
+    const tagged = this.screenStream as TaggedNativeMediaStream;
+    const nativeClient = tagged.__nt98NativeCaptureClient;
+    if (nativeClient && nativeClient.active) {
+      return nativeClient.getTelemetry().staticDurationMs > 350;
+    }
+    return this.mode === 'static-saver' && this.dirtyRatioBp === 0;
+  }
+
+  ingestFrameActivity(sample: {
+    dirtyRatioBp: number;
+    tsMs?: number;
+    external?: boolean;
+  }): void {
+    if (this.disposed || !this.screenStream) return;
+    const now = typeof sample.tsMs === 'number' && Number.isFinite(sample.tsMs) ? sample.tsMs : this.nowMs();
+    if (sample.external !== false) {
+      this.lastExternalActivityMs = this.nowMs();
+    }
+    const cleanBp = Math.max(0, Math.min(10_000, Math.round(sample.dirtyRatioBp)));
+    this.dirtyRatioBp = cleanBp;
+
+    if (cleanBp > PERCEPTUAL_MOTION_DIRTY_THRESHOLD_BP) {
+      this.clearStaticHoldTimer();
+      this.motionlessSinceMs = null;
+      if (this.mode === 'static-saver' || this.mode === 'occluded-eco') {
+        this.motionRestorations += 1;
+        this.mode = 'full-motion';
+        this.publishGlobalStats(true);
+        this.onShapingChange();
+        return;
+      }
+      if (this.mode !== 'full-motion') {
+        this.mode = 'full-motion';
+        this.publishGlobalStats(true);
+      }
+      return;
+    }
+
+    if (this.motionlessSinceMs === null) {
+      this.motionlessSinceMs = now;
+      this.armStaticHoldTimer(PERCEPTUAL_STATIC_HOLD_MS + 10);
+    }
+    this.evaluateAndNotify(now);
+  }
+
+  computeShaping(targetFps?: number, baseMaxBitrateBps?: number): PerceptualShapingDecision {
+    if (typeof targetFps === 'number' && targetFps > 0) {
+      this.configuredMaxFps = Math.max(15, Math.min(240, Math.round(targetFps)));
+    }
+    if (typeof baseMaxBitrateBps === 'number' && baseMaxBitrateBps > 0) {
+      this.configuredMaxBitrateBps = Math.max(500_000, Math.round(baseMaxBitrateBps));
+    }
+    const now = this.nowMs();
+    const motionlessMs =
+      this.motionlessSinceMs !== null ? Math.max(0, Math.round(now - this.motionlessSinceMs)) : 0;
+    const occludedWithoutPeers = this.isDocumentHidden() && !this.hasActiveRemotePeers();
+
+    return computePerceptualShapingDecision({
+      enabled: this.enabled,
+      hasActiveScreen: this.screenStream !== null,
+      motionlessDurationMs: motionlessMs,
+      dirtyRatioBp: this.dirtyRatioBp,
+      configuredMaxFps: this.configuredMaxFps,
+      configuredMaxBitrateBps: this.configuredMaxBitrateBps,
+      occludedWithoutPeers,
+    });
+  }
+
+  getStats(): PerceptualVideoOptimizerStats {
+    const now = this.nowMs();
+    const motionlessDurationMs =
+      this.motionlessSinceMs !== null ? Math.max(0, Math.round(now - this.motionlessSinceMs)) : 0;
+    const decision = this.computeShaping();
+    return {
+      enabled: this.enabled,
+      mode: decision.mode,
+      dirtyRatioBp: this.screenStream ? this.dirtyRatioBp : 0,
+      motionlessDurationMs: this.screenStream ? motionlessDurationMs : 0,
+      configuredMaxBitrateBps: this.configuredMaxBitrateBps,
+      effectiveMaxBitrateBps: decision.maxBitrate,
+      configuredMaxFps: this.configuredMaxFps,
+      effectiveMaxFps: decision.maxFramerate,
+      scaleResolutionDownBy: decision.scaleResolutionDownBy,
+      degradationPreference: decision.degradationPreference,
+      scalabilityMode: decision.scalabilityMode,
+      estimatedSavingsPct: decision.estimatedSavingsPct,
+      staticTransitions: this.staticTransitions,
+      motionRestorations: this.motionRestorations,
+      averageQp: this.averageQp,
+      ecoLowRamActive: isEcoLowRamEnvironment(),
+      documentHidden: this.isDocumentHidden(),
+    };
+  }
+
+  private armStaticHoldTimer(delayMs: number): void {
+    this.clearStaticHoldTimer();
+    this.staticHoldTimer = globalThis.setTimeout(() => {
+      this.staticHoldTimer = null;
+      this.evaluateAndNotify();
+    }, Math.max(10, delayMs));
+    (this.staticHoldTimer as unknown as { unref?: () => void })?.unref?.();
+  }
+
+  private clearStaticHoldTimer(): void {
+    if (this.staticHoldTimer !== null) {
+      globalThis.clearTimeout(this.staticHoldTimer);
+      this.staticHoldTimer = null;
+    }
+  }
+
+  private evaluateAndNotify(nowOverride?: number): void {
+    if (this.disposed) return;
+    const now = nowOverride ?? this.nowMs();
+    const motionlessMs =
+      this.motionlessSinceMs !== null ? Math.max(0, Math.round(now - this.motionlessSinceMs)) : 0;
+    const decision = computePerceptualShapingDecision({
+      enabled: this.enabled,
+      hasActiveScreen: this.screenStream !== null,
+      motionlessDurationMs: motionlessMs,
+      dirtyRatioBp: this.dirtyRatioBp,
+      configuredMaxFps: this.configuredMaxFps,
+      configuredMaxBitrateBps: this.configuredMaxBitrateBps,
+      occludedWithoutPeers: this.isDocumentHidden() && !this.hasActiveRemotePeers(),
+    });
+    if (decision.mode !== this.mode) {
+      const prevMode = this.mode;
+      this.mode = decision.mode;
+      if (decision.mode === 'static-saver') {
+        this.staticTransitions += 1;
+      } else if (prevMode === 'static-saver' && decision.mode === 'full-motion') {
+        this.motionRestorations += 1;
+      }
+      this.publishGlobalStats(true);
+      this.onShapingChange();
+      return;
+    }
+    this.publishGlobalStats(false);
+  }
+
+  private handleDocumentVisibilityChange(): void {
+    if (this.isDocumentHidden()) {
+      // Pause local offscreen luma decode sampler while window is minimized/occluded
+      if (this.lumaVideo) {
+        try {
+          this.lumaVideo.pause?.();
+        } catch {
+          /* ignore */
+        }
+      }
+    } else if (this.lumaVideo) {
+      void this.lumaVideo.play?.()?.catch?.(() => undefined);
+    }
+    this.evaluateAndNotify();
+  }
+
+  private startLumaSamplerIfEligible(stream: MediaStream): void {
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') return;
+    const tagged = stream as TaggedNativeMediaStream;
+    // NativeOsCaptureClient already pushes zero-cost 64x64 hardware dirtyRatioBp directly
+    if (tagged.__nt98NativeCaptureClient) return;
+
+    const cv = document.createElement('canvas');
+    if (!cv || typeof cv.getContext !== 'function') return;
+    cv.width = LUMA_GRID_W;
+    cv.height = LUMA_GRID_H;
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    if (!ctx || typeof ctx.drawImage !== 'function' || typeof ctx.getImageData !== 'function') return;
+
+    this.lumaCtx = ctx;
+
+    if (!tagged.__nt98SourceCanvas) {
+      const vid = document.createElement('video');
+      if (vid && typeof vid.play === 'function') {
+        vid.muted = true;
+        vid.defaultMuted = true;
+        vid.autoplay = true;
+        vid.playsInline = true;
+        vid.srcObject = stream;
+        this.lumaVideo = vid;
+        if (!this.isDocumentHidden()) {
+          void vid.play()?.catch?.(() => undefined);
+        }
+      }
+    }
+
+    this.lumaTimer = globalThis.setInterval(() => {
+      this.sampleStreamLumaOnce();
+    }, LUMA_SAMPLE_INTERVAL_MS);
+    (this.lumaTimer as unknown as { unref?: () => void })?.unref?.();
+  }
+
+  private sampleStreamLumaOnce(): void {
+    if (this.disposed || !this.screenStream || !this.lumaCtx) return;
+    if (this.isDocumentHidden()) return;
+    // Skip pixel sampling whenever external hardware/producer dirtyRatioBp is actively arriving
+    if (this.nowMs() - this.lastExternalActivityMs < 320) return;
+
+    const tagged = this.screenStream as TaggedNativeMediaStream;
+    let source: CanvasImageSource | null = null;
+    if (tagged.__nt98SourceCanvas && tagged.__nt98SourceCanvas.width > 0 && tagged.__nt98SourceCanvas.height > 0) {
+      source = tagged.__nt98SourceCanvas;
+    } else if (
+      this.lumaVideo &&
+      this.lumaVideo.videoWidth > 0 &&
+      this.lumaVideo.videoHeight > 0 &&
+      (this.lumaVideo.readyState ?? 0) >= 2
+    ) {
+      source = this.lumaVideo;
+    }
+    if (!source) return;
+
+    try {
+      this.lumaCtx.drawImage(source, 0, 0, LUMA_GRID_W, LUMA_GRID_H);
+      const rgba = this.lumaCtx.getImageData(0, 0, LUMA_GRID_W, LUMA_GRID_H).data;
+      let changed = 0;
+      for (let i = 0, p = 0; i < LUMA_GRID_CELLS; i++, p += 4) {
+        const y = (rgba[p] * 77 + rgba[p + 1] * 150 + rgba[p + 2] * 29) >> 8;
+        if (this.hasPrevLuma) {
+          const diff = y - this.prevLumaGrid[i];
+          if (diff > 6 || diff < -6) changed++;
+        }
+        this.prevLumaGrid[i] = y;
+      }
+      if (!this.hasPrevLuma) {
+        this.hasPrevLuma = true;
+        return;
+      }
+      const dirtyBp = Math.round((changed / LUMA_GRID_CELLS) * 10_000);
+      this.ingestFrameActivity({ dirtyRatioBp: dirtyBp, external: false });
+    } catch {
+      /* ignore transient cross-origin or closing track readback error */
+    }
+  }
+
+  private teardownLumaSampler(): void {
+    if (this.lumaTimer !== null) {
+      globalThis.clearInterval(this.lumaTimer);
+      this.lumaTimer = null;
+    }
+    if (this.lumaVideo) {
+      try {
+        this.lumaVideo.pause?.();
+      } catch {
+        /* ignore */
+      }
+      this.lumaVideo.srcObject = null;
+      this.lumaVideo = null;
+    }
+    this.lumaCtx = null;
+    this.hasPrevLuma = false;
+  }
+
+  private publishGlobalStats(emitEvent: boolean): void {
+    if (typeof globalThis === 'undefined') return;
+    const snap = this.getStats();
+    const enriched = {
+      ...snap,
+      staticFrameEcoActive: snap.mode === 'static-saver' || snap.mode === 'occluded-eco',
+      savedBitratePct: snap.estimatedSavingsPct,
+      bitrateReductionPct: snap.estimatedSavingsPct,
+    };
+    const getterOrObj = Object.assign(() => enriched, enriched);
+    (
+      globalThis as unknown as {
+        __NT98_PERCEPTUAL_OPTIMIZER_STATS__?: unknown;
+      }
+    ).__NT98_PERCEPTUAL_OPTIMIZER_STATS__ = getterOrObj;
+
+    if (emitEvent && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      const Ctor = (globalThis as unknown as { CustomEvent?: typeof CustomEvent }).CustomEvent;
+      if (typeof Ctor === 'function') {
+        try {
+          window.dispatchEvent(new Ctor(PERCEPTUAL_OPTIMIZER_STATS_EVENT, { detail: enriched }));
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.clearStaticHoldTimer();
+    this.teardownLumaSampler();
+    this.visibilityCleanup?.();
+    this.visibilityCleanup = null;
+    this.screenStream = null;
+  }
 }
 
 export interface ZeroFrameWatchdogSample {
@@ -1708,6 +2253,7 @@ interface PrevPeerStatsSample {
   txVideoFramesEncoded: number;
   txVideoEncodeTimeSec: number;
   txVideoFramesSent: number;
+  txVideoQpSum: number;
   rxVideoFramesDecoded: number;
 }
 
@@ -1883,6 +2429,8 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
   private lastTelemetrySnapshot: (WebRtcCallTelemetrySnapshot & { mediaEncryptionMode: MediaEncryptionMode }) | null =
     null;
   private roamingListenersCleanup: (() => void) | null = null;
+  private readonly perceptualOptimizer: PerceptualVideoOptimizer;
+  private nativeCaptureActivityUnsub: (() => void) | null = null;
   private counters = {
     txKsP2p: 0,
     rxKsP2p: 0,
@@ -1912,6 +2460,27 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     this.preferredFrameRate = clampFps(opts.preferredFrameRate ?? 60);
     this.opusBitrateBps = clampOpusBitrate(opts.opusBitrateBps ?? OPUS_HD_BITRATE_BPS);
     this.videoQuality = { ...(opts.videoQuality ?? {}) };
+    this.perceptualOptimizer = new PerceptualVideoOptimizer({
+      onShapingChange: () => {
+        this.retuneScreenSenders();
+      },
+      hasActiveRemotePeers: () => this.connectedPeerCount() > 0,
+    });
+    this.perceptualOptimizer.updateConfiguredTargets(
+      this.videoQuality.screenFps ?? this.preferredFrameRate,
+      this.videoQuality.screenMaxBitrateBps ?? DEFAULT_SCREEN_MAX_BITRATE_BPS,
+    );
+    this.nativeCaptureActivityUnsub = subscribeNativeCaptureActivity((sample) => {
+      const activeScreen = this.localStreams.get('screen');
+      if (!activeScreen) return;
+      if (!sample.streamId || sample.streamId === activeScreen.id) {
+        this.perceptualOptimizer.ingestFrameActivity({
+          dirtyRatioBp: sample.dirtyRatioBp,
+          tsMs: sample.tsMs,
+          external: true,
+        });
+      }
+    });
     if (opts.activeCallRoomId !== undefined) {
       this.roomScopingEnabled = true;
       this.activeCallRoomId =
@@ -2027,6 +2596,10 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     } else if (typeof cfg.cameraFps === 'number' && Number.isFinite(cfg.cameraFps)) {
       this.preferredFrameRate = clampFps(Math.max(this.preferredFrameRate, cfg.cameraFps));
     }
+    this.perceptualOptimizer.updateConfiguredTargets(
+      this.videoQuality.screenFps ?? this.preferredFrameRate,
+      this.videoQuality.screenMaxBitrateBps ?? DEFAULT_SCREEN_MAX_BITRATE_BPS,
+    );
     for (const session of this.peers.values()) {
       this.retuneSenders(session);
     }
@@ -2038,6 +2611,10 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
 
   setPreferredFrameRate(fps: number): void {
     this.preferredFrameRate = clampFps(fps);
+    this.perceptualOptimizer.updateConfiguredTargets(
+      this.videoQuality.screenFps ?? this.preferredFrameRate,
+      this.videoQuality.screenMaxBitrateBps ?? DEFAULT_SCREEN_MAX_BITRATE_BPS,
+    );
     for (const session of this.peers.values()) {
       this.retuneSenders(session);
     }
@@ -2045,6 +2622,28 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
 
   getPreferredFrameRate(): number {
     return this.preferredFrameRate;
+  }
+
+  getPerceptualOptimizerStats(): PerceptualVideoOptimizerStats {
+    return this.perceptualOptimizer.getStats();
+  }
+
+  setPerceptualOptimizerEnabled(enabled: boolean): void {
+    this.perceptualOptimizer.setEnabled(enabled);
+  }
+
+  reportCaptureFrameActivity(sample: {
+    dirtyRatioBp: number;
+    width?: number;
+    height?: number;
+    frameSeq?: number;
+    tsMs?: number;
+  }): void {
+    this.perceptualOptimizer.ingestFrameActivity({
+      dirtyRatioBp: sample.dirtyRatioBp,
+      tsMs: sample.tsMs,
+      external: true,
+    });
   }
 
   /* ----- Strict Room-Scoped RTP Media Isolation (`setActiveCallRoomId`) ----- */
@@ -2352,12 +2951,22 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     if (!isMediaTrackKind(kind)) return;
     if (stream && this.requireSframeE2ee && !this.sframeTransformCapable) {
       this.localStreams.delete(kind);
+      if (kind === 'screen') {
+        this.perceptualOptimizer.attachScreenStream(null);
+      }
       this.emitStats();
       return;
     }
     const live = stream && stream.getTracks().some((t) => t.readyState !== 'ended') ? stream : null;
     if (live) this.localStreams.set(kind, live);
     else this.localStreams.delete(kind);
+    if (kind === 'screen') {
+      this.perceptualOptimizer.updateConfiguredTargets(
+        this.resolveTargetVideoFps('screen', live?.getVideoTracks?.()[0] ?? null),
+        this.videoQuality.screenMaxBitrateBps ?? DEFAULT_SCREEN_MAX_BITRATE_BPS,
+      );
+      this.perceptualOptimizer.attachScreenStream(live);
+    }
     if (!this.supported) return;
     for (const session of this.peers.values()) {
       if (this.isPeerEligibleForMedia(session) && (!live || !this.isSframeBlockedForSession(session))) {
@@ -2393,8 +3002,15 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     const videoTrack = newStream?.getVideoTracks?.().find((t) => t.readyState !== 'ended') ?? null;
     if (!videoTrack) return false;
 
-    this.applyVideoContentHint(videoTrack, kind);
     this.localStreams.set(kind, newStream);
+    if (kind === 'screen') {
+      this.perceptualOptimizer.updateConfiguredTargets(
+        this.resolveTargetVideoFps('screen', videoTrack),
+        this.videoQuality.screenMaxBitrateBps ?? DEFAULT_SCREEN_MAX_BITRATE_BPS,
+      );
+      this.perceptualOptimizer.attachScreenStream(newStream);
+    }
+    this.applyVideoContentHint(videoTrack, kind);
     if (!this.supported) return true;
 
     let anyUpdated = false;
@@ -2458,10 +3074,21 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     if (track.kind !== 'video') return;
     if (kind === 'screen') {
       const targetFps = this.resolveTargetVideoFps('screen', track);
-      // 60+ FPS screen shares prioritize fluid motion (`'motion'`); <= 30 FPS prioritizes static text (`'detail'`).
-      hintTrack.contentHint = targetFps >= 60 ? 'motion' : 'detail';
+      const shaping = this.perceptualOptimizer.computeShaping(
+        targetFps,
+        this.videoQuality.screenMaxBitrateBps ?? DEFAULT_SCREEN_MAX_BITRATE_BPS,
+      );
+      try {
+        hintTrack.contentHint = shaping.contentHint;
+      } catch {
+        /* ignore read-only track stub */
+      }
     } else if (!hintTrack.contentHint) {
-      hintTrack.contentHint = 'motion';
+      try {
+        hintTrack.contentHint = 'motion';
+      } catch {
+        /* ignore read-only track stub */
+      }
     }
   }
 
@@ -2666,11 +3293,14 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
         maxFramerate?: number;
         networkPriority?: RTCPriorityType;
         priority?: RTCPriorityType;
+        scalabilityMode?: string;
       };
       const origEncKeys = new Set(Object.keys(enc));
       let targetMaxBitrate: number;
       let targetMaxFramerate: number | undefined;
       let targetScaleDown: number | undefined;
+      let targetDegradation: RTCDegradationPreference | undefined;
+      let targetScalabilityMode: string | null = null;
       if (mediaKind === 'audio') {
         // Soundshare (screen system/game audio) gets full 256+ kbps stereo Opus independent of voice bitrate
         targetMaxBitrate =
@@ -2681,49 +3311,87 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
       } else {
         const targetFps = this.resolveTargetVideoFps(kind, sender.track);
         if (kind === 'screen') {
-          // Discord Go-Live style BALANCED degradation at 60 FPS prevents WebRTC from dropping 4K60 down to 15 FPS
-          params.degradationPreference =
-            targetFps >= 120 ? 'maintain-framerate' : targetFps >= 60 ? 'balanced' : 'maintain-resolution';
+          const baseScreenBitrate = this.videoQuality.screenMaxBitrateBps ?? DEFAULT_SCREEN_MAX_BITRATE_BPS;
+          const shaping = this.perceptualOptimizer.computeShaping(targetFps, baseScreenBitrate);
+          targetDegradation = shaping.degradationPreference;
+          params.degradationPreference = targetDegradation;
+          targetMaxFramerate = shaping.maxFramerate;
+          targetMaxBitrate = shaping.maxBitrate;
+          targetScaleDown = shaping.scaleResolutionDownBy;
+          targetScalabilityMode = shaping.scalabilityMode;
         } else {
+          const ecoActive = isEcoLowRamEnvironment();
           params.degradationPreference = 'maintain-framerate';
+          targetDegradation = params.degradationPreference;
+          targetMaxFramerate = ecoActive ? Math.min(targetFps, 30) : targetFps;
+          targetMaxBitrate = this.videoQuality.cameraMaxBitrateBps ?? DEFAULT_CAMERA_MAX_BITRATE_BPS;
+          targetScaleDown = 1.0;
+          targetScalabilityMode = targetMaxFramerate >= 60 ? 'L1T3' : targetMaxFramerate >= 30 ? 'L1T2' : null;
         }
-        targetMaxFramerate = targetFps;
-        targetMaxBitrate =
-          kind === 'screen'
-            ? (this.videoQuality.screenMaxBitrateBps ?? DEFAULT_SCREEN_MAX_BITRATE_BPS)
-            : (this.videoQuality.cameraMaxBitrateBps ?? DEFAULT_CAMERA_MAX_BITRATE_BPS);
-        targetScaleDown = 1.0;
         enc.maxFramerate = targetMaxFramerate;
         enc.maxBitrate = targetMaxBitrate;
         enc.scaleResolutionDownBy = targetScaleDown;
         enc.networkPriority = 'high';
         enc.priority = 'high';
+        if (targetScalabilityMode) {
+          enc.scalabilityMode = targetScalabilityMode;
+        } else if ('scalabilityMode' in enc && !origEncKeys.has('scalabilityMode')) {
+          delete enc.scalabilityMode;
+        }
       }
       try {
         await sender.setParameters(params);
       } catch {
-        // WebKit / WKWebView rejects unknown fields (`degradationPreference`, `priority`, `networkPriority`).
-        // Re-fetch parameters for a fresh transaction token and retry with only core encoding fields.
-        const retryParams = sender.getParameters() as RTCRtpSendParameters & {
-          degradationPreference?: RTCDegradationPreference;
-        };
-        if (!retryParams || !Array.isArray(retryParams.encodings) || retryParams.encodings.length === 0) {
-          return;
-        }
-        delete retryParams.degradationPreference;
-        const retryEnc = retryParams.encodings[0] as unknown as Record<string, unknown>;
-        const allowedKeys = new Set([...origEncKeys, 'maxBitrate', 'maxFramerate', 'scaleResolutionDownBy']);
-        for (const k of Object.keys(retryEnc)) {
-          if (!allowedKeys.has(k)) {
-            delete retryEnc[k];
+        // Tier 2: Some hardware H.264/HEVC encoders reject `scalabilityMode` while supporting `degradationPreference`.
+        try {
+          if (mediaKind !== 'audio' && targetScalabilityMode) {
+            const noSvcParams = sender.getParameters() as RTCRtpSendParameters & {
+              degradationPreference?: RTCDegradationPreference;
+            };
+            if (noSvcParams && Array.isArray(noSvcParams.encodings) && noSvcParams.encodings.length > 0) {
+              if (targetDegradation) {
+                noSvcParams.degradationPreference = targetDegradation;
+              }
+              const noSvcEnc = noSvcParams.encodings[0] as RTCRtpEncodingParameters & {
+                maxFramerate?: number;
+                scalabilityMode?: string;
+              };
+              if (!origEncKeys.has('scalabilityMode')) {
+                delete noSvcEnc.scalabilityMode;
+              }
+              noSvcEnc.maxBitrate = targetMaxBitrate;
+              if (targetMaxFramerate !== undefined) noSvcEnc.maxFramerate = targetMaxFramerate;
+              if (targetScaleDown !== undefined) noSvcEnc.scaleResolutionDownBy = targetScaleDown;
+              await sender.setParameters(noSvcParams);
+              return;
+            }
           }
+          throw new Error('fallback-tier-3');
+        } catch {
+          // Tier 3: WebKit / WKWebView rejects unknown fields (`degradationPreference`, `priority`, `networkPriority`, `scalabilityMode`).
+          // Re-fetch parameters for a fresh transaction token and retry with only core encoding fields.
+          const retryParams = sender.getParameters() as RTCRtpSendParameters & {
+            degradationPreference?: RTCDegradationPreference;
+          };
+          if (!retryParams || !Array.isArray(retryParams.encodings) || retryParams.encodings.length === 0) {
+            return;
+          }
+          delete retryParams.degradationPreference;
+          const retryEnc = retryParams.encodings[0] as unknown as Record<string, unknown>;
+          const allowedKeys = new Set([...origEncKeys, 'maxBitrate', 'maxFramerate', 'scaleResolutionDownBy']);
+          allowedKeys.delete('scalabilityMode');
+          for (const k of Object.keys(retryEnc)) {
+            if (!allowedKeys.has(k)) {
+              delete retryEnc[k];
+            }
+          }
+          retryEnc.maxBitrate = targetMaxBitrate;
+          if (mediaKind !== 'audio') {
+            if (targetMaxFramerate !== undefined) retryEnc.maxFramerate = targetMaxFramerate;
+            if (targetScaleDown !== undefined) retryEnc.scaleResolutionDownBy = targetScaleDown;
+          }
+          await sender.setParameters(retryParams);
         }
-        retryEnc.maxBitrate = targetMaxBitrate;
-        if (mediaKind !== 'audio') {
-          if (targetMaxFramerate !== undefined) retryEnc.maxFramerate = targetMaxFramerate;
-          if (targetScaleDown !== undefined) retryEnc.scaleResolutionDownBy = targetScaleDown;
-        }
-        await sender.setParameters(retryParams);
       }
     } catch {
       /* parameters not yet writable before SDP settles or unsupported field on engine */
@@ -2735,6 +3403,20 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
     for (const [kind, entry] of session.localSenders) {
       for (const sender of entry.senders) {
         if (sender.track) void this.tuneSender(sender, kind, sender.track.kind, session.pc, session);
+      }
+    }
+  }
+
+  /** Immediately updates active screen-share video senders when PerceptualVideoOptimizer flips motion <-> static-saver. */
+  private retuneScreenSenders(): void {
+    for (const session of this.peers.values()) {
+      if (session.disposed || session.pc.signalingState === 'closed') continue;
+      const screenEntry = session.localSenders.get('screen');
+      if (!screenEntry) continue;
+      for (const sender of screenEntry.senders) {
+        if (sender.track && sender.track.kind === 'video') {
+          void this.tuneSender(sender, 'screen', 'video', session.pc, session);
+        }
       }
     }
   }
@@ -4028,6 +4710,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
 
     let senderTrackLive = false;
     let senderTrackEnabled = false;
+    let hasLiveCameraSender = false;
     for (const [kind, entry] of session.localSenders.entries()) {
       if (kind !== 'camera' && kind !== 'screen') continue;
       for (const s of entry.senders) {
@@ -4035,9 +4718,15 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
           senderTrackLive = true;
           if (s.track.enabled !== false) {
             senderTrackEnabled = true;
+            if (kind === 'camera') hasLiveCameraSender = true;
           }
         }
       }
+    }
+    // Demand-driven static screen capture (`captureStream(0)` while `status === 'unchanged'`) intentionally emits 0 frames!
+    const demandDrivenStaticOnly = !hasLiveCameraSender && this.perceptualOptimizer.isDemandDrivenStaticHold();
+    if (demandDrivenStaticOnly) {
+      senderTrackEnabled = false;
     }
 
     const hasLiveInboundVideo = [...session.remoteStreams.values()].some((s) =>
@@ -4168,6 +4857,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
       let txVideoFramesEncoded = 0;
       let txVideoEncodeTimeSec = 0;
       let txVideoFramesSent = 0;
+      let txVideoQpSum = 0;
       let qualityLimitationReason = 'none';
 
       let rxWidth = 0;
@@ -4231,6 +4921,9 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
             txVideoFramesEncoded += Number(st.framesEncoded ?? 0);
             txVideoEncodeTimeSec += Number(st.totalEncodeTime ?? 0);
             txVideoFramesSent += Number(st.framesSent ?? 0);
+            if (typeof st.qpSum === 'number' && Number.isFinite(st.qpSum)) {
+              txVideoQpSum += st.qpSum;
+            }
             if (typeof st.qualityLimitationReason === 'string' && st.qualityLimitationReason !== 'none') {
               qualityLimitationReason = st.qualityLimitationReason;
             }
@@ -4385,6 +5078,10 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
 
       const dEncoded = prev ? Math.max(0, txVideoFramesEncoded - prev.txVideoFramesEncoded) : txVideoFramesEncoded;
       const dEncSec = prev ? Math.max(0, txVideoEncodeTimeSec - prev.txVideoEncodeTimeSec) : txVideoEncodeTimeSec;
+      const dQpSum = prev ? Math.max(0, txVideoQpSum - prev.txVideoQpSum) : txVideoQpSum;
+      if (dEncoded > 0 && dQpSum > 0) {
+        this.perceptualOptimizer.noteEncoderQpSample(dQpSum, dEncoded);
+      }
       const avgEncodeMs =
         dEncoded > 0
           ? Number(((dEncSec / dEncoded) * 1000).toFixed(2))
@@ -4407,6 +5104,7 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
         txVideoFramesEncoded,
         txVideoEncodeTimeSec,
         txVideoFramesSent,
+        txVideoQpSum,
         rxVideoFramesDecoded,
       };
 
@@ -4630,6 +5328,9 @@ export class WebRtcPeerMesh implements PeerDirectTransport {
   dispose(): void {
     this.meshDisposed = true;
     liveMeshes.delete(this);
+    this.nativeCaptureActivityUnsub?.();
+    this.nativeCaptureActivityUnsub = null;
+    this.perceptualOptimizer.dispose();
     this.epochChangeUnsub?.();
     this.epochChangeUnsub = null;
     this.roamingListenersCleanup?.();

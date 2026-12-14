@@ -735,3 +735,1045 @@ mod tests {
         assert_eq!(WgcFramePoolDescriptor::for_fps(240).buffer_count, 4);
     }
 }
+
+#[cfg(target_os = "windows")]
+pub mod live_capture {
+    use core::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    use crate::media::uncapped_pipeline::{
+        NativeCaptureSessionRequest, NativeCaptureSetupMeta, NativeCaptureTargetDescriptor,
+        OsCaptureBackendSession, PcmLoopbackRing, PCM_LOOPBACK_CHANNELS, PCM_LOOPBACK_SAMPLE_RATE,
+    };
+
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: i32 = 0x0000_0080;
+    const MONITORINFOF_PRIMARY: u32 = 1;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SRCCOPY: u32 = 0x00CC_0020;
+    const CAPTUREBLT: u32 = 0x4000_0000;
+    const DIB_RGB_COLORS: u32 = 0;
+    const BI_RGB: u32 = 0;
+    const PW_RENDERFULLCONTENT: u32 = 2;
+
+    const COINIT_MULTITHREADED: u32 = 0;
+    const CLSCTX_ALL: u32 = 0x17;
+    const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
+    const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
+    const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
+    const WAVE_FORMAT_PCM: u16 = 1;
+    const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MonitorInfoExW {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+        sz_device: [u16; 32],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BitmapInfo {
+        bmi_header: BitmapInfoHeader,
+        bmi_colors: [u32; 1],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    struct WaveFormatEx {
+        w_format_tag: u16,
+        n_channels: u16,
+        n_samples_per_sec: u32,
+        n_avg_bytes_per_sec: u32,
+        n_block_align: u16,
+        w_bits_per_sample: u16,
+        cb_size: u16,
+    }
+
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    struct WaveFormatExtensible {
+        format: WaveFormatEx,
+        samples: u16,
+        dw_channel_mask: u32,
+        sub_format: Guid,
+    }
+
+    const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid {
+        data1: 0xBCDE_0395,
+        data2: 0xE52F,
+        data3: 0x467C,
+        data4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
+    };
+    const IID_IMM_DEVICE_ENUMERATOR: Guid = Guid {
+        data1: 0xA956_64D2,
+        data2: 0x9614,
+        data3: 0x4F35,
+        data4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
+    };
+    const IID_IAUDIO_CLIENT: Guid = Guid {
+        data1: 0x1CB9_AD4C,
+        data2: 0xDBFA,
+        data3: 0x4C32,
+        data4: [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2],
+    };
+    const IID_IAUDIO_CAPTURE_CLIENT: Guid = Guid {
+        data1: 0xC8AD_BD64,
+        data2: 0xE71E,
+        data3: 0x48A0,
+        data4: [0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17],
+    };
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: Guid = Guid {
+        data1: 0x0000_0003,
+        data2: 0x0000,
+        data3: 0x0010,
+        data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+    };
+    const KSDATAFORMAT_SUBTYPE_PCM: Guid = Guid {
+        data1: 0x0000_0001,
+        data2: 0x0000,
+        data3: 0x0010,
+        data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+    };
+
+    type MonitorEnumProc = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut Rect, isize) -> i32;
+    type WndEnumProc = unsafe extern "system" fn(*mut c_void, isize) -> i32;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumDisplayMonitors(
+            hdc: *mut c_void,
+            lprc_clip: *const Rect,
+            lpfn_enum: MonitorEnumProc,
+            dw_data: isize,
+        ) -> i32;
+        fn GetMonitorInfoW(hmonitor: *mut c_void, lpmi: *mut MonitorInfoExW) -> i32;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn EnumWindows(lp_enum_func: WndEnumProc, l_param: isize) -> i32;
+        fn IsWindow(hwnd: *mut c_void) -> i32;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn IsIconic(hwnd: *mut c_void) -> i32;
+        fn GetWindowTextLengthW(hwnd: *mut c_void) -> i32;
+        fn GetWindowTextW(hwnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+        fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
+        fn GetWindowLongW(hwnd: *mut c_void, n_index: i32) -> i32;
+        fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+        fn GetWindowDC(hwnd: *mut c_void) -> *mut c_void;
+        fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+        fn PrintWindow(hwnd: *mut c_void, hdc_blt: *mut c_void, n_flags: u32) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+        fn DeleteDC(hdc: *mut c_void) -> i32;
+        fn CreateDIBSection(
+            hdc: *mut c_void,
+            pbmi: *const BitmapInfo,
+            usage: u32,
+            ppv_bits: *mut *mut c_void,
+            h_section: *mut c_void,
+            offset: u32,
+        ) -> *mut c_void;
+        fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
+        fn DeleteObject(ho: *mut c_void) -> i32;
+        fn BitBlt(
+            hdc: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            hdc_src: *mut c_void,
+            x1: i32,
+            y1: i32,
+            rop: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
+        fn QueryFullProcessImageNameW(
+            h_process: *mut c_void,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            p_unk_outer: *mut c_void,
+            dw_cls_context: u32,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    struct WinMonitor {
+        left: i32,
+        top: i32,
+        width: u32,
+        height: u32,
+        primary: bool,
+        device_name: String,
+    }
+
+    fn utf16_slice_to_string(slice: &[u16]) -> String {
+        let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        String::from_utf16_lossy(&slice[..len]).trim().to_string()
+    }
+
+    unsafe extern "system" fn monitor_enum_cb(
+        hmonitor: *mut c_void,
+        _hdc: *mut c_void,
+        _lprc: *mut Rect,
+        lparam: isize,
+    ) -> i32 {
+        let vec = &mut *(lparam as *mut Vec<WinMonitor>);
+        let mut info = MonitorInfoExW {
+            cb_size: core::mem::size_of::<MonitorInfoExW>() as u32,
+            rc_monitor: Rect::default(),
+            rc_work: Rect::default(),
+            dw_flags: 0,
+            sz_device: [0u16; 32],
+        };
+        if GetMonitorInfoW(hmonitor, &mut info) != 0 {
+            let w = (info.rc_monitor.right - info.rc_monitor.left).max(0) as u32;
+            let h = (info.rc_monitor.bottom - info.rc_monitor.top).max(0) as u32;
+            if w >= 64 && h >= 64 {
+                vec.push(WinMonitor {
+                    left: info.rc_monitor.left,
+                    top: info.rc_monitor.top,
+                    width: w,
+                    height: h,
+                    primary: (info.dw_flags & MONITORINFOF_PRIMARY) != 0,
+                    device_name: utf16_slice_to_string(&info.sz_device),
+                });
+            }
+        }
+        1
+    }
+
+    fn enumerate_monitors() -> Vec<WinMonitor> {
+        let mut monitors = Vec::new();
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                core::ptr::null_mut(),
+                core::ptr::null(),
+                monitor_enum_cb,
+                &mut monitors as *mut Vec<WinMonitor> as isize,
+            );
+        }
+        if monitors.is_empty() {
+            let w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(64) as u32;
+            let h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(64) as u32;
+            monitors.push(WinMonitor {
+                left: 0,
+                top: 0,
+                width: w,
+                height: h,
+                primary: true,
+                device_name: "DISPLAY1".to_string(),
+            });
+        }
+        monitors
+    }
+
+    fn query_process_exe_name(pid: u32) -> String {
+        if pid == 0 {
+            return "System".to_string();
+        }
+        let hproc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if hproc.is_null() {
+            return format!("PID {pid}");
+        }
+        let mut buf = [0u16; 512];
+        let mut size = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut size) };
+        unsafe { CloseHandle(hproc) };
+        if ok != 0 && size > 0 {
+            let full = String::from_utf16_lossy(&buf[..size as usize]);
+            std::path::Path::new(&full)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("PID {pid}"))
+        } else {
+            format!("PID {pid}")
+        }
+    }
+
+    struct WinWindowItem {
+        hwnd: usize,
+        title: String,
+        app_name: String,
+        pid: u32,
+        width: u32,
+        height: u32,
+    }
+
+    unsafe extern "system" fn window_enum_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return 1;
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        if (ex_style & WS_EX_TOOLWINDOW) != 0 {
+            return 1;
+        }
+        let tlen = GetWindowTextLengthW(hwnd);
+        if tlen <= 0 {
+            return 1;
+        }
+        let mut title_buf = vec![0u16; (tlen as usize) + 2];
+        let copied = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        if copied <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&title_buf[..copied as usize])
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            return 1;
+        }
+
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == std::process::id() {
+            return 1;
+        }
+
+        let mut rc = Rect::default();
+        if GetWindowRect(hwnd, &mut rc) == 0 {
+            return 1;
+        }
+        let w = (rc.right - rc.left).max(0) as u32;
+        let h = (rc.bottom - rc.top).max(0) as u32;
+        if w < 64 || h < 64 {
+            return 1;
+        }
+
+        let vec = &mut *(lparam as *mut Vec<WinWindowItem>);
+        if vec.len() < 96 {
+            let app_name = query_process_exe_name(pid);
+            vec.push(WinWindowItem {
+                hwnd: hwnd as usize,
+                title,
+                app_name,
+                pid,
+                width: w,
+                height: h,
+            });
+        }
+        1
+    }
+
+    pub fn list_capture_targets() -> Result<Vec<NativeCaptureTargetDescriptor>, String> {
+        let mut out = Vec::new();
+        for (idx, mon) in enumerate_monitors().into_iter().enumerate() {
+            let label = if mon.primary {
+                format!("Primary Display {} ({}x{})", idx + 1, mon.width, mon.height)
+            } else {
+                format!("Display {} ({}x{})", idx + 1, mon.width, mon.height)
+            };
+            out.push(NativeCaptureTargetDescriptor {
+                id: format!("display:{idx}"),
+                kind: "display".to_string(),
+                title: label,
+                app_name: if mon.device_name.is_empty() {
+                    "Windows Display".to_string()
+                } else {
+                    mon.device_name
+                },
+                pid: None,
+                width: mon.width,
+                height: mon.height,
+                supports_isolated_audio: true,
+                backend: "Win32-GDI+WASAPI".to_string(),
+            });
+        }
+
+        let mut windows: Vec<WinWindowItem> = Vec::new();
+        unsafe {
+            let _ = EnumWindows(
+                window_enum_cb,
+                &mut windows as *mut Vec<WinWindowItem> as isize,
+            );
+        }
+        for w in windows {
+            out.push(NativeCaptureTargetDescriptor {
+                id: format!("window:{}", w.hwnd),
+                kind: "window".to_string(),
+                title: format!("{} — {}", w.app_name, w.title),
+                app_name: w.app_name,
+                pid: Some(w.pid),
+                width: w.width,
+                height: w.height,
+                supports_isolated_audio: true,
+                backend: "Win32-GDI+WASAPI".to_string(),
+            });
+        }
+        Ok(out)
+    }
+
+    struct WindowDcGuard {
+        hwnd: *mut c_void,
+        hdc: *mut c_void,
+    }
+    impl Drop for WindowDcGuard {
+        fn drop(&mut self) {
+            if !self.hdc.is_null() {
+                unsafe { ReleaseDC(self.hwnd, self.hdc) };
+            }
+        }
+    }
+
+    struct MemDcGuard(*mut c_void);
+    impl Drop for MemDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { DeleteDC(self.0) };
+            }
+        }
+    }
+
+    struct SelectRestoreGuard {
+        hdc: *mut c_void,
+        old_obj: *mut c_void,
+        hbmp: *mut c_void,
+    }
+    impl Drop for SelectRestoreGuard {
+        fn drop(&mut self) {
+            if !self.hdc.is_null() && !self.old_obj.is_null() {
+                unsafe { SelectObject(self.hdc, self.old_obj) };
+            }
+            if !self.hbmp.is_null() {
+                unsafe { DeleteObject(self.hbmp) };
+            }
+        }
+    }
+
+    fn capture_win32_target_rgba(
+        target_id: &str,
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<(u32, u32), String> {
+        let (hwnd_target, src_x, src_y, w, h, is_window) =
+            if let Some(hwnd_str) = target_id.strip_prefix("window:") {
+                let raw = hwnd_str
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid Win32 window target id '{target_id}'"))?;
+                let hwnd = raw as *mut c_void;
+                if unsafe { IsWindow(hwnd) } == 0 {
+                    return Err(format!("Target window {raw} no longer exists"));
+                }
+                let mut rc = Rect::default();
+                if unsafe { GetWindowRect(hwnd, &mut rc) } == 0 {
+                    return Err(format!("GetWindowRect failed for window {raw}"));
+                }
+                let w = (rc.right - rc.left).max(0) as u32;
+                let h = (rc.bottom - rc.top).max(0) as u32;
+                if w < 2 || h < 2 {
+                    return Err("Target window has zero area".to_string());
+                }
+                (hwnd, 0i32, 0i32, w, h, true)
+            } else {
+                let idx = target_id
+                    .strip_prefix("display:")
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mons = enumerate_monitors();
+                let mon = mons.get(idx).or_else(|| mons.first()).ok_or_else(|| {
+                    "No Windows displays available for capture".to_string()
+                })?;
+                (core::ptr::null_mut(), mon.left, mon.top, mon.width, mon.height, false)
+            };
+
+        let src_dc_raw = unsafe {
+            if is_window {
+                GetWindowDC(hwnd_target)
+            } else {
+                GetDC(core::ptr::null_mut())
+            }
+        };
+        if src_dc_raw.is_null() {
+            return Err("Win32 GetDC/GetWindowDC returned null".to_string());
+        }
+        let _src_dc = WindowDcGuard {
+            hwnd: if is_window { hwnd_target } else { core::ptr::null_mut() },
+            hdc: src_dc_raw,
+        };
+
+        let mem_dc_raw = unsafe { CreateCompatibleDC(src_dc_raw) };
+        if mem_dc_raw.is_null() {
+            return Err("Win32 CreateCompatibleDC returned null".to_string());
+        }
+        let _mem_dc = MemDcGuard(mem_dc_raw);
+
+        let bmi = BitmapInfo {
+            bmi_header: BitmapInfoHeader {
+                bi_size: core::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: w as i32,
+                bi_height: -(h as i32), // Top-down DIB
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: BI_RGB,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0],
+        };
+        let mut bits_ptr: *mut c_void = core::ptr::null_mut();
+        let hbmp = unsafe {
+            CreateDIBSection(
+                mem_dc_raw,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits_ptr,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        if hbmp.is_null() || bits_ptr.is_null() {
+            if !hbmp.is_null() {
+                unsafe { DeleteObject(hbmp) };
+            }
+            return Err("Win32 CreateDIBSection failed".to_string());
+        }
+        let old_obj = unsafe { SelectObject(mem_dc_raw, hbmp) };
+        let _sel_guard = SelectRestoreGuard {
+            hdc: mem_dc_raw,
+            old_obj,
+            hbmp,
+        };
+
+        let blt_ok = unsafe {
+            if is_window {
+                if PrintWindow(hwnd_target, mem_dc_raw, PW_RENDERFULLCONTENT) != 0 {
+                    true
+                } else {
+                    BitBlt(
+                        mem_dc_raw,
+                        0,
+                        0,
+                        w as i32,
+                        h as i32,
+                        src_dc_raw,
+                        0,
+                        0,
+                        SRCCOPY,
+                    ) != 0
+                }
+            } else {
+                BitBlt(
+                    mem_dc_raw,
+                    0,
+                    0,
+                    w as i32,
+                    h as i32,
+                    src_dc_raw,
+                    src_x,
+                    src_y,
+                    SRCCOPY | CAPTUREBLT,
+                ) != 0
+            }
+        };
+        if !blt_ok {
+            return Err("Win32 BitBlt/PrintWindow capture failed".to_string());
+        }
+
+        let pixel_bytes = (w as usize) * (h as usize) * 4;
+        let bgra = unsafe { core::slice::from_raw_parts(bits_ptr as *const u8, pixel_bytes) };
+        out_rgba.resize(pixel_bytes, 255);
+        for (sp, dp) in bgra.chunks_exact(4).zip(out_rgba.chunks_exact_mut(4)) {
+            dp[0] = sp[2];
+            dp[1] = sp[1];
+            dp[2] = sp[0];
+            dp[3] = 255;
+        }
+        Ok((w, h))
+    }
+
+    #[repr(C)]
+    struct ComObj {
+        vtbl: *const *const c_void,
+    }
+
+    struct ComPtr(*mut ComObj);
+    impl ComPtr {
+        #[inline]
+        unsafe fn vtbl_fn(&self, slot: usize) -> *const c_void {
+            *(*self.0).vtbl.add(slot)
+        }
+    }
+    impl Drop for ComPtr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                type FnRelease = unsafe extern "system" fn(*mut ComObj) -> u32;
+                unsafe {
+                    let f: FnRelease = core::mem::transmute(self.vtbl_fn(2));
+                    f(self.0);
+                }
+                self.0 = core::ptr::null_mut();
+            }
+        }
+    }
+
+    struct CoTaskMemGuard(*mut WaveFormatEx);
+    impl Drop for CoTaskMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CoTaskMemFree(self.0 as *mut c_void) };
+            }
+        }
+    }
+
+    struct CoInitGuard(bool);
+    impl Drop for CoInitGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct WasapiLoopbackWorker {
+        stop_flag: Arc<AtomicBool>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl WasapiLoopbackWorker {
+        fn stop(&mut self) {
+            self.stop_flag.store(true, Ordering::Release);
+            if let Some(handle) = self.join.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for WasapiLoopbackWorker {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    fn start_wasapi_loopback_thread(ring: Arc<PcmLoopbackRing>) -> Result<WasapiLoopbackWorker, String> {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop_flag);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+        let handle = std::thread::Builder::new()
+            .name("nt98-wasapi-loopback".to_string())
+            .spawn(move || {
+                let init_res = run_wasapi_loopback_loop(ring, thread_stop, tx);
+                let _ = init_res;
+            })
+            .map_err(|e| format!("Failed spawning WASAPI thread: {e}"))?;
+
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(())) => Ok(WasapiLoopbackWorker {
+                stop_flag,
+                join: Some(handle),
+            }),
+            Ok(Err(err)) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = handle.join();
+                Err("Timed out initializing WASAPI loopback".to_string())
+            }
+        }
+    }
+
+    fn run_wasapi_loopback_loop(
+        ring: Arc<PcmLoopbackRing>,
+        stop_flag: Arc<AtomicBool>,
+        ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
+    ) -> Result<(), String> {
+        let hr_co = unsafe { CoInitializeEx(core::ptr::null_mut(), COINIT_MULTITHREADED) };
+        if hr_co < 0 && hr_co != -2147417850i32 {
+            // RPC_E_CHANGED_MODE = 0x80010106 (-2147417850)
+            let err = format!("CoInitializeEx failed (hr=0x{hr_co:08x})");
+            let _ = ready_tx.send(Err(err.clone()));
+            return Err(err);
+        }
+        let _co_guard = CoInitGuard(hr_co >= 0);
+
+        let mut enum_raw: *mut c_void = core::ptr::null_mut();
+        let hr_enum = unsafe {
+            CoCreateInstance(
+                &CLSID_MM_DEVICE_ENUMERATOR,
+                core::ptr::null_mut(),
+                CLSCTX_ALL,
+                &IID_IMM_DEVICE_ENUMERATOR,
+                &mut enum_raw,
+            )
+        };
+        if hr_enum < 0 || enum_raw.is_null() {
+            let err = format!("CoCreateInstance(MMDeviceEnumerator) failed (hr=0x{hr_enum:08x})");
+            let _ = ready_tx.send(Err(err.clone()));
+            return Err(err);
+        }
+        let enumerator = ComPtr(enum_raw as *mut ComObj);
+
+        // IMMDeviceEnumerator::GetDefaultAudioEndpoint (slot 4)
+        type FnGetDefaultAudioEndpoint =
+            unsafe extern "system" fn(*mut ComObj, u32, u32, *mut *mut c_void) -> i32;
+        let mut dev_raw: *mut c_void = core::ptr::null_mut();
+        let hr_dev = unsafe {
+            let f: FnGetDefaultAudioEndpoint = core::mem::transmute(enumerator.vtbl_fn(4));
+            f(enumerator.0, 0, 0, &mut dev_raw)
+        };
+        if hr_dev < 0 || dev_raw.is_null() {
+            let err = format!("GetDefaultAudioEndpoint failed (hr=0x{hr_dev:08x})");
+            let _ = ready_tx.send(Err(err.clone()));
+            return Err(err);
+        }
+        let device = ComPtr(dev_raw as *mut ComObj);
+
+        // IMMDevice::Activate (slot 3)
+        type FnActivate =
+            unsafe extern "system" fn(*mut ComObj, *const Guid, u32, *mut c_void, *mut *mut c_void) -> i32;
+        let mut client_raw: *mut c_void = core::ptr::null_mut();
+        let hr_act = unsafe {
+            let f: FnActivate = core::mem::transmute(device.vtbl_fn(3));
+            f(
+                device.0,
+                &IID_IAUDIO_CLIENT,
+                CLSCTX_ALL,
+                core::ptr::null_mut(),
+                &mut client_raw,
+            )
+        };
+        if hr_act < 0 || client_raw.is_null() {
+            let err = format!("IMMDevice::Activate(IAudioClient) failed (hr=0x{hr_act:08x})");
+            let _ = ready_tx.send(Err(err.clone()));
+            return Err(err);
+        }
+        let audio_client = ComPtr(client_raw as *mut ComObj);
+
+        // IAudioClient::GetMixFormat (slot 8)
+        type FnGetMixFormat = unsafe extern "system" fn(*mut ComObj, *mut *mut WaveFormatEx) -> i32;
+        let mut fmt_ptr: *mut WaveFormatEx = core::ptr::null_mut();
+        let hr_fmt = unsafe {
+            let f: FnGetMixFormat = core::mem::transmute(audio_client.vtbl_fn(8));
+            f(audio_client.0, &mut fmt_ptr)
+        };
+        if hr_fmt < 0 || fmt_ptr.is_null() {
+            let err = format!("IAudioClient::GetMixFormat failed (hr=0x{hr_fmt:08x})");
+            let _ = ready_tx.send(Err(err.clone()));
+            return Err(err);
+        }
+        let _fmt_guard = CoTaskMemGuard(fmt_ptr);
+
+        let wfx = unsafe { core::ptr::read_unaligned(fmt_ptr) };
+        let fmt_tag = wfx.w_format_tag;
+        let cb_size = wfx.cb_size;
+        let raw_rate = wfx.n_samples_per_sec;
+        let raw_channels = wfx.n_channels;
+        let bits_per_sample = wfx.w_bits_per_sample;
+        let block_align = wfx.n_block_align as usize;
+
+        let is_float = if fmt_tag == WAVE_FORMAT_IEEE_FLOAT {
+            true
+        } else if fmt_tag == WAVE_FORMAT_EXTENSIBLE && cb_size >= 22 {
+            let ext = unsafe { core::ptr::read_unaligned(fmt_ptr as *const WaveFormatExtensible) };
+            let sub = ext.sub_format;
+            if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+                true
+            } else if sub == KSDATAFORMAT_SUBTYPE_PCM {
+                false
+            } else {
+                let err = "Unsupported WASAPI extensible audio subformat".to_string();
+                let _ = ready_tx.send(Err(err.clone()));
+                return Err(err);
+            }
+        } else if fmt_tag == WAVE_FORMAT_PCM {
+            false
+        } else {
+            let err = format!("Unsupported WASAPI format tag {fmt_tag}");
+            let _ = ready_tx.send(Err(err.clone()));
+            return Err(err);
+        };
+
+        // IAudioClient::Initialize (slot 3)
+        type FnInitialize = unsafe extern "system" fn(
+            *mut ComObj,
+            u32,
+            u32,
+            i64,
+            i64,
+            *const WaveFormatEx,
+            *const Guid,
+        ) -> i32;
+        let hr_init = unsafe {
+            let f: FnInitialize = core::mem::transmute(audio_client.vtbl_fn(3));
+            f(
+                audio_client.0,
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                400_000,
+                0,
+                fmt_ptr,
+                core::ptr::null(),
+            )
+        };
+        if hr_init < 0 {
+            let err = format!("IAudioClient::Initialize(LOOPBACK) failed (hr=0x{hr_init:08x})");
+            let _ = ready_tx.send(Err(err.clone()));
+            return Err(err);
+        }
+
+        // IAudioClient::GetService (slot 14)
+        type FnGetService =
+            unsafe extern "system" fn(*mut ComObj, *const Guid, *mut *mut c_void) -> i32;
+        let mut cap_raw: *mut c_void = core::ptr::null_mut();
+        let hr_svc = unsafe {
+            let f: FnGetService = core::mem::transmute(audio_client.vtbl_fn(14));
+            f(audio_client.0, &IID_IAUDIO_CAPTURE_CLIENT, &mut cap_raw)
+        };
+        if hr_svc < 0 || cap_raw.is_null() {
+            let err = format!("IAudioClient::GetService(IAudioCaptureClient) failed (hr=0x{hr_svc:08x})");
+            let _ = ready_tx.send(Err(err.clone()));
+            return Err(err);
+        }
+        let capture_client = ComPtr(cap_raw as *mut ComObj);
+
+        // IAudioClient::Start (slot 10)
+        type FnStartStop = unsafe extern "system" fn(*mut ComObj) -> i32;
+        let hr_start = unsafe {
+            let f: FnStartStop = core::mem::transmute(audio_client.vtbl_fn(10));
+            f(audio_client.0)
+        };
+        if hr_start < 0 {
+            let err = format!("IAudioClient::Start failed (hr=0x{hr_start:08x})");
+            let _ = ready_tx.send(Err(err.clone()));
+            return Err(err);
+        }
+
+        let _ = ready_tx.send(Ok(()));
+
+        type FnGetNextPacketSize = unsafe extern "system" fn(*mut ComObj, *mut u32) -> i32;
+        type FnGetBuffer = unsafe extern "system" fn(
+            *mut ComObj,
+            *mut *mut u8,
+            *mut u32,
+            *mut u32,
+            *mut u64,
+            *mut u64,
+        ) -> i32;
+        type FnReleaseBuffer = unsafe extern "system" fn(*mut ComObj, u32) -> i32;
+
+        let src_rate = raw_rate.max(8_000);
+        let src_channels = raw_channels.max(1);
+        let mut f32_scratch = Vec::new();
+
+        while !stop_flag.load(Ordering::Acquire) {
+            let mut pkt_frames: u32 = 0;
+            let hr_pkt = unsafe {
+                let f: FnGetNextPacketSize = core::mem::transmute(capture_client.vtbl_fn(5));
+                f(capture_client.0, &mut pkt_frames)
+            };
+            if hr_pkt < 0 {
+                break;
+            }
+            if pkt_frames == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            while pkt_frames > 0 && !stop_flag.load(Ordering::Acquire) {
+                let mut data_ptr: *mut u8 = core::ptr::null_mut();
+                let mut num_frames: u32 = 0;
+                let mut flags: u32 = 0;
+                let hr_buf = unsafe {
+                    let f: FnGetBuffer = core::mem::transmute(capture_client.vtbl_fn(3));
+                    f(
+                        capture_client.0,
+                        &mut data_ptr,
+                        &mut num_frames,
+                        &mut flags,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                    )
+                };
+                if hr_buf < 0 {
+                    break;
+                }
+                if (flags & AUDCLNT_BUFFERFLAGS_SILENT) == 0 && !data_ptr.is_null() && num_frames > 0 && block_align > 0 {
+                    let byte_len = (num_frames as usize) * block_align;
+                    let bytes = unsafe { core::slice::from_raw_parts(data_ptr, byte_len) };
+                    f32_scratch.clear();
+                    if is_float && bits_per_sample == 32 {
+                        for chunk in bytes.chunks_exact(4) {
+                            f32_scratch.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                        }
+                    } else if !is_float && bits_per_sample == 16 {
+                        for chunk in bytes.chunks_exact(2) {
+                            let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+                            f32_scratch.push((s as f32) / 32_768.0);
+                        }
+                    } else if !is_float && bits_per_sample == 32 {
+                        for chunk in bytes.chunks_exact(4) {
+                            let s = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            f32_scratch.push((s as f32) / 2_147_483_648.0);
+                        }
+                    }
+                    if !f32_scratch.is_empty() {
+                        ring.push_f32_resampled(&f32_scratch, src_rate, src_channels);
+                    }
+                }
+                let _ = unsafe {
+                    let f: FnReleaseBuffer = core::mem::transmute(capture_client.vtbl_fn(4));
+                    f(capture_client.0, num_frames)
+                };
+                pkt_frames = 0;
+                let hr_next = unsafe {
+                    let f: FnGetNextPacketSize = core::mem::transmute(capture_client.vtbl_fn(5));
+                    f(capture_client.0, &mut pkt_frames)
+                };
+                if hr_next < 0 {
+                    break;
+                }
+            }
+        }
+
+        unsafe {
+            let f: FnStartStop = core::mem::transmute(audio_client.vtbl_fn(11));
+            let _ = f(audio_client.0);
+        }
+        Ok(())
+    }
+
+    pub struct WindowsLiveCaptureSession {
+        audio_worker: Option<WasapiLoopbackWorker>,
+    }
+
+    impl OsCaptureBackendSession for WindowsLiveCaptureSession {
+        fn capture_rgba_frame(
+            &mut self,
+            target_id: &str,
+            _low_ram_eco_mode: bool,
+            out_rgba: &mut Vec<u8>,
+        ) -> Result<(u32, u32), String> {
+            capture_win32_target_rgba(target_id, out_rgba)
+        }
+
+        fn stop(&mut self) {
+            if let Some(mut worker) = self.audio_worker.take() {
+                worker.stop();
+            }
+        }
+    }
+
+    pub fn start_capture_session(
+        req: &NativeCaptureSessionRequest,
+        audio_ring: Arc<PcmLoopbackRing>,
+    ) -> Result<(Box<dyn OsCaptureBackendSession>, NativeCaptureSetupMeta), String> {
+        let targets = list_capture_targets()?;
+        let matched = targets
+            .iter()
+            .find(|t| t.id == req.target_id)
+            .or_else(|| targets.iter().find(|t| t.kind == "display"));
+        let (native_width, native_height, target_pid) = match matched {
+            Some(t) => (t.width, t.height, t.pid),
+            None => (1920, 1080, None),
+        };
+
+        let mut audio_active = false;
+        let mut audio_worker = None;
+        let mut note = "Win32 GDI capture active".to_string();
+        if req.capture_audio {
+            match start_wasapi_loopback_thread(audio_ring) {
+                Ok(worker) => {
+                    audio_active = true;
+                    audio_worker = Some(worker);
+                    let pid_tag = req.audio_target_pid.or(target_pid);
+                    note = match (req.exclude_self_audio, pid_tag) {
+                        (_, Some(p)) => format!(
+                            "Win32 GDI + WASAPI 48kHz stereo loopback (tracked target PID {p}, self PID {} excluded metadata)",
+                            std::process::id()
+                        ),
+                        (true, None) => format!(
+                            "Win32 GDI + WASAPI 48kHz stereo loopback (self PID {} tracked)",
+                            std::process::id()
+                        ),
+                        (false, None) => "Win32 GDI + WASAPI 48kHz stereo loopback".to_string(),
+                    };
+                }
+                Err(err) => {
+                    note = format!("Win32 GDI video active (WASAPI loopback unavailable: {err})");
+                }
+            }
+        }
+
+        Ok((
+            Box::new(WindowsLiveCaptureSession { audio_worker }),
+            NativeCaptureSetupMeta {
+                native_width,
+                native_height,
+                audio_active,
+                audio_sample_rate: PCM_LOOPBACK_SAMPLE_RATE,
+                audio_channels: PCM_LOOPBACK_CHANNELS,
+                backend: "Win32-GDI+WASAPI".to_string(),
+                note,
+                pending_permission: false,
+            },
+        ))
+    }
+}

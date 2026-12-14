@@ -543,3 +543,59 @@ mod tests {
         assert!(new.zero_copy);
     }
 }
+
+#[cfg(target_os = "android")]
+pub mod live_capture {
+    use std::sync::Arc;
+
+    use crate::media::uncapped_pipeline::{
+        NativeCaptureSessionRequest, NativeCaptureSetupMeta, NativeCaptureTargetDescriptor,
+        OsCaptureBackendSession, PcmLoopbackRing, PCM_LOOPBACK_CHANNELS, PCM_LOOPBACK_SAMPLE_RATE,
+    };
+
+    pub fn list_capture_targets() -> Result<Vec<NativeCaptureTargetDescriptor>, String> {
+        Ok(vec![NativeCaptureTargetDescriptor {
+            id: "display:android-main".to_string(),
+            kind: "display".to_string(),
+            title: "Android Screen + App Audio (Echo-Excluded)".to_string(),
+            app_name: "Android System".to_string(),
+            pid: None,
+            width: 1080,
+            height: 1920,
+            supports_isolated_audio: true,
+            backend: "MediaProjection+AudioPlaybackCapture".to_string(),
+        }])
+    }
+
+    pub struct AndroidDelegatedCaptureSession;
+
+    impl OsCaptureBackendSession for AndroidDelegatedCaptureSession {
+        fn capture_rgba_frame(
+            &mut self,
+            _target_id: &str,
+            _low_ram_eco_mode: bool,
+            _out_rgba: &mut Vec<u8>,
+        ) -> Result<(u32, u32), String> {
+            Err("Android live capture runs via __NT98_ANDROID__ MediaProjection bridge".to_string())
+        }
+    }
+
+    pub fn start_capture_session(
+        req: &NativeCaptureSessionRequest,
+        _audio_ring: Arc<PcmLoopbackRing>,
+    ) -> Result<(Box<dyn OsCaptureBackendSession>, NativeCaptureSetupMeta), String> {
+        Ok((
+            Box::new(AndroidDelegatedCaptureSession),
+            NativeCaptureSetupMeta {
+                native_width: if req.width > 0 { req.width } else { 1080 },
+                native_height: if req.height > 0 { req.height } else { 1920 },
+                audio_active: req.capture_audio,
+                audio_sample_rate: PCM_LOOPBACK_SAMPLE_RATE,
+                audio_channels: PCM_LOOPBACK_CHANNELS,
+                backend: "MediaProjection+AudioPlaybackCapture".to_string(),
+                note: "Android screen + AudioPlaybackCapture delegated to Kotlin __NT98_ANDROID__ bridge".to_string(),
+                pending_permission: true,
+            },
+        ))
+    }
+}

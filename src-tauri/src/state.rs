@@ -21,7 +21,7 @@ use parking_lot::Mutex;
 
 use crate::crypto::{EncryptedMlsKeystore, MlsEngine, SFrameCipherSuite, SFrameContext};
 use crate::error::{Nt98Error, Nt98Result};
-use crate::media::uncapped_pipeline::UncappedMediaEngine;
+use crate::media::uncapped_pipeline::{NativeCaptureDaemon, UncappedMediaEngine};
 use crate::net::ephemeral_p2p::EphemeralP2pManager;
 use crate::net::keystroke_datagram::KeystrokeDatagramEngine;
 
@@ -395,6 +395,7 @@ pub struct Nt98AppState {
     pub keystroke: KeystrokeDatagramEngine,
     pub p2p: EphemeralP2pManager,
     pub media: UncappedMediaEngine,
+    pub native_capture: NativeCaptureDaemon,
     tray_suspended: AtomicBool,
     close_to_tray_enabled: AtomicBool,
     blind_relay_connected: AtomicBool,
@@ -469,6 +470,7 @@ impl Nt98AppState {
             keystroke: KeystrokeDatagramEngine::new(local_leaf, local_handle),
             p2p: EphemeralP2pManager::new(),
             media: UncappedMediaEngine::new(),
+            native_capture: NativeCaptureDaemon::new(),
             tray_suspended: AtomicBool::new(false),
             close_to_tray_enabled: AtomicBool::new(false),
             blind_relay_connected: AtomicBool::new(false),
@@ -567,6 +569,11 @@ impl Nt98AppState {
             }
             let _ = child.wait();
         }
+    }
+
+    /// Stops all active native OS capture sessions, audio loopback threads/subprocesses, and GDI/CG handles.
+    pub fn stop_all_native_capture_sessions(&self) {
+        self.native_capture.stop_all_sessions();
     }
 
     /// Opens or replaces a direct positional P2P download target in the user's Downloads folder.
@@ -815,6 +822,7 @@ impl Nt98AppState {
 
 impl Drop for Nt98AppState {
     fn drop(&mut self) {
+        self.native_capture.stop_all_sessions();
         self.terminate_local_relay_child();
     }
 }

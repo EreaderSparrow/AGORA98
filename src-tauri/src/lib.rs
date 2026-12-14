@@ -27,13 +27,14 @@ use tauri::{Manager, RunEvent, WindowEvent};
 use crate::ipc::commands::tauri_adapters::{
     abort_ephemeral_p2p_transfer, acknowledge_viewport_render, check_app_update,
     commit_encrypted_message, configure_uncapped_screenshare, download_and_install_update,
-    get_close_to_tray_enabled, get_platform_media_capabilities, get_runtime_telemetry,
-    list_ephemeral_transfers, one_click_setup_local_relay, p2p_finish_download,
-    p2p_open_download_target, p2p_write_download_chunk, quit_application,
+    get_close_to_tray_enabled, get_hardware_eco_profile, get_platform_media_capabilities,
+    get_runtime_telemetry, list_ephemeral_transfers, list_native_capture_targets,
+    one_click_setup_local_relay, p2p_finish_download, p2p_open_download_target,
+    p2p_write_download_chunk, poll_native_capture_packet, quit_application,
     read_native_identity_vault, rotate_channel_mls_epoch, send_keystroke_datagram,
     set_close_to_tray_enabled, set_relay_connection_state, set_tray_suspension_mode,
-    set_window_click_through, start_ephemeral_p2p_offer, stop_uncapped_screenshare,
-    write_native_identity_vault,
+    set_window_click_through, start_ephemeral_p2p_offer, start_native_capture_session,
+    stop_native_capture_session, stop_uncapped_screenshare, write_native_identity_vault,
 };
 #[cfg(feature = "tauri-shell")]
 use crate::state::Nt98AppState;
@@ -93,6 +94,7 @@ fn setup_desktop_gaming_tray(app: &tauri::App) -> Result<(), Box<dyn std::error:
         }
         "quit_nt98" => {
             if let Some(state) = app_handle.try_state::<Nt98AppState>() {
+                state.stop_all_native_capture_sessions();
                 state.terminate_local_relay_child();
             }
             app_handle.exit(0);
@@ -232,6 +234,11 @@ pub fn run() {
             get_platform_media_capabilities,
             configure_uncapped_screenshare,
             stop_uncapped_screenshare,
+            list_native_capture_targets,
+            start_native_capture_session,
+            poll_native_capture_packet,
+            stop_native_capture_session,
+            get_hardware_eco_profile,
             start_ephemeral_p2p_offer,
             abort_ephemeral_p2p_transfer,
             list_ephemeral_transfers,
@@ -255,6 +262,7 @@ pub fn run() {
     app.run(|app_handle, event| match event {
         RunEvent::Exit => {
             if let Some(state) = app_handle.try_state::<Nt98AppState>() {
+                state.stop_all_native_capture_sessions();
                 state.terminate_local_relay_child();
             }
         }

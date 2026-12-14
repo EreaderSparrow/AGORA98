@@ -104,7 +104,9 @@ pub mod direct {
     use crate::crypto::mls_engine::{MIN_VIEWPORT_INTERSECTION_BP, ViewportRenderReceipt};
     use crate::error::{Nt98Error, Nt98Result};
     use crate::media::uncapped_pipeline::{
-        MediaTelemetrySnapshot, PlatformMediaCapabilities, UncappedMediaEngine,
+        detect_hardware_eco_profile, HardwareEcoProfile, MediaTelemetrySnapshot,
+        NativeCapturePacket, NativeCaptureSessionInfo, NativeCaptureSessionRequest,
+        NativeCaptureTargetDescriptor, PlatformMediaCapabilities, UncappedMediaEngine,
         UncappedScreenShareConfig,
     };
     use crate::net::ephemeral_p2p::EphemeralTransferDescriptor;
@@ -854,6 +856,41 @@ pub mod direct {
     ) -> Nt98Result<MediaTelemetrySnapshot> {
         state.media.stop_uncapped_share()?;
         Ok(state.media.telemetry())
+    }
+
+    /// 9b. Enumerates live native OS display and window capture targets.
+    pub fn list_native_capture_targets() -> Result<Vec<NativeCaptureTargetDescriptor>, String> {
+        crate::media::uncapped_pipeline::NativeCaptureDaemon::new().list_targets()
+    }
+
+    /// 9c. Starts a live native OS display/window + isolated audio capture session.
+    pub fn start_native_capture_session(
+        state: &Nt98AppState,
+        config: NativeCaptureSessionRequest,
+    ) -> Result<NativeCaptureSessionInfo, String> {
+        state.native_capture.start_session(config)
+    }
+
+    /// 9d. Polls the next 64x64 perceptual tile-delta video frame + bounded 48kHz stereo PCM audio packet.
+    pub fn poll_native_capture_packet(
+        state: &Nt98AppState,
+        session_id: String,
+        last_frame_seq: u64,
+    ) -> Result<NativeCapturePacket, String> {
+        state.native_capture.poll_packet(&session_id, last_frame_seq)
+    }
+
+    /// 9e. Stops and tears down a native OS capture session and its audio loopback workers.
+    pub fn stop_native_capture_session(
+        state: &Nt98AppState,
+        session_id: String,
+    ) -> Result<bool, String> {
+        state.native_capture.stop_session(&session_id)
+    }
+
+    /// 9f. Queries physical OS RAM and logical cores for 2010 8 GB-RAM Eco Mode profiling.
+    pub fn get_hardware_eco_profile(_state: &Nt98AppState) -> Result<HardwareEcoProfile, String> {
+        Ok(detect_hardware_eco_profile())
     }
 
     /// 10. Initiates a zero-cache 100GB+ P2P transfer directly from `os_source_path` using
@@ -2163,7 +2200,9 @@ pub mod tauri_adapters {
     use crate::crypto::mls_engine::ViewportRenderReceipt;
     use crate::error::Nt98Result;
     use crate::media::uncapped_pipeline::{
-        MediaTelemetrySnapshot, PlatformMediaCapabilities, UncappedScreenShareConfig,
+        HardwareEcoProfile, MediaTelemetrySnapshot, NativeCapturePacket, NativeCaptureSessionInfo,
+        NativeCaptureSessionRequest, NativeCaptureTargetDescriptor, PlatformMediaCapabilities,
+        UncappedScreenShareConfig,
     };
     use crate::net::ephemeral_p2p::EphemeralTransferDescriptor;
     use crate::net::keystroke_datagram::KeystrokeTransportStats;
@@ -2288,6 +2327,81 @@ pub mod tauri_adapters {
     }
 
     #[tauri::command]
+    pub async fn list_native_capture_targets(
+        window: tauri::WebviewWindow,
+    ) -> Result<Vec<NativeCaptureTargetDescriptor>, String> {
+        #[cfg(not(target_os = "android"))]
+        ensure_main_window(&window).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "android")]
+        let _ = &window;
+        tauri::async_runtime::spawn_blocking(direct::list_native_capture_targets)
+            .await
+            .map_err(|e| format!("Native capture target probe task panicked: {e}"))?
+    }
+
+    #[tauri::command]
+    pub async fn start_native_capture_session(
+        window: tauri::WebviewWindow,
+        app_handle: AppHandle,
+        config: NativeCaptureSessionRequest,
+    ) -> Result<NativeCaptureSessionInfo, String> {
+        #[cfg(not(target_os = "android"))]
+        ensure_main_window(&window).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "android")]
+        let _ = &window;
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app_handle.state::<Nt98AppState>();
+            direct::start_native_capture_session(&state, config)
+        })
+        .await
+        .map_err(|e| format!("Native capture start task panicked: {e}"))?
+    }
+
+    #[tauri::command]
+    pub async fn poll_native_capture_packet(
+        window: tauri::WebviewWindow,
+        app_handle: AppHandle,
+        session_id: String,
+        last_frame_seq: u64,
+    ) -> Result<NativeCapturePacket, String> {
+        #[cfg(not(target_os = "android"))]
+        ensure_main_window(&window).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "android")]
+        let _ = &window;
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app_handle.state::<Nt98AppState>();
+            direct::poll_native_capture_packet(&state, session_id, last_frame_seq)
+        })
+        .await
+        .map_err(|e| format!("Native capture poll task panicked: {e}"))?
+    }
+
+    #[tauri::command]
+    pub async fn stop_native_capture_session(
+        window: tauri::WebviewWindow,
+        app_handle: AppHandle,
+        session_id: String,
+    ) -> Result<bool, String> {
+        #[cfg(not(target_os = "android"))]
+        ensure_main_window(&window).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "android")]
+        let _ = &window;
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app_handle.state::<Nt98AppState>();
+            direct::stop_native_capture_session(&state, session_id)
+        })
+        .await
+        .map_err(|e| format!("Native capture stop task panicked: {e}"))?
+    }
+
+    #[tauri::command]
+    pub fn get_hardware_eco_profile(
+        state: State<'_, Nt98AppState>,
+    ) -> Result<HardwareEcoProfile, String> {
+        direct::get_hardware_eco_profile(&state)
+    }
+
+    #[tauri::command]
     pub async fn start_ephemeral_p2p_offer(
         window: tauri::WebviewWindow,
         app_handle: AppHandle,
@@ -2391,6 +2505,7 @@ pub mod tauri_adapters {
     ) -> Nt98Result<()> {
         ensure_main_window(&window)?;
         direct::quit_application();
+        state.stop_all_native_capture_sessions();
         state.terminate_local_relay_child();
         app_handle.exit(0);
         Ok(())
@@ -2861,5 +2976,30 @@ mod tests {
         assert!(!set_close_to_tray_enabled(&st, false));
         assert!(!get_close_to_tray_enabled(&st));
         quit_application();
+    }
+
+    #[test]
+    fn native_capture_ipc_and_eco_profile_contracts() {
+        let st = Nt98AppState::new().unwrap();
+        let eco = get_hardware_eco_profile(&st).unwrap();
+        assert!(eco.total_ram_mb > 0 && eco.logical_cores >= 1);
+        let targets = list_native_capture_targets().unwrap();
+        #[cfg(target_os = "macos")]
+        assert!(!targets.is_empty());
+        let _ = targets;
+
+        // Stopping an unknown session returns Ok(false) cleanly.
+        assert!(!stop_native_capture_session(&st, "nonexistent-session".to_string()).unwrap());
+
+        // Polling an unknown session reports stopped cleanly.
+        let pkt = poll_native_capture_packet(&st, "nonexistent-session".to_string(), 7).unwrap();
+        assert_eq!(pkt.status, "stopped");
+        assert_eq!(pkt.frame_seq, 7);
+        let pj = serde_json::to_value(&pkt).unwrap();
+        assert!(pj.get("frameSeq").is_some());
+        assert!(pj.get("dirtyRatioBp").is_some());
+        assert!(pj.get("skippedStaticFrames").is_some());
+        assert!(pj.get("captureCpuUs").is_some());
+        assert!(pj.get("audioFrames").is_some());
     }
 }

@@ -557,3 +557,1358 @@ mod tests {
         assert_eq!(d.ring_bytes(), 3840u64 * 2160 * 12 / 8 * 8);
     }
 }
+
+#[cfg(target_os = "macos")]
+pub mod live_capture {
+    use core::ffi::{c_char, c_void};
+    use std::collections::{HashMap, HashSet};
+    use std::ffi::CStr;
+    use std::sync::Arc;
+
+    use crate::media::uncapped_pipeline::{
+        NativeCaptureSessionRequest, NativeCaptureSetupMeta, NativeCaptureTargetDescriptor,
+        OsCaptureBackendSession, PcmLoopbackRing, PCM_LOOPBACK_CHANNELS,
+        PCM_LOOPBACK_SAMPLE_RATE,
+    };
+
+    type CFTypeRef = *const c_void;
+    type CFArrayRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFNumberRef = *const c_void;
+    type CFDataRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type CGImageRef = *const c_void;
+    type CGDataProviderRef = *const c_void;
+    type CGDirectDisplayID = u32;
+    type CGWindowID = u32;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+    const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+
+    const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+    const K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW: u32 = 1 << 3;
+    const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+
+    const K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING: u32 = 1 << 0;
+    const K_CG_WINDOW_IMAGE_BEST_RESOLUTION: u32 = 1 << 3;
+    const K_CG_WINDOW_IMAGE_NOMINAL_RESOLUTION: u32 = 1 << 4;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFAllocatorDefault: CFAllocatorRef;
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
+        static kCFTypeArrayCallBacks: u8;
+
+        fn CFRelease(cf: CFTypeRef);
+        fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> *const c_void;
+        fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+        fn CFDictionaryCreate(
+            allocator: CFAllocatorRef,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFDictionaryRef;
+        fn CFArrayCreate(
+            allocator: CFAllocatorRef,
+            values: *const *const c_void,
+            num_values: isize,
+            callbacks: *const c_void,
+        ) -> CFArrayRef;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> bool;
+        fn CFStringCreateWithCString(
+            alloc: CFAllocatorRef,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> CFStringRef;
+        fn CFNumberGetValue(
+            number: CFNumberRef,
+            the_type: isize,
+            value_ptr: *mut c_void,
+        ) -> bool;
+        fn CFNumberCreate(
+            allocator: CFAllocatorRef,
+            the_type: isize,
+            value_ptr: *const c_void,
+        ) -> CFNumberRef;
+        fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
+        fn CFDataGetLength(the_data: CFDataRef) -> isize;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        static CGRectNull: CGRect;
+        static kCGWindowNumber: CFStringRef;
+        static kCGWindowLayer: CFStringRef;
+        static kCGWindowOwnerName: CFStringRef;
+        static kCGWindowName: CFStringRef;
+        static kCGWindowOwnerPID: CFStringRef;
+        static kCGWindowBounds: CFStringRef;
+
+        fn CGMainDisplayID() -> CGDirectDisplayID;
+        fn CGGetActiveDisplayList(
+            max_displays: u32,
+            active_displays: *mut CGDirectDisplayID,
+            display_count: *mut u32,
+        ) -> i32;
+        fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
+        fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
+        fn CGDisplayCreateImage(display_id: CGDirectDisplayID) -> CGImageRef;
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: CGWindowID) -> CFArrayRef;
+        fn CGWindowListCreateImage(
+            screen_bounds: CGRect,
+            list_option: u32,
+            window_id: CGWindowID,
+            image_option: u32,
+        ) -> CGImageRef;
+        fn CGRectMakeWithDictionaryRepresentation(
+            dict: CFDictionaryRef,
+            rect: *mut CGRect,
+        ) -> bool;
+        fn CGImageGetWidth(image: CGImageRef) -> usize;
+        fn CGImageGetHeight(image: CGImageRef) -> usize;
+        fn CGImageGetBytesPerRow(image: CGImageRef) -> usize;
+        fn CGImageGetBitsPerPixel(image: CGImageRef) -> usize;
+        fn CGImageGetBitmapInfo(image: CGImageRef) -> u32;
+        fn CGImageGetDataProvider(image: CGImageRef) -> CGDataProviderRef;
+        fn CGDataProviderCopyData(provider: CGDataProviderRef) -> CFDataRef;
+        fn CGImageRelease(image: CGImageRef);
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+
+    struct CfGuard(CFTypeRef);
+    impl CfGuard {
+        #[inline]
+        fn new(ptr: CFTypeRef) -> Option<Self> {
+            if ptr.is_null() {
+                None
+            } else {
+                Some(Self(ptr))
+            }
+        }
+        #[inline]
+        fn as_ptr(&self) -> CFTypeRef {
+            self.0
+        }
+    }
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned CoreFoundation object from a Copy/Create rule call.
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    struct CgImageGuard(CGImageRef);
+    impl Drop for CgImageGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned `CGImageRef`.
+                unsafe { CGImageRelease(self.0) };
+            }
+        }
+    }
+
+    const RTLD_LAZY: core::ffi::c_int = 0x1;
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flag: core::ffi::c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> core::ffi::c_int;
+    }
+
+    struct DlGuard(*mut c_void);
+    impl Drop for DlGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was opened via `dlopen`.
+                unsafe { dlclose(self.0) };
+            }
+        }
+    }
+
+    unsafe fn cf_string_to_rust(cf_str: CFStringRef) -> Option<String> {
+        if cf_str.is_null() {
+            return None;
+        }
+        let mut buf = [0 as c_char; 1024];
+        if CFStringGetCString(cf_str, buf.as_mut_ptr(), buf.len() as isize, K_CF_STRING_ENCODING_UTF8) {
+            let s = CStr::from_ptr(buf.as_ptr()).to_string_lossy().trim().to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        } else {
+            None
+        }
+    }
+
+    unsafe fn cf_number_to_i64(cf_num: CFNumberRef) -> Option<i64> {
+        if cf_num.is_null() {
+            return None;
+        }
+        let mut val: i64 = 0;
+        if CFNumberGetValue(
+            cf_num,
+            K_CF_NUMBER_SINT64_TYPE,
+            &mut val as *mut i64 as *mut c_void,
+        ) {
+            return Some(val);
+        }
+        let mut val32: i32 = 0;
+        if CFNumberGetValue(
+            cf_num,
+            K_CF_NUMBER_SINT32_TYPE,
+            &mut val32 as *mut i32 as *mut c_void,
+        ) {
+            return Some(val32 as i64);
+        }
+        None
+    }
+
+    const fn ca_fourcc(code: &[u8; 4]) -> u32 {
+        ((code[0] as u32) << 24)
+            | ((code[1] as u32) << 16)
+            | ((code[2] as u32) << 8)
+            | (code[3] as u32)
+    }
+
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = ca_fourcc(b"glob");
+    const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+    const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = ca_fourcc(b"dOut");
+    const K_AUDIO_HARDWARE_PROPERTY_PROCESS_OBJECT_LIST: u32 = ca_fourcc(b"prs#");
+    const K_AUDIO_OBJECT_PROPERTY_NAME: u32 = ca_fourcc(b"lnam");
+    const K_AUDIO_PROCESS_PROPERTY_PID: u32 = ca_fourcc(b"ppid");
+    const K_AUDIO_PROCESS_PROPERTY_IS_RUNNING_OUTPUT: u32 = ca_fourcc(b"piro");
+    const K_AUDIO_TAP_PROPERTY_UID: u32 = ca_fourcc(b"tuid");
+    const K_AUDIO_TAP_PROPERTY_FORMAT: u32 = ca_fourcc(b"tfmt");
+    const K_AUDIO_FORMAT_LINEAR_PCM: u32 = ca_fourcc(b"lpcm");
+    const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
+    const K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER: u32 = 1 << 2;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AudioObjectPropertyAddress {
+        m_selector: u32,
+        m_scope: u32,
+        m_element: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct AudioStreamBasicDescription {
+        m_sample_rate: f64,
+        m_format_id: u32,
+        m_format_flags: u32,
+        m_bytes_per_packet: u32,
+        m_frames_per_packet: u32,
+        m_bytes_per_frame: u32,
+        m_channels_per_frame: u32,
+        m_bits_per_channel: u32,
+        m_reserved: u32,
+    }
+
+    #[repr(C)]
+    struct AudioBuffer {
+        m_number_channels: u32,
+        m_data_byte_size: u32,
+        m_data: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct AudioBufferList {
+        m_number_buffers: u32,
+        m_buffers: [AudioBuffer; 1],
+    }
+
+    type FnAudioObjectGetPropertyDataSize = unsafe extern "C" fn(
+        in_object_id: u32,
+        in_address: *const AudioObjectPropertyAddress,
+        in_qualifier_data_size: u32,
+        in_qualifier_data: *const c_void,
+        out_data_size: *mut u32,
+    ) -> i32;
+
+    type FnAudioObjectGetPropertyData = unsafe extern "C" fn(
+        in_object_id: u32,
+        in_address: *const AudioObjectPropertyAddress,
+        in_qualifier_data_size: u32,
+        in_qualifier_data: *const c_void,
+        io_data_size: *mut u32,
+        out_data: *mut c_void,
+    ) -> i32;
+
+    type FnAudioHardwareCreateProcessTap =
+        unsafe extern "C" fn(in_description: *const c_void, out_tap_id: *mut u32) -> i32;
+    type FnAudioHardwareDestroyProcessTap = unsafe extern "C" fn(in_tap_id: u32) -> i32;
+    type FnAudioHardwareCreateAggregateDevice =
+        unsafe extern "C" fn(in_description: CFDictionaryRef, out_device_id: *mut u32) -> i32;
+    type FnAudioHardwareDestroyAggregateDevice = unsafe extern "C" fn(in_device_id: u32) -> i32;
+    type FnAudioDeviceIOProc = unsafe extern "C" fn(
+        in_device: u32,
+        in_now: *const c_void,
+        in_input_data: *const AudioBufferList,
+        in_input_time: *const c_void,
+        out_output_data: *mut AudioBufferList,
+        in_output_time: *const c_void,
+        in_client_data: *mut c_void,
+    ) -> i32;
+    type FnAudioDeviceCreateIOProcID = unsafe extern "C" fn(
+        in_device: u32,
+        in_proc: FnAudioDeviceIOProc,
+        in_client_data: *mut c_void,
+        out_io_proc_id: *mut *mut c_void,
+    ) -> i32;
+    type FnAudioDeviceDestroyIOProcID =
+        unsafe extern "C" fn(in_device: u32, in_io_proc_id: *mut c_void) -> i32;
+    type FnAudioDeviceStart =
+        unsafe extern "C" fn(in_device: u32, in_io_proc_id: *mut c_void) -> i32;
+    type FnAudioDeviceStop =
+        unsafe extern "C" fn(in_device: u32, in_io_proc_id: *mut c_void) -> i32;
+
+    struct CoreAudioProbe {
+        default_output_name: Option<String>,
+        has_process_tap_api: bool,
+        pid_to_audio_obj: HashMap<u32, u32>,
+        active_output_pids: HashSet<u32>,
+    }
+
+    fn probe_coreaudio() -> CoreAudioProbe {
+        let mut result = CoreAudioProbe {
+            default_output_name: None,
+            has_process_tap_api: false,
+            pid_to_audio_obj: HashMap::new(),
+            active_output_pids: HashSet::new(),
+        };
+
+        let handle = unsafe {
+            dlopen(
+                b"/System/Library/Frameworks/CoreAudio.framework/CoreAudio\0".as_ptr()
+                    as *const c_char,
+                RTLD_LAZY,
+            )
+        };
+        if handle.is_null() {
+            return result;
+        }
+        let _dl = DlGuard(handle);
+
+        let get_size_sym = unsafe {
+            dlsym(
+                handle,
+                b"AudioObjectGetPropertyDataSize\0".as_ptr() as *const c_char,
+            )
+        };
+        let get_data_sym = unsafe {
+            dlsym(
+                handle,
+                b"AudioObjectGetPropertyData\0".as_ptr() as *const c_char,
+            )
+        };
+        if get_size_sym.is_null() || get_data_sym.is_null() {
+            return result;
+        }
+        let get_size: FnAudioObjectGetPropertyDataSize =
+            unsafe { core::mem::transmute(get_size_sym) };
+        let get_data: FnAudioObjectGetPropertyData = unsafe { core::mem::transmute(get_data_sym) };
+
+        let create_tap_sym = unsafe {
+            dlsym(
+                handle,
+                b"AudioHardwareCreateProcessTap\0".as_ptr() as *const c_char,
+            )
+        };
+        let create_agg_sym = unsafe {
+            dlsym(
+                handle,
+                b"AudioHardwareCreateAggregateDevice\0".as_ptr() as *const c_char,
+            )
+        };
+        result.has_process_tap_api = !create_tap_sym.is_null() && !create_agg_sym.is_null();
+
+        // Query default output device and its human-readable name.
+        let def_addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut dev_id: u32 = 0;
+        let mut dev_size: u32 = core::mem::size_of::<u32>() as u32;
+        if unsafe {
+            get_data(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &def_addr,
+                0,
+                core::ptr::null(),
+                &mut dev_size,
+                &mut dev_id as *mut u32 as *mut c_void,
+            )
+        } == 0
+            && dev_id != 0
+        {
+            let name_addr = AudioObjectPropertyAddress {
+                m_selector: K_AUDIO_OBJECT_PROPERTY_NAME,
+                m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            };
+            let mut cf_name: CFStringRef = core::ptr::null();
+            let mut cf_size = core::mem::size_of::<CFStringRef>() as u32;
+            if unsafe {
+                get_data(
+                    dev_id,
+                    &name_addr,
+                    0,
+                    core::ptr::null(),
+                    &mut cf_size,
+                    &mut cf_name as *mut CFStringRef as *mut c_void,
+                )
+            } == 0
+            {
+                if let Some(guard) = CfGuard::new(cf_name) {
+                    result.default_output_name = unsafe { cf_string_to_rust(guard.as_ptr()) };
+                }
+            }
+        }
+
+        // Probe macOS 14.2+ CoreAudio process object list for isolated per-app audio awareness.
+        let proc_list_addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_HARDWARE_PROPERTY_PROCESS_OBJECT_LIST,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut list_bytes: u32 = 0;
+        if unsafe {
+            get_size(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &proc_list_addr,
+                0,
+                core::ptr::null(),
+                &mut list_bytes,
+            )
+        } == 0
+            && list_bytes >= 4
+        {
+            let count = (list_bytes as usize) / core::mem::size_of::<u32>();
+            let mut objs = vec![0u32; count];
+            if unsafe {
+                get_data(
+                    K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                    &proc_list_addr,
+                    0,
+                    core::ptr::null(),
+                    &mut list_bytes,
+                    objs.as_mut_ptr() as *mut c_void,
+                )
+            } == 0
+            {
+                let pid_addr = AudioObjectPropertyAddress {
+                    m_selector: K_AUDIO_PROCESS_PROPERTY_PID,
+                    m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                    m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+                };
+                let run_addr = AudioObjectPropertyAddress {
+                    m_selector: K_AUDIO_PROCESS_PROPERTY_IS_RUNNING_OUTPUT,
+                    m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                    m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+                };
+                for obj_id in objs {
+                    let mut pid: i32 = 0;
+                    let mut sz = core::mem::size_of::<i32>() as u32;
+                    if unsafe {
+                        get_data(
+                            obj_id,
+                            &pid_addr,
+                            0,
+                            core::ptr::null(),
+                            &mut sz,
+                            &mut pid as *mut i32 as *mut c_void,
+                        )
+                    } == 0
+                        && pid > 0
+                    {
+                        result.pid_to_audio_obj.insert(pid as u32, obj_id);
+                        let mut running: u32 = 0;
+                        let mut rsz = core::mem::size_of::<u32>() as u32;
+                        if unsafe {
+                            get_data(
+                                obj_id,
+                                &run_addr,
+                                0,
+                                core::ptr::null(),
+                                &mut rsz,
+                                &mut running as *mut u32 as *mut c_void,
+                            )
+                        } == 0
+                            && running != 0
+                        {
+                            result.active_output_pids.insert(pid as u32);
+                        }
+                    }
+                }
+            }
+        }
+
+        result
+    }
+
+    pub fn list_capture_targets() -> Result<Vec<NativeCaptureTargetDescriptor>, String> {
+        let ca = probe_coreaudio();
+        let mut out = Vec::new();
+        let main_id = unsafe { CGMainDisplayID() };
+
+        let mut displays = [0 as CGDirectDisplayID; 32];
+        let mut count: u32 = 0;
+        let rc = unsafe { CGGetActiveDisplayList(32, displays.as_mut_ptr(), &mut count) };
+        if rc == 0 && count > 0 {
+            for (idx, &disp_id) in displays[..count as usize].iter().enumerate() {
+                let w = unsafe { CGDisplayPixelsWide(disp_id) as u32 }.max(64);
+                let h = unsafe { CGDisplayPixelsHigh(disp_id) as u32 }.max(64);
+                let title = if disp_id == main_id {
+                    format!("Primary Display {} ({w}x{h})", idx + 1)
+                } else {
+                    format!("Display {} ({w}x{h})", idx + 1)
+                };
+                out.push(NativeCaptureTargetDescriptor {
+                    id: format!("display:{disp_id}"),
+                    kind: "display".to_string(),
+                    title,
+                    app_name: "macOS Display".to_string(),
+                    pid: None,
+                    width: w,
+                    height: h,
+                    supports_isolated_audio: ca.has_process_tap_api,
+                    backend: "CoreGraphics+CoreAudio".to_string(),
+                });
+            }
+        } else if main_id != 0 {
+            let w = unsafe { CGDisplayPixelsWide(main_id) as u32 }.max(64);
+            let h = unsafe { CGDisplayPixelsHigh(main_id) as u32 }.max(64);
+            out.push(NativeCaptureTargetDescriptor {
+                id: format!("display:{main_id}"),
+                kind: "display".to_string(),
+                title: format!("Primary Display ({w}x{h})"),
+                app_name: "macOS Display".to_string(),
+                pid: None,
+                width: w,
+                height: h,
+                supports_isolated_audio: ca.has_process_tap_api,
+                backend: "CoreGraphics+CoreAudio".to_string(),
+            });
+        }
+
+        let self_pid = std::process::id();
+        let arr_raw = unsafe {
+            CGWindowListCopyWindowInfo(
+                K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                0,
+            )
+        };
+        if let Some(arr_guard) = CfGuard::new(arr_raw) {
+            let n = unsafe { CFArrayGetCount(arr_guard.as_ptr()) };
+            for i in 0..n {
+                let dict = unsafe { CFArrayGetValueAtIndex(arr_guard.as_ptr(), i) };
+                if dict.is_null() {
+                    continue;
+                }
+                let layer = unsafe {
+                    cf_number_to_i64(CFDictionaryGetValue(dict, kCGWindowLayer)).unwrap_or(-1)
+                };
+                if layer != 0 {
+                    continue;
+                }
+                let Some(wid) = (unsafe {
+                    cf_number_to_i64(CFDictionaryGetValue(dict, kCGWindowNumber))
+                        .filter(|&v| v > 0)
+                        .map(|v| v as u32)
+                }) else {
+                    continue;
+                };
+                let pid = unsafe {
+                    cf_number_to_i64(CFDictionaryGetValue(dict, kCGWindowOwnerPID))
+                        .filter(|&v| v > 0)
+                        .map(|v| v as u32)
+                };
+                if pid == Some(self_pid) {
+                    continue;
+                }
+                let app_name = unsafe {
+                    cf_string_to_rust(CFDictionaryGetValue(dict, kCGWindowOwnerName))
+                }
+                .unwrap_or_default();
+                if app_name.is_empty() || app_name == "Window Server" || app_name == "Dock" {
+                    continue;
+                }
+                let bounds_dict = unsafe { CFDictionaryGetValue(dict, kCGWindowBounds) };
+                if bounds_dict.is_null() {
+                    continue;
+                }
+                let mut rect = CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: CGSize {
+                        width: 0.0,
+                        height: 0.0,
+                    },
+                };
+                if !unsafe { CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut rect) } {
+                    continue;
+                }
+                let w = rect.size.width.round().max(0.0) as u32;
+                let h = rect.size.height.round().max(0.0) as u32;
+                if w < 64 || h < 64 {
+                    continue;
+                }
+                let win_title =
+                    unsafe { cf_string_to_rust(CFDictionaryGetValue(dict, kCGWindowName)) };
+                let title = match win_title {
+                    Some(t) if !t.is_empty() => format!("{app_name} — {t}"),
+                    _ => format!("{app_name} (Window #{wid})"),
+                };
+                let isolated_audio = ca.has_process_tap_api
+                    && pid
+                        .map(|p| ca.pid_to_audio_obj.contains_key(&p) || ca.active_output_pids.contains(&p))
+                        .unwrap_or(ca.has_process_tap_api);
+                out.push(NativeCaptureTargetDescriptor {
+                    id: format!("window:{wid}"),
+                    kind: "window".to_string(),
+                    title,
+                    app_name,
+                    pid,
+                    width: w,
+                    height: h,
+                    supports_isolated_audio: isolated_audio || ca.has_process_tap_api,
+                    backend: "CoreGraphics+CoreAudio".to_string(),
+                });
+            }
+        }
+
+        Ok(out)
+    }
+
+    struct CoreAudioTapContext {
+        ring: Arc<PcmLoopbackRing>,
+        sample_rate: u32,
+        channels: u16,
+        is_float: bool,
+        bits_per_channel: u32,
+    }
+
+    unsafe extern "C" fn ca_io_proc(
+        _in_device: u32,
+        _in_now: *const c_void,
+        in_input_data: *const AudioBufferList,
+        _in_input_time: *const c_void,
+        _out_output_data: *mut AudioBufferList,
+        _in_output_time: *const c_void,
+        in_client_data: *mut c_void,
+    ) -> i32 {
+        if in_input_data.is_null() || in_client_data.is_null() {
+            return 0;
+        }
+        let ctx = &*(in_client_data as *const CoreAudioTapContext);
+        let list = &*in_input_data;
+        if list.m_number_buffers == 0 {
+            return 0;
+        }
+        let bufs = core::slice::from_raw_parts(list.m_buffers.as_ptr(), list.m_number_buffers as usize);
+
+        if ctx.is_float && ctx.bits_per_channel == 32 {
+            if bufs.len() == 1 && !bufs[0].m_data.is_null() && bufs[0].m_data_byte_size >= 4 {
+                let n_f32 = (bufs[0].m_data_byte_size as usize) / 4;
+                let slice = core::slice::from_raw_parts(bufs[0].m_data as *const f32, n_f32);
+                let ch = if bufs[0].m_number_channels > 0 {
+                    bufs[0].m_number_channels.min(8) as u16
+                } else {
+                    ctx.channels
+                };
+                ctx.ring.push_f32_resampled(slice, ctx.sample_rate, ch);
+            } else if bufs.len() >= 2 && !bufs[0].m_data.is_null() && !bufs[1].m_data.is_null() {
+                let n0 = (bufs[0].m_data_byte_size as usize) / 4;
+                let n1 = (bufs[1].m_data_byte_size as usize) / 4;
+                let frames = n0.min(n1);
+                if frames > 0 {
+                    let s0 = core::slice::from_raw_parts(bufs[0].m_data as *const f32, frames);
+                    let s1 = core::slice::from_raw_parts(bufs[1].m_data as *const f32, frames);
+                    let mut interleaved = Vec::with_capacity(frames * 2);
+                    for i in 0..frames {
+                        interleaved.push(s0[i]);
+                        interleaved.push(s1[i]);
+                    }
+                    ctx.ring.push_f32_resampled(&interleaved, ctx.sample_rate, 2);
+                }
+            }
+        } else if !ctx.is_float && ctx.bits_per_channel == 16 {
+            if bufs.len() == 1 && !bufs[0].m_data.is_null() && bufs[0].m_data_byte_size >= 2 {
+                let n_i16 = (bufs[0].m_data_byte_size as usize) / 2;
+                let slice = core::slice::from_raw_parts(bufs[0].m_data as *const i16, n_i16);
+                let ch = bufs[0].m_number_channels.max(1) as usize;
+                let mut fbuf = Vec::with_capacity(n_i16);
+                for &s in slice {
+                    fbuf.push((s as f32) / 32_768.0);
+                }
+                ctx.ring.push_f32_resampled(&fbuf, ctx.sample_rate, ch as u16);
+            }
+        }
+        0
+    }
+
+    struct CoreAudioTapHandle {
+        ca_lib: *mut c_void,
+        destroy_tap: FnAudioHardwareDestroyProcessTap,
+        destroy_agg: FnAudioHardwareDestroyAggregateDevice,
+        destroy_ioproc: FnAudioDeviceDestroyIOProcID,
+        stop_dev: FnAudioDeviceStop,
+        tap_id: u32,
+        agg_device_id: u32,
+        io_proc_id: *mut c_void,
+        ctx_ptr: *mut CoreAudioTapContext,
+    }
+
+    // SAFETY: CoreAudio object IDs and allocated context box are only cleaned up on `stop`/`Drop`.
+    unsafe impl Send for CoreAudioTapHandle {}
+
+    impl Drop for CoreAudioTapHandle {
+        fn drop(&mut self) {
+            unsafe {
+                if self.agg_device_id != 0 && !self.io_proc_id.is_null() {
+                    let _ = (self.stop_dev)(self.agg_device_id, self.io_proc_id);
+                    let _ = (self.destroy_ioproc)(self.agg_device_id, self.io_proc_id);
+                    self.io_proc_id = core::ptr::null_mut();
+                }
+                if self.agg_device_id != 0 {
+                    let _ = (self.destroy_agg)(self.agg_device_id);
+                    self.agg_device_id = 0;
+                }
+                if self.tap_id != 0 {
+                    let _ = (self.destroy_tap)(self.tap_id);
+                    self.tap_id = 0;
+                }
+                if !self.ctx_ptr.is_null() {
+                    drop(Box::from_raw(self.ctx_ptr));
+                    self.ctx_ptr = core::ptr::null_mut();
+                }
+                if !self.ca_lib.is_null() {
+                    dlclose(self.ca_lib);
+                    self.ca_lib = core::ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    fn try_start_coreaudio_tap(
+        ring: Arc<PcmLoopbackRing>,
+        target_pid: Option<u32>,
+        exclude_self: bool,
+        ca_probe: &CoreAudioProbe,
+    ) -> Result<CoreAudioTapHandle, String> {
+        if !ca_probe.has_process_tap_api {
+            return Err("CoreAudio Process Tap API unavailable on this macOS version".to_string());
+        }
+
+        let ca_lib = unsafe {
+            dlopen(
+                b"/System/Library/Frameworks/CoreAudio.framework/CoreAudio\0".as_ptr()
+                    as *const c_char,
+                RTLD_LAZY,
+            )
+        };
+        if ca_lib.is_null() {
+            return Err("dlopen CoreAudio failed".to_string());
+        }
+        let objc_lib = unsafe {
+            dlopen(
+                b"/usr/lib/libobjc.A.dylib\0".as_ptr() as *const c_char,
+                RTLD_LAZY,
+            )
+        };
+        if objc_lib.is_null() {
+            unsafe { dlclose(ca_lib) };
+            return Err("dlopen libobjc failed".to_string());
+        }
+        let _objc_guard = DlGuard(objc_lib);
+
+        macro_rules! load_sym {
+            ($lib:expr, $name:literal, $ty:ty) => {{
+                let p = unsafe { dlsym($lib, concat!($name, "\0").as_ptr() as *const c_char) };
+                if p.is_null() {
+                    unsafe { dlclose(ca_lib) };
+                    return Err(format!("Missing symbol {}", $name));
+                }
+                unsafe { core::mem::transmute::<*mut c_void, $ty>(p) }
+            }};
+        }
+
+        let create_tap = load_sym!(ca_lib, "AudioHardwareCreateProcessTap", FnAudioHardwareCreateProcessTap);
+        let destroy_tap = load_sym!(ca_lib, "AudioHardwareDestroyProcessTap", FnAudioHardwareDestroyProcessTap);
+        let create_agg = load_sym!(ca_lib, "AudioHardwareCreateAggregateDevice", FnAudioHardwareCreateAggregateDevice);
+        let destroy_agg = load_sym!(ca_lib, "AudioHardwareDestroyAggregateDevice", FnAudioHardwareDestroyAggregateDevice);
+        let create_ioproc = load_sym!(ca_lib, "AudioDeviceCreateIOProcID", FnAudioDeviceCreateIOProcID);
+        let destroy_ioproc = load_sym!(ca_lib, "AudioDeviceDestroyIOProcID", FnAudioDeviceDestroyIOProcID);
+        let start_dev = load_sym!(ca_lib, "AudioDeviceStart", FnAudioDeviceStart);
+        let stop_dev = load_sym!(ca_lib, "AudioDeviceStop", FnAudioDeviceStop);
+        let get_data = load_sym!(ca_lib, "AudioObjectGetPropertyData", FnAudioObjectGetPropertyData);
+
+        type FnObjcGetClass = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+        type FnSelRegisterName = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+        type FnMsgSend0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+        type FnMsgSend1Id = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> *mut c_void;
+        type FnMsgSend1Isize = unsafe extern "C" fn(*mut c_void, *mut c_void, isize);
+        type FnMsgSend1Bool = unsafe extern "C" fn(*mut c_void, *mut c_void, i8);
+        type FnMsgSendVoid = unsafe extern "C" fn(*mut c_void, *mut c_void);
+
+        let objc_get_class: FnObjcGetClass = unsafe {
+            let p = dlsym(objc_lib, b"objc_getClass\0".as_ptr() as *const c_char);
+            if p.is_null() {
+                dlclose(ca_lib);
+                return Err("objc_getClass missing".to_string());
+            }
+            core::mem::transmute(p)
+        };
+        let sel_reg: FnSelRegisterName = unsafe {
+            let p = dlsym(objc_lib, b"sel_registerName\0".as_ptr() as *const c_char);
+            if p.is_null() {
+                dlclose(ca_lib);
+                return Err("sel_registerName missing".to_string());
+            }
+            core::mem::transmute(p)
+        };
+        let msg_send_ptr = unsafe { dlsym(objc_lib, b"objc_msgSend\0".as_ptr() as *const c_char) };
+        if msg_send_ptr.is_null() {
+            unsafe { dlclose(ca_lib) };
+            return Err("objc_msgSend missing".to_string());
+        }
+        let msg0: FnMsgSend0 = unsafe { core::mem::transmute(msg_send_ptr) };
+        let msg1_id: FnMsgSend1Id = unsafe { core::mem::transmute(msg_send_ptr) };
+        let msg1_isize: FnMsgSend1Isize = unsafe { core::mem::transmute(msg_send_ptr) };
+        let msg1_bool: FnMsgSend1Bool = unsafe { core::mem::transmute(msg_send_ptr) };
+        let msg_void: FnMsgSendVoid = unsafe { core::mem::transmute(msg_send_ptr) };
+
+        let cls_tap_desc = unsafe { objc_get_class(b"CATapDescription\0".as_ptr() as *const c_char) };
+        if cls_tap_desc.is_null() {
+            unsafe { dlclose(ca_lib) };
+            return Err("CATapDescription class unavailable".to_string());
+        }
+
+        // Build toll-free bridged CFArray<CFNumber> for process object IDs.
+        let mut proc_nums: Vec<CFNumberRef> = Vec::new();
+        let mut include_mode = false;
+        if let Some(tpid) = target_pid {
+            if let Some(&obj_id) = ca_probe.pid_to_audio_obj.get(&tpid) {
+                let num = unsafe {
+                    CFNumberCreate(
+                        kCFAllocatorDefault,
+                        K_CF_NUMBER_SINT32_TYPE,
+                        &(obj_id as i32) as *const i32 as *const c_void,
+                    )
+                };
+                if !num.is_null() {
+                    proc_nums.push(num);
+                    include_mode = true;
+                }
+            }
+        }
+        if !include_mode && exclude_self {
+            if let Some(&self_obj) = ca_probe.pid_to_audio_obj.get(&std::process::id()) {
+                let num = unsafe {
+                    CFNumberCreate(
+                        kCFAllocatorDefault,
+                        K_CF_NUMBER_SINT32_TYPE,
+                        &(self_obj as i32) as *const i32 as *const c_void,
+                    )
+                };
+                if !num.is_null() {
+                    proc_nums.push(num);
+                }
+            }
+        }
+        let cf_proc_array = unsafe {
+            CFArrayCreate(
+                kCFAllocatorDefault,
+                proc_nums.as_ptr(),
+                proc_nums.len() as isize,
+                &kCFTypeArrayCallBacks as *const u8 as *const c_void,
+            )
+        };
+        for num in proc_nums {
+            unsafe { CFRelease(num) };
+        }
+        let Some(cf_proc_guard) = CfGuard::new(cf_proc_array) else {
+            unsafe { dlclose(ca_lib) };
+            return Err("CFArrayCreate failed".to_string());
+        };
+
+        let sel_alloc = unsafe { sel_reg(b"alloc\0".as_ptr() as *const c_char) };
+        let sel_init = if include_mode {
+            unsafe { sel_reg(b"initStereoMixdownOfProcesses:\0".as_ptr() as *const c_char) }
+        } else {
+            unsafe { sel_reg(b"initStereoGlobalTapButExcludeProcesses:\0".as_ptr() as *const c_char) }
+        };
+        let sel_set_mute = unsafe { sel_reg(b"setMuteBehavior:\0".as_ptr() as *const c_char) };
+        let sel_set_private = unsafe { sel_reg(b"setPrivate:\0".as_ptr() as *const c_char) };
+        let sel_release = unsafe { sel_reg(b"release\0".as_ptr() as *const c_char) };
+
+        let allocated = unsafe { msg0(cls_tap_desc, sel_alloc) };
+        let tap_desc = unsafe { msg1_id(allocated, sel_init, cf_proc_guard.as_ptr()) };
+        if tap_desc.is_null() {
+            unsafe { dlclose(ca_lib) };
+            return Err("CATapDescription init failed".to_string());
+        }
+        unsafe {
+            msg1_isize(tap_desc, sel_set_mute, 0);
+            msg1_bool(tap_desc, sel_set_private, 1);
+        }
+
+        let mut tap_id: u32 = 0;
+        let tap_status = unsafe { create_tap(tap_desc, &mut tap_id) };
+        unsafe { msg_void(tap_desc, sel_release) };
+        if tap_status != 0 || tap_id == 0 {
+            unsafe { dlclose(ca_lib) };
+            return Err(format!("AudioHardwareCreateProcessTap failed (OSStatus {tap_status})"));
+        }
+
+        // Read tap UID and audio format.
+        let mut tap_uid: CFStringRef = core::ptr::null();
+        let mut uid_sz = core::mem::size_of::<CFStringRef>() as u32;
+        let uid_addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_TAP_PROPERTY_UID,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        if unsafe {
+            get_data(
+                tap_id,
+                &uid_addr,
+                0,
+                core::ptr::null(),
+                &mut uid_sz,
+                &mut tap_uid as *mut CFStringRef as *mut c_void,
+            )
+        } != 0
+            || tap_uid.is_null()
+        {
+            unsafe {
+                let _ = destroy_tap(tap_id);
+                dlclose(ca_lib);
+            }
+            return Err("Failed reading kAudioTapPropertyUID".to_string());
+        }
+        let tap_uid_guard = CfGuard(tap_uid);
+
+        let mut fmt = AudioStreamBasicDescription::default();
+        let mut fmt_sz = core::mem::size_of::<AudioStreamBasicDescription>() as u32;
+        let fmt_addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_TAP_PROPERTY_FORMAT,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let _ = unsafe {
+            get_data(
+                tap_id,
+                &fmt_addr,
+                0,
+                core::ptr::null(),
+                &mut fmt_sz,
+                &mut fmt as *mut AudioStreamBasicDescription as *mut c_void,
+            )
+        };
+
+        let cf_str = |s: &[u8]| -> Option<CfGuard> {
+            let ptr = unsafe {
+                CFStringCreateWithCString(
+                    kCFAllocatorDefault,
+                    s.as_ptr() as *const c_char,
+                    K_CF_STRING_ENCODING_UTF8,
+                )
+            };
+            CfGuard::new(ptr)
+        };
+
+        let k_uid = cf_str(b"uid\0").unwrap();
+        let k_drift = cf_str(b"drift\0").unwrap();
+        let k_name = cf_str(b"name\0").unwrap();
+        let k_private = cf_str(b"private\0").unwrap();
+        let k_taps = cf_str(b"taps\0").unwrap();
+        let k_autostart = cf_str(b"tapautostart\0").unwrap();
+
+        let agg_name = cf_str(b"NT98-Loopback-Tap\0").unwrap();
+        let agg_uid_str = format!("io.nt98.tap.{}.{}\0", std::process::id(), tap_id);
+        let agg_uid = cf_str(agg_uid_str.as_bytes()).unwrap();
+        let one_val: i32 = 1;
+        let cf_one = CfGuard::new(unsafe {
+            CFNumberCreate(
+                kCFAllocatorDefault,
+                K_CF_NUMBER_SINT32_TYPE,
+                &one_val as *const i32 as *const c_void,
+            )
+        })
+        .unwrap();
+
+        let subtap_keys = [k_uid.as_ptr(), k_drift.as_ptr()];
+        let subtap_vals = [tap_uid_guard.as_ptr(), cf_one.as_ptr()];
+        let subtap_dict = CfGuard::new(unsafe {
+            CFDictionaryCreate(
+                kCFAllocatorDefault,
+                subtap_keys.as_ptr(),
+                subtap_vals.as_ptr(),
+                2,
+                &kCFTypeDictionaryKeyCallBacks as *const u8 as *const c_void,
+                &kCFTypeDictionaryValueCallBacks as *const u8 as *const c_void,
+            )
+        })
+        .unwrap();
+
+        let taps_vals = [subtap_dict.as_ptr()];
+        let taps_arr = CfGuard::new(unsafe {
+            CFArrayCreate(
+                kCFAllocatorDefault,
+                taps_vals.as_ptr(),
+                1,
+                &kCFTypeArrayCallBacks as *const u8 as *const c_void,
+            )
+        })
+        .unwrap();
+
+        let agg_keys = [
+            k_name.as_ptr(),
+            k_uid.as_ptr(),
+            k_private.as_ptr(),
+            k_autostart.as_ptr(),
+            k_taps.as_ptr(),
+        ];
+        let agg_vals = [
+            agg_name.as_ptr(),
+            agg_uid.as_ptr(),
+            cf_one.as_ptr(),
+            cf_one.as_ptr(),
+            taps_arr.as_ptr(),
+        ];
+        let agg_dict = CfGuard::new(unsafe {
+            CFDictionaryCreate(
+                kCFAllocatorDefault,
+                agg_keys.as_ptr(),
+                agg_vals.as_ptr(),
+                5,
+                &kCFTypeDictionaryKeyCallBacks as *const u8 as *const c_void,
+                &kCFTypeDictionaryValueCallBacks as *const u8 as *const c_void,
+            )
+        })
+        .unwrap();
+
+        let mut agg_device_id: u32 = 0;
+        let agg_status = unsafe { create_agg(agg_dict.as_ptr(), &mut agg_device_id) };
+        if agg_status != 0 || agg_device_id == 0 {
+            unsafe {
+                let _ = destroy_tap(tap_id);
+                dlclose(ca_lib);
+            }
+            return Err(format!(
+                "AudioHardwareCreateAggregateDevice failed (OSStatus {agg_status})"
+            ));
+        }
+
+        let sample_rate = if fmt.m_sample_rate >= 8_000.0 && fmt.m_sample_rate <= 384_000.0 {
+            fmt.m_sample_rate.round() as u32
+        } else {
+            PCM_LOOPBACK_SAMPLE_RATE
+        };
+        let is_float = fmt.m_format_id == 0
+            || (fmt.m_format_id == K_AUDIO_FORMAT_LINEAR_PCM
+                && (fmt.m_format_flags & K_AUDIO_FORMAT_FLAG_IS_FLOAT) != 0);
+        let bits = if fmt.m_bits_per_channel > 0 {
+            fmt.m_bits_per_channel
+        } else {
+            32
+        };
+        let _signed_ok = (fmt.m_format_flags & K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER) != 0;
+
+        let ctx_box = Box::new(CoreAudioTapContext {
+            ring,
+            sample_rate,
+            channels: fmt.m_channels_per_frame.clamp(1, 8) as u16,
+            is_float,
+            bits_per_channel: bits,
+        });
+        let ctx_ptr = Box::into_raw(ctx_box);
+
+        let mut io_proc_id: *mut c_void = core::ptr::null_mut();
+        let io_rc = unsafe {
+            create_ioproc(
+                agg_device_id,
+                ca_io_proc,
+                ctx_ptr as *mut c_void,
+                &mut io_proc_id,
+            )
+        };
+        if io_rc != 0 || io_proc_id.is_null() {
+            unsafe {
+                let _ = destroy_agg(agg_device_id);
+                let _ = destroy_tap(tap_id);
+                drop(Box::from_raw(ctx_ptr));
+                dlclose(ca_lib);
+            }
+            return Err(format!("AudioDeviceCreateIOProcID failed (OSStatus {io_rc})"));
+        }
+
+        let start_rc = unsafe { start_dev(agg_device_id, io_proc_id) };
+        if start_rc != 0 {
+            unsafe {
+                let _ = destroy_ioproc(agg_device_id, io_proc_id);
+                let _ = destroy_agg(agg_device_id);
+                let _ = destroy_tap(tap_id);
+                drop(Box::from_raw(ctx_ptr));
+                dlclose(ca_lib);
+            }
+            return Err(format!("AudioDeviceStart failed (OSStatus {start_rc})"));
+        }
+
+        Ok(CoreAudioTapHandle {
+            ca_lib,
+            destroy_tap,
+            destroy_agg,
+            destroy_ioproc,
+            stop_dev,
+            tap_id,
+            agg_device_id,
+            io_proc_id,
+            ctx_ptr,
+        })
+    }
+
+    pub struct MacOsLiveCaptureSession {
+        audio_tap: Option<CoreAudioTapHandle>,
+    }
+
+    impl OsCaptureBackendSession for MacOsLiveCaptureSession {
+        fn capture_rgba_frame(
+            &mut self,
+            target_id: &str,
+            low_ram_eco_mode: bool,
+            out_rgba: &mut Vec<u8>,
+        ) -> Result<(u32, u32), String> {
+            capture_macos_target_rgba(target_id, low_ram_eco_mode, out_rgba)
+        }
+
+        fn stop(&mut self) {
+            self.audio_tap.take();
+        }
+    }
+
+    fn capture_macos_target_rgba(
+        target_id: &str,
+        low_ram_eco_mode: bool,
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<(u32, u32), String> {
+        let img_ref = if let Some(wid_str) = target_id.strip_prefix("window:") {
+            let wid: CGWindowID = wid_str
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid macOS window target id '{target_id}'"))?;
+            let img_opts = K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING
+                | if low_ram_eco_mode {
+                    K_CG_WINDOW_IMAGE_NOMINAL_RESOLUTION
+                } else {
+                    K_CG_WINDOW_IMAGE_BEST_RESOLUTION
+                };
+            unsafe {
+                CGWindowListCreateImage(
+                    CGRectNull,
+                    K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW,
+                    wid,
+                    img_opts,
+                )
+            }
+        } else {
+            let disp_id: CGDirectDisplayID = target_id
+                .strip_prefix("display:")
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|&id| id != 0)
+                .unwrap_or_else(|| unsafe { CGMainDisplayID() });
+            unsafe { CGDisplayCreateImage(disp_id) }
+        };
+
+        if img_ref.is_null() {
+            let has_perm = unsafe { CGPreflightScreenCaptureAccess() };
+            return Err(if !has_perm {
+                "macOS Screen Recording permission required (System Settings -> Privacy & Security -> Screen Recording)".to_string()
+            } else {
+                format!("macOS CoreGraphics capture returned null for target '{target_id}'")
+            });
+        }
+        let _img_guard = CgImageGuard(img_ref);
+
+        let w = unsafe { CGImageGetWidth(img_ref) };
+        let h = unsafe { CGImageGetHeight(img_ref) };
+        let bpr = unsafe { CGImageGetBytesPerRow(img_ref) };
+        let bpp = unsafe { CGImageGetBitsPerPixel(img_ref) };
+        let bitmap_info = unsafe { CGImageGetBitmapInfo(img_ref) };
+
+        if w == 0 || h == 0 || bpp != 32 {
+            return Err(format!(
+                "Unsupported macOS CGImage geometry {w}x{h} ({bpp} bpp)"
+            ));
+        }
+
+        let provider = unsafe { CGImageGetDataProvider(img_ref) };
+        if provider.is_null() {
+            return Err("CGImageGetDataProvider returned null".to_string());
+        }
+        let cf_data = unsafe { CGDataProviderCopyData(provider) };
+        let Some(data_guard) = CfGuard::new(cf_data) else {
+            return Err("CGDataProviderCopyData returned null".to_string());
+        };
+
+        let ptr = unsafe { CFDataGetBytePtr(data_guard.as_ptr()) };
+        let len = unsafe { CFDataGetLength(data_guard.as_ptr()) as usize };
+        if ptr.is_null() || len < (h - 1) * bpr + w * 4 {
+            return Err("CGImage pixel buffer smaller than expected dimensions".to_string());
+        }
+        let src = unsafe { core::slice::from_raw_parts(ptr, len) };
+
+        out_rgba.resize(w * h * 4, 255);
+        let byte_order = bitmap_info & 0x7000;
+        let alpha_info = bitmap_info & 0x1F;
+        // kCGBitmapByteOrder32Little = 0x2000; First/PremultipliedFirst/NoneSkipFirst = 2, 4, 6 -> BGRA in memory.
+        let is_bgra = byte_order == 0x2000 && matches!(alpha_info, 2 | 4 | 6);
+        let is_argb = byte_order == 0x4000 && matches!(alpha_info, 2 | 4 | 6);
+
+        for y in 0..h {
+            let src_row = &src[y * bpr..y * bpr + w * 4];
+            let dst_row = &mut out_rgba[y * w * 4..(y + 1) * w * 4];
+            if is_bgra {
+                for (sp, dp) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    dp[0] = sp[2];
+                    dp[1] = sp[1];
+                    dp[2] = sp[0];
+                    dp[3] = 255;
+                }
+            } else if is_argb {
+                for (sp, dp) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    dp[0] = sp[1];
+                    dp[1] = sp[2];
+                    dp[2] = sp[3];
+                    dp[3] = 255;
+                }
+            } else {
+                for (sp, dp) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    dp[0] = sp[0];
+                    dp[1] = sp[1];
+                    dp[2] = sp[2];
+                    dp[3] = 255;
+                }
+            }
+        }
+
+        Ok((w as u32, h as u32))
+    }
+
+    pub fn start_capture_session(
+        req: &NativeCaptureSessionRequest,
+        audio_ring: Arc<PcmLoopbackRing>,
+    ) -> Result<(Box<dyn OsCaptureBackendSession>, NativeCaptureSetupMeta), String> {
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            let _ = unsafe { CGRequestScreenCaptureAccess() };
+        }
+
+        let targets = list_capture_targets()?;
+        let matched = targets
+            .iter()
+            .find(|t| t.id == req.target_id)
+            .or_else(|| targets.iter().find(|t| t.kind == "display"));
+        let (native_width, native_height, window_pid) = match matched {
+            Some(t) => (t.width, t.height, t.pid),
+            None => (1920, 1080, None),
+        };
+
+        let ca = probe_coreaudio();
+        let mut audio_active = false;
+        let mut audio_tap = None;
+        let mut note = if let Some(dev) = &ca.default_output_name {
+            format!("CoreGraphics capture ready (audio out: {dev})")
+        } else {
+            "CoreGraphics capture ready".to_string()
+        };
+
+        if req.capture_audio {
+            let target_pid = req.audio_target_pid.or(window_pid);
+            match try_start_coreaudio_tap(audio_ring, target_pid, req.exclude_self_audio, &ca) {
+                Ok(handle) => {
+                    audio_active = true;
+                    audio_tap = Some(handle);
+                    note = if let Some(p) = target_pid {
+                        format!("CoreGraphics + CoreAudio isolated process tap (PID {p})")
+                    } else {
+                        "CoreGraphics + CoreAudio system loopback (self-excluded)".to_string()
+                    };
+                }
+                Err(err) => {
+                    note = format!("CoreGraphics video active (CoreAudio loopback unavailable: {err})");
+                }
+            }
+        }
+
+        Ok((
+            Box::new(MacOsLiveCaptureSession { audio_tap }),
+            NativeCaptureSetupMeta {
+                native_width,
+                native_height,
+                audio_active,
+                audio_sample_rate: PCM_LOOPBACK_SAMPLE_RATE,
+                audio_channels: PCM_LOOPBACK_CHANNELS,
+                backend: "CoreGraphics+CoreAudio".to_string(),
+                note,
+                pending_permission: false,
+            },
+        ))
+    }
+
+    #[cfg(test)]
+    mod macos_live_tests {
+        use super::*;
+
+        #[test]
+        fn live_macos_enumerates_displays_and_probes_coreaudio() {
+            let targets = list_capture_targets().expect("macOS target listing must succeed");
+            assert!(
+                targets.iter().any(|t| t.kind == "display" && t.width >= 64 && t.height >= 64),
+                "expected at least 1 active display on macOS, got {targets:?}"
+            );
+            let ca = probe_coreaudio();
+            // CoreAudio probe must never panic; on desktop Macs a default output device is usually present.
+            let _ = ca.default_output_name;
+        }
+    }
+}

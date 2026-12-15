@@ -87,8 +87,8 @@ export const NT98_SCREEN_RES_PRESETS: ReadonlyArray<FixedStreamPresetSpec> = [
     w: 1280,
     h: 720,
     fps: 120,
-    targetBitrateKbps: 5500,
-    maxBitrateKbps: 9000,
+    targetBitrateKbps: 9000,
+    maxBitrateKbps: 15000,
   },
   {
     id: '1680x720p120',
@@ -98,8 +98,8 @@ export const NT98_SCREEN_RES_PRESETS: ReadonlyArray<FixedStreamPresetSpec> = [
     w: 1680,
     h: 720,
     fps: 120,
-    targetBitrateKbps: 7000,
-    maxBitrateKbps: 11000,
+    targetBitrateKbps: 10000,
+    maxBitrateKbps: 16000,
   },
   {
     id: '1080p60',
@@ -109,8 +109,8 @@ export const NT98_SCREEN_RES_PRESETS: ReadonlyArray<FixedStreamPresetSpec> = [
     w: 1920,
     h: 1080,
     fps: 60,
-    targetBitrateKbps: 6000,
-    maxBitrateKbps: 10000,
+    targetBitrateKbps: 9000,
+    maxBitrateKbps: 15000,
   },
   {
     id: '2560x1080p60',
@@ -120,8 +120,8 @@ export const NT98_SCREEN_RES_PRESETS: ReadonlyArray<FixedStreamPresetSpec> = [
     w: 2560,
     h: 1080,
     fps: 60,
-    targetBitrateKbps: 7500,
-    maxBitrateKbps: 12000,
+    targetBitrateKbps: 10000,
+    maxBitrateKbps: 16000,
   },
   {
     id: '1440p30',
@@ -131,8 +131,8 @@ export const NT98_SCREEN_RES_PRESETS: ReadonlyArray<FixedStreamPresetSpec> = [
     w: 2560,
     h: 1440,
     fps: 30,
-    targetBitrateKbps: 6500,
-    maxBitrateKbps: 11000,
+    targetBitrateKbps: 9000,
+    maxBitrateKbps: 15000,
   },
   {
     id: '3440x1440p30',
@@ -142,8 +142,8 @@ export const NT98_SCREEN_RES_PRESETS: ReadonlyArray<FixedStreamPresetSpec> = [
     w: 3440,
     h: 1440,
     fps: 30,
-    targetBitrateKbps: 8500,
-    maxBitrateKbps: 14000,
+    targetBitrateKbps: 11000,
+    maxBitrateKbps: 18000,
   },
 ] as const;
 

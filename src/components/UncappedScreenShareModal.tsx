@@ -13,7 +13,11 @@ import {
   getPreferredNativeCaptureSelection,
   setPreferredNativeCaptureSelection,
 } from '../bridge/liveMediaWebAudio';
-import { ipcCaptureNativeTargetThumbnail, ipcListNativeCaptureTargets } from '../bridge/tauriIpc';
+import {
+  ipcCaptureNativeTargetThumbnail,
+  ipcListNativeCaptureTargets,
+  isMacOsPlatform,
+} from '../bridge/tauriIpc';
 import {
   applyUncappedScreenShare,
   callActive,
@@ -130,15 +134,20 @@ function isDisplayTarget(t: NativeCaptureTargetOption): boolean {
 
 export const UncappedScreenShareModal: Component = () => {
   let dialogRef: HTMLDivElement | undefined;
+  const isMacHost = isMacOsPlatform();
   const savedSel = getPreferredNativeCaptureSelection();
   const initialExtCfg = screenShareConfig() as ExtendedScreenShareConfig;
+  const initialBackend: CaptureBackendMode = isMacHost
+    ? initialExtCfg.captureBackend === 'webview_display_media' ||
+      savedSel.captureBackend === 'webview_display_media'
+      ? 'webview_display_media'
+      : 'webview_display_media'
+    : (initialExtCfg.captureBackend ?? savedSel.captureBackend ?? 'native_daemon');
 
   const [startingShare, setStartingShare] = createSignal(false);
-  const [captureBackend, setCaptureBackend] = createSignal<CaptureBackendMode>(
-    initialExtCfg.captureBackend ?? savedSel.captureBackend ?? 'native_daemon',
-  );
+  const [captureBackend, setCaptureBackend] = createSignal<CaptureBackendMode>(initialBackend);
   const [nativeTargetId, setNativeTargetId] = createSignal<string>(
-    initialExtCfg.nativeTargetId ?? savedSel.nativeTargetId ?? '',
+    isMacHost ? '' : (initialExtCfg.nativeTargetId ?? savedSel.nativeTargetId ?? ''),
   );
   const [nativeTargets, setNativeTargets] = createSignal<NativeCaptureTargetOption[]>([]);
   const [loadingTargets, setLoadingTargets] = createSignal(false);
@@ -227,8 +236,14 @@ export const UncappedScreenShareModal: Component = () => {
       const currentId = nativeTargetId();
       const stillValid = currentId && list.some((item) => item.id === currentId);
 
-      // Auto-select Primary Display on desktop so Start Screen Share NEVER opens Edge WebView2 OS picker
-      if (!isMobileViewport() && list.length > 0 && captureBackend() !== 'webview_display_media') {
+      // Auto-select Primary Display on Windows/Linux desktop so Start Screen Share NEVER opens Edge WebView2 OS picker.
+      // On macOS, keep default on Apple's native GPU zero-copy ScreenCaptureKit (`webview_display_media` / `'auto'`) + CoreAudio stereo tap!
+      if (
+        !isMacHost &&
+        !isMobileViewport() &&
+        list.length > 0 &&
+        captureBackend() !== 'webview_display_media'
+      ) {
         if (!stillValid) {
           const primary =
             list.find((t) => isDisplayTarget(t) && t.isPrimary) ??
@@ -261,12 +276,14 @@ export const UncappedScreenShareModal: Component = () => {
         setPickerTab('windows');
       }
 
-      // Progressively load live thumbnails for currently visible targets first, then the rest
-      const displays = list.filter(isDisplayTarget);
-      const windows = list.filter((t) => !isDisplayTarget(t));
-      const prioritized =
-        pickerTab() === 'displays' ? [...displays, ...windows] : [...windows, ...displays];
-      void loadThumbnailsForTargets(prioritized, gen);
+      // Progressively load live thumbnails for currently visible targets when built-in grid is active
+      if (!isMacHost || captureBackend() !== 'webview_display_media') {
+        const displays = list.filter(isDisplayTarget);
+        const windows = list.filter((t) => !isDisplayTarget(t));
+        const prioritized =
+          pickerTab() === 'displays' ? [...displays, ...windows] : [...windows, ...displays];
+        void loadThumbnailsForTargets(prioritized, gen);
+      }
     } finally {
       if (gen === thumbFetchGeneration) {
         setLoadingTargets(false);
@@ -528,8 +545,19 @@ export const UncappedScreenShareModal: Component = () => {
                   'margin-bottom': '8px',
                 }}
               >
-                <div class="nt98-fieldset-title" style={{ margin: 0 }}>
-                  1. Choose Screen or Application Window
+                <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'flex-wrap': 'wrap' }}>
+                  <div class="nt98-fieldset-title" style={{ margin: 0 }}>
+                    1. Choose Screen or Application Window
+                  </div>
+                  <Show when={isMacHost}>
+                    <span
+                      class="nt98-badge nt98-badge-green"
+                      data-testid="nt98-macos-sckit-badge"
+                      title="Apple ScreenCaptureKit -> IOSurface -> VideoToolbox zero-copy GPU capture paired with isolated CoreAudio stereo loopback."
+                    >
+                      macOS Apple ScreenCaptureKit Zero-Copy GPU + CoreAudio Stereo
+                    </span>
+                  </Show>
                 </div>
                 <div style={{ display: 'flex', gap: '8px', 'flex-wrap': 'wrap' }}>
                   <button
@@ -581,7 +609,10 @@ export const UncappedScreenShareModal: Component = () => {
                   onClick={() => {
                     setPickerTab('displays');
                     if (captureBackend() === 'webview_display_media') {
-                      setCaptureBackend('native_daemon');
+                      setCaptureBackend(isMacHost ? 'auto' : 'native_daemon');
+                      if (Object.keys(thumbnails()).length === 0 && nativeTargets().length > 0) {
+                        void loadThumbnailsForTargets(nativeTargets(), thumbFetchGeneration);
+                      }
                     }
                   }}
                 >
@@ -597,7 +628,10 @@ export const UncappedScreenShareModal: Component = () => {
                   onClick={() => {
                     setPickerTab('windows');
                     if (captureBackend() === 'webview_display_media') {
-                      setCaptureBackend('native_daemon');
+                      setCaptureBackend(isMacHost ? 'auto' : 'native_daemon');
+                      if (Object.keys(thumbnails()).length === 0 && nativeTargets().length > 0) {
+                        void loadThumbnailsForTargets(nativeTargets(), thumbFetchGeneration);
+                      }
                     }
                   }}
                 >
@@ -619,12 +653,27 @@ export const UncappedScreenShareModal: Component = () => {
                       color: 'var(--nt98-ui-muted)',
                     }}
                   >
-                    <strong style={{ color: 'var(--nt98-status-warn)' }}>
-                      OS Picker (Fallback) Selected:
-                    </strong>{' '}
-                    Clicking Start Screen Share will invoke the platform WebView / Wayland portal
-                    picker. Click any Screens or Applications tab above to return to NT98&apos;s
-                    built-in zero-copy native picker.
+                    <Show
+                      when={isMacHost}
+                      fallback={
+                        <>
+                          <strong style={{ color: 'var(--nt98-status-warn)' }}>
+                            OS Picker (Fallback) Selected:
+                          </strong>{' '}
+                          Clicking Start Screen Share will invoke the platform WebView / Wayland
+                          portal picker. Click any Screens or Applications tab above to return to
+                          NT98&apos;s built-in zero-copy native picker.
+                        </>
+                      }
+                    >
+                      <strong style={{ color: 'var(--nt98-status-accent)' }}>
+                        macOS Apple ScreenCaptureKit Zero-Copy GPU + CoreAudio Stereo:
+                      </strong>{' '}
+                      Clicking <strong>Start Screen Share</strong> below invokes Apple&apos;s native
+                      GPU <code>ScreenCaptureKit -&gt; IOSurface -&gt; VideoToolbox</code> zero-copy
+                      display/window capture paired automatically with NT98&apos;s isolated 48 kHz{' '}
+                      <code>CoreAudio</code> stereo process tap.
+                    </Show>
                   </div>
                 }
               >
@@ -1058,7 +1107,7 @@ export const UncappedScreenShareModal: Component = () => {
               {liveScreenStats().active
                 ? `LIVE ${activeFixedPreset().w}×${activeFixedPreset().h} @ ${liveScreenStats().measuredFps.toFixed(0)} FPS`
                 : callActive()
-                  ? `${selectedTarget()?.title || (captureBackend() === 'webview_display_media' ? 'OS Picker' : 'Primary Display')} · ${activeFixedPreset().w}×${activeFixedPreset().h}@${activeFixedPreset().fps} · ${systemAudioEnabled() ? 'Audio ON' : 'Video Only'}`
+                  ? `${selectedTarget()?.title || (captureBackend() === 'webview_display_media' ? (isMacHost ? 'Apple ScreenCaptureKit GPU' : 'OS Picker') : 'Primary Display')} · ${activeFixedPreset().w}×${activeFixedPreset().h}@${activeFixedPreset().fps} · ${systemAudioEnabled() ? 'Audio ON' : 'Video Only'}`
                   : 'Join a voice room or start a call first to broadcast your screen.'}
             </span>
 

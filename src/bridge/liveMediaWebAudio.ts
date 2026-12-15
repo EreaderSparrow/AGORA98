@@ -38,7 +38,7 @@ import {
   utf8,
 } from './liveRelayClient';
 import { type NativeCaptureActivitySample, NativeOsCaptureClient } from './nativeCaptureClient';
-import { isNativeCaptureRuntimeAvailable } from './tauriIpc';
+import { isMacOsPlatform, isNativeCaptureRuntimeAvailable } from './tauriIpc';
 import { isAnyWebRtcPeerMeshActive, type WebRtcPeerMesh } from './webrtcPeerMesh';
 
 export type WebRtcRelayMeshHandle = Pick<
@@ -237,13 +237,21 @@ export async function deriveRfc9605SframeKeyAndSalt(
 export class SFrameReplayWindow {
   private highestCtr: bigint | null = null;
   private windowBits = 0n;
+  private readonly windowSize: bigint;
+  private readonly windowMask: bigint;
+
+  constructor(windowSize: bigint = 4096n) {
+    const safeSize = windowSize >= 64n ? windowSize : 64n;
+    this.windowSize = safeSize;
+    this.windowMask = (1n << safeSize) - 1n;
+  }
 
   check(ctr: bigint): void {
     if (this.highestCtr === null) return;
     if (ctr <= this.highestCtr) {
       const delta = this.highestCtr - ctr;
-      if (delta >= 64n) {
-        throw new Error(`SFrame ctr ${ctr} outside 64-frame replay window`);
+      if (delta >= this.windowSize) {
+        throw new Error(`SFrame ctr ${ctr} outside ${this.windowSize}-frame replay window`);
       }
       if ((this.windowBits & (1n << delta)) !== 0n) {
         throw new Error(`Duplicate replayed SFrame ctr ${ctr}`);
@@ -259,12 +267,12 @@ export class SFrameReplayWindow {
     }
     if (ctr > this.highestCtr) {
       const shift = ctr - this.highestCtr;
-      this.windowBits = shift >= 64n ? 1n : ((this.windowBits << shift) | 1n) & ((1n << 64n) - 1n);
+      this.windowBits = shift >= this.windowSize ? 1n : ((this.windowBits << shift) | 1n) & this.windowMask;
       this.highestCtr = ctr;
       return;
     }
     const delta = this.highestCtr - ctr;
-    if (delta < 64n) {
+    if (delta < this.windowSize) {
       this.windowBits |= 1n << delta;
     }
   }
@@ -2825,6 +2833,7 @@ export interface NativeCaptureSelectionPrefs {
 }
 
 export const NATIVE_CAPTURE_PREFS_STORAGE_KEY = 'nt98.native_capture.v1';
+const NATIVE_CAPTURE_MIGRATED_V058_KEY = 'nt98.native_capture_migrated.v058';
 
 let inMemoryNativeCapturePrefs: NativeCaptureSelectionPrefs = {
   captureBackend: 'auto',
@@ -2832,7 +2841,49 @@ let inMemoryNativeCapturePrefs: NativeCaptureSelectionPrefs = {
   audioTargetPid: null,
 };
 
+let nativeCaptureV058Migrated = false;
+
+export function migrateMacOsNativeCapturePrefsV058(): void {
+  if (nativeCaptureV058Migrated) return;
+  if (typeof localStorage === 'undefined') {
+    nativeCaptureV058Migrated = true;
+    return;
+  }
+  try {
+    if (localStorage.getItem(NATIVE_CAPTURE_MIGRATED_V058_KEY) === '1') {
+      nativeCaptureV058Migrated = true;
+      return;
+    }
+    if (isMacOsPlatform()) {
+      const raw = localStorage.getItem(NATIVE_CAPTURE_PREFS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<NativeCaptureSelectionPrefs>;
+        if (parsed && parsed.captureBackend === 'native_daemon') {
+          localStorage.removeItem(NATIVE_CAPTURE_PREFS_STORAGE_KEY);
+          inMemoryNativeCapturePrefs = {
+            captureBackend: 'auto',
+            nativeTargetId: null,
+            audioTargetPid: null,
+          };
+          if (typeof globalThis !== 'undefined') {
+            delete (
+              globalThis as unknown as {
+                __NT98_NATIVE_CAPTURE_SELECTION__?: Partial<NativeCaptureSelectionPrefs>;
+              }
+            ).__NT98_NATIVE_CAPTURE_SELECTION__;
+          }
+        }
+      }
+    }
+    localStorage.setItem(NATIVE_CAPTURE_MIGRATED_V058_KEY, '1');
+    nativeCaptureV058Migrated = true;
+  } catch {
+    nativeCaptureV058Migrated = true;
+  }
+}
+
 export function getPreferredNativeCaptureSelection(): NativeCaptureSelectionPrefs {
+  migrateMacOsNativeCapturePrefsV058();
   if (typeof globalThis !== 'undefined') {
     const g = globalThis as unknown as {
       __NT98_NATIVE_CAPTURE_SELECTION__?: Partial<NativeCaptureSelectionPrefs>;
@@ -2965,12 +3016,12 @@ export interface ScreenStartResult {
 }
 
 const FIXED_SCREEN_PRESETS: ReadonlyArray<FixedStreamPresetSpec> = [
-  { id: '720p120', label: '720p · 120Hz', sub: '1280×720 · 120fps', aspect: '16:9', w: 1280, h: 720, fps: 120, targetBitrateKbps: 5500, maxBitrateKbps: 9000 },
-  { id: '1680x720p120', label: '720p UW · 120Hz', sub: '1680×720 · 120fps', aspect: '21:9', w: 1680, h: 720, fps: 120, targetBitrateKbps: 7000, maxBitrateKbps: 11000 },
-  { id: '1080p60', label: '1080p · 60Hz', sub: '1920×1080 · 60fps', aspect: '16:9', w: 1920, h: 1080, fps: 60, targetBitrateKbps: 6000, maxBitrateKbps: 10000 },
-  { id: '2560x1080p60', label: '1080p UW · 60Hz', sub: '2560×1080 · 60fps', aspect: '21:9', w: 2560, h: 1080, fps: 60, targetBitrateKbps: 7500, maxBitrateKbps: 12000 },
-  { id: '1440p30', label: '1440p · 30fps', sub: '2560×1440 · 30fps', aspect: '16:9', w: 2560, h: 1440, fps: 30, targetBitrateKbps: 6500, maxBitrateKbps: 11000 },
-  { id: '3440x1440p30', label: '1440p UW · 30fps', sub: '3440×1440 · 30fps', aspect: '21:9', w: 3440, h: 1440, fps: 30, targetBitrateKbps: 8500, maxBitrateKbps: 14000 },
+  { id: '720p120', label: '720p · 120Hz', sub: '1280×720 · 120fps', aspect: '16:9', w: 1280, h: 720, fps: 120, targetBitrateKbps: 9000, maxBitrateKbps: 15000 },
+  { id: '1680x720p120', label: '720p UW · 120Hz', sub: '1680×720 · 120fps', aspect: '21:9', w: 1680, h: 720, fps: 120, targetBitrateKbps: 10000, maxBitrateKbps: 16000 },
+  { id: '1080p60', label: '1080p · 60Hz', sub: '1920×1080 · 60fps', aspect: '16:9', w: 1920, h: 1080, fps: 60, targetBitrateKbps: 9000, maxBitrateKbps: 15000 },
+  { id: '2560x1080p60', label: '1080p UW · 60Hz', sub: '2560×1080 · 60fps', aspect: '21:9', w: 2560, h: 1080, fps: 60, targetBitrateKbps: 10000, maxBitrateKbps: 16000 },
+  { id: '1440p30', label: '1440p · 30fps', sub: '2560×1440 · 30fps', aspect: '16:9', w: 2560, h: 1440, fps: 30, targetBitrateKbps: 9000, maxBitrateKbps: 15000 },
+  { id: '3440x1440p30', label: '1440p UW · 30fps', sub: '3440×1440 · 30fps', aspect: '21:9', w: 3440, h: 1440, fps: 30, targetBitrateKbps: 11000, maxBitrateKbps: 18000 },
 ] as const;
 
 function resolveFixedStreamPresetLocal(width: number, height: number): FixedStreamPresetSpec {
@@ -3264,12 +3315,15 @@ export class ScreenShareEngine {
         .__NT98_QA_FORCE_SYNTHETIC_CAPTURE__,
     );
     const nativeRuntimeReady = isNativeCaptureRuntimeAvailable();
+    const isMacHost = isMacOsPlatform();
 
-    // Auto-select Native Daemon when `resolvedBackend === 'auto'` and `nativeRuntimeReady` and a built-in NT98
-    // target was selected (`resolvedNativeTargetId.length > 0`) — bypasses Edge WebView2's OS picker!
+    // On macOS (`isMacHost && hasNativeDisplayMedia`), default `'auto'` directly to Apple's native GPU
+    // zero-copy `ScreenCaptureKit -> IOSurface -> VideoToolbox` (`getDisplayMedia`) + hybrid CoreAudio stereo tap!
+    // On Windows/Linux/Android, `'auto'` uses NT98's built-in Native Daemon (`IDXGIOutputDuplication` / PipeWire / MediaProjection).
     const shouldTryNativeDaemon =
       resolvedBackend === 'native_daemon' ||
       (!qaForceSynthetic &&
+        !(isMacHost && hasNativeDisplayMedia) &&
         resolvedBackend === 'auto' &&
         nativeRuntimeReady &&
         (resolvedNativeTargetId.length > 0 || !hasNativeDisplayMedia));
@@ -3324,6 +3378,12 @@ export class ScreenShareEngine {
       } catch (nativeErr) {
         await client.stop().catch(() => undefined);
         const errName = (nativeErr as Error)?.name ?? '';
+        const errMsg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr ?? '');
+        logCallTelemetry('stream', 'native_capture_fallback_display_media', {
+          errorName: errName || 'Error',
+          reason: errMsg.slice(0, 180),
+          hasNativeDisplayMedia,
+        });
         // If user explicitly denied Android MediaProjection consent and there is no WebView getDisplayMedia, surface immediately
         if (!hasNativeDisplayMedia && (errName === 'NotAllowedError' || errName === 'AbortError')) {
           this.stopped = true;
@@ -3331,7 +3391,7 @@ export class ScreenShareEngine {
           this.captureBackendUsed = 'idle';
           throw nativeErr;
         }
-        /* otherwise fall back cleanly to WebView getDisplayMedia below */
+        /* otherwise fall back cleanly to zero-copy WebView getDisplayMedia below */
       }
     }
 
@@ -3503,8 +3563,9 @@ export class ScreenShareEngine {
 
     const vt = stream.getVideoTracks()[0];
     const st = vt?.getSettings?.() ?? {};
-    const width = this.canvas?.width ?? st.width ?? preset.w;
-    const height = this.canvas?.height ?? st.height ?? preset.h;
+    const nativeDims = this.nativeCaptureClient?.getFrameDimensions?.();
+    const width = (nativeDims && nativeDims.width > 0 ? nativeDims.width : null) ?? this.canvas?.width ?? st.width ?? preset.w;
+    const height = (nativeDims && nativeDims.height > 0 ? nativeDims.height : null) ?? this.canvas?.height ?? st.height ?? preset.h;
     const actualFps = Math.round(Number(st.frameRate ?? preset.fps));
     const audioTrackCount = (stream.getAudioTracks?.() ?? []).filter((tr) => tr.readyState !== 'ended').length;
 
@@ -3907,18 +3968,23 @@ export class ScreenShareEngine {
       }
     }
     const trackSettings = this.stream?.getVideoTracks?.()?.[0]?.getSettings?.();
+    const nativeDims = this.nativeCaptureClient?.getFrameDimensions?.();
     const width =
       (this.video && this.video.videoWidth > 0
         ? this.video.videoWidth
         : meshTxW > 0
           ? meshTxW
-          : this.canvas?.width ?? trackSettings?.width) ?? fallbackWidth;
+          : (nativeDims && nativeDims.width > 0 ? nativeDims.width : null) ??
+            this.canvas?.width ??
+            trackSettings?.width) ?? fallbackWidth;
     const height =
       (this.video && this.video.videoHeight > 0
         ? this.video.videoHeight
         : meshTxH > 0
           ? meshTxH
-          : this.canvas?.height ?? trackSettings?.height) ?? fallbackHeight;
+          : (nativeDims && nativeDims.height > 0 ? nativeDims.height : null) ??
+            this.canvas?.height ??
+            trackSettings?.height) ?? fallbackHeight;
 
     const readCachedKbps = (): number => {
       if (!snap) return this.lastMeasuredBitrateKbps;
@@ -3965,7 +4031,9 @@ export class ScreenShareEngine {
     }
 
     const measuredFps =
-      this.video !== null || this.canvas !== null
+      this.video !== null ||
+      this.canvas !== null ||
+      (this.nativeCaptureClient !== null && this.nativeCaptureClient.active)
         ? frames / dt
         : meshTxFps > 0
           ? meshTxFps

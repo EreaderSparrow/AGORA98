@@ -24,12 +24,14 @@ import {
 } from '../bridge/deviceManager';
 import {
   MEDIA_TYPE,
+  NATIVE_CAPTURE_PREFS_STORAGE_KEY,
   RemoteVoicePlayer,
   SFrameKeyRing,
   ScreenShareEngine,
   VoiceEngine,
   buildMediaPacket,
   byteToLevel,
+  migrateMacOsNativeCapturePrefsV058,
   parseMediaPacket,
 } from '../bridge/liveMediaWebAudio';
 import {
@@ -100,6 +102,7 @@ import {
   ipcStartEphemeralP2pOffer,
   ipcStopAllNativeCaptureSessions,
   ipcStopUncappedScreenshare,
+  isMacOsPlatform,
   isMobilePlatform,
   isTauriRuntime,
   protocolSim,
@@ -1280,6 +1283,7 @@ const [activeMlsExportersState, setActiveMlsExportersState] = createSignal<MlsEx
 );
 
 const SCREENSHARE_CONFIG_STORAGE_KEY = 'nt98.screenshare_config.v2';
+const SCREENSHARE_MIGRATED_V058_KEY = 'nt98.screenshare_migrated.v058';
 const STREAMING_STUDIO_STORAGE_KEY = 'nt98.streaming_studio.v1';
 
 export function detectDefaultHostAudioLoopbackMode(): SystemAudioLoopbackMode {
@@ -1371,8 +1375,8 @@ export const FIXED_STREAM_PRESETS: ReadonlyArray<FixedStreamPresetSpec> = [
     w: 1280,
     h: 720,
     fps: 120,
-    targetBitrateKbps: 5500,
-    maxBitrateKbps: 9000,
+    targetBitrateKbps: 9000,
+    maxBitrateKbps: 15000,
   },
   {
     id: '1680x720p120',
@@ -1382,8 +1386,8 @@ export const FIXED_STREAM_PRESETS: ReadonlyArray<FixedStreamPresetSpec> = [
     w: 1680,
     h: 720,
     fps: 120,
-    targetBitrateKbps: 7000,
-    maxBitrateKbps: 11000,
+    targetBitrateKbps: 10000,
+    maxBitrateKbps: 16000,
   },
   {
     id: '1080p60',
@@ -1393,8 +1397,8 @@ export const FIXED_STREAM_PRESETS: ReadonlyArray<FixedStreamPresetSpec> = [
     w: 1920,
     h: 1080,
     fps: 60,
-    targetBitrateKbps: 6000,
-    maxBitrateKbps: 10000,
+    targetBitrateKbps: 9000,
+    maxBitrateKbps: 15000,
   },
   {
     id: '2560x1080p60',
@@ -1404,8 +1408,8 @@ export const FIXED_STREAM_PRESETS: ReadonlyArray<FixedStreamPresetSpec> = [
     w: 2560,
     h: 1080,
     fps: 60,
-    targetBitrateKbps: 7500,
-    maxBitrateKbps: 12000,
+    targetBitrateKbps: 10000,
+    maxBitrateKbps: 16000,
   },
   {
     id: '1440p30',
@@ -1415,8 +1419,8 @@ export const FIXED_STREAM_PRESETS: ReadonlyArray<FixedStreamPresetSpec> = [
     w: 2560,
     h: 1440,
     fps: 30,
-    targetBitrateKbps: 6500,
-    maxBitrateKbps: 11000,
+    targetBitrateKbps: 9000,
+    maxBitrateKbps: 15000,
   },
   {
     id: '3440x1440p30',
@@ -1426,8 +1430,8 @@ export const FIXED_STREAM_PRESETS: ReadonlyArray<FixedStreamPresetSpec> = [
     w: 3440,
     h: 1440,
     fps: 30,
-    targetBitrateKbps: 8500,
-    maxBitrateKbps: 14000,
+    targetBitrateKbps: 11000,
+    maxBitrateKbps: 18000,
   },
 ] as const;
 
@@ -1599,10 +1603,32 @@ function loadInitialStreamingStudioPrefs(): StreamingStudioPreferences {
 function loadInitialScreenShareConfig(): UncappedScreenShareConfig {
   if (typeof localStorage !== 'undefined') {
     try {
+      const needsV058Migration = localStorage.getItem(SCREENSHARE_MIGRATED_V058_KEY) !== '1';
+      if (needsV058Migration) {
+        migrateMacOsNativeCapturePrefsV058();
+        if (isMacOsPlatform()) {
+          localStorage.removeItem(NATIVE_CAPTURE_PREFS_STORAGE_KEY);
+        }
+      }
       const raw = localStorage.getItem(SCREENSHARE_CONFIG_STORAGE_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw) as Partial<UncappedScreenShareConfig>;
+        const parsed = JSON.parse(raw) as Partial<UncappedScreenShareConfig> & {
+          captureBackend?: string;
+          nativeTargetId?: string;
+        };
         if (parsed && typeof parsed === 'object') {
+          let mutatedByMigration = false;
+          if (needsV058Migration) {
+            if (parsed.codec === 'Av1Hw') {
+              parsed.codec = 'H264Hw';
+              mutatedByMigration = true;
+            }
+            if (isMacOsPlatform() && parsed.captureBackend === 'native_daemon') {
+              delete parsed.captureBackend;
+              delete parsed.nativeTargetId;
+              mutatedByMigration = true;
+            }
+          }
           const fixed = resolveFixedStreamPreset(
             Number(parsed.width) || DEFAULT_SCREEN_SHARE_CONFIG.width,
             Number(parsed.height) || DEFAULT_SCREEN_SHARE_CONFIG.height,
@@ -1616,7 +1642,7 @@ function loadInitialScreenShareConfig(): UncappedScreenShareConfig {
             targetKbps,
             Math.min(150_000, Math.round(Number(parsed.max_bitrate_kbps) || fixed.maxBitrateKbps)),
           );
-          return {
+          const nextCfg: UncappedScreenShareConfig = {
             ...DEFAULT_SCREEN_SHARE_CONFIG,
             ...parsed,
             width: fixed.w,
@@ -1631,7 +1657,17 @@ function loadInitialScreenShareConfig(): UncappedScreenShareConfig {
               ...(parsed.opus ?? {}),
             },
           };
+          if (needsV058Migration) {
+            if (mutatedByMigration) {
+              localStorage.setItem(SCREENSHARE_CONFIG_STORAGE_KEY, JSON.stringify(nextCfg));
+            }
+            localStorage.setItem(SCREENSHARE_MIGRATED_V058_KEY, '1');
+          }
+          return nextCfg;
         }
+      }
+      if (needsV058Migration) {
+        localStorage.setItem(SCREENSHARE_MIGRATED_V058_KEY, '1');
       }
     } catch {
       /* ignore */

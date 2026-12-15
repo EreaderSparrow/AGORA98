@@ -177,15 +177,17 @@ fn configure_windows_webview2_gpu_env() {
     std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged);
 }
 
-/// Safely reinforces `WKAudiovisualMediaTypeNone` (`0`) on macOS `WKWebView.configuration`
-/// guarded by `respondsToSelector:` so gestureless WebRTC audio/video autoplay never blocks
-/// on main or popout windows.
+/// Safely reinforces `WKAudiovisualMediaTypeNone` (`0`) and unlocks 120Hz ProMotion
+/// (`PreferPageRenderingUpdatesNear60FPSEnabled = false`) on macOS `WKWebView.configuration`
+/// guarded by `respondsToSelector:` so gestureless WebRTC autoplay never blocks and 120Hz
+/// streams render/capture at full 120fps on main and popout windows.
 #[cfg(all(feature = "tauri-shell", target_os = "macos"))]
 fn configure_macos_wkwebview_autoplay(webview: &tauri::Webview) {
     use core::ffi::{c_char, c_void};
 
     #[link(name = "objc", kind = "dylib")]
     extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
         fn sel_registerName(name: *const c_char) -> *mut c_void;
         fn objc_msgSend();
     }
@@ -197,13 +199,21 @@ fn configure_macos_wkwebview_autoplay(webview: &tauri::Webview) {
         }
         type FnResponds = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i8;
         type FnMsgSendObj = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+        type FnMsgSendUsize = unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize;
+        type FnMsgSendObjAt = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void;
+        type FnMsgSendCStr = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char;
         type FnMsgSendSetUsize = unsafe extern "C" fn(*mut c_void, *mut c_void, usize);
+        type FnMsgSendSetFeat = unsafe extern "C" fn(*mut c_void, *mut c_void, i8, *mut c_void);
 
         // SAFETY: Every message send is guarded by null checks and `respondsToSelector:`.
         unsafe {
             let msg_responds: FnResponds = core::mem::transmute(objc_msgSend as *const ());
             let msg_obj: FnMsgSendObj = core::mem::transmute(objc_msgSend as *const ());
+            let msg_usize: FnMsgSendUsize = core::mem::transmute(objc_msgSend as *const ());
+            let msg_obj_at: FnMsgSendObjAt = core::mem::transmute(objc_msgSend as *const ());
+            let msg_cstr: FnMsgSendCStr = core::mem::transmute(objc_msgSend as *const ());
             let msg_set_usize: FnMsgSendSetUsize = core::mem::transmute(objc_msgSend as *const ());
+            let msg_set_feat: FnMsgSendSetFeat = core::mem::transmute(objc_msgSend as *const ());
 
             let sel_responds = sel_registerName(b"respondsToSelector:\0".as_ptr() as *const c_char);
             let sel_config = sel_registerName(b"configuration\0".as_ptr() as *const c_char);
@@ -220,6 +230,51 @@ fn configure_macos_wkwebview_autoplay(webview: &tauri::Webview) {
             if msg_responds(cfg, sel_responds, sel_set_media) != 0 {
                 // WKAudiovisualMediaTypeNone = 0
                 msg_set_usize(cfg, sel_set_media, 0);
+            }
+
+            // Unlock 120Hz ProMotion on WKPreferences (`PreferPageRenderingUpdatesNear60FPSEnabled = NO`)
+            let sel_prefs = sel_registerName(b"preferences\0".as_ptr() as *const c_char);
+            let sel_set_feat =
+                sel_registerName(b"_setEnabled:forFeature:\0".as_ptr() as *const c_char);
+            let sel_features = sel_registerName(b"_features\0".as_ptr() as *const c_char);
+            let sel_count = sel_registerName(b"count\0".as_ptr() as *const c_char);
+            let sel_obj_at = sel_registerName(b"objectAtIndex:\0".as_ptr() as *const c_char);
+            let sel_key = sel_registerName(b"key\0".as_ptr() as *const c_char);
+            let sel_utf8 = sel_registerName(b"UTF8String\0".as_ptr() as *const c_char);
+            let wk_prefs_cls = objc_getClass(b"WKPreferences\0".as_ptr() as *const c_char);
+
+            if !wk_prefs_cls.is_null()
+                && msg_responds(cfg, sel_responds, sel_prefs) != 0
+                && msg_responds(wk_prefs_cls, sel_responds, sel_features) != 0
+            {
+                let prefs = msg_obj(cfg, sel_prefs);
+                if !prefs.is_null() && msg_responds(prefs, sel_responds, sel_set_feat) != 0 {
+                    let feats = msg_obj(wk_prefs_cls, sel_features);
+                    if !feats.is_null()
+                        && msg_responds(feats, sel_responds, sel_count) != 0
+                        && msg_responds(feats, sel_responds, sel_obj_at) != 0
+                    {
+                        let n = msg_usize(feats, sel_count);
+                        for idx in 0..n {
+                            let feat = msg_obj_at(feats, sel_obj_at, idx);
+                            if feat.is_null() || msg_responds(feat, sel_responds, sel_key) == 0 {
+                                continue;
+                            }
+                            let key_ns = msg_obj(feat, sel_key);
+                            if key_ns.is_null() || msg_responds(key_ns, sel_responds, sel_utf8) == 0
+                            {
+                                continue;
+                            }
+                            let c_ptr = msg_cstr(key_ns, sel_utf8);
+                            if !c_ptr.is_null()
+                                && core::ffi::CStr::from_ptr(c_ptr).to_bytes()
+                                    == b"PreferPageRenderingUpdatesNear60FPSEnabled"
+                            {
+                                msg_set_feat(prefs, sel_set_feat, 0, feat);
+                            }
+                        }
+                    }
+                }
             }
         }
     });

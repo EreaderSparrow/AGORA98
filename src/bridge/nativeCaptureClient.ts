@@ -675,6 +675,51 @@ type CanvasCaptureTrackWithRequestFrame = MediaStreamTrack & {
   requestFrame?: () => void;
 };
 
+interface WebCodecsVideoFrameInit {
+  format: 'RGBA' | 'RGBX' | 'BGRA' | 'BGRX';
+  codedWidth: number;
+  codedHeight: number;
+  timestamp: number;
+}
+
+interface WebCodecsVideoFrame {
+  close(): void;
+}
+
+type WebCodecsVideoFrameCtor = new (
+  data: BufferSource | Uint8Array | Uint8ClampedArray,
+  init: WebCodecsVideoFrameInit,
+) => WebCodecsVideoFrame;
+
+type MediaStreamTrackGeneratorLike = MediaStreamTrack & {
+  writable: WritableStream<WebCodecsVideoFrame>;
+};
+
+type MediaStreamTrackGeneratorCtor = new (init: {
+  kind: 'video' | 'audio';
+}) => MediaStreamTrackGeneratorLike;
+
+function resolveWebCodecsTrackGenerator(): {
+  TrackGenerator: MediaStreamTrackGeneratorCtor;
+  VideoFrameCtor: WebCodecsVideoFrameCtor;
+} | null {
+  if (typeof globalThis === 'undefined') return null;
+  const g = globalThis as unknown as {
+    MediaStreamTrackGenerator?: MediaStreamTrackGeneratorCtor;
+    VideoFrame?: WebCodecsVideoFrameCtor;
+  };
+  if (typeof g.MediaStreamTrackGenerator === 'function' && typeof g.VideoFrame === 'function') {
+    return {
+      TrackGenerator: g.MediaStreamTrackGenerator,
+      VideoFrameCtor: g.VideoFrame,
+    };
+  }
+  return null;
+}
+
+export const NATIVE_FIRST_FRAME_HANDSHAKE_TIMEOUT_MS = 900;
+const NATIVE_FIRST_FRAME_HANDSHAKE_POLL_MS = 30;
+
 export type TaggedNativeMediaStream = MediaStream & {
   __nt98NativeCaptureClient?: NativeOsCaptureClient;
   __nt98SourceCanvas?: HTMLCanvasElement;
@@ -685,6 +730,12 @@ export class NativeOsCaptureClient {
   private opts: NativeOsCaptureStartOptions | null = null;
   private canvas: HTMLCanvasElement | null = null;
   private ctx2d: CanvasRenderingContext2D | null = null;
+  private trackGeneratorWriter: WritableStreamDefaultWriter<WebCodecsVideoFrame> | null = null;
+  private videoFrameCtor: WebCodecsVideoFrameCtor | null = null;
+  private lastVideoFrameTsUs = 0;
+  private frameWidth = 0;
+  private frameHeight = 0;
+  private fatalCaptureError: string | null = null;
   private reusedImageData: ImageData | null = null;
   private frameScratch: Uint8ClampedArray | null = null;
   private scratchAllocCount = 0;
@@ -715,6 +766,13 @@ export class NativeOsCaptureClient {
     return this.canvas;
   }
 
+  getFrameDimensions(): { width: number; height: number } {
+    return {
+      width: this.frameWidth || this.canvas?.width || this.sessionInfo?.actualWidth || 0,
+      height: this.frameHeight || this.canvas?.height || this.sessionInfo?.actualHeight || 0,
+    };
+  }
+
   getStream(): MediaStream | null {
     return this.stream;
   }
@@ -726,12 +784,13 @@ export class NativeOsCaptureClient {
   getTelemetry(): NativeOsCaptureTelemetry {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const staticMs = this.unchangedSinceMs !== null ? Math.max(0, Math.round(now - this.unchangedSinceMs)) : 0;
+    const dims = this.getFrameDimensions();
     return {
       active: this.active,
       sessionId: this.sessionInfo?.sessionId ?? null,
       backend: this.sessionInfo?.backend ?? 'idle',
-      width: this.canvas?.width ?? this.sessionInfo?.actualWidth ?? 0,
-      height: this.canvas?.height ?? this.sessionInfo?.actualHeight ?? 0,
+      width: dims.width,
+      height: dims.height,
       targetFps: this.opts?.fps ?? this.sessionInfo?.targetFps ?? 0,
       currentPollIntervalMs: this.currentPollIntervalMs,
       currentPollHz:
@@ -752,7 +811,12 @@ export class NativeOsCaptureClient {
       return null;
     }
     const wantVideo = opts.captureVideo !== false;
-    if (wantVideo && (typeof document === 'undefined' || typeof document.createElement !== 'function')) {
+    const webCodecs = wantVideo ? resolveWebCodecsTrackGenerator() : null;
+    if (
+      wantVideo &&
+      !webCodecs &&
+      (typeof document === 'undefined' || typeof document.createElement !== 'function')
+    ) {
       return null;
     }
 
@@ -847,47 +911,79 @@ export class NativeOsCaptureClient {
 
     const initW = Math.max(2, session.actualWidth || opts.width);
     const initH = Math.max(2, session.actualHeight || opts.height);
-
-    const canvas = document.createElement('canvas');
-    canvas.width = initW;
-    canvas.height = initH;
-    const ctx2d =
-      (canvas.getContext('2d', {
-        alpha: false,
-        desynchronized: true,
-      } as CanvasRenderingContext2DSettings) as CanvasRenderingContext2D | null) ??
-      canvas.getContext('2d', { alpha: false });
-
-    if (!ctx2d || typeof canvas.captureStream !== 'function') {
-      await ipcStopNativeCaptureSession(session.sessionId).catch(() => false);
-      return null;
-    }
-
-    // Demand-driven captureStream(0): ZERO redundant frames enter WebRTC while desktop/code is static!
-    // If a WebKit build lacks `requestFrame()` on both track and stream, fall back to paced `captureStream(targetFps)`.
     const targetCaptureFps = Math.max(1, session.targetFps || opts.fps);
-    let canvasStream: MediaStream;
-    try {
-      canvasStream = canvas.captureStream(0);
-    } catch {
-      canvasStream = canvas.captureStream(targetCaptureFps);
+
+    let canvas: HTMLCanvasElement | null = null;
+    let ctx2d: CanvasRenderingContext2D | null = null;
+    let canvasStream: (MediaStream & { requestFrame?: () => void }) | null = null;
+    let videoTrack: CanvasCaptureTrackWithRequestFrame | null = null;
+    let trackGeneratorWriter: WritableStreamDefaultWriter<WebCodecsVideoFrame> | null = null;
+    let videoFrameCtor: WebCodecsVideoFrameCtor | null = null;
+
+    // Fast Path (Chromium / Windows Edge WebView2): WebCodecs VideoFrame -> MediaStreamTrackGenerator
+    // Feeds RGBA frames straight into MediaFoundation NVENC/AMF/QSV hardware encoders with ZERO 2D canvas putImageData!
+    if (webCodecs) {
+      try {
+        const generator = new webCodecs.TrackGenerator({ kind: 'video' });
+        trackGeneratorWriter = generator.writable.getWriter();
+        videoFrameCtor = webCodecs.VideoFrameCtor;
+        videoTrack = generator as CanvasCaptureTrackWithRequestFrame;
+      } catch {
+        trackGeneratorWriter = null;
+        videoFrameCtor = null;
+        videoTrack = null;
+      }
     }
 
-    let videoTrack = (canvasStream.getVideoTracks?.()[0] ?? null) as CanvasCaptureTrackWithRequestFrame | null;
-    if (
-      videoTrack &&
-      typeof videoTrack.requestFrame !== 'function' &&
-      typeof (canvasStream as MediaStream & { requestFrame?: () => void }).requestFrame !== 'function'
-    ) {
-      try {
-        for (const tr of canvasStream.getTracks?.() ?? []) tr.stop();
-      } catch {
-        /* ignore */
-      }
-      canvasStream = canvas.captureStream(targetCaptureFps);
-      videoTrack = (canvasStream.getVideoTracks?.()[0] ?? null) as CanvasCaptureTrackWithRequestFrame | null;
-    }
+    // Fallback Path (WebKit / Firefox / Non-WebCodecs environments): Demand-driven 2D <canvas> captureStream(0)
     if (!videoTrack) {
+      if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+        await ipcStopNativeCaptureSession(session.sessionId).catch(() => false);
+        return null;
+      }
+      canvas = document.createElement('canvas');
+      canvas.width = initW;
+      canvas.height = initH;
+      ctx2d =
+        (canvas.getContext('2d', {
+          alpha: false,
+          desynchronized: true,
+        } as CanvasRenderingContext2DSettings) as CanvasRenderingContext2D | null) ??
+        canvas.getContext('2d', { alpha: false });
+
+      if (!ctx2d || typeof canvas.captureStream !== 'function') {
+        await ipcStopNativeCaptureSession(session.sessionId).catch(() => false);
+        return null;
+      }
+
+      let rawCanvasStream: MediaStream;
+      try {
+        rawCanvasStream = canvas.captureStream(0);
+      } catch {
+        rawCanvasStream = canvas.captureStream(targetCaptureFps);
+      }
+
+      videoTrack = (rawCanvasStream.getVideoTracks?.()[0] ?? null) as CanvasCaptureTrackWithRequestFrame | null;
+      if (
+        videoTrack &&
+        typeof videoTrack.requestFrame !== 'function' &&
+        typeof (rawCanvasStream as MediaStream & { requestFrame?: () => void }).requestFrame !== 'function'
+      ) {
+        try {
+          for (const tr of rawCanvasStream.getTracks?.() ?? []) tr.stop();
+        } catch {
+          /* ignore */
+        }
+        rawCanvasStream = canvas.captureStream(targetCaptureFps);
+        videoTrack = (rawCanvasStream.getVideoTracks?.()[0] ?? null) as CanvasCaptureTrackWithRequestFrame | null;
+      }
+      canvasStream = rawCanvasStream as MediaStream & { requestFrame?: () => void };
+    }
+
+    if (!videoTrack) {
+      if (trackGeneratorWriter) {
+        await trackGeneratorWriter.close().catch(() => undefined);
+      }
       await ipcStopNativeCaptureSession(session.sessionId).catch(() => false);
       return null;
     }
@@ -910,22 +1006,39 @@ export class NativeOsCaptureClient {
       outStream = new MediaStream(
         audioPipeline?.track ? [videoTrack, audioPipeline.track] : [videoTrack],
       ) as TaggedNativeMediaStream;
-    } else {
+    } else if (canvasStream) {
       outStream = canvasStream as TaggedNativeMediaStream;
       if (audioPipeline?.track && typeof outStream.addTrack === 'function') {
         outStream.addTrack(audioPipeline.track);
       }
+    } else {
+      outStream = {
+        id: `nt98-webcodecs-${session.sessionId}`,
+        getTracks: () => (audioPipeline?.track ? [videoTrack!, audioPipeline.track] : [videoTrack!]),
+        getVideoTracks: () => [videoTrack!],
+        getAudioTracks: () => (audioPipeline?.track ? [audioPipeline.track] : []),
+      } as unknown as TaggedNativeMediaStream;
     }
     outStream.__nt98NativeCaptureClient = this;
-    outStream.__nt98SourceCanvas = canvas;
+    if (canvas) {
+      outStream.__nt98SourceCanvas = canvas;
+    }
 
     this.opts = { ...opts, targetId: resolvedTargetId, audioTargetPid: inferredAudioPid };
     this.sessionInfo = session;
     this.canvas = canvas;
     this.ctx2d = ctx2d;
-    this.ensureScratchImageData(initW, initH);
+    this.trackGeneratorWriter = trackGeneratorWriter;
+    this.videoFrameCtor = videoFrameCtor;
+    this.lastVideoFrameTsUs = 0;
+    this.frameWidth = initW;
+    this.frameHeight = initH;
+    this.fatalCaptureError = null;
+    if (canvas && ctx2d) {
+      this.ensureScratchImageData(initW, initH);
+    }
     this.stream = outStream;
-    this.canvasStream = canvasStream as MediaStream & { requestFrame?: () => void };
+    this.canvasStream = canvasStream;
     this.videoTrack = videoTrack;
     this.audioPipeline = audioPipeline;
     this.stopped = false;
@@ -947,26 +1060,52 @@ export class NativeOsCaptureClient {
       }
     };
 
-    // Prime first packet immediately so the first frame paints with zero startup lag
-    await this.pollOnce();
-    if (!this.stopped) {
-      this.scheduleNextPoll(this.currentPollIntervalMs);
-      if (this.audioPipeline) {
-        this.scheduleNextAudioPoll(NATIVE_AUDIO_PUMP_INTERVAL_MS);
+    // Fail-Fast First-Frame Verification Handshake (<= 900ms, polling every 30ms):
+    // NEVER return a dead 0-frame stream! Verify at least 1 real `status === 'frame'` (`frameSeq >= 1`)
+    // arrives from Rust within 900ms; otherwise immediately stop & throw so `ScreenShareEngine.start()`
+    // falls back automatically to zero-copy `navigator.mediaDevices.getDisplayMedia(...)`.
+    const nowClock = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    const verifyDeadline = nowClock() + NATIVE_FIRST_FRAME_HANDSHAKE_TIMEOUT_MS;
+    while (!this.stopped && this.fatalCaptureError === null && this.lastFrameSeq < 1) {
+      await this.pollOnce();
+      if (this.lastFrameSeq >= 1 && this.framesRendered >= 1) {
+        break;
       }
+      if (this.stopped || this.fatalCaptureError !== null || nowClock() >= verifyDeadline) {
+        break;
+      }
+      await new Promise<void>((resolve) => {
+        const t = globalThis.setTimeout(resolve, NATIVE_FIRST_FRAME_HANDSHAKE_POLL_MS);
+        (t as unknown as { unref?: () => void })?.unref?.();
+      });
     }
 
+    if (this.stopped || this.fatalCaptureError !== null || this.lastFrameSeq < 1 || this.framesRendered < 1) {
+      const errMsg =
+        this.fatalCaptureError ||
+        `Native OS capture produced 0 frames within ${NATIVE_FIRST_FRAME_HANDSHAKE_TIMEOUT_MS}ms (${session.backend})`;
+      await this.stop();
+      throw new Error(errMsg);
+    }
+
+    this.scheduleNextPoll(0);
+    if (this.audioPipeline) {
+      this.scheduleNextAudioPoll(NATIVE_AUDIO_PUMP_INTERVAL_MS);
+    }
+
+    const dims = this.getFrameDimensions();
     const hasAudioTrack = Boolean(audioPipeline?.track);
     const targetLabel = selectedDescriptor?.title ? ` [${selectedDescriptor.title}]` : '';
+    const transportTag = trackGeneratorWriter ? 'WebCodecs TrackGenerator' : 'Zero-Waste Tile-Delta';
     const note =
       session.note ||
-      `Native ${session.backend}${targetLabel} ${this.canvas.width}x${this.canvas.height} @ ${opts.fps} fps${hasAudioTrack ? ' + Isolated Stereo Audio' : ''} (Zero-Waste Tile-Delta)`;
+      `Native ${session.backend}${targetLabel} ${dims.width}x${dims.height} @ ${opts.fps} fps${hasAudioTrack ? ' + Isolated Stereo Audio' : ''} (${transportTag})`;
 
     return {
       stream: outStream,
       session,
-      width: this.canvas.width,
-      height: this.canvas.height,
+      width: dims.width,
+      height: dims.height,
       hasAudioTrack,
       note,
     };
@@ -1197,13 +1336,29 @@ export class NativeOsCaptureClient {
     }
   }
 
+  private computeExactTargetIntervalMs(): number {
+    const fps = Math.max(1, Math.min(360, this.opts?.fps ?? this.sessionInfo?.targetFps ?? 60));
+    return 1000 / fps;
+  }
+
   private async tickLoop(): Promise<void> {
     if (this.stopped) return;
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     await this.pollOnce();
     if (this.stopped) return;
     const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
-    const nextDelay = Math.max(1, this.currentPollIntervalMs - Math.round(elapsed));
+
+    // When binary Rust frame polling is active during motion, Rust's `cvar.wait_for(18ms)` paces and wakes
+    // on the exact microsecond the producer finishes the next frame; schedule with 0..1ms slack when a frame
+    // period already elapsed so 60Hz and 120Hz games/scrolling stream at full locked refresh rate!
+    let nextDelay: number;
+    if (this.binaryFrameSupported === true && this.unchangedSinceMs === null) {
+      const targetIntervalMs = this.computeExactTargetIntervalMs();
+      const leadMarginMs = targetIntervalMs <= 20 ? 2 : 4;
+      nextDelay = Math.max(0, Math.floor(targetIntervalMs - elapsed - leadMarginMs));
+    } else {
+      nextDelay = Math.max(1, Math.round(this.currentPollIntervalMs - elapsed));
+    }
     this.scheduleNextPoll(nextDelay);
   }
 
@@ -1232,7 +1387,17 @@ export class NativeOsCaptureClient {
 
   private async ingestBinaryFramePacket(pkt: NativeBinaryFramePacket): Promise<void> {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (pkt.status === 'error') {
+      this.fatalCaptureError = pkt.error || 'Native OS capture failed';
+      if (this.lastFrameSeq >= 1) {
+        const endedCb = this.opts?.onEnded;
+        await this.stop();
+        endedCb?.();
+      }
+      return;
+    }
     if (pkt.status === 'stopped') {
+      this.fatalCaptureError = 'Native OS capture session stopped';
       const endedCb = this.opts?.onEnded;
       await this.stop();
       endedCb?.();
@@ -1255,9 +1420,10 @@ export class NativeOsCaptureClient {
       this.lastDirtyRatioBp = dirtyBp;
       this.unchangedSinceMs = null;
       this.currentPollIntervalMs = motionInterval;
-      const fw = pkt.width > 0 ? pkt.width : (this.canvas?.width ?? this.sessionInfo?.actualWidth ?? 1920);
-      const fh = pkt.height > 0 ? pkt.height : (this.canvas?.height ?? this.sessionInfo?.actualHeight ?? 1080);
-      this.renderDirtyBinaryRgbaFrame(pkt.rgbaBytes, fw, fh, now, dirtyBp);
+      const curDims = this.getFrameDimensions();
+      const fw = pkt.width > 0 ? pkt.width : (curDims.width || 1920);
+      const fh = pkt.height > 0 ? pkt.height : (curDims.height || 1080);
+      await this.renderDirtyBinaryRgbaFrame(pkt.rgbaBytes, fw, fh, now, dirtyBp);
     } else {
       this.lastDirtyRatioBp = 0;
       if (this.unchangedSinceMs === null) {
@@ -1271,6 +1437,7 @@ export class NativeOsCaptureClient {
       }
     }
 
+    const dims = this.getFrameDimensions();
     const staticDurationMs =
       this.unchangedSinceMs !== null ? Math.max(0, Math.round(now - this.unchangedSinceMs)) : 0;
     const sample: NativeCaptureActivitySample = {
@@ -1279,8 +1446,8 @@ export class NativeOsCaptureClient {
       frameSeq: this.lastFrameSeq,
       status: pkt.status,
       dirtyRatioBp: this.lastDirtyRatioBp,
-      width: this.canvas?.width ?? 0,
-      height: this.canvas?.height ?? 0,
+      width: dims.width,
+      height: dims.height,
       pollIntervalMs: this.currentPollIntervalMs,
       staticDurationMs,
       skippedStaticFrames: this.skippedStaticFrames,
@@ -1291,13 +1458,89 @@ export class NativeOsCaptureClient {
     emitCaptureActivity(sample);
   }
 
-  private renderDirtyBinaryRgbaFrame(
+  private async writeRgbaToWebCodecsTrack(
+    rgbaBytes: Uint8Array | Uint8ClampedArray,
+    width: number,
+    height: number,
+    tsMs: number,
+  ): Promise<boolean> {
+    if (!this.trackGeneratorWriter || !this.videoFrameCtor) return false;
+    const expectedBytes = width * height * 4;
+    let sourceBuf: Uint8Array;
+    if (rgbaBytes.byteLength >= expectedBytes) {
+      sourceBuf =
+        rgbaBytes instanceof Uint8Array
+          ? rgbaBytes.byteLength === expectedBytes
+            ? rgbaBytes
+            : rgbaBytes.subarray(0, expectedBytes)
+          : new Uint8Array(rgbaBytes.buffer, rgbaBytes.byteOffset, expectedBytes);
+    } else {
+      const img = this.ensureScratchImageData(width, height);
+      if (!img || !this.frameScratch) return false;
+      this.frameScratch.set(rgbaBytes, 0);
+      for (let i = Math.max(3, rgbaBytes.byteLength); i < expectedBytes; i += 4) {
+        this.frameScratch[i] = 255;
+      }
+      sourceBuf = new Uint8Array(
+        this.frameScratch.buffer,
+        this.frameScratch.byteOffset,
+        expectedBytes,
+      );
+    }
+
+    const tsUs = Math.max(this.lastVideoFrameTsUs + 1, Math.round(tsMs * 1000));
+    this.lastVideoFrameTsUs = tsUs;
+
+    let vf: WebCodecsVideoFrame;
+    try {
+      vf = new this.videoFrameCtor(sourceBuf, {
+        format: 'RGBA',
+        codedWidth: width,
+        codedHeight: height,
+        timestamp: tsUs,
+      });
+    } catch {
+      return false;
+    }
+
+    try {
+      await this.trackGeneratorWriter.write(vf);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      try {
+        vf.close();
+      } catch {
+        /* already closed */
+      }
+    }
+  }
+
+  private async renderDirtyBinaryRgbaFrame(
     rgbaBytes: Uint8Array,
     width: number,
     height: number,
     tsMs: number,
     dirtyRatioBp: number,
-  ): void {
+  ): Promise<void> {
+    this.frameWidth = width;
+    this.frameHeight = height;
+
+    if (this.trackGeneratorWriter && this.videoFrameCtor) {
+      const wrote = await this.writeRgbaToWebCodecsTrack(rgbaBytes, width, height, tsMs);
+      if (!wrote) return;
+      this.framesRendered += 1;
+      this.opts?.onFrame?.({
+        index: this.framesRendered,
+        width,
+        height,
+        tsMs,
+        dirtyRatioBp,
+      });
+      return;
+    }
+
     if (!this.ctx2d || !this.canvas) return;
     const imgData = this.ensureScratchImageData(width, height);
     if (!imgData || !this.frameScratch) return;
@@ -1333,7 +1576,18 @@ export class NativeOsCaptureClient {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const status = String(pkt.status ?? 'unchanged').toLowerCase();
 
+    if (status === 'error') {
+      this.fatalCaptureError = 'Native OS capture packet error';
+      if (this.lastFrameSeq >= 1) {
+        const endedCb = this.opts?.onEnded;
+        await this.stop();
+        endedCb?.();
+      }
+      return;
+    }
+
     if (status === 'stopped' || status === 'ended' || status === 'closed') {
+      this.fatalCaptureError = `Native OS capture ${status}`;
       const endedCb = this.opts?.onEnded;
       await this.stop();
       endedCb?.();
@@ -1363,8 +1617,9 @@ export class NativeOsCaptureClient {
       // Instant snap-back to full motion FPS interval on the very first dirty frame!
       this.currentPollIntervalMs = motionInterval;
 
-      const fw = pkt.width > 0 ? pkt.width : (this.canvas?.width ?? this.sessionInfo?.actualWidth ?? 1920);
-      const fh = pkt.height > 0 ? pkt.height : (this.canvas?.height ?? this.sessionInfo?.actualHeight ?? 1080);
+      const curDims = this.getFrameDimensions();
+      const fw = pkt.width > 0 ? pkt.width : (curDims.width || 1920);
+      const fh = pkt.height > 0 ? pkt.height : (curDims.height || 1080);
 
       await this.renderDirtyFrameZeroAlloc(pkt.frameBase64, pkt.format, fw, fh, now, dirtyBp);
     } else {
@@ -1387,6 +1642,7 @@ export class NativeOsCaptureClient {
       }
     }
 
+    const dims = this.getFrameDimensions();
     const staticDurationMs =
       this.unchangedSinceMs !== null ? Math.max(0, Math.round(now - this.unchangedSinceMs)) : 0;
     const sample: NativeCaptureActivitySample = {
@@ -1395,8 +1651,8 @@ export class NativeOsCaptureClient {
       frameSeq: this.lastFrameSeq,
       status,
       dirtyRatioBp: this.lastDirtyRatioBp,
-      width: this.canvas?.width ?? 0,
-      height: this.canvas?.height ?? 0,
+      width: dims.width,
+      height: dims.height,
       pollIntervalMs: this.currentPollIntervalMs,
       staticDurationMs,
       skippedStaticFrames: this.skippedStaticFrames,
@@ -1415,8 +1671,37 @@ export class NativeOsCaptureClient {
     tsMs: number,
     dirtyRatioBp: number,
   ): Promise<void> {
-    if (!this.ctx2d || !this.canvas) return;
+    this.frameWidth = width;
+    this.frameHeight = height;
     const fmt = (format || 'rgba8').toLowerCase();
+
+    if (this.trackGeneratorWriter && this.videoFrameCtor && (fmt === 'rgba8' || fmt === 'bgra8')) {
+      const imgData = this.ensureScratchImageData(width, height);
+      if (!imgData || !this.frameScratch) return;
+      const expectedBytes = width * height * 4;
+      const decodedBytes = decodeBase64IntoScratch(frameBase64, this.frameScratch);
+      if (decodedBytes < expectedBytes) {
+        for (let i = Math.max(3, decodedBytes); i < expectedBytes; i += 4) {
+          this.frameScratch[i] = 255;
+        }
+      }
+      if (fmt === 'bgra8') {
+        swizzleBgraToRgbaInPlace(this.frameScratch, decodedBytes);
+      }
+      const wrote = await this.writeRgbaToWebCodecsTrack(this.frameScratch, width, height, tsMs);
+      if (!wrote) return;
+      this.framesRendered += 1;
+      this.opts?.onFrame?.({
+        index: this.framesRendered,
+        width,
+        height,
+        tsMs,
+        dirtyRatioBp,
+      });
+      return;
+    }
+
+    if (!this.ctx2d || !this.canvas) return;
 
     if (fmt === 'rgba8' || fmt === 'bgra8') {
       const imgData = this.ensureScratchImageData(width, height);
@@ -1497,6 +1782,18 @@ export class NativeOsCaptureClient {
       this.audioPipeline = null;
     }
 
+    if (this.trackGeneratorWriter) {
+      const writer = this.trackGeneratorWriter;
+      this.trackGeneratorWriter = null;
+      try {
+        await writer.close().catch(() => undefined);
+      } catch {
+        /* ignore */
+      }
+    }
+    this.videoFrameCtor = null;
+    this.lastVideoFrameTsUs = 0;
+
     if (this.stream) {
       delete this.stream.__nt98NativeCaptureClient;
       delete this.stream.__nt98SourceCanvas;
@@ -1543,6 +1840,8 @@ export class NativeOsCaptureClient {
     this.ctx2d = null;
     this.reusedImageData = null;
     this.frameScratch = null;
+    this.frameWidth = 0;
+    this.frameHeight = 0;
 
     if (prevSessionId) {
       logCallTelemetry('stream', 'native_capture_stop', { sessionId: prevSessionId });

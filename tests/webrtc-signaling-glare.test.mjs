@@ -1457,9 +1457,9 @@ describe('Zero-Dep Node 25 WebRTC Signaling, Glare, Renegotiation, Pairwise DM/C
       'pendingNegotiation drained and delivered both camera + 1440p60 detail screen share',
     );
 
-    // Verify screen share locks crisp detail contentHint and maintain-resolution (zero resolution downgrading!)
+    // Verify >=60fps screen share uses contentHint="motion" (fluid Rocket-League/scrolling pacing without kScreensharing FrameDropper bursts) & maintain-resolution
     const screenTrack = detailScreen.getVideoTracks()[0];
-    assert.equal(screenTrack.contentHint, 'detail', 'screen share track must use contentHint="detail" for crisp desktop & low idle bitrate');
+    assert.equal(screenTrack.contentHint, 'motion', '>=60fps screen share track must use contentHint="motion" for fluid motion without burst frame drops');
     const screenSenderEntry = aliceSession.localSenders.get('screen');
     assert.ok(screenSenderEntry, 'Screen sender entry must be registered');
     const screenParams = screenSenderEntry.senders[0].getParameters();

@@ -1849,7 +1849,8 @@ pub mod live_capture {
         let color_space = unsafe { CGColorSpaceCreateDeviceRGB() };
         if !color_space.is_null() {
             let needed = dst_w * dst_h * 4;
-            out_rgba.resize(needed, 255);
+            out_rgba.clear();
+            out_rgba.resize(needed, 0);
             // kCGImageAlphaNoneSkipLast (5) | kCGBitmapByteOrder32Big (0x4000) = 0x4005 (RGBX in memory)
             // Fallback: kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (0x4000) = 0x4001 (RGBA in memory)
             let mut ctx = unsafe {
@@ -2029,10 +2030,36 @@ pub mod live_capture {
             .iter()
             .find(|t| t.id == req.target_id)
             .or_else(|| targets.iter().find(|t| t.kind == "display"));
-        let (native_width, native_height, window_pid) = match matched {
-            Some(t) => (t.width, t.height, t.pid),
-            None => (1920, 1080, None),
+        let (native_width, native_height, window_pid, probe_target_id) = match matched {
+            Some(t) => (t.width, t.height, t.pid, t.id.clone()),
+            None => (1920, 1080, None, req.target_id.clone()),
         };
+
+        // Fail-fast real pixel probe: on macOS 15+ (Sequoia / macOS 26+), CGDisplayCreateImage and
+        // CGWindowListCreateImage are obsoleted and return NULL or blank all-zero buffers. Verify a real
+        // 64x36 frame succeeds before spawning any background worker so NT98 immediately uses the
+        // Apple ScreenCaptureKit -> IOSurface -> VideoToolbox zero-copy path instead of emitting 0 fps.
+        let mut probe_rgba = Vec::with_capacity(64 * 36 * 4);
+        let probe_ok = match capture_macos_target_rgba_scaled(
+            &probe_target_id,
+            Some((64, 36)),
+            false,
+            true,
+            &mut probe_rgba,
+        ) {
+            Ok((pw, ph)) if pw > 0 && ph > 0 && probe_rgba.len() >= (pw as usize) * (ph as usize) * 4 => {
+                probe_rgba
+                    .chunks_exact(4)
+                    .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+            }
+            _ => false,
+        };
+        if !probe_ok {
+            return Err(
+                "macOS CoreGraphics capture unavailable on this macOS version; using ScreenCaptureKit zero-copy path"
+                    .to_string(),
+            );
+        }
 
         let mut audio_active = false;
         let mut audio_tap = None;

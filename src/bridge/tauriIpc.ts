@@ -1737,7 +1737,7 @@ export async function ipcStartNativeCaptureSession(
 }
 
 export interface NativeBinaryFramePacket {
-  status: 'stopped' | 'pending_permission' | 'unchanged' | 'frame';
+  status: 'stopped' | 'pending_permission' | 'unchanged' | 'frame' | 'error';
   frameSeq: number;
   width: number;
   height: number;
@@ -1745,6 +1745,7 @@ export interface NativeBinaryFramePacket {
   skippedStaticFrames: number;
   captureCpuUs: number;
   rgbaBytes: Uint8Array | null;
+  error?: string;
 }
 
 export interface NativeBinaryAudioPacket {
@@ -1813,8 +1814,22 @@ export async function ipcPollNativeCaptureFrameBin(
       captureCpuUs,
       rgbaBytes,
     };
-  } catch {
-    return null;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    if (/unknown command|command .* not found|Tauri invoke runtime unavailable/i.test(msg)) {
+      return null;
+    }
+    return {
+      status: 'error',
+      frameSeq: 0,
+      width: 0,
+      height: 0,
+      dirtyRatioBp: 0,
+      skippedStaticFrames: 0,
+      captureCpuUs: 0,
+      rgbaBytes: null,
+      error: msg || 'Native binary capture frame poll failed',
+    };
   }
 }
 
@@ -1914,8 +1929,24 @@ export async function ipcPollNativeCapturePacket(
         lastFrameSeq: safeSeq,
       });
       return normalizeCapturePacket(raw);
-    } catch {
-      return null;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      if (/unknown command|command .* not found|Tauri invoke runtime unavailable/i.test(msg)) {
+        return null;
+      }
+      return {
+        status: 'error',
+        frameSeq: 0,
+        width: 0,
+        height: 0,
+        format: 'rgba8',
+        dirtyRatioBp: 0,
+        frameBase64: null,
+        audioPcmS16LeBase64: null,
+        audioFrames: 0,
+        skippedStaticFrames: 0,
+        captureCpuUs: 0,
+      };
     }
   }
   return null;

@@ -236,6 +236,9 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
   const [autoplayForcedMute, setAutoplayForcedMute] = createSignal(false);
   const [audioTrackCount, setAudioTrackCount] = createSignal(0);
   let pureVideoCache: { raw: MediaStream; videoKey: string; pureVideo: MediaStream } | null = null;
+  const playInFlightElements = new WeakSet<HTMLVideoElement>();
+  let playPromiseInFlight = false;
+  let playGeneration = 0;
   let playRetryAttempt = 0;
   let playRetryTimer: ReturnType<typeof setTimeout> | null = null;
   const PLAY_RETRY_BACKOFF_MS = [60, 180, 400, 900] as const;
@@ -285,11 +288,11 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
 
   const schedulePlayRetry = (reason: string) => {
     const el = videoEl();
-    if (!el || !el.srcObject || el.paused === false) return;
+    if (!el || !el.srcObject || !el.paused) return;
+    if (playPromiseInFlight || playInFlightElements.has(el) || playRetryTimer !== null) return;
     if (playRetryAttempt >= PLAY_RETRY_BACKOFF_MS.length) return;
     const delayMs = PLAY_RETRY_BACKOFF_MS[playRetryAttempt];
     playRetryAttempt += 1;
-    clearPlayRetryTimer();
     logCallTelemetry('popout', 'popout_play_retry', {
       attempt: playRetryAttempt,
       delayMs,
@@ -329,9 +332,13 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
       }
       return;
     }
-    if (el.paused === false) {
-      playRetryAttempt = 0;
-      clearPlayRetryTimer();
+    // Guard concurrent `onLoadedMetadata` / `onCanPlay` / `loadeddata` / `createEffect` calls:
+    // overlapping `el.play()` calls self-cancel in WebKit/WKWebView with AbortError!
+    if (playPromiseInFlight || playInFlightElements.has(el) || !el.paused) {
+      if (!el.paused) {
+        playRetryAttempt = 0;
+        clearPlayRetryTimer();
+      }
       return;
     }
     // Ensure muted HTML attribute + properties are synchronously applied before play()
@@ -340,13 +347,21 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
       el.muted = true;
       el.setAttribute('muted', '');
     }
-    void el.play().then(
-      () => {
-        playRetryAttempt = 0;
-        clearPlayRetryTimer();
-        reportIntrinsicSize();
-      },
-      (err) => {
+
+    const gen = playGeneration;
+    playPromiseInFlight = true;
+    playInFlightElements.add(el);
+
+    let initialPlayReq: Promise<void>;
+    try {
+      initialPlayReq = Promise.resolve(el.play());
+    } catch (syncErr) {
+      initialPlayReq = Promise.reject(syncErr);
+    }
+
+    void initialPlayReq
+      .catch((err) => {
+        if (gen !== playGeneration || !el.paused) return;
         // NEVER return early just because `el.muted === true`: retry with fast backoff
         // so WKWebView / WebView2 transient autoplay / HAVE_NOTHING races recover in <200ms!
         if (!el.muted) {
@@ -356,21 +371,28 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
           if (!effectiveMuted()) {
             setAutoplayForcedMute(true);
           }
-          void el.play().then(
-            () => {
-              playRetryAttempt = 0;
-              clearPlayRetryTimer();
-              reportIntrinsicSize();
-            },
-            (err2) => {
-              schedulePlayRetry(err2 instanceof Error ? err2.message : String(err2 ?? 'play_rejected'));
-            },
-          );
-          return;
+          return el.play();
         }
-        schedulePlayRetry(err instanceof Error ? err.message : String(err ?? 'play_rejected'));
-      },
-    );
+        throw err;
+      })
+      .then(
+        () => {
+          if (gen !== playGeneration) return;
+          playRetryAttempt = 0;
+          clearPlayRetryTimer();
+          reportIntrinsicSize();
+        },
+        (err) => {
+          if (gen !== playGeneration || !el.paused) return;
+          schedulePlayRetry(err instanceof Error ? err.message : String(err ?? 'play_rejected'));
+        },
+      )
+      .finally(() => {
+        playInFlightElements.delete(el);
+        if (gen === playGeneration) {
+          playPromiseInFlight = false;
+        }
+      });
   };
 
   // 1. Dedicated srcObject binding effect — isolated from `deviceState()` so volume/mic updates never re-bind!
@@ -469,6 +491,9 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
         el.setAttribute('muted', '');
       }
       if (el.srcObject !== target) {
+        playGeneration += 1;
+        playPromiseInFlight = false;
+        playInFlightElements.delete(el);
         playRetryAttempt = 0;
         clearPlayRetryTimer();
         el.srcObject = target;
@@ -543,6 +568,9 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
       const hasLiveVideo = (raw.getVideoTracks?.() ?? []).some((t) => t.readyState === 'live');
       if (hasLiveVideo && curEl.videoWidth === 0) {
         const activeBound = curEl.srcObject;
+        playGeneration += 1;
+        playPromiseInFlight = false;
+        playInFlightElements.delete(curEl);
         curEl.srcObject = null;
         const rebind = () => {
           if (videoEl() === curEl && curEl.isConnected !== false) {

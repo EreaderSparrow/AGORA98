@@ -1,6 +1,6 @@
 {
   "name": "nt98-console",
-  "version": "0.5.7",
+  "version": "0.5.8",
   "private": true,
   "description": "NT98 — Zero-Trust E2EE Retro Console (Windows 98 Pitch-Black Edition) built on Tauri v2 + SolidJS + TypeScript",
   "type": "module",
@@ -24,6 +24,7 @@
     "test:e2e": "node --test tests/live-e2e-relay.test.mjs",
     "test:qa": "node scripts/nt98-virtual-qa-system.mjs",
     "test:qa:fast": "node scripts/nt98-virtual-qa-system.mjs --fast",
+    "test:xengine": "node scripts/verify-cross-engine-streaming-protocol.mjs",
     "bench": "node benchmarks/nt98-bench.mjs"
   },
   "dependencies": {

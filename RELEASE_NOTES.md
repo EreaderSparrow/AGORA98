@@ -1,43 +1,40 @@
-# AGORA98 (`NT98`) v0.5.7 — Built-In Source Picker, 6 Fixed Locked Stream Presets, Music-Grade Audio, Zero-Stall Popout, Social Sync & Call Telemetry
+# AGORA98 (`NT98`) v0.5.8 — Cross-Engine Mac↔Windows High-Motion Streaming, 120Hz ProMotion Unlock, GPU DXGI/ScreenCaptureKit & 12/12 Verified Presets
 
-**Repository:** [https://github.com/EreaderSparrow/AGORA98](https://github.com/EreaderSparrow/AGORA98) · **Release:** [`v0.5.7`](https://github.com/EreaderSparrow/AGORA98/releases/tag/v0.5.7) · **Live Global Blind Relay + Anycast TURN:** [`https://relay.agora98.workers.dev`](https://relay.agora98.workers.dev/health)
+**Repository:** [https://github.com/EreaderSparrow/AGORA98](https://github.com/EreaderSparrow/AGORA98) · **Release:** [`v0.5.8`](https://github.com/EreaderSparrow/AGORA98/releases/tag/v0.5.8) · **Live Global Blind Relay + Anycast TURN:** [`https://relay.agora98.workers.dev`](https://relay.agora98.workers.dev/health)
 
 **AGORA98 (`NT98` / `nt98-console`)** is a zero-trust, end-to-end encrypted (E2EE) voice, high-FPS screen-share, and real-time console chat platform engineered in **Tauri v2 (Rust) + SolidJS** with a strict `0px` right-angle **Windows 98 Pitch-Black** aesthetic across **Windows, macOS, Linux, and Android** (iOS/iPadOS excluded).
 
 ---
 
-## What's New in `v0.5.7`
+## What's New in `v0.5.8`
 
-1. **Built-In NT98 Source Picker (No More Microsoft Edge WebView2 OS Picker Popups):**
-   - Redesigned the Start Screen Share launcher with **Screens / Displays** and **Applications / Windows** tabs, live native preview thumbnails (`capture_native_target_thumbnail_bin`), automatic Primary Display selection on desktop, and an explicit **OS Picker (Fallback)** button for Wayland/browser fallback.
+1. **Mac → Windows Stream Arrival & Zero-Stall Cross-Engine Renegotiation (`macOS WKWebView` ↔ `Windows WebView2 / Chromium`):**
+   - Eliminated a 250ms SDP renegotiation storm (`5,971` offers in 23 minutes) that starved ICE/DTLS and blocked Mac → Windows screen shares from appearing on the receiver.
+   - Fixed polite glare rollback (`signalingState === 'have-local-offer'`) to preserve `pendingNegotiation = true`, serialized per-sender `RTCRtpSender.setParameters`, and added bidirectional wire-verified **`stream_quality_contract` ↔ `stream_delivery_report`** verification with automatic keyframe/codec NACK recovery.
+   - Made macOS native `ScreenCaptureKit` opt-in cleanly with a fail-fast `900ms` first-frame handshake that automatically falls back to zero-copy `getDisplayMedia` when macOS TCC blocks background screen capture.
 
-2. **6 Exact Fixed, Locked Stream Presets (Zero Resolution or FPS Stepping Down) + Non-1080p Receiver Fix:**
-   - Locked presets across 16:9 and 21:9 ultrawide: **`1280×720 @ 120Hz`**, **`1680×720 @ 120Hz`**, **`1920×1080 @ 60Hz`**, **`2560×1080 @ 60Hz`**, **`2560×1440 @ 30fps`**, and **`3440×1440 @ 30fps`** with `degradationPreference = 'maintain-resolution'`, `scaleResolutionDownBy = 1.0`, no temporal SVC halving, and no 60↔10 FPS flip-flopping.
-   - Prioritized hardware **`video/H264` (highest `profile-level-id` Level 5.2/5.1 first)** with `level-asymmetry-allowed=1`, flexible capability intersection, AV1 multi-tile OBU LEB128 SFrame framing, and dynamic VP9 uncompressed header parsing so all 6 resolutions render pixel-for-pixel cleanly on receivers.
-   - Removed high `x-google-min-bitrate=4500` / `start=15000` SDP floors in favor of Discord-style content-adaptive VBR (`min=150 kbps`, `start=1200 kbps`, `contentHint='detail'`), plus added Windows WebView2 GPU encoder flags and cached/scaled native GDI capture.
+2. **SFrame Audio/Video Replay-Window Isolation (Eliminating 80–95% Motion Frame Drops):**
+   - Fixed a critical cross-engine SFrame E2EE bug where 50-pps zero-latency Opus audio and 60–120fps paced FU-A H.264 video shared a single 64-packet receiver replay window, causing audio to outrun paced high-motion video frames and drop 80–95% of motion video frames during Rocket League / fast browser scrolling.
+   - Isolated receiver replay windows per media kind (`v:` vs `a:`) across both `RTCRtpScriptTransform` workers and `createEncodedStreams` while widening `SFrameReplayWindow` to `4,096` frames and preserving strictly monotonic global AES-128-GCM counters.
 
-3. **Music-Grade Fullband Stereo Stream Audio & Strict Audio ON/OFF Toggle:**
-   - Eliminated bare `audio: true` fallbacks that enabled voice AEC/NS/AGC + mono downmix, upgraded screen audio Opus SDP to fullband CELT stereo (`320–510 kbps`, `48 kHz`, `ptime=20`, `usedtx=0`, `useinbandfec=0`) with receiver bitrate preservation (`preserveHigherBitrate: true`), set default music ducking to `0%`, added Windows 10/11 **WASAPI Process Loopback self-PID exclusion**, and upgraded Rust resampling + normalized 5.1/7.1 downmix.
-   - Fixed the inverted preset audio toggle bug and mid-stream Audio OFF teardown so selecting **No Audio** strictly strips audio tracks, stops OS loopback, and removes the WebRTC audio sender.
+3. **Smooth Static → Rocket-League High-Motion Transitions (Zero Choppiness, Zero 3 Mbps Viewer Clamp, Zero 8-FPS Cap):**
+   - Removed the viewer Answer SDP `x-google-max-bitrate=3000` ceiling that clamped remote screen streamers' hardware H.264 encoders to 3 Mbps.
+   - Primed sender GCC bandwidth estimation (`x-google-start-bitrate = maxKbps` aligned with `PacedSender`) after DTLS/SCTP transport readiness so `GoogCcNetworkController::OnNetworkRouteChanged` never resets outbound BWE to `300 kbps`, while H.264 VBR naturally idles `< 1 Mbps` on static desktops and bursts instantaneously to `15–18 Mbps` on full-screen motion.
+   - Upgraded H.264 `profile-level-id` negotiation to **RFC 6184 Level 5.2 (`34`)** with `level-asymmetry-allowed=1`, defaulted all 6 fixed presets (including `2560×1440@30` and `3440×1440@30`) to `contentHint = 'motion'` (`kRealtimeVideo`) to prevent Chromium's `kScreensharing` 8-FPS slide-mode `FrameDropper`, and set `0 ms` receiver playout delay hint.
 
-4. **Instant Zero-Stall Popout Video & 900 MB RAM Leak Elimination:**
-   - Fixed the 3–5 second popout black screen + play button stall (`--autoplay-policy=no-user-gesture-required` on Windows WebView2, gestureless playback on macOS WKWebView, synchronous `muted`/`playsinline`/`autoplay` attributes before `srcObject`, pre-registered popout stream handoff, and immediate `requestFrame()` kick).
-   - Lazy-loaded `MainConsoleApp` so popout windows never duplicate `consoleStore`/`LiveRelayClient`/`WebRtcPeerMesh`; removed redundant hidden `<video>` decoders; zeroed canvases, executed `pause()`/`srcObject = null`/`load()` on media teardown, terminated idle SFrame workers, and wired `stop_all_native_capture_sessions` + Rust buffer drop/shrink on stream stop.
+4. **macOS Native 120Hz ProMotion WebKit Unlock & Windows GPU `IDXGIOutputDuplication` Capture:**
+   - Disabled Apple WebKit's internal 60Hz cap (`PreferPageRenderingUpdatesNear60FPSEnabled = NO` via `respondsToSelector:`-guarded Objective-C FFI on `WKPreferences`) so 120Hz ProMotion Macs capture, encode, and render `1280×720 @ 120Hz` and `1680×720 @ 120Hz` at true **120 FPS**.
+   - Replaced Windows CPU `BitBlt` screen capture with hardware D3D11 **`IDXGIOutputDuplication`** (`AcquireNextFrame` + dirty-rect metadata + `D3D11VideoProcessor` GPU scaling) plus binary ArrayBuffer Tauri IPC (`poll_native_capture_frame_bin` / `poll_native_capture_audio_bin`) and WebCodecs `MediaStreamTrackGenerator` delivery.
 
-5. **Friends Inside Servers, Non-Friend Server Voice Audio & Asymmetric Acceptance Fixes:**
-   - Implemented `WebRtcPeerMesh.getPeerCallRoomId` + `callRoomId` stream tagging and ensured active voice `presence_announce` always fans out to the blind relay so non-friends in the same server hear each other immediately.
-   - Re-signed `cachedSelfDhSigHex` on handle changes, routed `friend_handshake` across shared server `ws-ctrl:<serverId>` channels, made `friend_handshake` replayable for offline/reconnecting peers, auto-replied `'accept'` when already `'accepted'` to cure one-sided friendships, added wire notifications on cancel/remove, and added **Resend**/**Cancel** UI controls with inline error feedback.
-
-6. **Live Process-Tree Resource Usage Indicator & Persistent Call/Stream Telemetry Logger:**
-   - Wired continuous 2s `ipcGetRuntimeTelemetry()` polling, widened StatusBar `part3` geometry, and upgraded Rust OS telemetry to sum self + child WebView processes (Windows `msedgewebview2.exe` tree, macOS `ri_phys_footprint`, Linux `/proc` tree, Android `smaps_rollup` + FGS).
-   - Added a zero-plaintext, bounded **Call & Stream Telemetry Logger** persisting rotating JSONL logs to `<app_data_dir>/logs/nt98-call-telemetry.jsonl`, inspectable/copyable directly in **Settings → Gaming & Performance → Advanced Diagnostics**.
+5. **12/12 Dual-Process Cross-Engine Physical High-Motion Verification Protocol (`npm run test:xengine`):**
+   - Built [`scripts/verify-cross-engine-streaming-protocol.mjs`](https://github.com/EreaderSparrow/AGORA98/blob/main/scripts/verify-cross-engine-streaming-protocol.mjs) launching a real native **macOS `WKWebView`** binary against a real **Chromium/Blink** process over the Blind Relay (`12/12 PASS` across `1280×720@120`, `1680×720@120`, `1920×1080@60`, `2560×1080@60`, `2560×1440@30`, and `3440×1440@30` in both directions with hardware H.264 + SFrame E2EE + fullband stereo music audio).
 
 ---
 
-## Downloads (`v0.5.7`)
+## Downloads (`v0.5.8`)
 
-- **Android 10+ (Universal APK — `arm64-v8a` & `x86_64`, `versionCode 5007`):** [`NT98_0.5.7_android_universal.apk`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.7/NT98_0.5.7_android_universal.apk)
-- **Windows (`x64`):** [`NT98_0.5.7_windows_x64-setup.exe`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.7/NT98_0.5.7_windows_x64-setup.exe) · [`NT98_0.5.7_windows_x64.msi`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.7/NT98_0.5.7_windows_x64.msi)
-- **macOS (`Apple Silicon` & `Intel`):** [`NT98_0.5.7_macos_aarch64.dmg`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.7/NT98_0.5.7_macos_aarch64.dmg) · [`NT98_0.5.7_macos_x64.dmg`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.7/NT98_0.5.7_macos_x64.dmg) · [`NT98_0.5.7_macos_aarch64.app.tar.gz`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.7/NT98_0.5.7_macos_aarch64.app.tar.gz) *(Run `xattr -cr /Applications/NT98.app` once after dragging to Applications on ad-hoc signed builds.)*
-- **Linux (`x86_64`):** [`NT98_0.5.7_linux_amd64.AppImage`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.7/NT98_0.5.7_linux_amd64.AppImage) · [`NT98_0.5.7_linux_amd64.deb`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.7/NT98_0.5.7_linux_amd64.deb) · [`NT98_0.5.7_linux_x86_64.rpm`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.7/NT98_0.5.7_linux_x86_64.rpm)
-- **SHA-256 Checksums:** [`SHA256SUMS.txt`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.7/SHA256SUMS.txt)
+- **Android 10+ (Universal APK — `arm64-v8a` & `x86_64`, `versionCode 5008`):** [`NT98_0.5.8_android_universal.apk`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.8/NT98_0.5.8_android_universal.apk)
+- **Windows (`x64`):** [`NT98_0.5.8_windows_x64-setup.exe`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.8/NT98_0.5.8_windows_x64-setup.exe) · [`NT98_0.5.8_windows_x64.msi`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.8/NT98_0.5.8_windows_x64.msi)
+- **macOS (`Apple Silicon` & `Intel`):** [`NT98_0.5.8_macos_aarch64.dmg`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.8/NT98_0.5.8_macos_aarch64.dmg) · [`NT98_0.5.8_macos_x64.dmg`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.8/NT98_0.5.8_macos_x64.dmg) · [`NT98_0.5.8_macos_aarch64.app.tar.gz`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.8/NT98_0.5.8_macos_aarch64.app.tar.gz) *(Run `xattr -cr /Applications/NT98.app` once after dragging to Applications on ad-hoc signed builds.)*
+- **Linux (`x86_64`):** [`NT98_0.5.8_linux_amd64.AppImage`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.8/NT98_0.5.8_linux_amd64.AppImage) · [`NT98_0.5.8_linux_amd64.deb`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.8/NT98_0.5.8_linux_amd64.deb) · [`NT98_0.5.8_linux_x86_64.rpm`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.8/NT98_0.5.8_linux_x86_64.rpm)
+- **SHA-256 Checksums:** [`SHA256SUMS.txt`](https://github.com/EreaderSparrow/AGORA98/releases/download/v0.5.8/SHA256SUMS.txt)

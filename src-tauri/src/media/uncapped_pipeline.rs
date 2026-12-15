@@ -1875,7 +1875,8 @@ struct CachedVideoFrame {
     dirty_ratio_bp: u16,
     skipped_static_frames: u64,
     capture_cpu_us: u64,
-    rgba: Vec<u8>,
+    /// Pre-framed 32-byte `"NT98"` binary header + tightly-packed `RGBA8` payload.
+    wire_packet: Vec<u8>,
     last_error: Option<String>,
 }
 
@@ -1929,7 +1930,7 @@ impl ActiveCaptureSession {
                 }
                 let (lock, cvar) = &**cached;
                 let mut g = lock.lock();
-                g.rgba = Vec::new();
+                g.wire_packet = Vec::new();
                 g.last_error = None;
                 cvar.notify_all();
             }
@@ -1952,6 +1953,29 @@ impl Drop for ActiveCaptureSession {
 }
 
 #[inline]
+fn write_frame_bin_header(
+    hdr: &mut [u8],
+    status: u8,
+    dirty_ratio_bp: u16,
+    frame_seq: u64,
+    width: u32,
+    height: u32,
+    skipped_static_frames: u64,
+    capture_cpu_us: u64,
+) {
+    debug_assert!(hdr.len() >= NT98_FRAME_BIN_HEADER_BYTES);
+    hdr[0..4].copy_from_slice(&NT98_FRAME_BIN_MAGIC.to_le_bytes());
+    hdr[4] = status;
+    hdr[5] = 1u8; // format = 1 (rgba8)
+    hdr[6..8].copy_from_slice(&dirty_ratio_bp.to_le_bytes());
+    hdr[8..16].copy_from_slice(&frame_seq.to_le_bytes());
+    hdr[16..20].copy_from_slice(&width.to_le_bytes());
+    hdr[20..24].copy_from_slice(&height.to_le_bytes());
+    hdr[24..28].copy_from_slice(&(skipped_static_frames.min(u32::MAX as u64) as u32).to_le_bytes());
+    hdr[28..32].copy_from_slice(&(capture_cpu_us.min(u32::MAX as u64) as u32).to_le_bytes());
+}
+
+#[inline]
 fn encode_frame_bin_packet(
     status: u8,
     dirty_ratio_bp: u16,
@@ -1963,19 +1987,19 @@ fn encode_frame_bin_packet(
     rgba: Option<&[u8]>,
 ) -> Vec<u8> {
     let payload_len = rgba.map(|b| b.len()).unwrap_or(0);
-    let mut out = Vec::with_capacity(NT98_FRAME_BIN_HEADER_BYTES + payload_len);
-    out.extend_from_slice(&NT98_FRAME_BIN_MAGIC.to_le_bytes());
-    out.push(status);
-    out.push(1u8); // format = 1 (rgba8)
-    out.extend_from_slice(&dirty_ratio_bp.to_le_bytes());
-    out.extend_from_slice(&frame_seq.to_le_bytes());
-    out.extend_from_slice(&width.to_le_bytes());
-    out.extend_from_slice(&height.to_le_bytes());
-    out.extend_from_slice(&(skipped_static_frames.min(u32::MAX as u64) as u32).to_le_bytes());
-    out.extend_from_slice(&(capture_cpu_us.min(u32::MAX as u64) as u32).to_le_bytes());
-    debug_assert_eq!(out.len(), NT98_FRAME_BIN_HEADER_BYTES);
+    let mut out = vec![0u8; NT98_FRAME_BIN_HEADER_BYTES + payload_len];
+    write_frame_bin_header(
+        &mut out[..NT98_FRAME_BIN_HEADER_BYTES],
+        status,
+        dirty_ratio_bp,
+        frame_seq,
+        width,
+        height,
+        skipped_static_frames,
+        capture_cpu_us,
+    );
     if let Some(bytes) = rgba {
-        out.extend_from_slice(bytes);
+        out[NT98_FRAME_BIN_HEADER_BYTES..].copy_from_slice(bytes);
     }
     out
 }
@@ -2119,7 +2143,7 @@ impl NativeCaptureDaemon {
                     dirty_ratio_bp: 0,
                     skipped_static_frames: 0,
                     capture_cpu_us: 0,
-                    rgba: Vec::new(),
+                    wire_packet: Vec::new(),
                     last_error: None,
                 }),
                 parking_lot::Condvar::new(),
@@ -2136,6 +2160,7 @@ impl NativeCaptureDaemon {
                 .spawn(move || {
                     let mut raw_rgba = Vec::new();
                     let mut scaled_rgba = Vec::new();
+                    let mut worker_wire_buf = Vec::new();
                     let mut frame_gate = PerceptualFrameGate::new();
                     let mut frame_seq = 0u64;
                     let mut skipped_static = 0u64;
@@ -2184,6 +2209,22 @@ impl NativeCaptureDaemon {
                                             &scaled_rgba
                                         };
                                     let cpu_us = t0.elapsed().as_micros() as u64;
+                                    // Assemble pre-framed 32B header + RGBA8 wire packet outside the mutex,
+                                    // then O(1) swap into `g.wire_packet` to keep lock hold time <50ns!
+                                    let wire_len = NT98_FRAME_BIN_HEADER_BYTES + out_slice.len();
+                                    worker_wire_buf.resize(wire_len, 0);
+                                    write_frame_bin_header(
+                                        &mut worker_wire_buf[..NT98_FRAME_BIN_HEADER_BYTES],
+                                        3,
+                                        delta.dirty_ratio_bp,
+                                        frame_seq,
+                                        actual_width,
+                                        actual_height,
+                                        skipped_static,
+                                        cpu_us,
+                                    );
+                                    worker_wire_buf[NT98_FRAME_BIN_HEADER_BYTES..]
+                                        .copy_from_slice(out_slice);
                                     {
                                         let (lock, cvar) = &*worker_cached;
                                         let mut g = lock.lock();
@@ -2193,8 +2234,7 @@ impl NativeCaptureDaemon {
                                         g.dirty_ratio_bp = delta.dirty_ratio_bp;
                                         g.skipped_static_frames = skipped_static;
                                         g.capture_cpu_us = cpu_us;
-                                        g.rgba.clear();
-                                        g.rgba.extend_from_slice(out_slice);
+                                        std::mem::swap(&mut g.wire_packet, &mut worker_wire_buf);
                                         g.last_error = None;
                                         cvar.notify_all();
                                     }
@@ -2335,11 +2375,22 @@ impl NativeCaptureDaemon {
         }
 
         match &sess.video {
-            SessionVideoMode::Background { cached, .. } => {
+            SessionVideoMode::Background {
+                cached, stop_flag, ..
+            } => {
                 let (lock, cvar) = &**cached;
                 let mut g = lock.lock();
-                if g.frame_seq == 0 && g.last_error.is_none() {
+                if g.frame_seq == 0 && g.last_error.is_none() && !stop_flag.load(Ordering::Relaxed)
+                {
                     let _ = cvar.wait_for(&mut g, std::time::Duration::from_millis(90));
+                } else if last_frame_seq > 0
+                    && last_frame_seq >= g.frame_seq
+                    && g.last_error.is_none()
+                    && !stop_flag.load(Ordering::Relaxed)
+                {
+                    // Prevent JS/producer phase-aliasing half-rate collapse: wait up to 18ms so the
+                    // poll wakes on the exact microsecond the producer completes the next frame.
+                    let _ = cvar.wait_for(&mut g, std::time::Duration::from_millis(18));
                 }
                 if let Some(ref err) = g.last_error {
                     if g.frame_seq == 0 {
@@ -2358,16 +2409,27 @@ impl NativeCaptureDaemon {
                         None,
                     ))
                 } else {
-                    Ok(encode_frame_bin_packet(
-                        3,
-                        g.dirty_ratio_bp,
-                        g.frame_seq,
-                        g.width,
-                        g.height,
-                        g.skipped_static_frames,
-                        g.capture_cpu_us,
-                        Some(&g.rgba),
-                    ))
+                    let skipped = g.skipped_static_frames;
+                    let cpu_us = g.capture_cpu_us;
+                    if g.wire_packet.len() >= NT98_FRAME_BIN_HEADER_BYTES {
+                        g.wire_packet[24..28].copy_from_slice(
+                            &(skipped.min(u32::MAX as u64) as u32).to_le_bytes(),
+                        );
+                        g.wire_packet[28..32]
+                            .copy_from_slice(&(cpu_us.min(u32::MAX as u64) as u32).to_le_bytes());
+                        Ok(g.wire_packet.clone())
+                    } else {
+                        Ok(encode_frame_bin_packet(
+                            2,
+                            0,
+                            g.frame_seq,
+                            g.width,
+                            g.height,
+                            skipped,
+                            cpu_us,
+                            None,
+                        ))
+                    }
                 }
             }
             SessionVideoMode::Sync(state_mutex) => {
@@ -2480,11 +2542,20 @@ impl NativeCaptureDaemon {
         }
 
         match &sess.video {
-            SessionVideoMode::Background { cached, .. } => {
+            SessionVideoMode::Background {
+                cached, stop_flag, ..
+            } => {
                 let (lock, cvar) = &**cached;
                 let mut g = lock.lock();
-                if g.frame_seq == 0 && g.last_error.is_none() {
+                if g.frame_seq == 0 && g.last_error.is_none() && !stop_flag.load(Ordering::Relaxed)
+                {
                     let _ = cvar.wait_for(&mut g, std::time::Duration::from_millis(90));
+                } else if last_frame_seq > 0
+                    && last_frame_seq >= g.frame_seq
+                    && g.last_error.is_none()
+                    && !stop_flag.load(Ordering::Relaxed)
+                {
+                    let _ = cvar.wait_for(&mut g, std::time::Duration::from_millis(18));
                 }
                 if let Some(ref err) = g.last_error {
                     if g.frame_seq == 0 {
@@ -2506,7 +2577,12 @@ impl NativeCaptureDaemon {
                         capture_cpu_us: g.capture_cpu_us,
                     })
                 } else {
-                    let b64 = encode_base64_fast(&g.rgba);
+                    let rgba_slice = if g.wire_packet.len() > NT98_FRAME_BIN_HEADER_BYTES {
+                        &g.wire_packet[NT98_FRAME_BIN_HEADER_BYTES..]
+                    } else {
+                        &[]
+                    };
+                    let b64 = encode_base64_fast(rgba_slice);
                     Ok(NativeCapturePacket {
                         status: "frame".to_string(),
                         frame_seq: g.frame_seq,
@@ -2626,6 +2702,17 @@ impl NativeCaptureDaemon {
         audio_ring: Arc<PcmLoopbackRing>,
     ) -> Result<NativeCaptureSessionInfo, String> {
         self.register_session(req, driver, meta, audio_ring, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_background_session_with_driver_for_test(
+        &self,
+        req: NativeCaptureSessionRequest,
+        driver: Box<dyn OsCaptureBackendSession>,
+        meta: NativeCaptureSetupMeta,
+        audio_ring: Arc<PcmLoopbackRing>,
+    ) -> Result<NativeCaptureSessionInfo, String> {
+        self.register_session(req, driver, meta, audio_ring, true)
     }
 }
 
@@ -3147,5 +3234,71 @@ mod live_capture_tests {
         assert_eq!(u32::from_le_bytes(pkt[4..8].try_into().unwrap()), 32);
         assert_eq!(u32::from_le_bytes(pkt[8..12].try_into().unwrap()), 18);
         assert_eq!(u32::from_le_bytes(pkt[12..16].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn background_worker_cvar_wait_eliminates_phase_aliasing_without_dropping_frames() {
+        let daemon = NativeCaptureDaemon::new();
+        let w = 128u32;
+        let h = 72u32;
+        let f1 = vec![0x20u8; (w * h * 4) as usize];
+        let mut f2 = f1.clone();
+        f2[0] = 0xEE;
+        let mut f3 = f2.clone();
+        f3[4] = 0x99;
+
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let info = daemon
+            .start_background_session_with_driver_for_test(
+                NativeCaptureSessionRequest {
+                    target_id: "display:bg-cvar".to_string(),
+                    width: w,
+                    height: h,
+                    fps: 120, // ~8.3ms frame budget
+                    capture_video: true,
+                    capture_audio: false,
+                    exclude_self_audio: true,
+                    audio_target_pid: None,
+                    low_ram_eco_mode: false,
+                },
+                Box::new(SyntheticDriver {
+                    frames: vec![(w, h, f1), (w, h, f2), (w, h, f3)],
+                    cursor: 0,
+                    stopped: Arc::clone(&stopped),
+                }),
+                NativeCaptureSetupMeta {
+                    native_width: w,
+                    native_height: h,
+                    audio_active: false,
+                    audio_sample_rate: 48_000,
+                    audio_channels: 2,
+                    backend: "BgCvarTest".to_string(),
+                    note: "bg".to_string(),
+                    pending_permission: false,
+                },
+                Arc::new(PcmLoopbackRing::new()),
+            )
+            .unwrap();
+
+        let p1 = daemon.poll_frame_binary(&info.session_id, 0).unwrap();
+        assert_eq!(p1[4], 3);
+        let seq1 = u64::from_le_bytes(p1[8..16].try_into().unwrap());
+        assert!(seq1 >= 1);
+
+        // Immediately poll again (<1ms after seq1, before the 8.3ms producer budget finishes seq1+1):
+        // cvar.wait_for(18ms) MUST block until producer finishes the next dirty frame and return status=3!
+        if seq1 < 3 {
+            let p2 = daemon.poll_frame_binary(&info.session_id, seq1).unwrap();
+            assert_eq!(
+                p2[4], 3,
+                "cvar.wait_for must wake on producer frame completion instead of returning unchanged"
+            );
+            let seq2 = u64::from_le_bytes(p2[8..16].try_into().unwrap());
+            assert!(seq2 > seq1);
+            assert_eq!(p2.len(), NT98_FRAME_BIN_HEADER_BYTES + (w * h * 4) as usize);
+        }
+
+        assert!(daemon.stop_session(&info.session_id).unwrap());
+        assert!(stopped.load(Ordering::Acquire));
     }
 }

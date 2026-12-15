@@ -325,27 +325,33 @@ impl LinuxGpuVendor {
     pub fn caps(self) -> EncoderCaps {
         match self {
             Self::Intel => EncoderCaps {
+                h264: true,
                 av1: true,
                 hevc: true,
                 vp9: true,
+                h264_444: false,
                 av1_444: false,
                 hevc_444: true,
                 vp9_444: true,
                 max_fps: 240,
             },
             Self::Amd => EncoderCaps {
+                h264: true,
                 av1: true,
                 hevc: true,
                 vp9: false,
+                h264_444: false,
                 av1_444: false,
                 hevc_444: false,
                 vp9_444: false,
                 max_fps: 240,
             },
             Self::Nvidia => EncoderCaps {
+                h264: true,
                 av1: true,
                 hevc: true,
                 vp9: false,
+                h264_444: true,
                 av1_444: false,
                 hevc_444: true,
                 vp9_444: false,
@@ -383,6 +389,7 @@ pub struct VaapiProfile {
 /// `VAProfile*` selection for the resolved codec/chroma.
 pub fn vaapi_profile(codec: VideoCodecHw, chroma_444: bool, rate: &RateControlPlan) -> VaapiProfile {
     let profile = match (codec, chroma_444) {
+        (VideoCodecHw::H264Hw, _) => "VAProfileH264High",
         (VideoCodecHw::Av1Hw, _) => "VAProfileAV1Profile0",
         (VideoCodecHw::HevcHw, true) => "VAProfileHEVCMain444",
         (VideoCodecHw::HevcHw, false) => "VAProfileHEVCMain",
@@ -403,6 +410,7 @@ pub fn vaapi_profile(codec: VideoCodecHw, chroma_444: bool, rate: &RateControlPl
 /// Vulkan Video encode extension required for `codec`.
 pub fn vulkan_video_extension(codec: VideoCodecHw) -> &'static str {
     match codec {
+        VideoCodecHw::H264Hw => "VK_KHR_video_encode_h264",
         VideoCodecHw::Av1Hw => "VK_KHR_video_encode_av1",
         VideoCodecHw::HevcHw => "VK_KHR_video_encode_h265",
         // No standard Vulkan VP9 encode extension: VP9 stays on VAAPI.
@@ -783,8 +791,9 @@ pub mod live_capture {
     }
 
     use crate::media::uncapped_pipeline::{
-        NativeCaptureSessionRequest, NativeCaptureSetupMeta, NativeCaptureTargetDescriptor,
-        OsCaptureBackendSession, PcmLoopbackRing, PCM_LOOPBACK_CHANNELS, PCM_LOOPBACK_SAMPLE_RATE,
+        fit_thumbnail_dimensions, resize_rgba_bilinear, NativeCaptureSessionRequest,
+        NativeCaptureSetupMeta, NativeCaptureTargetDescriptor, OsCaptureBackendSession,
+        PcmLoopbackRing, PCM_LOOPBACK_CHANNELS, PCM_LOOPBACK_SAMPLE_RATE,
     };
 
     const Z_PIXMAP: c_int = 2;
@@ -1262,6 +1271,23 @@ pub mod live_capture {
         }
 
         Ok((iw as u32, ih as u32))
+    }
+
+    pub fn capture_thumbnail_rgba(
+        target_id: &str,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let display = X11DisplayGuard::open()?;
+        let mut raw = Vec::new();
+        let (src_w, src_h) = capture_x11_rgba(&display, target_id, &mut raw)?;
+        let (dst_w, dst_h) = fit_thumbnail_dimensions(src_w, src_h, max_width, max_height);
+        if src_w == dst_w && src_h == dst_h {
+            return Ok((dst_w, dst_h, raw));
+        }
+        let mut scaled = Vec::new();
+        resize_rgba_bilinear(&raw, src_w, src_h, &mut scaled, dst_w, dst_h);
+        Ok((dst_w, dst_h, scaled))
     }
 
     struct PipeWireSubprocessAudio {

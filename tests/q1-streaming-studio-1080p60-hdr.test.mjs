@@ -555,56 +555,82 @@ describe('Q1 Streaming Performance (1080p60 -> 4K240) & Broadcast Studio Verific
     }
   });
 
-  test('(4) Streaming Studio presets, HDR10 10-bit codec ranking, CBR/VBR SDP munging, Limit Impact Ledger & MASTER.md static invariants', () => {
-    // Default Q1 Baseline: 1080p 60fps guaranteed, Legacy 720p30 cap OFF by default!
+  test('(4) Streaming Studio 6 fixed locked presets, HDR10 10-bit codec ranking, CBR/VBR SDP munging, Limit Impact Ledger & MASTER.md static invariants', () => {
+    // Default Baseline: 1080p 60fps locked, Legacy 720p30 cap OFF by default, exact 6 fixed presets!
     assert.equal(storeMod.DEFAULT_STREAMING_STUDIO_PREFS.ecoDownscaleCapEnabled, false);
-    assert.equal(storeMod.BUILT_IN_STREAMING_PROFILES.length, 5);
+    assert.equal(storeMod.BUILT_IN_STREAMING_PROFILES.length, 6);
 
-    // Apply Competitive 1080p60 preset
-    storeMod.applyStreamingStudioPreset('competitive-1080p60');
+    const expectedFixed = [
+      [1280, 720, 120],
+      [1680, 720, 120],
+      [1920, 1080, 60],
+      [2560, 1080, 60],
+      [2560, 1440, 30],
+      [3440, 1440, 30],
+    ];
+    for (const [w, h, fps] of expectedFixed) {
+      assert.ok(
+        storeMod.BUILT_IN_STREAMING_PROFILES.some(
+          (p) => p.screen.width === w && p.screen.height === h && p.screen.fps === fps,
+        ),
+        `Built-in streaming profiles must include exact fixed preset ${w}x${h}@${fps}`,
+      );
+    }
+
+    // Apply 1080p60 fixed preset
+    const p1080 = storeMod.BUILT_IN_STREAMING_PROFILES.find(
+      (p) => p.screen.width === 1920 && p.screen.height === 1080 && p.screen.fps === 60,
+    );
+    assert.ok(p1080);
+    storeMod.applyStreamingStudioPreset(p1080.id);
     let cfg = storeMod.screenShareConfig();
     let prefs = storeMod.streamingStudioPrefs();
     assert.equal(cfg.width, 1920);
     assert.equal(cfg.height, 1080);
     assert.equal(cfg.fps, 60);
+    assert.equal(cfg.codec, 'H264Hw');
+    assert.equal(prefs.degradationPolicy, 'maintain-resolution');
     assert.equal(prefs.ecoDownscaleCapEnabled, false);
 
     const impact1080 = storeMod.computeStreamingLimitImpact(cfg, prefs);
-    assert.ok(impact1080.effectiveTargetMbps >= 10, `expected >= 10 Mbps for 1080p60, got ${impact1080.effectiveTargetMbps}`);
-    assert.ok(impact1080.estimatedGbPerHour > 4);
+    assert.ok(impact1080.effectiveTargetMbps >= 5, `expected >= 5 Mbps for 1080p60, got ${impact1080.effectiveTargetMbps}`);
+    assert.ok(impact1080.estimatedGbPerHour > 1.5);
     assert.ok(impact1080.recommendedIspUploadMbps > impact1080.effectivePeakMbps);
     assert.equal(impact1080.ecoCapWarning, null);
 
-    // Apply Cinema 4K60 HDR10 preset
-    storeMod.applyStreamingStudioPreset('cinema-4k60-hdr10');
+    // Apply 3440x1440@30 fixed ultrawide preset
+    const pUwqhd = storeMod.BUILT_IN_STREAMING_PROFILES.find(
+      (p) => p.screen.width === 3440 && p.screen.height === 1440 && p.screen.fps === 30,
+    );
+    assert.ok(pUwqhd);
+    storeMod.applyStreamingStudioPreset(pUwqhd.id);
     cfg = storeMod.screenShareConfig();
     prefs = storeMod.streamingStudioPrefs();
-    assert.equal(cfg.width, 3840);
-    assert.equal(cfg.height, 2160);
-    assert.equal(prefs.hdrMode, 'hdr10');
-    assert.equal(prefs.colorGamut, 'rec2020');
-    const impact4kHdr = storeMod.computeStreamingLimitImpact(cfg, prefs);
-    assert.equal(impact4kHdr.hdr10Ready, true);
+    assert.equal(cfg.width, 3440);
+    assert.equal(cfg.height, 1440);
+    assert.equal(cfg.fps, 30);
 
-    // Test Hard Upload Cap & Low-Bitrate HDR10 Banding Warning entailment
+    // Test Hard Upload Cap clamping
     const starvedImpact = storeMod.computeStreamingLimitImpact(cfg, {
       ...prefs,
-      hardUploadCapMbps: 6, // User throttles upload hard cap to 6 Mbps on 4K HDR10!
+      hdrMode: 'hdr10',
+      bitDepth: 10,
+      hardUploadCapMbps: 4,
     });
     assert.equal(starvedImpact.clampedByHardUploadCap, true);
-    assert.ok(starvedImpact.effectivePeakMbps <= 6.1);
+    assert.ok(starvedImpact.effectivePeakMbps <= 4.1);
     assert.equal(starvedImpact.hdr10Ready, false);
     assert.ok(starvedImpact.hdrEntailmentNote && starvedImpact.hdrEntailmentNote.length > 15);
 
     // Test Custom Preset Save & Delete round-trip
-    const saved = storeMod.saveCustomStreamingPreset('CEO 1440p120 HDR Rig');
-    assert.ok(saved && saved.name === 'CEO 1440p120 HDR Rig');
+    const saved = storeMod.saveCustomStreamingPreset('CEO 1440p30 UW Rig');
+    assert.ok(saved && saved.name === 'CEO 1440p30 UW Rig');
     assert.ok(storeMod.streamingStudioPrefs().customPresets.some((p) => p.id === saved.id));
     storeMod.deleteCustomStreamingPreset(saved.id);
     assert.ok(!storeMod.streamingStudioPrefs().customPresets.some((p) => p.id === saved.id));
 
-    // Restore default Competitive 1080p60
-    storeMod.applyStreamingStudioPreset('competitive-1080p60');
+    // Restore default 1080p60
+    storeMod.applyStreamingStudioPreset(p1080.id);
 
     // Verify HDR 10-bit codec capability ranking prioritizes profile-id=2 (10-bit) over profile-id=0 (8-bit)
     const sampleCaps = [

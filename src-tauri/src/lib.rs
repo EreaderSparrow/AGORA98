@@ -25,17 +25,19 @@ use tauri::{Manager, RunEvent, WindowEvent};
 
 #[cfg(feature = "tauri-shell")]
 use crate::ipc::commands::tauri_adapters::{
-    abort_ephemeral_p2p_transfer, acknowledge_viewport_render, check_app_update,
+    abort_ephemeral_p2p_transfer, acknowledge_viewport_render, append_call_telemetry_log,
+    capture_native_target_thumbnail_bin, check_app_update, clear_call_telemetry_log,
     commit_encrypted_message, configure_uncapped_screenshare, download_and_install_update,
     get_close_to_tray_enabled, get_hardware_eco_profile, get_platform_media_capabilities,
     get_runtime_telemetry, list_ephemeral_transfers, list_native_capture_targets,
     one_click_setup_local_relay, p2p_finish_download, p2p_open_download_target,
     p2p_write_download_chunk, poll_native_audio_packet_bin, poll_native_capture_frame_bin,
-    poll_native_capture_packet, quit_application, read_native_identity_vault,
-    rotate_channel_mls_epoch, send_keystroke_datagram, set_close_to_tray_enabled,
-    set_relay_connection_state, set_tray_suspension_mode, set_window_click_through,
-    start_ephemeral_p2p_offer, start_native_capture_session, stop_native_capture_session,
-    stop_uncapped_screenshare, write_native_identity_vault,
+    poll_native_capture_packet, quit_application, read_call_telemetry_log,
+    read_native_identity_vault, rotate_channel_mls_epoch, send_keystroke_datagram,
+    set_close_to_tray_enabled, set_relay_connection_state, set_tray_suspension_mode,
+    set_window_click_through, start_ephemeral_p2p_offer, start_native_capture_session,
+    stop_all_native_capture_sessions, stop_native_capture_session, stop_uncapped_screenshare,
+    write_native_identity_vault,
 };
 #[cfg(feature = "tauri-shell")]
 use crate::state::Nt98AppState;
@@ -149,14 +151,97 @@ fn setup_desktop_gaming_tray(app: &tauri::App) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+/// Required WebView2 GPU hardware encoding & autoplay arguments applied uniformly across main
+/// and popout Windows WebView2 environments before WebView2 initialization.
+#[cfg(all(feature = "tauri-shell", target_os = "windows"))]
+const NT98_WEBVIEW2_BROWSER_ARGS: &str = "--autoplay-policy=no-user-gesture-required --enable-gpu-rasterization --enable-zero-copy --ignore-gpu-blocklist --disable-background-timer-throttling --disable-renderer-backgrounding --enable-features=MediaFoundationD3D11VideoCapture,PlatformHEVCEncoderSupport,WebRtcAllowH265Send,WebRtcAllowH265Receive";
+
+#[cfg(all(feature = "tauri-shell", target_os = "windows"))]
+fn configure_windows_webview2_gpu_env() {
+    let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+    let trimmed = existing.trim();
+    if trimmed.is_empty() {
+        std::env::set_var(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            NT98_WEBVIEW2_BROWSER_ARGS,
+        );
+        return;
+    }
+    let mut merged = trimmed.to_string();
+    for flag in NT98_WEBVIEW2_BROWSER_ARGS.split_whitespace() {
+        if !merged.split_whitespace().any(|tok| tok == flag) {
+            merged.push(' ');
+            merged.push_str(flag);
+        }
+    }
+    std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged);
+}
+
+/// Safely reinforces `WKAudiovisualMediaTypeNone` (`0`) on macOS `WKWebView.configuration`
+/// guarded by `respondsToSelector:` so gestureless WebRTC audio/video autoplay never blocks
+/// on main or popout windows.
+#[cfg(all(feature = "tauri-shell", target_os = "macos"))]
+fn configure_macos_wkwebview_autoplay(webview: &tauri::Webview) {
+    use core::ffi::{c_char, c_void};
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    let _ = webview.with_webview(|platform_wv| {
+        let wk_webview = platform_wv.inner();
+        if wk_webview.is_null() {
+            return;
+        }
+        type FnResponds = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i8;
+        type FnMsgSendObj = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+        type FnMsgSendSetUsize = unsafe extern "C" fn(*mut c_void, *mut c_void, usize);
+
+        // SAFETY: Every message send is guarded by null checks and `respondsToSelector:`.
+        unsafe {
+            let msg_responds: FnResponds = core::mem::transmute(objc_msgSend as *const ());
+            let msg_obj: FnMsgSendObj = core::mem::transmute(objc_msgSend as *const ());
+            let msg_set_usize: FnMsgSendSetUsize = core::mem::transmute(objc_msgSend as *const ());
+
+            let sel_responds = sel_registerName(b"respondsToSelector:\0".as_ptr() as *const c_char);
+            let sel_config = sel_registerName(b"configuration\0".as_ptr() as *const c_char);
+            let sel_set_media = sel_registerName(
+                b"setMediaTypesRequiringUserActionForPlayback:\0".as_ptr() as *const c_char,
+            );
+            if msg_responds(wk_webview, sel_responds, sel_config) == 0 {
+                return;
+            }
+            let cfg = msg_obj(wk_webview, sel_config);
+            if cfg.is_null() {
+                return;
+            }
+            if msg_responds(cfg, sel_responds, sel_set_media) != 0 {
+                // WKAudiovisualMediaTypeNone = 0
+                msg_set_usize(cfg, sel_set_media, 0);
+            }
+        }
+    });
+}
+
 /// Entrypoint invoked by `src-tauri/src/main.rs` (desktop) and Android JNI glue.
 #[cfg(feature = "tauri-shell")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    configure_windows_webview2_gpu_env();
+
     let app_state = Nt98AppState::new().expect("Failed to initialize NT98 zero-trust core state");
 
     let app = tauri::Builder::default()
         .manage(app_state)
+        .on_page_load(|webview, _payload| {
+            #[cfg(target_os = "macos")]
+            configure_macos_wkwebview_autoplay(webview);
+            #[cfg(not(target_os = "macos"))]
+            let _ = webview;
+        })
         .setup(|app| {
             #[cfg(not(target_os = "android"))]
             {
@@ -192,6 +277,7 @@ pub fn run() {
                 let _ = main_win.set_title_bar_style(tauri::TitleBarStyle::Overlay);
                 let _ = main_win.set_title("");
                 let _ = main_win.set_shadow(true);
+                configure_macos_wkwebview_autoplay(main_win.as_ref());
             }
             #[cfg(target_os = "android")]
             let _ = app;
@@ -241,6 +327,8 @@ pub fn run() {
             poll_native_capture_frame_bin,
             poll_native_audio_packet_bin,
             stop_native_capture_session,
+            stop_all_native_capture_sessions,
+            capture_native_target_thumbnail_bin,
             get_hardware_eco_profile,
             start_ephemeral_p2p_offer,
             abort_ephemeral_p2p_transfer,
@@ -258,6 +346,9 @@ pub fn run() {
             read_native_identity_vault,
             write_native_identity_vault,
             set_window_click_through,
+            append_call_telemetry_log,
+            read_call_telemetry_log,
+            clear_call_telemetry_log,
         ])
         .build(tauri::generate_context!())
         .expect("Fatal error while building NT98 Tauri v2 application");

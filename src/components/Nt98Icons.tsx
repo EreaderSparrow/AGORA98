@@ -72,18 +72,108 @@ export const NT98_AVATAR_SWATCHES: ReadonlyArray<{
   { hex: '#8c7ae6', name: 'Indigo' },
 ] as const;
 
-export const NT98_SCREEN_RES_PRESETS: ReadonlyArray<{
-  readonly label: string;
-  readonly sub: string;
-  readonly w: number;
-  readonly h: number;
-}> = [
-  { label: '1080p FHD', sub: '1920×1080', w: 1920, h: 1080 },
-  { label: '1440p QHD', sub: '2560×1440', w: 2560, h: 1440 },
-  { label: 'UWQHD 21:9', sub: '3440×1440', w: 3440, h: 1440 },
-  { label: '4K UHD', sub: '3840×2160', w: 3840, h: 2160 },
-  { label: '5K2K Ultrawide', sub: '5120×2160', w: 5120, h: 2160 },
+import type { FixedStreamPresetSpec } from '../types/nt98';
+
+/**
+ * Exact 6 fixed, locked NT98 screen-stream presets (zero downscaling, zero FPS drop):
+ * 16:9 + 21:9 ultrawide tiers spanning 720p@120Hz, 1080p@60Hz, and 1440p@30fps.
+ */
+export const NT98_SCREEN_RES_PRESETS: ReadonlyArray<FixedStreamPresetSpec> = [
+  {
+    id: '720p120',
+    label: '720p · 120Hz',
+    sub: '1280×720 · 120fps',
+    aspect: '16:9',
+    w: 1280,
+    h: 720,
+    fps: 120,
+    targetBitrateKbps: 5500,
+    maxBitrateKbps: 9000,
+  },
+  {
+    id: '1680x720p120',
+    label: '720p UW · 120Hz',
+    sub: '1680×720 · 120fps',
+    aspect: '21:9',
+    w: 1680,
+    h: 720,
+    fps: 120,
+    targetBitrateKbps: 7000,
+    maxBitrateKbps: 11000,
+  },
+  {
+    id: '1080p60',
+    label: '1080p · 60Hz',
+    sub: '1920×1080 · 60fps',
+    aspect: '16:9',
+    w: 1920,
+    h: 1080,
+    fps: 60,
+    targetBitrateKbps: 6000,
+    maxBitrateKbps: 10000,
+  },
+  {
+    id: '2560x1080p60',
+    label: '1080p UW · 60Hz',
+    sub: '2560×1080 · 60fps',
+    aspect: '21:9',
+    w: 2560,
+    h: 1080,
+    fps: 60,
+    targetBitrateKbps: 7500,
+    maxBitrateKbps: 12000,
+  },
+  {
+    id: '1440p30',
+    label: '1440p · 30fps',
+    sub: '2560×1440 · 30fps',
+    aspect: '16:9',
+    w: 2560,
+    h: 1440,
+    fps: 30,
+    targetBitrateKbps: 6500,
+    maxBitrateKbps: 11000,
+  },
+  {
+    id: '3440x1440p30',
+    label: '1440p UW · 30fps',
+    sub: '3440×1440 · 30fps',
+    aspect: '21:9',
+    w: 3440,
+    h: 1440,
+    fps: 30,
+    targetBitrateKbps: 8500,
+    maxBitrateKbps: 14000,
+  },
 ] as const;
+
+export function resolveFixedStreamPreset(
+  width: number,
+  height: number,
+  _fps?: number,
+): FixedStreamPresetSpec {
+  const exact = NT98_SCREEN_RES_PRESETS.find((p) => p.w === width && p.h === height);
+  if (exact) return exact;
+  // Snap any legacy/custom dimensions to the closest fixed preset by area & aspect ratio
+  const targetW = Math.max(1, Number(width) || 1920);
+  const targetH = Math.max(1, Number(height) || 1080);
+  const targetAspect = targetW / targetH;
+  const targetPixels = targetW * targetH;
+  let best = NT98_SCREEN_RES_PRESETS[2]; // default 1920x1080@60
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (const preset of NT98_SCREEN_RES_PRESETS) {
+    const pAspect = preset.w / preset.h;
+    const pPixels = preset.w * preset.h;
+    const score =
+      Math.abs(Math.log(pPixels / targetPixels)) * 2.0 +
+      Math.abs(pAspect - targetAspect) * 1.5;
+    if (score < bestScore) {
+      bestScore = score;
+      best = preset;
+    }
+  }
+  return best;
+}
 
 export const Nt98Icon: Component<Nt98IconProps> = (props) => {
   const sz = () => props.size ?? '1em';

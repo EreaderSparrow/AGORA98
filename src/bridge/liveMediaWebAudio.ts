@@ -27,6 +27,8 @@
      nonce = salt XOR ctr (bytes 4..12);  frame = header || AES-128-GCM ct || 16B tag
    ========================================================================== */
 
+import type { FixedStreamPresetSpec } from '../types/nt98';
+import { logCallTelemetry } from './callTelemetryLogger';
 import { deviceManager } from './deviceManager';
 import {
   be64,
@@ -2949,6 +2951,7 @@ export interface ScreenEngineEvents {
   onStats: (s: { measuredFps: number; bitrateKbps: number; width: number; height: number }) => void;
   onThumb: (jpeg: Uint8Array) => void;
   onEnded: () => void;
+  onStreamChanged?: (stream: MediaStream | null) => void;
 }
 
 export interface ScreenStartResult {
@@ -2959,6 +2962,119 @@ export interface ScreenStartResult {
   width: number;
   height: number;
   codecLabel: string;
+}
+
+const FIXED_SCREEN_PRESETS: ReadonlyArray<FixedStreamPresetSpec> = [
+  { id: '720p120', label: '720p · 120Hz', sub: '1280×720 · 120fps', aspect: '16:9', w: 1280, h: 720, fps: 120, targetBitrateKbps: 5500, maxBitrateKbps: 9000 },
+  { id: '1680x720p120', label: '720p UW · 120Hz', sub: '1680×720 · 120fps', aspect: '21:9', w: 1680, h: 720, fps: 120, targetBitrateKbps: 7000, maxBitrateKbps: 11000 },
+  { id: '1080p60', label: '1080p · 60Hz', sub: '1920×1080 · 60fps', aspect: '16:9', w: 1920, h: 1080, fps: 60, targetBitrateKbps: 6000, maxBitrateKbps: 10000 },
+  { id: '2560x1080p60', label: '1080p UW · 60Hz', sub: '2560×1080 · 60fps', aspect: '21:9', w: 2560, h: 1080, fps: 60, targetBitrateKbps: 7500, maxBitrateKbps: 12000 },
+  { id: '1440p30', label: '1440p · 30fps', sub: '2560×1440 · 30fps', aspect: '16:9', w: 2560, h: 1440, fps: 30, targetBitrateKbps: 6500, maxBitrateKbps: 11000 },
+  { id: '3440x1440p30', label: '1440p UW · 30fps', sub: '3440×1440 · 30fps', aspect: '21:9', w: 3440, h: 1440, fps: 30, targetBitrateKbps: 8500, maxBitrateKbps: 14000 },
+] as const;
+
+function resolveFixedStreamPresetLocal(width: number, height: number): FixedStreamPresetSpec {
+  const exact = FIXED_SCREEN_PRESETS.find((p) => p.w === width && p.h === height);
+  if (exact) return exact;
+  const targetW = Math.max(1, Number(width) || 1920);
+  const targetH = Math.max(1, Number(height) || 1080);
+  const targetAspect = targetW / targetH;
+  const targetPixels = targetW * targetH;
+  let best = FIXED_SCREEN_PRESETS[2]; // 1920x1080@60
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (const preset of FIXED_SCREEN_PRESETS) {
+    const pAspect = preset.w / preset.h;
+    const pPixels = preset.w * preset.h;
+    const score =
+      Math.abs(Math.log(pPixels / targetPixels)) * 2.0 +
+      Math.abs(pAspect - targetAspect) * 1.5;
+    if (score < bestScore) {
+      bestScore = score;
+      best = preset;
+    }
+  }
+  return best;
+}
+
+/**
+ * Music-grade fullband stereo system-audio constraints for `getDisplayMedia`.
+ * Explicitly disables all voice APM filters (AEC/NS/AGC/highpass) and forces stereo 48 kHz
+ * so Chromium/WebView2 never downmixes game/music audio to mono phone quality.
+ */
+export function buildScreenMusicAudioConstraints(minimal = false): MediaTrackConstraints {
+  if (minimal) {
+    return {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      channelCount: 2,
+    } as MediaTrackConstraints;
+  }
+  return {
+    echoCancellation: false,
+    noiseSuppression: false,
+    autoGainControl: false,
+    channelCount: 2,
+    sampleRate: 48000,
+    sampleSize: 16,
+    suppressLocalAudioPlayback: false,
+    googEchoCancellation: false,
+    googNoiseSuppression: false,
+    googAutoGainControl: false,
+    googHighpassFilter: false,
+    googTypingNoiseDetection: false,
+  } as MediaTrackConstraints;
+}
+
+async function configureScreenMusicAudioTrack(aTrack: MediaStreamTrack): Promise<void> {
+  if ('contentHint' in aTrack) {
+    try {
+      (aTrack as MediaStreamTrack & { contentHint: string }).contentHint = 'music';
+    } catch {
+      /* ignore */
+    }
+  }
+  if (typeof aTrack.applyConstraints === 'function') {
+    try {
+      await aTrack.applyConstraints({
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        channelCount: 2,
+        sampleRate: 48000,
+      } as MediaTrackConstraints);
+    } catch {
+      await aTrack
+        .applyConstraints({
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: 2,
+        } as MediaTrackConstraints)
+        .catch(() => undefined);
+    }
+  }
+}
+
+function stripAllAudioTracksFromStream(stream: MediaStream | null | undefined): boolean {
+  if (!stream) return false;
+  const audioTracks = [...(stream.getAudioTracks?.() ?? [])];
+  let removed = false;
+  for (const aTrack of audioTracks) {
+    try {
+      stream.removeTrack?.(aTrack);
+    } catch {
+      /* ignore */
+    }
+    try {
+      aTrack.enabled = false;
+      aTrack.stop();
+    } catch {
+      /* ignore */
+    }
+    removed = true;
+  }
+  return removed;
 }
 
 export function canWebViewCaptureSystemAudio(): boolean {
@@ -2979,10 +3095,10 @@ function detectPreferredWebRtcVideoCodecLabel(): string {
     try {
       const caps = RTCRtpSender.getCapabilities('video');
       const mimes = (caps?.codecs ?? []).map((c) => String(c.mimeType ?? '').toUpperCase());
-      if (mimes.some((m) => m.includes('AV1'))) return 'AV1';
+      if (mimes.some((m) => m.includes('H264'))) return 'H264';
       if (mimes.some((m) => m.includes('HEVC') || m.includes('H265'))) return 'HEVC';
       if (mimes.some((m) => m.includes('VP9'))) return 'VP9';
-      if (mimes.some((m) => m.includes('H264'))) return 'H264';
+      if (mimes.some((m) => m.includes('AV1'))) return 'AV1';
       if (mimes.some((m) => m.includes('VP8'))) return 'VP8';
     } catch {
       /* ignore */
@@ -3061,36 +3177,42 @@ export class ScreenShareEngine {
     return isAnyWebRtcPeerMeshActive();
   }
 
-  private isChromiumWebRtcZeroCopyEligible(): boolean {
-    if (typeof navigator === 'undefined' || typeof navigator.userAgent !== 'string') return false;
-    if (/Android/i.test(navigator.userAgent)) return false;
-    return /\b(Chrome|Chromium|Edg)\//i.test(navigator.userAgent);
+  private notifyStreamChanged(stream: MediaStream | null): void {
+    try {
+      this.ev.onStreamChanged?.(stream);
+    } catch {
+      /* ignore UI callback errors */
+    }
+    try {
+      (
+        this.webrtcMesh as
+          | (WebRtcRelayMeshHandle & { setLocalMediaStream?: (kind: 'screen', s: MediaStream | null) => void })
+          | null
+      )?.setLocalMediaStream?.('screen', stream);
+    } catch {
+      /* ignore mesh sync errors */
+    }
   }
 
   private syncThumbLoopState(): void {
     if (this.stopped) return;
+    // Always tear down any legacy offscreen counter <video> — zero extra 1080p/1440p decoder RAM!
+    if (this.video !== null) {
+      this.teardownCounterVideo();
+    }
     if (this.isThumbFallbackDisabled()) {
       if (this.thumbTimer !== null) {
         globalThis.clearInterval(this.thumbTimer);
         this.thumbTimer = null;
       }
-      // On Windows WebView2 / Chromium (or Native Daemon where canvas already drives noteFrame), tear down redundant counter <video>
-      if ((this.isChromiumWebRtcZeroCopyEligible() || this.nativeCaptureClient !== null) && this.video !== null) {
-        this.teardownCounterVideo();
-      }
-    } else {
-      if (this.video === null && this.nativeCaptureClient === null && this.stream && this.source === 'DISPLAY') {
-        this.attachVideoCounter(this.stream);
-      }
-      if (this.thumbTimer === null) {
-        this.thumbTimer = globalThis.setInterval(() => this.captureThumb(), 500);
-      }
+    } else if (this.thumbTimer === null && this.canvas !== null) {
+      this.thumbTimer = globalThis.setInterval(() => this.captureThumb(), 500);
     }
   }
 
   /** Must be called directly from the click handler so getDisplayMedia keeps transient activation. */
   async start(cfg: ScreenStartConfig): Promise<ScreenStartResult> {
-    // Idempotent re-entry cleanup (C4): stop any previous timers, offscreen counter <video>, native daemon, or tracks synchronously
+    // Idempotent re-entry cleanup: stop any previous timers, native daemon, hybrid audio, or tracks cleanly
     if (
       !this.stopped ||
       this.statsTimer !== null ||
@@ -3099,9 +3221,17 @@ export class ScreenShareEngine {
       this.nativeCaptureClient !== null ||
       this.hybridAudioClient !== null
     ) {
-      this.stop();
+      await this.stop();
     }
-    this.cfg = cfg;
+    const preset = resolveFixedStreamPresetLocal(cfg.width, cfg.height);
+    const lockedCfg: ScreenStartConfig = {
+      ...cfg,
+      width: preset.w,
+      height: preset.h,
+      fps: preset.fps,
+      targetBitrateKbps: cfg.targetBitrateKbps || preset.targetBitrateKbps,
+    };
+    this.cfg = lockedCfg;
     if (cfg.webrtcMesh !== undefined) {
       this.webrtcMesh = cfg.webrtcMesh;
     }
@@ -3135,12 +3265,8 @@ export class ScreenShareEngine {
     );
     const nativeRuntimeReady = isNativeCaptureRuntimeAvailable();
 
-    // In `'auto'` mode on desktop WebViews with native `getDisplayMedia` (macOS ScreenCaptureKit, Windows DXGI,
-    // Linux PipeWire) and no pinned native window ID, prefer ZERO-COPY GPU `getDisplayMedia` for video (locked 60-240fps
-    // IOSurface/D3D11/DMA-BUF -> hardware encoder) and seamlessly attach isolated native CoreAudio/WASAPI/PipeWire stereo
-    // audio loopback underneath if the WebView surface returned video-only!
-    // Use full `NativeOsCaptureClient` (`native_daemon`) first ONLY when explicitly requested, when a specific native
-    // window/display ID was chosen, or on Android (`!hasNativeDisplayMedia`, MediaProjection + AudioPlaybackCapture).
+    // Auto-select Native Daemon when `resolvedBackend === 'auto'` and `nativeRuntimeReady` and a built-in NT98
+    // target was selected (`resolvedNativeTargetId.length > 0`) — bypasses Edge WebView2's OS picker!
     const shouldTryNativeDaemon =
       resolvedBackend === 'native_daemon' ||
       (!qaForceSynthetic &&
@@ -3153,9 +3279,9 @@ export class ScreenShareEngine {
       try {
         const nativeRes = await client.start({
           targetId: resolvedNativeTargetId || null,
-          width: cfg.width,
-          height: cfg.height,
-          fps: cfg.fps,
+          width: preset.w,
+          height: preset.h,
+          fps: preset.fps,
           captureAudio: wantAudio,
           excludeSelfAudio: true,
           audioTargetPid: resolvedAudioPid,
@@ -3182,6 +3308,9 @@ export class ScreenShareEngine {
         });
 
         if (nativeRes) {
+          if (!wantAudio) {
+            stripAllAudioTracksFromStream(nativeRes.stream);
+          }
           this.nativeCaptureClient = client;
           this.source = 'DISPLAY';
           this.captureBackendUsed = 'native_daemon';
@@ -3215,34 +3344,28 @@ export class ScreenShareEngine {
               : 'getDisplayMedia unavailable on this platform',
           );
         }
-        const wantHdr = cfg.hdrMode === 'hdr10' || cfg.hdrMode === 'hlg' || cfg.hdrMode === 'auto';
-        const videoConstraints: MediaTrackConstraints & Record<string, unknown> = {
-          width: { ideal: cfg.width },
-          height: { ideal: cfg.height },
-          frameRate: cfg.fps >= 60 ? { ideal: cfg.fps } : { ideal: cfg.fps, max: cfg.fps },
-          ...(wantHdr
-            ? {
-                colorSpace: { ideal: cfg.colorGamut === 'rec2020' || cfg.hdrMode === 'hdr10' ? 'rec2020' : 'display-p3' },
-              }
-            : {}),
+        // Only inject `colorSpace` when user explicitly selects HDR10/HLG; never inject experimental colorSpace on SDR/auto
+        // so Tier-1 `getDisplayMedia` never silently fails and degrades audio!
+        const explicitHdr = cfg.hdrMode === 'hdr10' || cfg.hdrMode === 'hlg';
+        const baseVideoConstraints: MediaTrackConstraints = {
+          width: { ideal: preset.w, max: preset.w },
+          height: { ideal: preset.h, max: preset.h },
+          frameRate: { ideal: preset.fps, max: preset.fps },
         };
+        const tier1VideoConstraints: MediaTrackConstraints = explicitHdr
+          ? ({
+              ...baseVideoConstraints,
+              colorSpace: { ideal: cfg.colorGamut === 'rec2020' || cfg.hdrMode === 'hdr10' ? 'rec2020' : 'display-p3' },
+            } as MediaTrackConstraints)
+          : baseVideoConstraints;
+
         try {
           stream = await navigator.mediaDevices.getDisplayMedia({
-            video: videoConstraints,
-            audio: wantAudio
-              ? ({
-                  echoCancellation: false,
-                  noiseSuppression: false,
-                  autoGainControl: false,
-                  suppressLocalAudioPlayback: false,
-                  channelCount: { ideal: 2 },
-                  sampleRate: { ideal: 48000 },
-                } as MediaTrackConstraints)
-              : false,
+            video: tier1VideoConstraints,
+            audio: wantAudio ? buildScreenMusicAudioConstraints(false) : false,
             ...(wantAudio
               ? {
                   systemAudio: 'include',
-                  windowAudio: 'system',
                   surfaceSwitching: 'include',
                   selfBrowserSurface: 'exclude',
                   monitorTypeSurfaces: 'include',
@@ -3255,96 +3378,99 @@ export class ScreenShareEngine {
         } catch (displayErr) {
           const errName = (displayErr as Error)?.name ?? '';
           // If user explicitly cancelled the OS picker, never re-prompt!
-          if (!wantAudio || errName === 'NotAllowedError' || errName === 'AbortError') {
+          if (errName === 'NotAllowedError' || errName === 'AbortError') {
             throw displayErr;
           }
-          // Tier 2 fallback: some WebViews reject extended audio constraint dictionaries in getDisplayMedia — retry with `audio: true`
-          try {
+          if (!wantAudio) {
+            // Retry clean video-only constraints without extra hint keys or colorSpace
             stream = await navigator.mediaDevices.getDisplayMedia({
-              video: videoConstraints,
-              audio: true,
-            } as MediaStreamConstraints);
-          } catch (audioTrueErr) {
-            const secondName = (audioTrueErr as Error)?.name ?? '';
-            if (secondName === 'NotAllowedError' || secondName === 'AbortError') {
-              throw audioTrueErr;
-            }
-            // Tier 3 fallback: OS/WebView does not support display audio capture at all -> fall back to video-only
-            stream = await navigator.mediaDevices.getDisplayMedia({
-              video: videoConstraints,
+              video: baseVideoConstraints,
               audio: false,
             } as MediaStreamConstraints);
+          } else {
+            // Tier 2 fallback: minimal APM-off stereo music constraints (NEVER bare `audio: true` which enables mono phone APM!)
+            try {
+              stream = await navigator.mediaDevices.getDisplayMedia({
+                video: baseVideoConstraints,
+                audio: buildScreenMusicAudioConstraints(true),
+              } as MediaStreamConstraints);
+            } catch (tier2Err) {
+              const secondName = (tier2Err as Error)?.name ?? '';
+              if (secondName === 'NotAllowedError' || secondName === 'AbortError') {
+                throw tier2Err;
+              }
+              // Tier 3 fallback: OS/WebView does not support display audio capture at all -> video-only
+              stream = await navigator.mediaDevices.getDisplayMedia({
+                video: baseVideoConstraints,
+                audio: false,
+              } as MediaStreamConstraints);
+            }
           }
         }
         this.source = 'DISPLAY';
         this.captureBackendUsed = 'webview_display_media';
         const t = stream.getVideoTracks()[0];
-        // macOS WKWebView ScreenCaptureKit often ignores initial getDisplayMedia width/height/frameRate until applyConstraints is called on the live track
-        try {
-          await t.applyConstraints({
-            width: { ideal: cfg.width },
-            height: { ideal: cfg.height },
-            frameRate: { ideal: cfg.fps },
-          });
-        } catch {
-          /* OS capture surface kept native dimensions/refresh */
-        }
-        // Configure captured system/window audio tracks for raw stereo fullband game/music soundshare (zero AEC/NS/AGC ducking!)
-        let audioTracks = stream.getAudioTracks?.() ?? [];
-        for (const aTrack of audioTracks) {
-          if ('contentHint' in aTrack) {
-            try {
-              (aTrack as MediaStreamTrack & { contentHint: string }).contentHint = 'music';
-            } catch {
-              /* ignore */
-            }
-          }
-          if (typeof aTrack.applyConstraints === 'function') {
-            await aTrack
-              .applyConstraints({
-                echoCancellation: false,
-                noiseSuppression: false,
-                autoGainControl: false,
-              })
-              .catch(() => undefined);
+        if (t && 'contentHint' in t) {
+          try {
+            (t as MediaStreamTrack & { contentHint: string }).contentHint = 'detail';
+          } catch {
+            /* ignore read-only stub */
           }
         }
 
-        // Hybrid Zero-Copy GPU Video + Native Isolated Stereo Audio Loopback:
-        // On macOS WKWebView & Linux WebKitGTK, `getDisplayMedia` delivers 100% zero-copy 60-240fps GPU video
-        // (`ScreenCaptureKit -> IOSurface -> VideoToolbox`), while WebKit omits system audio tracks.
-        // Attach our audio-only `NativeOsCaptureClient` (`CoreAudio-Tap-Only` / `PipeWire-Audio-Only` / `WASAPI-Audio-Only`)
-        // so the outgoing WebRTC stream gets BOTH locked 60-240fps zero-copy GPU video AND 48kHz stereo game audio!
+        // Enforce Audio OFF strictly: strip & stop any audio tracks if `wantAudio === false`
+        let audioTracks: MediaStreamTrack[] = [];
         let hybridAudioNote = '';
-        if (wantAudio && audioTracks.length === 0 && nativeRuntimeReady && !qaForceSynthetic) {
-          const audioClient = new NativeOsCaptureClient();
-          try {
-            const audioRes = await audioClient.start({
-              targetId: 'audio:loopback',
-              width: cfg.width,
-              height: cfg.height,
-              fps: cfg.fps,
-              captureVideo: false,
-              captureAudio: true,
-              excludeSelfAudio: true,
-              audioTargetPid: resolvedAudioPid,
-              lowRamEcoMode: false,
+        if (!wantAudio) {
+          stripAllAudioTracksFromStream(stream);
+        } else {
+          audioTracks = stream.getAudioTracks?.() ?? [];
+          for (const aTrack of audioTracks) {
+            await configureScreenMusicAudioTrack(aTrack);
+            const aSet = typeof aTrack.getSettings === 'function' ? aTrack.getSettings() : {};
+            logCallTelemetry('audio', 'screen_audio_track_configured', {
+              channelCount: aSet.channelCount ?? null,
+              sampleRate: aSet.sampleRate ?? null,
+              echoCancellation: aSet.echoCancellation ?? null,
+              noiseSuppression: aSet.noiseSuppression ?? null,
+              autoGainControl: aSet.autoGainControl ?? null,
+              source: 'webview_display_media',
             });
-            const nativeAudioTrack = audioRes?.stream?.getAudioTracks?.()?.[0] ?? null;
-            if (audioRes && nativeAudioTrack) {
-              this.hybridAudioClient = audioClient;
-              stream.addTrack?.(nativeAudioTrack);
-              audioTracks = stream.getAudioTracks?.() ?? [nativeAudioTrack];
-              hybridAudioNote = ' + Hybrid Native Stereo Loopback';
-            } else {
+          }
+
+          // Hybrid Zero-Copy GPU Video + Native Isolated Stereo Audio Loopback:
+          // On macOS WKWebView & Linux WebKitGTK, `getDisplayMedia` returns zero-copy GPU video without system audio.
+          // Attach our audio-only `NativeOsCaptureClient` so outgoing WebRTC carries 48 kHz stereo game/music audio.
+          if (audioTracks.length === 0 && nativeRuntimeReady && !qaForceSynthetic) {
+            const audioClient = new NativeOsCaptureClient();
+            try {
+              const audioRes = await audioClient.start({
+                targetId: 'audio:loopback',
+                width: preset.w,
+                height: preset.h,
+                fps: preset.fps,
+                captureVideo: false,
+                captureAudio: true,
+                excludeSelfAudio: true,
+                audioTargetPid: resolvedAudioPid,
+                lowRamEcoMode: false,
+              });
+              const nativeAudioTrack = audioRes?.stream?.getAudioTracks?.()?.[0] ?? null;
+              if (audioRes && nativeAudioTrack) {
+                this.hybridAudioClient = audioClient;
+                stream.addTrack?.(nativeAudioTrack);
+                audioTracks = stream.getAudioTracks?.() ?? [nativeAudioTrack];
+                hybridAudioNote = ' + Hybrid Native Stereo Loopback';
+              } else {
+                await audioClient.stop().catch(() => undefined);
+              }
+            } catch {
               await audioClient.stop().catch(() => undefined);
             }
-          } catch {
-            await audioClient.stop().catch(() => undefined);
           }
         }
 
-        t.addEventListener('ended', () => {
+        t?.addEventListener('ended', () => {
           if (this.hybridAudioClient) {
             const hc = this.hybridAudioClient;
             this.hybridAudioClient = null;
@@ -3352,13 +3478,10 @@ export class ScreenShareEngine {
           }
           if (!this.stopped) this.ev.onEnded();
         });
-        const s = t.getSettings();
+        const s = t?.getSettings?.() ?? {};
         const hasAudioTrack = audioTracks.length > 0;
-        note = `OS Zero-Copy GPU ${s.width ?? '?'}x${s.height ?? '?'} @ ${Math.round(s.frameRate ?? cfg.fps)} fps${hybridAudioNote || (hasAudioTrack ? ' + System Audio' : wantAudio ? ' (OS surface returned video-only)' : '')} (requested ${cfg.width}x${cfg.height} @ ${cfg.fps})`;
+        note = `OS Zero-Copy GPU ${s.width ?? '?'}x${s.height ?? '?'} @ ${Math.round(s.frameRate ?? preset.fps)} fps${hybridAudioNote || (hasAudioTrack ? ' + System Audio' : wantAudio ? ' (OS surface returned video-only)' : ' (No Audio)')} (preset ${preset.w}x${preset.h} @ ${preset.fps})`;
         this.stream = stream;
-        if (!(this.isChromiumWebRtcZeroCopyEligible() && this.isThumbFallbackDisabled())) {
-          this.attachVideoCounter(stream);
-        }
       } catch (e) {
         const name = (e as Error)?.name ?? 'Error';
         if (!cfg.allowSyntheticFallback || (hasNativeDisplayMedia && (name === 'NotAllowedError' || name === 'AbortError'))) {
@@ -3369,18 +3492,49 @@ export class ScreenShareEngine {
         }
         this.source = 'CANVAS-FALLBACK';
         this.captureBackendUsed = 'synthetic_canvas';
-        note = `Lab screen fallback (${name}) — animated ${cfg.fps} fps canvas telemetry stream`;
-        stream = this.startCanvasStream(cfg);
+        note = `Lab screen fallback (${name}) — animated ${preset.fps} fps canvas telemetry stream`;
+        stream = this.startCanvasStream(lockedCfg);
+        if (!wantAudio) {
+          stripAllAudioTracksFromStream(stream);
+        }
         this.stream = stream;
       }
     }
 
     const vt = stream.getVideoTracks()[0];
     const st = vt?.getSettings?.() ?? {};
-    const width = this.canvas?.width ?? st.width ?? cfg.width;
-    const height = this.canvas?.height ?? st.height ?? cfg.height;
+    const width = this.canvas?.width ?? st.width ?? preset.w;
+    const height = this.canvas?.height ?? st.height ?? preset.h;
+    const actualFps = Math.round(Number(st.frameRate ?? preset.fps));
+    const audioTrackCount = (stream.getAudioTracks?.() ?? []).filter((tr) => tr.readyState !== 'ended').length;
+
+    logCallTelemetry('stream', 'track_settings', {
+      width,
+      height,
+      frameRate: actualFps,
+      requestedWidth: preset.w,
+      requestedHeight: preset.h,
+      requestedFps: preset.fps,
+      presetId: preset.id,
+      wantAudio,
+      audioTrackCount,
+      backend: this.captureBackendUsed,
+    });
+
     // Zero MediaRecorder double-encode: WebRTC PeerMesh hardware RTP encoder owns the single encode pass!
     const codecLabel = detectPreferredWebRtcVideoCodecLabel();
+    logCallTelemetry('stream', 'stream_start', {
+      presetId: preset.id,
+      width,
+      height,
+      targetFps: preset.fps,
+      wantAudio,
+      audioTrackCount,
+      source: this.source,
+      backend: this.captureBackendUsed,
+      codecLabel,
+    });
+
     this.lastStatAt = performance.now();
     this.statsTimer = globalThis.setInterval(() => {
       this.syncThumbLoopState();
@@ -3400,8 +3554,16 @@ export class ScreenShareEngine {
     };
   }
 
-  async applyConfig(cfg: ScreenStartConfig): Promise<void> {
-    this.cfg = cfg;
+  async applyConfig(cfg: ScreenStartConfig): Promise<{ streamChanged: boolean; stream: MediaStream | null }> {
+    const preset = resolveFixedStreamPresetLocal(cfg.width, cfg.height);
+    const lockedCfg: ScreenStartConfig = {
+      ...cfg,
+      width: preset.w,
+      height: preset.h,
+      fps: preset.fps,
+      targetBitrateKbps: cfg.targetBitrateKbps || preset.targetBitrateKbps,
+    };
+    this.cfg = lockedCfg;
     if (cfg.webrtcMesh !== undefined) {
       this.webrtcMesh = cfg.webrtcMesh;
     }
@@ -3409,209 +3571,216 @@ export class ScreenShareEngine {
       this.webrtcMesh?.setRelayBaseUrl(cfg.relayBaseUrl);
     }
     if (this.nativeCaptureClient && this.nativeCaptureClient.active) {
-      this.nativeCaptureClient.updateConfig({
-        fps: cfg.fps,
+      const nativeRes = await this.nativeCaptureClient.updateConfig({
+        width: preset.w,
+        height: preset.h,
+        fps: preset.fps,
         ...(cfg.shareSystemAudio !== undefined ? { captureAudio: Boolean(cfg.shareSystemAudio) } : {}),
       });
+      if (nativeRes.streamChanged) {
+        this.stream = nativeRes.stream;
+        this.canvas = this.nativeCaptureClient.getCanvas();
+        this.notifyStreamChanged(this.stream);
+      }
       this.syncThumbLoopState();
-      return;
+      return nativeRes;
     }
     this.syncThumbLoopState();
     const activeStream = this.stream;
+    let streamChanged = false;
     const t = activeStream?.getVideoTracks()[0];
     if (t && this.source === 'DISPLAY') {
-      try {
-        await t.applyConstraints({
-          width: { ideal: cfg.width },
-          height: { ideal: cfg.height },
-          frameRate: cfg.fps >= 60 ? { ideal: cfg.fps } : { ideal: cfg.fps, max: cfg.fps },
-        });
-      } catch {
-        /* display surfaces may refuse live re-constraint */
+      const curSettings = typeof t.getSettings === 'function' ? t.getSettings() : {};
+      const dimsOrFpsChanged =
+        (typeof curSettings.width === 'number' && curSettings.width !== preset.w) ||
+        (typeof curSettings.height === 'number' && curSettings.height !== preset.h) ||
+        (typeof curSettings.frameRate === 'number' && Math.round(curSettings.frameRate) !== preset.fps);
+      if (dimsOrFpsChanged && typeof t.applyConstraints === 'function') {
+        try {
+          await t.applyConstraints({
+            width: { ideal: preset.w, max: preset.w },
+            height: { ideal: preset.h, max: preset.h },
+            frameRate: { ideal: preset.fps, max: preset.fps },
+          });
+          const after = t.getSettings?.() ?? {};
+          logCallTelemetry('stream', 'track_settings', {
+            width: after.width ?? preset.w,
+            height: after.height ?? preset.h,
+            frameRate: Math.round(after.frameRate ?? preset.fps),
+            requestedWidth: preset.w,
+            requestedHeight: preset.h,
+            requestedFps: preset.fps,
+            presetId: preset.id,
+            midStreamUpdate: true,
+          });
+        } catch {
+          /* display surfaces may refuse live re-constraint */
+        }
       }
     }
 
     if (activeStream && cfg.shareSystemAudio !== undefined) {
       const wantAudio = Boolean(cfg.shareSystemAudio);
-      const liveAudioTracks = (activeStream.getAudioTracks?.() ?? []).filter((tr) => tr.readyState !== 'ended');
       if (!wantAudio) {
-        for (const aTrack of liveAudioTracks) {
-          aTrack.enabled = false;
+        let stoppedHybrid = false;
+        if (this.hybridAudioClient) {
+          const prevAudio = this.hybridAudioClient;
+          this.hybridAudioClient = null;
+          await prevAudio.stop().catch(() => undefined);
+          stoppedHybrid = true;
         }
-      } else if (liveAudioTracks.length > 0) {
-        for (const aTrack of liveAudioTracks) {
-          aTrack.enabled = true;
-        }
-      } else if (this.source === 'DISPLAY' && isNativeCaptureRuntimeAvailable()) {
-        const audioClient = new NativeOsCaptureClient();
-        try {
-          const audioRes = await audioClient.start({
-            targetId: 'audio:loopback',
-            width: cfg.width,
-            height: cfg.height,
-            fps: cfg.fps,
-            captureVideo: false,
-            captureAudio: true,
-            excludeSelfAudio: true,
-            audioTargetPid: cfg.audioTargetPid ?? null,
-            lowRamEcoMode: false,
+        const strippedAudio = stripAllAudioTracksFromStream(activeStream);
+        if (strippedAudio || stoppedHybrid) {
+          streamChanged = true;
+          this.notifyStreamChanged(activeStream);
+          logCallTelemetry('audio', 'screen_audio_toggled_off', {
+            strippedAudio,
+            stoppedHybrid,
+            remainingAudioTracks: (activeStream.getAudioTracks?.() ?? []).length,
           });
-          const nativeAudioTrack = audioRes?.stream?.getAudioTracks?.()?.[0] ?? null;
-          if (audioRes && nativeAudioTrack && !this.stopped && this.stream === activeStream) {
-            this.hybridAudioClient = audioClient;
-            activeStream.addTrack?.(nativeAudioTrack);
-            (
-              this.webrtcMesh as
-                | (WebRtcRelayMeshHandle & { setLocalMediaStream?: (kind: 'screen', s: MediaStream | null) => void })
-                | null
-            )?.setLocalMediaStream?.('screen', activeStream);
-          } else {
+        }
+      } else {
+        const liveAudioTracks = (activeStream.getAudioTracks?.() ?? []).filter((tr) => tr.readyState !== 'ended');
+        if (liveAudioTracks.length > 0) {
+          for (const aTrack of liveAudioTracks) {
+            aTrack.enabled = true;
+            await configureScreenMusicAudioTrack(aTrack);
+          }
+        } else if (this.source === 'DISPLAY' && isNativeCaptureRuntimeAvailable()) {
+          const audioClient = new NativeOsCaptureClient();
+          try {
+            const audioRes = await audioClient.start({
+              targetId: 'audio:loopback',
+              width: preset.w,
+              height: preset.h,
+              fps: preset.fps,
+              captureVideo: false,
+              captureAudio: true,
+              excludeSelfAudio: true,
+              audioTargetPid: cfg.audioTargetPid ?? null,
+              lowRamEcoMode: false,
+            });
+            const nativeAudioTrack = audioRes?.stream?.getAudioTracks?.()?.[0] ?? null;
+            if (audioRes && nativeAudioTrack && !this.stopped && this.stream === activeStream) {
+              this.hybridAudioClient = audioClient;
+              activeStream.addTrack?.(nativeAudioTrack);
+              streamChanged = true;
+              this.notifyStreamChanged(activeStream);
+              logCallTelemetry('audio', 'screen_audio_toggled_on', {
+                source: 'hybrid_native_loopback',
+              });
+            } else {
+              await audioClient.stop().catch(() => undefined);
+            }
+          } catch {
             await audioClient.stop().catch(() => undefined);
           }
-        } catch {
-          await audioClient.stop().catch(() => undefined);
-        }
-      } else if (
-        this.source === 'DISPLAY' &&
-        canWebViewCaptureSystemAudio() &&
-        typeof navigator !== 'undefined' &&
-        typeof navigator.mediaDevices?.getDisplayMedia === 'function'
-      ) {
-        try {
-          const upgraded = await navigator.mediaDevices.getDisplayMedia({
-            video: {
-              width: { ideal: cfg.width },
-              height: { ideal: cfg.height },
-              frameRate: cfg.fps >= 60 ? { ideal: cfg.fps } : { ideal: cfg.fps, max: cfg.fps },
-            },
-            audio: {
-              echoCancellation: false,
-              noiseSuppression: false,
-              autoGainControl: false,
-              suppressLocalAudioPlayback: false,
-              channelCount: { ideal: 2 },
-              sampleRate: { ideal: 48000 },
-            } as MediaTrackConstraints,
-            systemAudio: 'include',
-            windowAudio: 'system',
-            surfaceSwitching: 'include',
-            selfBrowserSurface: 'exclude',
-            monitorTypeSurfaces: 'include',
-          } as MediaStreamConstraints);
+        } else if (
+          this.source === 'DISPLAY' &&
+          canWebViewCaptureSystemAudio() &&
+          typeof navigator !== 'undefined' &&
+          typeof navigator.mediaDevices?.getDisplayMedia === 'function'
+        ) {
+          try {
+            const baseVideoConstraints: MediaTrackConstraints = {
+              width: { ideal: preset.w, max: preset.w },
+              height: { ideal: preset.h, max: preset.h },
+              frameRate: { ideal: preset.fps, max: preset.fps },
+            };
+            let upgraded: MediaStream;
+            try {
+              upgraded = await navigator.mediaDevices.getDisplayMedia({
+                video: baseVideoConstraints,
+                audio: buildScreenMusicAudioConstraints(false),
+                systemAudio: 'include',
+                surfaceSwitching: 'include',
+                selfBrowserSurface: 'exclude',
+                monitorTypeSurfaces: 'include',
+              } as MediaStreamConstraints);
+            } catch (err1) {
+              const name1 = (err1 as Error)?.name ?? '';
+              if (name1 === 'NotAllowedError' || name1 === 'AbortError') throw err1;
+              upgraded = await navigator.mediaDevices.getDisplayMedia({
+                video: baseVideoConstraints,
+                audio: buildScreenMusicAudioConstraints(true),
+              } as MediaStreamConstraints);
+            }
 
-          if (this.stopped || this.stream !== activeStream) {
-            for (const tr of upgraded.getTracks()) tr.stop();
-            return;
-          }
+            if (this.stopped || this.stream !== activeStream) {
+              for (const tr of upgraded.getTracks()) tr.stop();
+              return { streamChanged: false, stream: this.stream };
+            }
 
-          const newAudioTracks = upgraded.getAudioTracks?.() ?? [];
-          const newVideoTrack = upgraded.getVideoTracks?.()[0] ?? null;
-          for (const aTrack of newAudioTracks) {
-            if ('contentHint' in aTrack) {
-              try {
-                (aTrack as MediaStreamTrack & { contentHint: string }).contentHint = 'music';
-              } catch {
-                /* ignore */
+            const newAudioTracks = upgraded.getAudioTracks?.() ?? [];
+            const newVideoTrack = upgraded.getVideoTracks?.()[0] ?? null;
+            for (const aTrack of newAudioTracks) {
+              await configureScreenMusicAudioTrack(aTrack);
+              activeStream.addTrack?.(aTrack);
+            }
+            if (newVideoTrack) {
+              if ('contentHint' in newVideoTrack) {
+                try {
+                  (newVideoTrack as MediaStreamTrack & { contentHint: string }).contentHint = 'detail';
+                } catch {
+                  /* ignore */
+                }
               }
-            }
-            if (typeof aTrack.applyConstraints === 'function') {
-              await aTrack
-                .applyConstraints({
-                  echoCancellation: false,
-                  noiseSuppression: false,
-                  autoGainControl: false,
-                })
-                .catch(() => undefined);
-            }
-            activeStream.addTrack?.(aTrack);
-          }
-          if (newVideoTrack) {
-            const oldVideoTracks = activeStream.getVideoTracks?.() ?? [];
-            activeStream.addTrack?.(newVideoTrack);
-            for (const oldVt of oldVideoTracks) {
-              if (oldVt !== newVideoTrack) {
-                activeStream.removeTrack?.(oldVt);
-                oldVt.stop();
+              const oldVideoTracks = activeStream.getVideoTracks?.() ?? [];
+              activeStream.addTrack?.(newVideoTrack);
+              for (const oldVt of oldVideoTracks) {
+                if (oldVt !== newVideoTrack) {
+                  activeStream.removeTrack?.(oldVt);
+                  oldVt.stop();
+                }
               }
+              newVideoTrack.addEventListener('ended', () => {
+                if (!this.stopped) this.ev.onEnded();
+              });
             }
-            newVideoTrack.addEventListener('ended', () => {
-              if (!this.stopped) this.ev.onEnded();
+            streamChanged = true;
+            this.notifyStreamChanged(activeStream);
+            logCallTelemetry('audio', 'screen_audio_toggled_on', {
+              source: 'webview_display_media',
+              audioTracks: newAudioTracks.length,
             });
+          } catch {
+            /* user cancelled OS re-pick or surface lacks system audio; keep existing video stream undisturbed */
           }
-          (
-            this.webrtcMesh as
-              | (WebRtcRelayMeshHandle & { setLocalMediaStream?: (kind: 'screen', s: MediaStream | null) => void })
-              | null
-          )?.setLocalMediaStream?.('screen', activeStream);
-        } catch {
-          /* user cancelled OS re-pick or surface lacks system audio; keep existing video stream undisturbed */
         }
       }
     }
+    return { streamChanged, stream: this.stream };
   }
 
   private teardownCounterVideo(): void {
     if (!this.video) return;
-    try {
-      this.video.pause?.();
-    } catch {
-      /* ignore */
-    }
-    this.video.srcObject = null;
-    try {
-      this.video.remove?.();
-    } catch {
-      /* ignore */
-    }
+    const v = this.video;
     this.video = null;
-  }
-
-  private attachVideoCounter(stream: MediaStream): void {
-    this.teardownCounterVideo();
-    if (typeof document === 'undefined' || typeof document.createElement !== 'function') return;
-    const v = document.createElement('video');
-    v.muted = true;
-    v.defaultMuted = true;
-    v.autoplay = true;
-    v.playsInline = true;
-    v.setAttribute?.('playsinline', '');
-    v.setAttribute?.('webkit-playsinline', '');
-    v.setAttribute?.('aria-hidden', 'true');
-    v.tabIndex = -1;
-    // Mount as a 1x1 offscreen DOM element (A9) so macOS WKWebView never suspends ScreenCaptureKit decode/rVFC
-    if (v.style) {
-      v.style.position = 'fixed';
-      v.style.left = '-9999px';
-      v.style.top = '0';
-      v.style.width = '1px';
-      v.style.height = '1px';
-      v.style.opacity = '0.01';
-      v.style.pointerEvents = 'none';
-      v.style.zIndex = '-1';
+    try {
+      v.pause?.();
+    } catch {
+      /* ignore */
     }
-    if (document.body && typeof document.body.appendChild === 'function') {
-      try {
-        document.body.appendChild(v);
-      } catch {
-        /* ignore headless DOM stub without body appendChild */
-      }
+    try {
+      v.srcObject = null;
+    } catch {
+      /* ignore */
     }
-    v.srcObject = stream;
-    this.video = v;
-    void v.play?.()?.catch?.(() => undefined);
-    const rvfc = (
-      v as unknown as {
-        requestVideoFrameCallback?: (cb: (now: number, meta: { width: number; height: number }) => void) => number;
-      }
-    ).requestVideoFrameCallback?.bind(v);
-    const onFrame = (now: number, meta?: { width: number; height: number }) => {
-      if (this.stopped || this.video !== v) return;
-      this.noteFrame(meta?.width ?? v.videoWidth, meta?.height ?? v.videoHeight, now);
-      if (rvfc) rvfc(onFrame);
-      else if (typeof requestAnimationFrame === 'function') requestAnimationFrame((t) => onFrame(t));
-    };
-    if (rvfc) rvfc(onFrame);
-    else if (typeof requestAnimationFrame === 'function') requestAnimationFrame((t) => onFrame(t));
+    try {
+      v.removeAttribute?.('src');
+    } catch {
+      /* ignore */
+    }
+    try {
+      v.load?.();
+    } catch {
+      /* ignore */
+    }
+    try {
+      v.remove?.();
+    } catch {
+      /* ignore */
+    }
   }
 
   private noteFrame(width: number, height: number, tsMs: number): void {
@@ -3838,29 +4007,70 @@ export class ScreenShareEngine {
     );
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
+    const wasActive = !this.stopped || this.stream !== null || this.nativeCaptureClient !== null || this.hybridAudioClient !== null;
+    const prevBackend = this.captureBackendUsed;
+    const prevSource = this.source;
     this.stopped = true;
     if (this.statsTimer !== null) globalThis.clearInterval(this.statsTimer);
     if (this.thumbTimer !== null) globalThis.clearInterval(this.thumbTimer);
     if (this.loopTimer !== null) globalThis.clearTimeout(this.loopTimer);
     this.statsTimer = this.thumbTimer = this.loopTimer = null;
-    if (this.nativeCaptureClient) {
-      const prevClient = this.nativeCaptureClient;
-      this.nativeCaptureClient = null;
-      void prevClient.stop().catch(() => undefined);
+
+    const prevClient = this.nativeCaptureClient;
+    this.nativeCaptureClient = null;
+    const prevAudio = this.hybridAudioClient;
+    this.hybridAudioClient = null;
+
+    if (this.stream) {
+      for (const tr of this.stream.getTracks?.() ?? []) {
+        try {
+          tr.stop();
+        } catch {
+          /* ignore */
+        }
+      }
+      this.stream = null;
     }
-    if (this.hybridAudioClient) {
-      const prevAudio = this.hybridAudioClient;
-      this.hybridAudioClient = null;
-      void prevAudio.stop().catch(() => undefined);
-    }
-    this.stream?.getTracks().forEach((t) => t.stop());
     this.teardownCounterVideo();
-    this.stream = null;
-    this.canvas = null;
+    if (this.canvas) {
+      try {
+        this.canvas.width = 0;
+        this.canvas.height = 0;
+      } catch {
+        /* ignore */
+      }
+      this.canvas = null;
+    }
+    if (this.thumbCanvas) {
+      try {
+        this.thumbCanvas.width = 0;
+        this.thumbCanvas.height = 0;
+      } catch {
+        /* ignore */
+      }
+      this.thumbCanvas = null;
+    }
     this.lastMeasuredBitrateKbps = 0;
     this.statsCollectInFlight = false;
     this.source = 'IDLE';
     this.captureBackendUsed = 'idle';
+
+    const cleanups: Array<Promise<unknown>> = [];
+    if (prevClient) {
+      cleanups.push(prevClient.stop().catch(() => undefined));
+    }
+    if (prevAudio) {
+      cleanups.push(prevAudio.stop().catch(() => undefined));
+    }
+    if (cleanups.length > 0) {
+      await Promise.all(cleanups);
+    }
+    if (wasActive) {
+      logCallTelemetry('stream', 'stream_stop', {
+        backend: prevBackend,
+        source: prevSource,
+      });
+    }
   }
 }

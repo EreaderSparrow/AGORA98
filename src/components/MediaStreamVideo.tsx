@@ -31,6 +31,7 @@ import {
   onMount,
 } from 'solid-js';
 import { Dynamic } from 'solid-js/web';
+import { logCallTelemetry } from '../bridge/callTelemetryLogger';
 import { deviceManager } from '../bridge/deviceManager';
 import {
   getPeerAudioGainSpec,
@@ -38,12 +39,90 @@ import {
   subscribePeerAudioPrefs,
   subscribeWebAudioPumpRegistry,
 } from '../bridge/liveMediaWebAudio';
-import {
-  deviceState,
-  remoteMediaStreams,
-  remoteVoicePeers,
-  streamingStudioPrefs,
-} from '../state/consoleStore';
+
+type ConsoleStoreMediaSlice = {
+  deviceState: () => {
+    speakerDeafened?: boolean;
+    outputVolumePct?: number;
+    speakerDeviceId?: string;
+  };
+  remoteMediaStreams: () => Array<{
+    tileId: string;
+    kind: string;
+    peerHandle?: string;
+    stream?: MediaStream | null;
+  }>;
+  remoteVoicePeers: () => Record<string, unknown>;
+  streamingStudioPrefs: () => {
+    stageContrastPct?: number;
+    stageSaturationPct?: number;
+    stageSharpnessPct?: number;
+    hdrMode?: string;
+    soundshareMixVolumePct?: number;
+    voiceDuckingPct?: number;
+  };
+};
+
+const DEFAULT_DEVICE_STATE = {
+  speakerDeafened: false,
+  outputVolumePct: 100,
+  speakerDeviceId: 'default',
+};
+
+const DEFAULT_STUDIO_PREFS = {
+  stageContrastPct: 100,
+  stageSaturationPct: 100,
+  stageSharpnessPct: 0,
+  hdrMode: 'sdr',
+  soundshareMixVolumePct: 100,
+  voiceDuckingPct: 0,
+};
+
+let cachedConsoleStoreSlice: ConsoleStoreMediaSlice | null = null;
+let consoleStoreSlicePromise: Promise<ConsoleStoreMediaSlice | null> | null = null;
+const [consoleStoreSliceReady, setConsoleStoreSliceReady] = createSignal(false);
+
+function isPopoutWindowContext(): boolean {
+  if (typeof window === 'undefined' || !window.location) return false;
+  return /[?&]popout=/i.test(window.location.search || '');
+}
+
+/**
+ * Lazily hydrates main-window store signals ONLY outside `?popout=...` WebViews so
+ * detached popout windows never instantiate duplicate `consoleStore` / `LiveRelayClient` / `WebRtcPeerMesh`.
+ */
+function ensureMainConsoleStoreLoaded(): void {
+  if (cachedConsoleStoreSlice || consoleStoreSlicePromise || isPopoutWindowContext()) return;
+  consoleStoreSlicePromise = import('../state/consoleStore')
+    .then((mod) => {
+      cachedConsoleStoreSlice = mod as unknown as ConsoleStoreMediaSlice;
+      setConsoleStoreSliceReady(true);
+      return cachedConsoleStoreSlice;
+    })
+    .catch(() => null);
+}
+
+function readDeviceState() {
+  void consoleStoreSliceReady();
+  return cachedConsoleStoreSlice ? cachedConsoleStoreSlice.deviceState() : DEFAULT_DEVICE_STATE;
+}
+
+function readRemoteMediaStreams() {
+  void consoleStoreSliceReady();
+  return cachedConsoleStoreSlice ? cachedConsoleStoreSlice.remoteMediaStreams() : [];
+}
+
+function readRemoteVoicePeers() {
+  void consoleStoreSliceReady();
+  return cachedConsoleStoreSlice ? cachedConsoleStoreSlice.remoteVoicePeers() : {};
+}
+
+function readStreamingStudioPrefs() {
+  void consoleStoreSliceReady();
+  return cachedConsoleStoreSlice
+    ? cachedConsoleStoreSlice.streamingStudioPrefs()
+    : DEFAULT_STUDIO_PREFS;
+}
 
 export interface MediaStreamVideoProps {
   stream: MediaStream | null | undefined;
@@ -51,6 +130,7 @@ export interface MediaStreamVideoProps {
   mirror?: boolean;
   fit?: 'contain' | 'cover';
   class?: string;
+  videoFilterStyle?: string;
   onIntrinsicSize?: (width: number, height: number) => void;
 }
 
@@ -150,26 +230,39 @@ function resolveRenderableVideoStream(
 }
 
 export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
+  ensureMainConsoleStoreLoaded();
   const [videoEl, setVideoEl] = createSignal<HTMLVideoElement | undefined>(undefined);
   const [domConnected, setDomConnected] = createSignal(false);
   const [autoplayForcedMute, setAutoplayForcedMute] = createSignal(false);
   const [audioTrackCount, setAudioTrackCount] = createSignal(0);
   let pureVideoCache: { raw: MediaStream; videoKey: string; pureVideo: MediaStream } | null = null;
+  let playRetryAttempt = 0;
+  let playRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  const PLAY_RETRY_BACKOFF_MS = [60, 180, 400, 900] as const;
+
+  const clearPlayRetryTimer = () => {
+    if (playRetryTimer !== null) {
+      globalThis.clearTimeout(playRetryTimer);
+      playRetryTimer = null;
+    }
+  };
 
   const propMuted = createMemo(() => Boolean(props.muted ?? true));
 
   // Remote video tiles that have 0 audio tracks (or propMuted) stay muted={true} for instant first-frame playback
   const effectiveMuted = () =>
-    propMuted() || audioTrackCount() === 0 || Boolean(deviceState().speakerDeafened);
+    propMuted() || audioTrackCount() === 0 || Boolean(readDeviceState().speakerDeafened);
 
   const effectiveVolume = () =>
-    Math.max(0, Math.min(1, (deviceState().outputVolumePct ?? 100) / 100));
+    Math.max(0, Math.min(1, (readDeviceState().outputVolumePct ?? 100) / 100));
 
   const reportIntrinsicSize = () => {
     const el = videoEl();
-    if (!el || !props.onIntrinsicSize) return;
+    if (!el) return;
     if (el.videoWidth > 0 && el.videoHeight > 0) {
-      props.onIntrinsicSize(el.videoWidth, el.videoHeight);
+      playRetryAttempt = 0;
+      clearPlayRetryTimer();
+      props.onIntrinsicSize?.(el.videoWidth, el.videoHeight);
     }
   };
 
@@ -190,6 +283,32 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
     }
   };
 
+  const schedulePlayRetry = (reason: string) => {
+    const el = videoEl();
+    if (!el || !el.srcObject || el.paused === false) return;
+    if (playRetryAttempt >= PLAY_RETRY_BACKOFF_MS.length) return;
+    const delayMs = PLAY_RETRY_BACKOFF_MS[playRetryAttempt];
+    playRetryAttempt += 1;
+    clearPlayRetryTimer();
+    logCallTelemetry('popout', 'popout_play_retry', {
+      attempt: playRetryAttempt,
+      delayMs,
+      muted: Boolean(el.muted),
+      readyState: typeof el.readyState === 'number' ? el.readyState : -1,
+      videoWidth: el.videoWidth || 0,
+      isPopout: isPopoutWindowContext(),
+      reason: reason.slice(0, 120),
+    });
+    playRetryTimer = globalThis.setTimeout(() => {
+      playRetryTimer = null;
+      const cur = videoEl();
+      if (cur && cur === el && cur.srcObject && (cur.paused || cur.videoWidth === 0)) {
+        tryPlay();
+      }
+    }, delayMs);
+    (playRetryTimer as unknown as { unref?: () => void })?.unref?.();
+  };
+
   const tryPlay = () => {
     const el = videoEl();
     if (!el || !el.srcObject) return;
@@ -203,42 +322,55 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
           if (cur && cur.isConnected) {
             setDomConnected(true);
             if (cur.srcObject) {
-              reportIntrinsicSize();
-              if (!(typeof cur.readyState === 'number' && cur.readyState === 0 && cur.autoplay) && cur.paused !== false) {
-                void cur.play().catch(() => {
-                  cur.defaultMuted = true;
-                  cur.muted = true;
-                  void cur.play().catch(() => undefined);
-                });
-              }
+              tryPlay();
             }
           }
         });
       }
       return;
     }
-    // On macOS WKWebView, calling `el.play()` while `el.readyState === 0` (`HAVE_NOTHING`)
-    // prematurely exits `MediaElementSession`'s `Autoplaying` state before `AVCaptureSession`
-    // delivers `HaveMetadata`, causing `setReadyState(HaveEnoughData)` to trigger
-    // `Autoplay blocked: PageConsentRequired: !autoplaying` -> `shouldForceControlsDisplay = true`
-    // (which renders WebKit's centered circular `||` overlay). Let native `autoplay` complete metadata first!
-    if (typeof el.readyState === 'number' && el.readyState === 0 && el.autoplay) {
-      return;
-    }
     if (el.paused === false) {
+      playRetryAttempt = 0;
+      clearPlayRetryTimer();
       return;
     }
-    void el.play().catch(() => {
-      // Autoplay with sound can be blocked until a user gesture: fall back to muted playback
-      // so the picture ALWAYS renders immediately, and arm reactive gesture unmute recovery.
-      if (el.muted) return;
+    // Ensure muted HTML attribute + properties are synchronously applied before play()
+    if (effectiveMuted() || autoplayForcedMute()) {
       el.defaultMuted = true;
       el.muted = true;
-      if (!effectiveMuted()) {
-        setAutoplayForcedMute(true);
-      }
-      void el.play().catch(() => undefined);
-    });
+      el.setAttribute('muted', '');
+    }
+    void el.play().then(
+      () => {
+        playRetryAttempt = 0;
+        clearPlayRetryTimer();
+        reportIntrinsicSize();
+      },
+      (err) => {
+        // NEVER return early just because `el.muted === true`: retry with fast backoff
+        // so WKWebView / WebView2 transient autoplay / HAVE_NOTHING races recover in <200ms!
+        if (!el.muted) {
+          el.defaultMuted = true;
+          el.muted = true;
+          el.setAttribute('muted', '');
+          if (!effectiveMuted()) {
+            setAutoplayForcedMute(true);
+          }
+          void el.play().then(
+            () => {
+              playRetryAttempt = 0;
+              clearPlayRetryTimer();
+              reportIntrinsicSize();
+            },
+            (err2) => {
+              schedulePlayRetry(err2 instanceof Error ? err2.message : String(err2 ?? 'play_rejected'));
+            },
+          );
+          return;
+        }
+        schedulePlayRetry(err instanceof Error ? err.message : String(err ?? 'play_rejected'));
+      },
+    );
   };
 
   // 1. Dedicated srcObject binding effect — isolated from `deviceState()` so volume/mic updates never re-bind!
@@ -278,7 +410,7 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
     el.setAttribute('disablepictureinpicture', '');
     el.setAttribute('disableremoteplayback', '');
     el.setAttribute('x-webkit-airplay', 'deny');
-    if (stripAudio) {
+    if (stripAudio || effectiveMuted()) {
       el.defaultMuted = true;
       el.muted = true;
       el.setAttribute('muted', '');
@@ -326,11 +458,19 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
       const resolved = resolveRenderableVideoStream(raw, stripAudio, pureVideoCache);
       pureVideoCache = resolved.cache;
       const target = resolved.bound;
-      if (stripAudio) {
+      // Set muted attributes synchronously BEFORE assigning el.srcObject
+      el.autoplay = true;
+      el.playsInline = true;
+      el.setAttribute('autoplay', '');
+      el.setAttribute('playsinline', '');
+      if (stripAudio || effectiveMuted()) {
         el.defaultMuted = true;
         el.muted = true;
+        el.setAttribute('muted', '');
       }
       if (el.srcObject !== target) {
+        playRetryAttempt = 0;
+        clearPlayRetryTimer();
         el.srcObject = target;
         setAutoplayForcedMute(false);
       }
@@ -353,6 +493,7 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
         if (wiredUnmuteTracks.has(vt)) continue;
         wiredUnmuteTracks.add(vt);
         const onUnmute = () => {
+          playRetryAttempt = 0;
           armFirstFrameCallback(el);
           tryPlay();
           reportIntrinsicSize();
@@ -371,6 +512,7 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
       if (!effectiveMuted()) {
         setAutoplayForcedMute(false);
         el.muted = false;
+        el.removeAttribute('muted');
       }
       tryPlay();
     };
@@ -423,6 +565,7 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
     });
 
     onCleanup(() => {
+      clearPlayRetryTimer();
       for (const fn of cleanups) fn();
     });
   });
@@ -431,26 +574,37 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
   createEffect(() => {
     const el = videoEl();
     if (!el) return;
-    const dev = deviceState();
+    const dev = readDeviceState();
     const shouldMute = effectiveMuted();
     el.volume = effectiveVolume();
     if (shouldMute) {
       el.defaultMuted = true;
       el.muted = true;
+      el.setAttribute('muted', '');
       if (autoplayForcedMute()) setAutoplayForcedMute(false);
     } else if (!autoplayForcedMute()) {
       el.defaultMuted = false;
       el.muted = false;
-      void deviceManager.applyOutputSink(el, dev.speakerDeviceId).catch(() => false);
+      el.removeAttribute('muted');
+      void deviceManager.applyOutputSink(el, dev.speakerDeviceId ?? 'default').catch(() => false);
     }
   });
 
-  // 3. ResizeObserver (`0x0 -> visible` WKWebView decoder wake-up) + `pause`/`stalled`/visibility recovery
+  // 3. ResizeObserver (`0x0 -> visible` WKWebView decoder wake-up) + media readiness / `pause` / `stalled` recovery
   createEffect(() => {
     const el = videoEl();
     if (!el) return;
 
     const onVideoResize = () => reportIntrinsicSize();
+    const onMediaReady = () => {
+      reportIntrinsicSize();
+      if (el.paused) tryPlay();
+    };
+    const onPlaying = () => {
+      playRetryAttempt = 0;
+      clearPlayRetryTimer();
+      reportIntrinsicSize();
+    };
     const onUnexpectedPause = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const st = el.srcObject as MediaStream | null;
@@ -465,6 +619,10 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
     };
 
     el.addEventListener('resize', onVideoResize);
+    el.addEventListener('loadedmetadata', onMediaReady);
+    el.addEventListener('loadeddata', onMediaReady);
+    el.addEventListener('canplay', onMediaReady);
+    el.addEventListener('playing', onPlaying);
     el.addEventListener('pause', onUnexpectedPause);
     el.addEventListener('stalled', tryPlay);
     el.addEventListener('suspend', reportIntrinsicSize);
@@ -496,6 +654,10 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
     onCleanup(() => {
       ro?.disconnect();
       el.removeEventListener('resize', onVideoResize);
+      el.removeEventListener('loadedmetadata', onMediaReady);
+      el.removeEventListener('loadeddata', onMediaReady);
+      el.removeEventListener('canplay', onMediaReady);
+      el.removeEventListener('playing', onPlaying);
       el.removeEventListener('pause', onUnexpectedPause);
       el.removeEventListener('stalled', tryPlay);
       el.removeEventListener('suspend', reportIntrinsicSize);
@@ -516,15 +678,17 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
       if (!el) return;
       const shouldMute = effectiveMuted();
       el.muted = shouldMute;
+      if (!shouldMute) el.removeAttribute('muted');
       el.volume = effectiveVolume();
       if (!shouldMute) {
         void deviceManager
-          .applyOutputSink(el, deviceState().speakerDeviceId)
+          .applyOutputSink(el, readDeviceState().speakerDeviceId ?? 'default')
           .catch(() => false);
       }
       void el.play().catch(() => {
         if (!el.muted) {
           el.muted = true;
+          el.setAttribute('muted', '');
           if (!effectiveMuted()) {
             setAutoplayForcedMute(true);
           }
@@ -555,10 +719,20 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
     document.addEventListener('pointerdown', onGesture, { once: true });
     document.addEventListener('keydown', onGesture, { once: true });
     onCleanup(() => {
+      clearPlayRetryTimer();
       document.removeEventListener('pointerdown', onGesture);
       document.removeEventListener('keydown', onGesture);
       const el = videoEl();
-      if (el) el.srcObject = null;
+      if (el) {
+        try {
+          el.pause();
+          el.srcObject = null;
+          el.removeAttribute('src');
+          el.load();
+        } catch {
+          /* ignore */
+        }
+      }
       pureVideoCache = null;
     });
   });
@@ -566,17 +740,25 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
   const fitMode = () => props.fit ?? 'contain';
 
   const stageVideoVisualStyle = createMemo(() => {
-    const studio = streamingStudioPrefs();
+    if (props.videoFilterStyle !== undefined) {
+      return {
+        filter: props.videoFilterStyle || 'none',
+      };
+    }
+    const studio = readStreamingStudioPrefs();
     const contrast = studio.stageContrastPct ?? 100;
     const saturate = studio.stageSaturationPct ?? 100;
-    const sharpness = studio.stageSharpnessPct ?? 15;
+    const sharpness = studio.stageSharpnessPct ?? 0;
     const hdrEnabled =
       studio.hdrMode === 'hdr10' || studio.hdrMode === 'hlg' || studio.hdrMode === 'auto';
-    // Micro-crispness contrast boost without ANY blur filter (MASTER.md strict 0-blur rule)
-    const effectiveContrast = Number((contrast + sharpness * 0.08).toFixed(1));
-    const hasFilter = Math.abs(effectiveContrast - 100) > 0.5 || Math.abs(saturate - 100) > 0.5;
+    // Keep default CSS `filter: 'none'` when sharpness=0, contrast=100, saturation=100 so
+    // macOS AVSampleBufferDisplayLayer / Windows DirectComposition stay on the zero-copy GPU overlay path!
+    const effectiveContrast =
+      sharpness > 0 ? Number((contrast + sharpness * 0.08).toFixed(1)) : contrast;
+    const hasFilter =
+      sharpness > 0 || Math.abs(effectiveContrast - 100) > 0.5 || Math.abs(saturate - 100) > 0.5;
     return {
-      filter: hasFilter ? `contrast(${effectiveContrast}%) saturate(${saturate}%)` : undefined,
+      filter: hasFilter ? `contrast(${effectiveContrast}%) saturate(${saturate}%)` : 'none',
       'dynamic-range-limit': hdrEnabled ? 'no-limit' : 'standard',
       'image-rendering': sharpness >= 70 ? ('crisp-edges' as const) : undefined,
     };
@@ -603,8 +785,15 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
       disableremoteplayback
       muted={effectiveMuted() || autoplayForcedMute()}
       onLoadedMetadata={tryPlay}
-      onLoadedData={reportIntrinsicSize}
-      onPlaying={reportIntrinsicSize}
+      onLoadedData={() => {
+        reportIntrinsicSize();
+        tryPlay();
+      }}
+      onPlaying={() => {
+        playRetryAttempt = 0;
+        clearPlayRetryTimer();
+        reportIntrinsicSize();
+      }}
       onCanPlay={tryPlay}
     />
   );
@@ -619,6 +808,7 @@ export const MediaStreamVideo: Component<MediaStreamVideoProps> = (props) => {
    -------------------------------------------------------------------------- */
 
 const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
+  ensureMainConsoleStoreLoaded();
   const [audioEl, setAudioEl] = createSignal<HTMLAudioElement | undefined>(undefined);
   const [pumpTick, setPumpTick] = createSignal(0);
   const [peerAudioTick, setPeerAudioTick] = createSignal(0);
@@ -636,7 +826,7 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
   let cachedAudioOnlyStream: MediaStream | null = null;
 
   const entry = createMemo(() =>
-    remoteMediaStreams().find(
+    readRemoteMediaStreams().find(
       (e) => e.tileId === props.tileId && (e.kind === 'voice' || e.kind === 'screen'),
     ),
   );
@@ -739,7 +929,7 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
   };
 
   const computeEffectiveLinearGain = (): { deafOrPeerMuted: boolean; linearGain: number } => {
-    const dev = deviceState();
+    const dev = readDeviceState();
     const peerSpec = peerGainSpec();
     const deafOrPeerMuted = Boolean(dev.speakerDeafened) || peerSpec.muted;
     if (deafOrPeerMuted) return { deafOrPeerMuted: true, linearGain: 0 };
@@ -747,12 +937,12 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
     const peerGain = Math.max(0, Math.min(2, peerSpec.volumePct / 100));
     let streamMixMult = 1.0;
     if (entry()?.kind === 'screen') {
-      const studio = streamingStudioPrefs();
+      const studio = readStreamingStudioPrefs();
       streamMixMult = Math.max(0, Math.min(2, (studio.soundshareMixVolumePct ?? 100) / 100));
       const duckPct = Math.max(0, Math.min(80, studio.voiceDuckingPct ?? 0));
       if (
         duckPct > 0 &&
-        Object.values(remoteVoicePeers()).some((p) =>
+        Object.values(readRemoteVoicePeers()).some((p) =>
           Boolean((p as { speaking?: boolean; rmsPct?: number })?.speaking || ((p as { rmsPct?: number })?.rmsPct ?? 0) > 6),
         )
       ) {
@@ -840,7 +1030,7 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
       localGainNode = gain;
       boundGraphStream = st;
 
-      const sinkId = deviceState().speakerDeviceId;
+      const sinkId = readDeviceState().speakerDeviceId;
       const ctxWithSink = ctx as unknown as { setSinkId?: (id: string) => Promise<void> };
       if (typeof ctxWithSink.setSinkId === 'function') {
         void ctxWithSink.setSinkId(!sinkId || sinkId === 'default' ? '' : sinkId).catch(() => undefined);
@@ -915,11 +1105,11 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
 
   // Reactively sync global output volume, deafen, per-peer 0..200% gain/mute, and WebAudio running state
   createEffect(() => {
-    void deviceState().outputVolumePct;
-    void deviceState().speakerDeafened;
-    void streamingStudioPrefs().soundshareMixVolumePct;
-    void streamingStudioPrefs().voiceDuckingPct;
-    void remoteVoicePeers();
+    void readDeviceState().outputVolumePct;
+    void readDeviceState().speakerDeafened;
+    void readStreamingStudioPrefs().soundshareMixVolumePct;
+    void readStreamingStudioPrefs().voiceDuckingPct;
+    void readRemoteVoicePeers();
     void peerGainSpec();
     void externallyPumped();
     void localGraphRunning();
@@ -929,7 +1119,7 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
   // Apply speaker output sink ID to both <audio> element and shared sink AudioContext
   createEffect(() => {
     const el = audioEl();
-    const sink = deviceState().speakerDeviceId;
+    const sink = readDeviceState().speakerDeviceId ?? 'default';
     if (!el) return;
     void deviceManager.applyOutputSink(el, sink).catch(() => false);
     const ctxWithSink = sinkCtxRef as unknown as { setSinkId?: (id: string) => Promise<void> } | null;
@@ -975,7 +1165,19 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
       document.removeEventListener('keydown', onGesture);
       teardownLocalWebAudio();
       const el = audioEl();
-      if (el) el.srcObject = null;
+      if (el) {
+        try {
+          el.pause();
+          el.srcObject = null;
+          el.removeAttribute('src');
+          el.load();
+        } catch {
+          /* ignore */
+        }
+      }
+      cachedAudioOnlySource = null;
+      cachedAudioOnlyTrackSig = '';
+      cachedAudioOnlyStream = null;
     });
   });
 
@@ -986,7 +1188,7 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
         class="nt98-remote-audio-sink"
         autoplay
         muted={
-          Boolean(deviceState().speakerDeafened) ||
+          Boolean(readDeviceState().speakerDeafened) ||
           peerGainSpec().muted ||
           externallyPumped() ||
           localGraphRunning()
@@ -1015,11 +1217,12 @@ const RemoteVoiceAudioSink: Component<{ tileId: string }> = (props) => {
 };
 
 export const RemoteVoiceAudioSinks: Component = () => {
+  ensureMainConsoleStoreLoaded();
   const [streamTracksRev, setStreamTracksRev] = createSignal(0);
 
   // Subscribe to dynamic addtrack / removetrack on remote streams so late-arriving screen-share audio mounts immediately
   createEffect(() => {
-    const entries = remoteMediaStreams();
+    const entries = readRemoteMediaStreams();
     const cleanups: Array<() => void> = [];
     for (const entry of entries) {
       const st = entry.stream;
@@ -1040,7 +1243,7 @@ export const RemoteVoiceAudioSinks: Component = () => {
   const voiceTileIds = createMemo<string[]>(
     () => {
       void streamTracksRev();
-      return remoteMediaStreams()
+      return readRemoteMediaStreams()
         .filter(
           (e) =>
             e.kind === 'voice' ||

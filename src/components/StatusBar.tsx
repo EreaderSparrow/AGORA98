@@ -14,9 +14,11 @@ import {
   activeChannel,
   activeNavMode,
   activeServerRelaySlotStatus,
+  callActive,
   hasAnyServer,
   hoverStatusHint,
   layoutConfig,
+  liveScreenStats,
   normalizeColumnOrder,
   offlineServerMembers,
   onlineServerMembers,
@@ -24,10 +26,12 @@ import {
   poppedOutWindows,
   relayPoolStatuses,
   runtimeTelemetry,
+  screenShareConfig,
   setHoverStatusHint,
   socialRelaySlotStatus,
   uiScale,
   updateCheckState,
+  webrtcCallTelemetry,
   webrtcStats,
 } from '../state/consoleStore';
 import { APP_VERSION } from '../types/nt98';
@@ -122,8 +126,86 @@ export const StatusBar: Component = () => {
   const scalePct = () => Math.round(uiScale() * 100);
   const updateCheckResult = updateCheckState;
 
-  const telemetryText = () =>
-    `RAM ${runtimeTelemetry().rss_memory_mb.toFixed(1)} MB · CPU ${runtimeTelemetry().background_cpu_pct.toFixed(2)}% · ${scalePct()}%`;
+  const liveRamMb = () => {
+    const rt = runtimeTelemetry();
+    const sum = (rt.rust_core_mb || 0) + (rt.webview_mb || 0);
+    return Math.max(0, rt.rss_memory_mb > 0 ? rt.rss_memory_mb : sum);
+  };
+
+  const liveCpuPct = () => Math.max(0, runtimeTelemetry().background_cpu_pct || 0);
+
+  const liveStreamIndicator = createMemo(() => {
+    const scr = liveScreenStats();
+    const callTel = webrtcCallTelemetry();
+    const peerList = Object.values(callTel.peers ?? {});
+    const videoPeer = peerList.find((p) => p.txWidth > 0 || p.rxWidth > 0);
+    if (scr.active) {
+      const h = screenShareConfig().height || 1080;
+      const fps = Math.round(scr.measuredFps > 0 ? scr.measuredFps : screenShareConfig().fps || 60);
+      const txMbps =
+        callTel.totalTxKbps > 0
+          ? (callTel.totalTxKbps / 1000).toFixed(1)
+          : (screenShareConfig().target_bitrate_kbps / 1000).toFixed(1);
+      return `${h}p${fps} · ${txMbps} Mbps`;
+    }
+    if (callActive() && videoPeer) {
+      const h = videoPeer.rxHeight || videoPeer.txHeight || 1080;
+      const fps = Math.round(videoPeer.rxFps || videoPeer.txFps || 60);
+      const kbps = videoPeer.rxVideoBitrateKbps || videoPeer.txVideoBitrateKbps || callTel.totalRxKbps;
+      return `${h}p${fps} · ${(kbps / 1000).toFixed(1)} Mbps`;
+    }
+    if (callActive() && callTel.activePeers > 0) {
+      const totalMbps = ((callTel.totalTxKbps + callTel.totalRxKbps) / 1000).toFixed(2);
+      return `${Math.round(callTel.avgRttMs)}ms · ${totalMbps} Mbps`;
+    }
+    return '';
+  });
+
+  const telemetryText = (availWidth?: number) => {
+    const ram = liveRamMb();
+    const cpu = liveCpuPct();
+    const streamInd = liveStreamIndicator();
+    const w = availWidth ?? 260;
+    if (w < 158) {
+      return `RAM ${Math.round(ram)}M · ${cpu.toFixed(1)}%`;
+    }
+    if (streamInd && w >= 264) {
+      return `RAM ${Math.round(ram)} MB · CPU ${cpu.toFixed(1)}% · ${streamInd}`;
+    }
+    if (w < 214) {
+      return `RAM ${Math.round(ram)} MB · CPU ${cpu.toFixed(1)}%`;
+    }
+    return `RAM ${ram.toFixed(0)} MB · CPU ${cpu.toFixed(1)}% · ${scalePct()}%`;
+  };
+
+  const telemetryTooltipText = () => {
+    const rt = runtimeTelemetry();
+    const ram = liveRamMb();
+    const core = Math.max(0, rt.rust_core_mb || 0);
+    const webview = Math.max(0, rt.webview_mb || 0);
+    const cpu = liveCpuPct();
+    const callTel = webrtcCallTelemetry();
+    const scr = liveScreenStats();
+    const peerList = Object.values(callTel.peers ?? {});
+    const videoPeer = peerList.find(
+      (p) => p.txWidth > 0 || p.rxWidth > 0 || p.encoderImplementation || p.decoderImplementation,
+    );
+    const base = `Core ${core.toFixed(1)} MB + WebView ${webview.toFixed(1)} MB = ${ram.toFixed(1)} MB · CPU ${cpu.toFixed(2)}% · Scale ${scalePct()}%`;
+    if (scr.active || callActive()) {
+      const codec = videoPeer?.videoCodec || screenShareConfig().codec || 'H264Hw';
+      const impl =
+        videoPeer?.encoderImplementation || videoPeer?.decoderImplementation || 'HW/Auto';
+      const fps = Math.round(
+        scr.active
+          ? scr.measuredFps || screenShareConfig().fps
+          : videoPeer?.rxFps || videoPeer?.txFps || 0,
+      );
+      const txMbps = (callTel.totalTxKbps / 1000).toFixed(2);
+      const rxMbps = (callTel.totalRxKbps / 1000).toFixed(2);
+      return `${base} · Codec/Encoder: ${codec} (${impl}) · TX ${txMbps} / RX ${rxMbps} Mbps${fps > 0 ? ` · ${fps} FPS` : ''} · Click for Gaming & Performance.`;
+    }
+    return `${base} — Click to open Gaming & Performance settings.`;
+  };
 
   const fallbackZoneOrder = createMemo<StatusBarZoneId[]>(() => [
     'guild',
@@ -478,7 +560,8 @@ export const StatusBar: Component = () => {
       );
     }
 
-    // zone === 'part3': RAM / CPU telemetry + UI Scale (%)
+    // zone === 'part3': live RAM / CPU telemetry + active stream indicator + UI Scale (%)
+    const displayTelemetry = () => telemetryText(seg()?.width);
     return (
       <div
         class={`nt98-status-cell win98-inset-panel nt98-status-clickable ${
@@ -486,10 +569,13 @@ export const StatusBar: Component = () => {
         } ${seg()?.veryNarrow ? 'is-very-narrow' : ''}`}
         data-statusbar-zone="part3"
         data-testid="nt98-statusbar-telemetry"
-        style={zoneWrapperStyle('part3')}
+        style={{
+          ...zoneWrapperStyle('part3'),
+          'font-variant-numeric': 'tabular-nums',
+        }}
         role="button"
         tabIndex={0}
-        aria-label={telemetryText()}
+        aria-label={displayTelemetry()}
         onClick={() => openSettingsModal('gaming')}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
@@ -497,8 +583,8 @@ export const StatusBar: Component = () => {
             openSettingsModal('gaming');
           }
         }}
-        data-tip-title="Performance Footprint"
-        data-tip={`${telemetryText()} — AGORA98 stays ultra-lightweight while gaming. Click to open Gaming & Performance settings.`}
+        data-tip-title="Resource & Stream Telemetry"
+        data-tip={telemetryTooltipText()}
       >
         <Show
           when={!seg()?.veryNarrow}
@@ -507,11 +593,11 @@ export const StatusBar: Component = () => {
               class="nt98-ellipsis"
               style={{ 'font-size': '0.58rem', color: 'var(--nt98-ui-muted)' }}
             >
-              {scalePct()}%
+              {Math.round(liveRamMb())}M
             </span>
           }
         >
-          <span class="nt98-ellipsis">{telemetryText()}</span>
+          <span class="nt98-ellipsis">{displayTelemetry()}</span>
         </Show>
       </div>
     );

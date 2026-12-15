@@ -15,6 +15,7 @@
 
 import { type Accessor, batch, createEffect, createMemo, createRoot, createSignal, on } from 'solid-js';
 import { checkAppUpdate } from '../bridge/autoUpdater';
+import { callTelemetryLogger, logCallTelemetry } from '../bridge/callTelemetryLogger';
 import {
   DEVICE_STORAGE_KEY,
   deviceManager,
@@ -97,6 +98,7 @@ import {
   ipcSetRelayConnectionState,
   ipcSetTraySuspensionMode,
   ipcStartEphemeralP2pOffer,
+  ipcStopAllNativeCaptureSessions,
   ipcStopUncappedScreenshare,
   isMobilePlatform,
   isTauriRuntime,
@@ -117,6 +119,7 @@ import {
   type DeviceSelectionState,
   type DirectMessageThread,
   type EphemeralTransferDescriptor,
+  type FixedStreamPresetSpec,
   type FloatingRect,
   type FriendRecord,
   type FriendshipStatus,
@@ -791,7 +794,7 @@ for (const [wsId, ws] of Object.entries(INITIAL_NETWORK_CFG.workspaces)) {
 function ensureRelayWorkspaceSecret(
   wsId: string,
   secretB64Url: string,
-  meta?: { name?: string; relayUrl?: string },
+  meta?: { name?: string; relayUrl?: string; skipControlGroup?: boolean },
 ): void {
   if (!wsId || !secretB64Url || secretB64Url.length < 22) return;
   const cleanRelay = meta?.relayUrl ? meta.relayUrl.trim().replace(/\/+$/, '') : '';
@@ -1299,18 +1302,18 @@ export const DEFAULT_SCREEN_SHARE_CONFIG: UncappedScreenShareConfig = {
   height: 1080,
   fps: 60,
   uncapped_vrr: false,
-  codec: 'Av1Hw',
-  target_bitrate_kbps: 15_000,
-  max_bitrate_kbps: 28_000,
+  codec: 'H264Hw',
+  target_bitrate_kbps: 6_000,
+  max_bitrate_kbps: 10_000,
   keyframe_interval_ms: 2_000,
   chroma_444: false,
   zero_copy_gpu_capture: true,
   audio_loopback: detectDefaultHostAudioLoopbackMode(),
   opus: {
-    bitrate_bps: 256_000,
-    frame_duration_ms: 10,
+    bitrate_bps: 320_000,
+    frame_duration_ms: 20,
     stereo_fullband: true,
-    fec_enabled: true,
+    fec_enabled: false,
     dtx_enabled: false,
     rnnoise_enabled: false,
     aec3_enabled: false,
@@ -1319,30 +1322,30 @@ export const DEFAULT_SCREEN_SHARE_CONFIG: UncappedScreenShareConfig = {
 };
 
 export const DEFAULT_STREAMING_STUDIO_PREFS: StreamingStudioPreferences = {
-  activePresetId: 'competitive-1080p60',
+  activePresetId: '1080p60',
   hdrMode: 'sdr',
   colorGamut: 'rec709',
   bitDepth: 8,
   sdrToneMapPolicy: 'aces',
   stageContrastPct: 100,
   stageSaturationPct: 100,
-  stageSharpnessPct: 15,
+  stageSharpnessPct: 0,
   rateControlMode: 'capped-vbr',
-  minBitrateKbps: 4_500,
+  minBitrateKbps: 150,
   hardUploadCapMbps: 0,
   hourlyDataCapGb: 0,
-  degradationPolicy: 'maintain-framerate',
+  degradationPolicy: 'maintain-resolution',
   ecoDownscaleCapEnabled: false,
   preferDirectP2pOverTurn: true,
-  svcMode: 'auto',
-  contentHint: 'auto',
+  svcMode: 'off',
+  contentHint: 'detail',
   receiverPlayoutDelayMs: 20,
-  staticSaverEnabled: true,
+  staticSaverEnabled: false,
   staticSaverFps: 10,
   staticSaverBitratePct: 35,
-  soundshareOpusBitrateKbps: 256,
+  soundshareOpusBitrateKbps: 320,
   soundshareMixVolumePct: 100,
-  voiceDuckingPct: 25,
+  voiceDuckingPct: 0,
   customPresets: [],
 };
 
@@ -1355,20 +1358,120 @@ export interface BuiltInStreamingProfileDef {
   studio: Partial<Omit<StreamingStudioPreferences, 'customPresets' | 'activePresetId'>>;
 }
 
-export const BUILT_IN_STREAMING_PROFILES: ReadonlyArray<BuiltInStreamingProfileDef> = [
+/**
+ * Exact 6 fixed, locked NT98 screen-stream presets (matching `NT98_SCREEN_RES_PRESETS` in Nt98Icons.tsx,
+ * defined inline in pure `.ts` so Node native TypeScript test runners never have to import `.tsx` JSX).
+ */
+export const FIXED_STREAM_PRESETS: ReadonlyArray<FixedStreamPresetSpec> = [
   {
-    id: 'competitive-1080p60',
-    label: '1080p 60fps Guaranteed',
-    badge: 'Q1 BASELINE',
-    summary: 'Locked 1920x1080 @ 60 FPS, 15 Mbps target / 28 Mbps peak, framerate-locked congestion policy, 20 ms playout.',
+    id: '720p120',
+    label: '720p · 120Hz',
+    sub: '1280×720 · 120fps',
+    aspect: '16:9',
+    w: 1280,
+    h: 720,
+    fps: 120,
+    targetBitrateKbps: 5500,
+    maxBitrateKbps: 9000,
+  },
+  {
+    id: '1680x720p120',
+    label: '720p UW · 120Hz',
+    sub: '1680×720 · 120fps',
+    aspect: '21:9',
+    w: 1680,
+    h: 720,
+    fps: 120,
+    targetBitrateKbps: 7000,
+    maxBitrateKbps: 11000,
+  },
+  {
+    id: '1080p60',
+    label: '1080p · 60Hz',
+    sub: '1920×1080 · 60fps',
+    aspect: '16:9',
+    w: 1920,
+    h: 1080,
+    fps: 60,
+    targetBitrateKbps: 6000,
+    maxBitrateKbps: 10000,
+  },
+  {
+    id: '2560x1080p60',
+    label: '1080p UW · 60Hz',
+    sub: '2560×1080 · 60fps',
+    aspect: '21:9',
+    w: 2560,
+    h: 1080,
+    fps: 60,
+    targetBitrateKbps: 7500,
+    maxBitrateKbps: 12000,
+  },
+  {
+    id: '1440p30',
+    label: '1440p · 30fps',
+    sub: '2560×1440 · 30fps',
+    aspect: '16:9',
+    w: 2560,
+    h: 1440,
+    fps: 30,
+    targetBitrateKbps: 6500,
+    maxBitrateKbps: 11000,
+  },
+  {
+    id: '3440x1440p30',
+    label: '1440p UW · 30fps',
+    sub: '3440×1440 · 30fps',
+    aspect: '21:9',
+    w: 3440,
+    h: 1440,
+    fps: 30,
+    targetBitrateKbps: 8500,
+    maxBitrateKbps: 14000,
+  },
+] as const;
+
+export function resolveFixedStreamPreset(
+  width: number,
+  height: number,
+  _fps?: number,
+): FixedStreamPresetSpec {
+  const exact = FIXED_STREAM_PRESETS.find((p) => p.w === width && p.h === height);
+  if (exact) return exact;
+  const targetW = Math.max(1, Number(width) || 1920);
+  const targetH = Math.max(1, Number(height) || 1080);
+  const targetAspect = targetW / targetH;
+  const targetPixels = targetW * targetH;
+  let best = FIXED_STREAM_PRESETS[2]; // default 1920x1080@60
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (const preset of FIXED_STREAM_PRESETS) {
+    const pAspect = preset.w / preset.h;
+    const pPixels = preset.w * preset.h;
+    const score =
+      Math.abs(Math.log(pPixels / targetPixels)) * 2.0 +
+      Math.abs(pAspect - targetAspect) * 1.5;
+    if (score < bestScore) {
+      bestScore = score;
+      best = preset;
+    }
+  }
+  return best;
+}
+
+export const BUILT_IN_STREAMING_PROFILES: ReadonlyArray<BuiltInStreamingProfileDef> =
+  FIXED_STREAM_PRESETS.map((preset) => ({
+    id: preset.id,
+    label: preset.label,
+    badge: `${preset.aspect} · ${preset.fps}Hz`,
+    summary: `Locked ${preset.w}x${preset.h} @ ${preset.fps} FPS (${preset.aspect}), ${(preset.targetBitrateKbps / 1000).toFixed(1)} Mbps target / ${(preset.maxBitrateKbps / 1000).toFixed(1)} Mbps peak, H.264 HW, resolution-locked.`,
     screen: {
-      width: 1920,
-      height: 1080,
-      fps: 60,
+      width: preset.w,
+      height: preset.h,
+      fps: preset.fps,
       uncapped_vrr: false,
-      codec: 'Av1Hw',
-      target_bitrate_kbps: 15_000,
-      max_bitrate_kbps: 28_000,
+      codec: 'H264Hw',
+      target_bitrate_kbps: preset.targetBitrateKbps,
+      max_bitrate_kbps: preset.maxBitrateKbps,
       keyframe_interval_ms: 2_000,
       chroma_444: false,
       zero_copy_gpu_capture: true,
@@ -1377,151 +1480,19 @@ export const BUILT_IN_STREAMING_PROFILES: ReadonlyArray<BuiltInStreamingProfileD
       hdrMode: 'sdr',
       colorGamut: 'rec709',
       bitDepth: 8,
+      stageSharpnessPct: 0,
       rateControlMode: 'capped-vbr',
-      minBitrateKbps: 4_500,
-      degradationPolicy: 'maintain-framerate',
-      ecoDownscaleCapEnabled: false,
-      svcMode: 'L1T3',
-      contentHint: 'motion',
-      receiverPlayoutDelayMs: 20,
-      soundshareOpusBitrateKbps: 256,
-    },
-  },
-  {
-    id: 'cinema-4k60-hdr10',
-    label: '4K 60fps HDR10 Master',
-    badge: 'HDR10 10-BIT',
-    summary: '3840x2160 @ 60 FPS, Rec.2020 PQ 10-bit HDR10, 42 Mbps target / 75 Mbps peak, 510 kbps reference stereo Opus.',
-    screen: {
-      width: 3840,
-      height: 2160,
-      fps: 60,
-      uncapped_vrr: false,
-      codec: 'Av1Hw',
-      target_bitrate_kbps: 42_000,
-      max_bitrate_kbps: 75_000,
-      keyframe_interval_ms: 2_000,
-      chroma_444: false,
-      zero_copy_gpu_capture: true,
-    },
-    studio: {
-      hdrMode: 'hdr10',
-      colorGamut: 'rec2020',
-      bitDepth: 10,
-      sdrToneMapPolicy: 'aces',
-      rateControlMode: 'capped-vbr',
-      minBitrateKbps: 14_000,
-      degradationPolicy: 'balanced',
-      ecoDownscaleCapEnabled: false,
-      svcMode: 'L1T2',
-      contentHint: 'motion',
-      receiverPlayoutDelayMs: 45,
-      soundshareOpusBitrateKbps: 510,
-    },
-  },
-  {
-    id: 'esports-1440p120',
-    label: '1440p 120Hz Ultra-Low Latency',
-    badge: '0-10ms VRR',
-    summary: '2560x1440 @ 120 FPS VRR, 28 Mbps target / 50 Mbps peak, 0 ms receiver jitter target, L1T3 temporal resilience.',
-    screen: {
-      width: 2560,
-      height: 1440,
-      fps: 120,
-      uncapped_vrr: true,
-      codec: 'HevcHw',
-      target_bitrate_kbps: 28_000,
-      max_bitrate_kbps: 50_000,
-      keyframe_interval_ms: 1_500,
-      chroma_444: false,
-      zero_copy_gpu_capture: true,
-    },
-    studio: {
-      hdrMode: 'auto',
-      colorGamut: 'display-p3',
-      bitDepth: 8,
-      rateControlMode: 'low-latency-vbr',
-      minBitrateKbps: 8_000,
-      degradationPolicy: 'maintain-framerate',
-      ecoDownscaleCapEnabled: false,
-      svcMode: 'L1T3',
-      contentHint: 'motion',
-      receiverPlayoutDelayMs: 0,
-      soundshareOpusBitrateKbps: 320,
-    },
-  },
-  {
-    id: 'crisp-code-444',
-    label: 'Crisp Code & CAD 4:4:4',
-    badge: 'YUV 4:4:4',
-    summary: '2560x1440 @ 60 FPS, YUV 4:4:4 subpixel text clarity, resolution-locked, aggressive static-screen bandwidth saver.',
-    screen: {
-      width: 2560,
-      height: 1440,
-      fps: 60,
-      uncapped_vrr: false,
-      codec: 'HevcHw',
-      target_bitrate_kbps: 14_000,
-      max_bitrate_kbps: 28_000,
-      keyframe_interval_ms: 3_000,
-      chroma_444: true,
-      zero_copy_gpu_capture: true,
-    },
-    studio: {
-      hdrMode: 'sdr',
-      colorGamut: 'display-p3',
-      bitDepth: 8,
-      stageSharpnessPct: 35,
-      rateControlMode: 'capped-vbr',
-      minBitrateKbps: 3_000,
+      minBitrateKbps: 150,
       degradationPolicy: 'maintain-resolution',
       ecoDownscaleCapEnabled: false,
       svcMode: 'off',
-      contentHint: 'text',
-      receiverPlayoutDelayMs: 35,
-      staticSaverEnabled: true,
-      staticSaverFps: 8,
-      staticSaverBitratePct: 25,
-      soundshareOpusBitrateKbps: 160,
+      contentHint: 'detail',
+      receiverPlayoutDelayMs: 20,
+      staticSaverEnabled: false,
+      soundshareOpusBitrateKbps: 320,
+      voiceDuckingPct: 0,
     },
-  },
-  {
-    id: 'metered-mobile-saver',
-    label: 'Metered 5G / Hotspot Cap',
-    badge: 'DATA CAP',
-    summary: '1920x1080 @ 60 FPS within a strict 8 Mbps ceiling (~3.6 GB/hr) using AV1 + static-frame saver.',
-    screen: {
-      width: 1920,
-      height: 1080,
-      fps: 60,
-      uncapped_vrr: false,
-      codec: 'Av1Hw',
-      target_bitrate_kbps: 6_000,
-      max_bitrate_kbps: 8_000,
-      keyframe_interval_ms: 3_000,
-      chroma_444: false,
-      zero_copy_gpu_capture: true,
-    },
-    studio: {
-      hdrMode: 'sdr',
-      colorGamut: 'rec709',
-      bitDepth: 8,
-      rateControlMode: 'capped-vbr',
-      minBitrateKbps: 1_800,
-      hardUploadCapMbps: 8,
-      hourlyDataCapGb: 4,
-      degradationPolicy: 'balanced',
-      ecoDownscaleCapEnabled: false,
-      svcMode: 'L1T3',
-      contentHint: 'auto',
-      receiverPlayoutDelayMs: 60,
-      staticSaverEnabled: true,
-      staticSaverFps: 8,
-      staticSaverBitratePct: 25,
-      soundshareOpusBitrateKbps: 128,
-    },
-  },
-];
+  }));
 
 function normalizeStreamingStudioPrefs(raw: unknown): StreamingStudioPreferences {
   const b = DEFAULT_STREAMING_STUDIO_PREFS;
@@ -1594,7 +1565,7 @@ function normalizeStreamingStudioPrefs(raw: unknown): StreamingStudioPreferences
     stageSaturationPct: clampNum(r.stageSaturationPct, 50, 180, b.stageSaturationPct),
     stageSharpnessPct: clampNum(r.stageSharpnessPct, 0, 100, b.stageSharpnessPct),
     rateControlMode,
-    minBitrateKbps: clampNum(r.minBitrateKbps, 500, 80_000, b.minBitrateKbps),
+    minBitrateKbps: clampNum(r.minBitrateKbps, 100, 80_000, b.minBitrateKbps),
     hardUploadCapMbps: clampNum(r.hardUploadCapMbps, 0, 200, b.hardUploadCapMbps),
     hourlyDataCapGb: clampNum(r.hourlyDataCapGb, 0, 200, b.hourlyDataCapGb),
     degradationPolicy,
@@ -1603,7 +1574,7 @@ function normalizeStreamingStudioPrefs(raw: unknown): StreamingStudioPreferences
     svcMode,
     contentHint,
     receiverPlayoutDelayMs: clampNum(r.receiverPlayoutDelayMs, 0, 250, b.receiverPlayoutDelayMs),
-    staticSaverEnabled: r.staticSaverEnabled !== undefined ? Boolean(r.staticSaverEnabled) : true,
+    staticSaverEnabled: r.staticSaverEnabled !== undefined ? Boolean(r.staticSaverEnabled) : b.staticSaverEnabled,
     staticSaverFps: clampNum(r.staticSaverFps, 5, 30, b.staticSaverFps),
     staticSaverBitratePct: clampNum(r.staticSaverBitratePct, 20, 85, b.staticSaverBitratePct),
     soundshareOpusBitrateKbps: clampNum(r.soundshareOpusBitrateKbps, 64, 510, b.soundshareOpusBitrateKbps),
@@ -1632,14 +1603,28 @@ function loadInitialScreenShareConfig(): UncappedScreenShareConfig {
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<UncappedScreenShareConfig>;
         if (parsed && typeof parsed === 'object') {
+          const fixed = resolveFixedStreamPreset(
+            Number(parsed.width) || DEFAULT_SCREEN_SHARE_CONFIG.width,
+            Number(parsed.height) || DEFAULT_SCREEN_SHARE_CONFIG.height,
+            Number(parsed.fps) || DEFAULT_SCREEN_SHARE_CONFIG.fps,
+          );
+          const targetKbps = Math.max(
+            1000,
+            Math.min(150_000, Math.round(Number(parsed.target_bitrate_kbps) || fixed.targetBitrateKbps)),
+          );
+          const maxKbps = Math.max(
+            targetKbps,
+            Math.min(150_000, Math.round(Number(parsed.max_bitrate_kbps) || fixed.maxBitrateKbps)),
+          );
           return {
             ...DEFAULT_SCREEN_SHARE_CONFIG,
             ...parsed,
-            width: Math.max(320, Math.min(7680, Math.round(Number(parsed.width) || 1920))) & ~1,
-            height: Math.max(240, Math.min(4320, Math.round(Number(parsed.height) || 1080))) & ~1,
-            fps: Math.max(15, Math.min(360, Math.round(Number(parsed.fps) || 60))),
-            target_bitrate_kbps: Math.max(1000, Math.min(150_000, Math.round(Number(parsed.target_bitrate_kbps) || 15_000))),
-            max_bitrate_kbps: Math.max(1500, Math.min(150_000, Math.round(Number(parsed.max_bitrate_kbps) || 28_000))),
+            width: fixed.w,
+            height: fixed.h,
+            fps: fixed.fps,
+            uncapped_vrr: false,
+            target_bitrate_kbps: targetKbps,
+            max_bitrate_kbps: maxKbps,
             audio_loopback: parsed.audio_loopback ?? detectDefaultHostAudioLoopbackMode(),
             opus: {
               ...DEFAULT_SCREEN_SHARE_CONFIG.opus,
@@ -1684,7 +1669,7 @@ export function computeStreamingLimitImpact(
   const effMinKbps =
     studio.rateControlMode === 'cbr'
       ? effTargetKbps
-      : Math.min(effTargetKbps, Math.max(500, studio.minBitrateKbps));
+      : Math.min(effTargetKbps, Math.max(150, studio.minBitrateKbps));
 
   const audioKbps = screenCfg.audio_loopback !== 'Disabled' ? studio.soundshareOpusBitrateKbps : 0;
   const sframeOverheadKbps = Math.round(effFpsPacketOverheadKbps(effectiveFps));
@@ -1696,7 +1681,13 @@ export function computeStreamingLimitImpact(
 
   const pixelsPerSec = Math.max(1, effectiveW * effectiveH * Math.max(1, effectiveFps));
   const codecEfficiencyMult =
-    screenCfg.codec === 'Av1Hw' ? 1.42 : screenCfg.codec === 'HevcHw' ? 1.25 : 1.1;
+    screenCfg.codec === 'Av1Hw'
+      ? 1.42
+      : screenCfg.codec === 'HevcHw'
+        ? 1.25
+        : screenCfg.codec === 'H264Hw'
+          ? 1.0
+          : 1.1;
   const rawBpp = (effTargetKbps * 1_000) / pixelsPerSec;
   const effectiveBpp = rawBpp * codecEfficiencyMult;
   const bitsPerPixel = Number(rawBpp.toFixed(3));
@@ -1818,24 +1809,27 @@ export function updateScreenShareConfigDraft(patch: Partial<UncappedScreenShareC
   const prev = screenShareConfig();
   const rawW = patch.width !== undefined ? Number(patch.width) : prev.width;
   const rawH = patch.height !== undefined ? Number(patch.height) : prev.height;
+  const rawFps = patch.fps !== undefined ? Number(patch.fps) : prev.fps;
+  const fixed = resolveFixedStreamPreset(rawW || prev.width, rawH || prev.height, rawFps || prev.fps);
+  const dimsChanged = fixed.w !== prev.width || fixed.h !== prev.height;
   const chroma444 = patch.chroma_444 !== undefined ? Boolean(patch.chroma_444) : prev.chroma_444;
-  const alignMask = chroma444 ? ~0 : ~1;
-  const width = Math.max(320, Math.min(7680, Math.round(rawW || 1920))) & alignMask;
-  const height = Math.max(240, Math.min(4320, Math.round(rawH || 1080))) & alignMask;
+  const defaultTargetForPreset = dimsChanged ? fixed.targetBitrateKbps : prev.target_bitrate_kbps;
+  const defaultMaxForPreset = dimsChanged ? fixed.maxBitrateKbps : prev.max_bitrate_kbps;
   const targetKbps = Math.max(
     500,
-    Math.min(150_000, Math.round(Number(patch.target_bitrate_kbps ?? prev.target_bitrate_kbps) || 15_000)),
+    Math.min(150_000, Math.round(Number(patch.target_bitrate_kbps ?? defaultTargetForPreset) || fixed.targetBitrateKbps)),
   );
   const maxKbps = Math.max(
     targetKbps,
-    Math.min(150_000, Math.round(Number(patch.max_bitrate_kbps ?? prev.max_bitrate_kbps) || targetKbps)),
+    Math.min(150_000, Math.round(Number(patch.max_bitrate_kbps ?? defaultMaxForPreset) || fixed.maxBitrateKbps)),
   );
   const next: UncappedScreenShareConfig = {
     ...prev,
     ...patch,
-    width,
-    height,
-    fps: Math.max(15, Math.min(360, Math.round(Number(patch.fps ?? prev.fps) || 60))),
+    width: fixed.w,
+    height: fixed.h,
+    fps: fixed.fps,
+    uncapped_vrr: false,
     target_bitrate_kbps: targetKbps,
     max_bitrate_kbps: maxKbps,
     keyframe_interval_ms: Math.max(
@@ -1850,19 +1844,36 @@ export function updateScreenShareConfigDraft(patch: Partial<UncappedScreenShareC
   };
   setScreenShareConfig(next);
   persistScreenShareConfig(next);
+  if (patch.audio_loopback !== undefined && next.audio_loopback !== prev.audio_loopback) {
+    logCallTelemetry('stream', 'stream_audio_toggle', {
+      from: prev.audio_loopback,
+      to: next.audio_loopback,
+      audioEnabled: next.audio_loopback !== 'Disabled',
+      streamActive: liveScreenStats().active,
+    });
+  }
   syncMediaQualityToWebRtcMesh();
   return next;
 }
 
 export function applyStreamingStudioPreset(presetId: string): boolean {
-  const builtIn = BUILT_IN_STREAMING_PROFILES.find((p) => p.id === presetId);
+  const legacyAlias: Record<string, string> = {
+    'competitive-1080p60': '1080p60',
+    'cinema-4k60-hdr10': '1440p30',
+    'esports-1440p120': '720p120',
+    'crisp-code-444': '1440p30',
+    'metered-mobile-saver': '1080p60',
+  };
+  const resolvedId = legacyAlias[presetId] ?? presetId;
+  const builtIn = BUILT_IN_STREAMING_PROFILES.find((p) => p.id === resolvedId);
   if (builtIn) {
     const curScreen = screenShareConfig();
     const keepAudio = curScreen.audio_loopback;
     const soundKbps = builtIn.studio.soundshareOpusBitrateKbps ?? streamingStudioPrefs().soundshareOpusBitrateKbps;
     updateScreenShareConfigDraft({
       ...builtIn.screen,
-      audio_loopback: keepAudio === 'Disabled' ? detectDefaultHostAudioLoopbackMode() : keepAudio,
+      // Respect user's explicit audio toggle — NEVER re-enable system audio when set to 'Disabled'!
+      audio_loopback: keepAudio,
       opus: {
         ...curScreen.opus,
         bitrate_bps: Math.max(64_000, Math.min(510_000, soundKbps * 1_000)),
@@ -1872,14 +1883,33 @@ export function applyStreamingStudioPreset(presetId: string): boolean {
       ...builtIn.studio,
       activePresetId: builtIn.id,
     });
+    logCallTelemetry('stream', 'stream_preset_change', {
+      presetId: builtIn.id,
+      width: builtIn.screen.width,
+      height: builtIn.screen.height,
+      fps: builtIn.screen.fps,
+      codec: builtIn.screen.codec,
+      audioLoopback: keepAudio,
+    });
     return true;
   }
   const custom = streamingStudioPrefs().customPresets.find((p) => p.id === presetId);
   if (custom) {
-    updateScreenShareConfigDraft(custom.screenConfig);
+    const keepAudio = screenShareConfig().audio_loopback;
+    updateScreenShareConfigDraft({
+      ...custom.screenConfig,
+      audio_loopback: keepAudio,
+    });
     updateStreamingStudioPrefs({
       ...custom.studio,
       activePresetId: custom.id,
+    });
+    logCallTelemetry('stream', 'stream_preset_change', {
+      presetId: custom.id,
+      width: custom.screenConfig.width,
+      height: custom.screenConfig.height,
+      fps: custom.screenConfig.fps,
+      audioLoopback: keepAudio,
     });
     return true;
   }
@@ -1910,7 +1940,7 @@ export function deleteCustomStreamingPreset(presetId: string): void {
   const nextList = cur.customPresets.filter((p) => p.id !== presetId);
   updateStreamingStudioPrefs({
     customPresets: nextList,
-    activePresetId: cur.activePresetId === presetId ? 'competitive-1080p60' : cur.activePresetId,
+    activePresetId: cur.activePresetId === presetId ? '1080p60' : cur.activePresetId,
   });
 }
 
@@ -2313,15 +2343,15 @@ function syncMediaQualityToWebRtcMesh(): void {
         : dev.cameraFps >= 60
           ? 5_000_000
           : 3_000_000;
-  const targetBps = Math.max(1_000_000, (sc.target_bitrate_kbps || 15_000) * 1_000);
+  const targetBps = Math.max(1_000_000, (sc.target_bitrate_kbps || 6_000) * 1_000);
   const maxBps =
     studio.rateControlMode === 'cbr'
       ? targetBps
-      : Math.max(targetBps, (sc.max_bitrate_kbps || sc.target_bitrate_kbps || 28_000) * 1_000);
+      : Math.max(targetBps, (sc.max_bitrate_kbps || sc.target_bitrate_kbps || 10_000) * 1_000);
   const minBps =
     studio.rateControlMode === 'cbr'
       ? targetBps
-      : Math.min(targetBps, Math.max(500_000, (studio.minBitrateKbps || 4_500) * 1_000));
+      : Math.min(targetBps, Math.max(150_000, (studio.minBitrateKbps || 150) * 1_000));
   const hardUploadCapBps =
     studio.hardUploadCapMbps > 0 ? studio.hardUploadCapMbps * 1_000_000 : 0;
 
@@ -3101,8 +3131,8 @@ function buildPopoutSnapshot(screenActiveOverride?: boolean): ExtendedPopoutSync
   };
 }
 
-function pushActiveMediaStreamsToPopouts(): void {
-  if (poppedOutWindows().length === 0) return;
+function pushActiveMediaStreamsToPopouts(force = false): void {
+  if (!force && poppedOutWindows().length === 0) return;
   popoutManager.streamMediaToPopouts('self:camera', localCameraStream());
   popoutManager.streamMediaToPopouts(
     'self:screen',
@@ -3120,8 +3150,27 @@ export async function popOutPanelToOsWindow(
   targetId: string,
   title: string,
 ): Promise<void> {
+  // Seed snapshot + active media streams and pre-register spec BEFORE openPopout() so
+  // fast child-ready messages NEVER race with an empty activeStreams map.
+  const provisionalLabel = `nt98-popout-${kind}-${String(targetId || 'main').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32)}`;
+  const provisionalSpec: PopoutWindowSpec = {
+    windowLabel: provisionalLabel,
+    kind,
+    targetId,
+    title,
+    pinnedOnTop: false,
+    ghostBarEnabled: false,
+  };
+  setPoppedOutWindows((prev) => [
+    ...prev.filter((w) => !(w.kind === kind && w.targetId === targetId) && w.windowLabel !== provisionalLabel),
+    provisionalSpec,
+  ]);
+  popoutManager.broadcastSnapshot(buildPopoutSnapshot());
+  pushActiveMediaStreamsToPopouts(true);
+
   const res = await popoutManager.openPopout({ kind, targetId, title });
   if (res.mode === 'inline-fallback') {
+    setPoppedOutWindows((prev) => prev.filter((w) => w.windowLabel !== provisionalLabel));
     setHoverStatusHint('Browser popup blocked — allow pop-ups or use native AGORA98 desktop app.');
     return;
   }
@@ -3133,9 +3182,20 @@ export async function popOutPanelToOsWindow(
     pinnedOnTop: false,
     ghostBarEnabled: false,
   };
-  setPoppedOutWindows((prev) => [...prev.filter((w) => w.windowLabel !== spec.windowLabel), spec]);
+  setPoppedOutWindows((prev) => [
+    ...prev.filter((w) => w.windowLabel !== provisionalLabel && w.windowLabel !== spec.windowLabel),
+    spec,
+  ]);
   popoutManager.broadcastSnapshot(buildPopoutSnapshot());
-  pushActiveMediaStreamsToPopouts();
+  pushActiveMediaStreamsToPopouts(true);
+  logCallTelemetry('popout', 'popout_open', {
+    kind,
+    targetId,
+    windowLabel: res.windowLabel,
+    mode: res.mode,
+    streamActive: liveScreenStats().active,
+    remoteTrackCount: remoteMediaStreams().filter((e) => e.kind !== 'voice').length,
+  });
 }
 
 export async function dockBackOsWindow(windowLabel: string): Promise<void> {
@@ -3415,6 +3475,26 @@ async function loadPersistedMemberDirectories(): Promise<void> {
 
 const lastRosterSyncAt = new Map<string, number>();
 let cachedSelfDhSigHex: string | undefined;
+const verifiedMemberDhSigByHandle = new Map<
+  string,
+  { pubHex: string; dhPubHex: string; dhSigHex: string }
+>();
+
+function rememberVerifiedMemberDhSig(
+  handle: string,
+  pubHex?: string,
+  dhPubHex?: string,
+  dhSigHex?: string,
+): void {
+  const clean = sanitizeHandle(handle);
+  const p = String(pubHex ?? '').trim().toLowerCase();
+  const d = String(dhPubHex ?? '').trim().toLowerCase();
+  const s = String(dhSigHex ?? '').trim().toLowerCase();
+  if (!clean || !/^[0-9a-f]{64}$/.test(p) || !/^[0-9a-f]{64}$/.test(d) || !/^[0-9a-f]{128}$/.test(s)) {
+    return;
+  }
+  verifiedMemberDhSigByHandle.set(clean, { pubHex: p, dhPubHex: d, dhSigHex: s });
+}
 
 function broadcastMemberRosterSync(serverId: string, force = false): void {
   if (!relayClient.isLive() || !serverId || isInternalNonServerWorkspaceId(serverId)) return;
@@ -3440,6 +3520,13 @@ function broadcastMemberRosterSync(serverId: string, force = false): void {
     }
   >();
   for (const rec of Object.values(dir)) {
+    const verifiedSig = verifiedMemberDhSigByHandle.get(sanitizeHandle(rec.handle));
+    const dhSigHex =
+      verifiedSig &&
+      verifiedSig.pubHex === rec.publicKeyHex?.toLowerCase() &&
+      verifiedSig.dhPubHex === rec.dhPublicKeyHex?.toLowerCase()
+        ? verifiedSig.dhSigHex
+        : undefined;
     membersMap.set(rec.handle, {
       handle: rec.handle,
       displayName: rec.displayName,
@@ -3448,6 +3535,7 @@ function broadcastMemberRosterSync(serverId: string, force = false): void {
       lastSeenMs: rec.lastSeenMs,
       publicKeyHex: rec.publicKeyHex,
       dhPublicKeyHex: rec.dhPublicKeyHex,
+      ...(dhSigHex ? { dhSigHex } : {}),
       bio: rec.bio,
       statusText: rec.statusText,
     });
@@ -3456,14 +3544,24 @@ function broadcastMemberRosterSync(serverId: string, force = false): void {
   for (const pres of Object.values(livePres)) {
     if (!pres || !pres.handle) continue;
     const prev = membersMap.get(pres.handle);
+    const mergedPub = pres.publicKeyHex || prev?.publicKeyHex;
+    const mergedDh = pres.dhPublicKeyHex || prev?.dhPublicKeyHex;
+    const verifiedSig = verifiedMemberDhSigByHandle.get(sanitizeHandle(pres.handle));
+    const dhSigHex =
+      verifiedSig &&
+      verifiedSig.pubHex === mergedPub?.toLowerCase() &&
+      verifiedSig.dhPubHex === mergedDh?.toLowerCase()
+        ? verifiedSig.dhSigHex
+        : prev?.dhSigHex;
     membersMap.set(pres.handle, {
       handle: pres.handle,
       displayName: pres.displayName || prev?.displayName || pres.handle,
       avatarColor: pres.avatarColor || prev?.avatarColor || '#2bd968',
       role: prev?.role ?? roleLabelOf(pres.handle),
       lastSeenMs: Math.max(pres.lastSeenMs || 0, prev?.lastSeenMs || 0, now),
-      publicKeyHex: pres.publicKeyHex || prev?.publicKeyHex,
-      dhPublicKeyHex: pres.dhPublicKeyHex || prev?.dhPublicKeyHex,
+      publicKeyHex: mergedPub,
+      dhPublicKeyHex: mergedDh,
+      ...(dhSigHex ? { dhSigHex } : {}),
       bio: pres.bio ?? prev?.bio,
       statusText: pres.statusText ?? prev?.statusText,
     });
@@ -3474,8 +3572,8 @@ function broadcastMemberRosterSync(serverId: string, force = false): void {
     avatarColor: prof.avatarColor,
     role: roleLabelOf(localHandle()),
     lastSeenMs: now,
-    publicKeyHex: prof.publicKeyHex,
-    dhPublicKeyHex: prof.dhPublicKeyHex,
+    publicKeyHex: localIdentityBundle.publicKeyHex || prof.publicKeyHex,
+    dhPublicKeyHex: localIdentityBundle.dhPublicKeyHex || prof.dhPublicKeyHex,
     ...(cachedSelfDhSigHex ? { dhSigHex: cachedSelfDhSigHex } : {}),
     bio: prof.bio,
     statusText: prof.statusText,
@@ -3509,7 +3607,70 @@ function persistFriendsSoon(): void {
 const friendInboxSecretsByHandle = new Map<string, string>();
 const dmSecretProposerByHandle = new Map<string, string>();
 const preRegisteredEcdhPeers = new Map<string, string>();
+const friendRemovedTombstoneTs = new Map<string, number>();
+const lastAutoAcceptReplyAt = new Map<string, number>();
+const recentlyAcceptedFriendsAt = new Map<string, number>();
+const pendingFriendRetryCounts = new Map<string, number>();
+const MAX_PERIODIC_FRIEND_RETRIES = 20;
 let dmOriginServerHint: Record<string, string> = {};
+
+function syncBundleToRelayClient(bundle: DeterministicIdentityBundle | null): void {
+  if (!bundle) return;
+  const rcExt = relayClient as unknown as {
+    setIdentityBundle?: (b: DeterministicIdentityBundle) => void;
+  };
+  rcExt.setIdentityBundle?.(bundle);
+  if (bundle.publicKeyHex) {
+    relayPinPeerPubKey(localHandle(), bundle.publicKeyHex);
+  }
+}
+
+async function computeSelfDhSigHex(
+  bundle: DeterministicIdentityBundle | null,
+  handle = localHandle(),
+): Promise<string | undefined> {
+  if (!bundle || typeof bundle.signBytes !== 'function') return undefined;
+  try {
+    const sigBytes = await bundle.signBytes(
+      buildMemberDhBindingBytes(handle, bundle.publicKeyHex, bundle.dhPublicKeyHex),
+    );
+    return toHex(sigBytes);
+  } catch {
+    return undefined;
+  }
+}
+
+async function ensureLocalIdentityBundleSynced(
+  seedHex = userProfile().secretSeedHex,
+): Promise<DeterministicIdentityBundle | null> {
+  if (localIdentityBundle) {
+    syncBundleToRelayClient(localIdentityBundle);
+    if (!cachedSelfDhSigHex) {
+      cachedSelfDhSigHex = await computeSelfDhSigHex(localIdentityBundle, localHandle());
+    }
+    return localIdentityBundle;
+  }
+  if (!seedHex) return null;
+  const bundle = await deriveLocalIdentityBundle(seedHex).catch(() => null);
+  if (!bundle) return null;
+  if (userProfile().secretSeedHex === seedHex || !localIdentityBundle) {
+    localIdentityBundle = bundle;
+    syncBundleToRelayClient(bundle);
+    cachedSelfDhSigHex = await computeSelfDhSigHex(bundle, localHandle());
+  }
+  return localIdentityBundle;
+}
+
+function syncPriorityDmWorkspacesToRelay(): void {
+  const rcExt = relayClient as unknown as {
+    setPriorityDmWorkspaces?: (dmIds: Iterable<string>) => void;
+  };
+  if (typeof rcExt.setPriorityDmWorkspaces !== 'function') return;
+  const ids = friendsRaw()
+    .map((f) => f.dmChannelId)
+    .filter((id): id is string => typeof id === 'string' && id.startsWith('dm:'));
+  rcExt.setPriorityDmWorkspaces(ids);
+}
 
 function syncDeterministicIdentityFromSeed(seedHex: string): Promise<DeterministicIdentityBundle | null> {
   if (!seedHex) return Promise.resolve(null);
@@ -3517,23 +3678,8 @@ function syncDeterministicIdentityFromSeed(seedHex: string): Promise<Determinist
     .then(async (bundle) => {
       if (userProfile().secretSeedHex !== seedHex) return localIdentityBundle;
       localIdentityBundle = bundle;
-      const rcExt = relayClient as unknown as {
-        setIdentityBundle?: (b: DeterministicIdentityBundle) => void;
-        setIdentitySeed?: (s: string) => void;
-      };
-      rcExt.setIdentityBundle?.(bundle);
-      rcExt.setIdentitySeed?.(bundle.secretSeedHex);
-
-      if (typeof bundle.signBytes === 'function') {
-        try {
-          const sigBytes = await bundle.signBytes(
-            buildMemberDhBindingBytes(localHandle(), bundle.publicKeyHex, bundle.dhPublicKeyHex),
-          );
-          cachedSelfDhSigHex = toHex(sigBytes);
-        } catch {
-          cachedSelfDhSigHex = undefined;
-        }
-      }
+      syncBundleToRelayClient(bundle);
+      cachedSelfDhSigHex = await computeSelfDhSigHex(bundle, localHandle());
 
       const cur = userProfile();
       if (
@@ -3620,12 +3766,8 @@ async function preRegisterEcdhDmForKnownPeer(
   const cleanDh = String(peerDhPublicKeyHex ?? '').trim().toLowerCase();
   const cleanPub = String(peerPublicKeyHex ?? '').trim().toLowerCase();
   if (!peer || peer === me || !/^[0-9a-f]{64}$/.test(cleanDh)) return null;
-  if (!localIdentityBundle) {
-    localIdentityBundle = await deriveLocalIdentityBundle(userProfile().secretSeedHex).catch(
-      () => null,
-    );
-  }
-  if (!localIdentityBundle) return null;
+  const bundle = await ensureLocalIdentityBundleSynced();
+  if (!bundle) return null;
 
   const dmId = canonicalDmChannelId(me, peer);
   const existingFriend = friendsRaw().find((f) => f.handle === peer);
@@ -3646,9 +3788,10 @@ async function preRegisterEcdhDmForKnownPeer(
       dhSigHex,
     );
     if (!validSig) return null;
+    rememberVerifiedMemberDhSig(peer, verifyPub, cleanDh, dhSigHex);
   }
 
-  const cacheKey = `${me}:${peer}:${localIdentityBundle.dhPublicKeyHex}:${cleanDh}`;
+  const cacheKey = `${me}:${peer}:${bundle.dhPublicKeyHex}:${cleanDh}`;
   const cachedSecret = preRegisteredEcdhPeers.get(cacheKey);
   if (cachedSecret) {
     if (existingFriend) {
@@ -3656,7 +3799,10 @@ async function preRegisterEcdhDmForKnownPeer(
         registerPairwiseDmWorkspace(dmId, peer, cachedSecret, existingFriend.relayUrl);
       }
     } else {
-      ensureRelayWorkspaceSecret(dmId, cachedSecret, { name: `DM @${peer}` });
+      ensureRelayWorkspaceSecret(dmId, cachedSecret, {
+        name: `DM @${peer}`,
+        skipControlGroup: true,
+      });
     }
     return cachedSecret;
   }
@@ -3664,7 +3810,7 @@ async function preRegisterEcdhDmForKnownPeer(
   let resolved: { dmSecretB64Url: string; mode: 'ecdh' | 'handshake' };
   try {
     resolved = await resolveCanonicalPairwiseDmSecret({
-      myBundle: localIdentityBundle,
+      myBundle: bundle,
       myHandle: me,
       peerHandle: peer,
       peerDhPublicKeyHex: cleanDh,
@@ -3693,35 +3839,62 @@ async function preRegisterEcdhDmForKnownPeer(
     // Do NOT register non-friend DM/ws-ctrl tags into liveRelayClient SSE tag slots (`MAX_SSE_TAGS = 64`).
     // Keep only the derived workspace secret ready for when a friendship or explicit DM invite is accepted.
     dmServerOf[dmId] = dmId;
-    ensureRelayWorkspaceSecret(dmId, resolved.dmSecretB64Url, { name: `DM @${peer}` });
+    ensureRelayWorkspaceSecret(dmId, resolved.dmSecretB64Url, {
+      name: `DM @${peer}`,
+      skipControlGroup: true,
+    });
   }
   return resolved.dmSecretB64Url;
+}
+
+function findAllSharedServerIds(handle: string): string[] {
+  const clean = sanitizeHandle(handle);
+  if (!clean) return [];
+  const result: string[] = [];
+  const pres = presenceByServer();
+  const dirs = memberDirectoryByServer();
+  for (const srv of servers()) {
+    if (!srv.id || isInternalNonServerWorkspaceId(srv.id)) continue;
+    if (pres[srv.id]?.[clean] || dirs[srv.id]?.[clean]) {
+      result.push(srv.id);
+    }
+  }
+  const dmId = canonicalDmChannelId(localHandle(), clean);
+  const hintSrv = dmOriginServerHint[dmId];
+  if (
+    hintSrv &&
+    !isInternalNonServerWorkspaceId(hintSrv) &&
+    !result.includes(hintSrv) &&
+    servers().some((s) => s.id === hintSrv)
+  ) {
+    result.push(hintSrv);
+  }
+  return result;
 }
 
 async function sendFriendHandshakeToPeer(
   peerHandle: string,
   overrideInboxSecret?: string,
-  action: 'request' | 'accept' | 'decline' = 'request',
+  action: 'request' | 'accept' | 'decline' | 'remove' = 'request',
 ): Promise<boolean> {
   const peer = sanitizeHandle(peerHandle);
   if (!peer || peer === localHandle() || !relayClient.isLive()) return false;
-  if (!localIdentityBundle) {
-    localIdentityBundle = await deriveLocalIdentityBundle(userProfile().secretSeedHex).catch(
-      () => null,
-    );
-  }
+  const bundle = await ensureLocalIdentityBundleSynced();
   const friend = friendsRaw().find((f) => f.handle === peer);
   const dmId = friend?.dmChannelId ?? canonicalDmChannelId(localHandle(), peer);
   const dmSecret = friend?.dmSecretB64Url ?? b64urlEncode(randomBytes(32));
   const inboxSecret = overrideInboxSecret ?? friendInboxSecretsByHandle.get(peer);
   const prof = userProfile();
   const ts = Date.now();
-  const pubHex = localIdentityBundle?.publicKeyHex ?? prof.publicKeyHex;
-  const dhHex = localIdentityBundle?.dhPublicKeyHex ?? prof.dhPublicKeyHex;
+  const pubHex = bundle?.publicKeyHex ?? prof.publicKeyHex;
+  const dhHex = bundle?.dhPublicKeyHex ?? prof.dhPublicKeyHex;
+  if (!cachedSelfDhSigHex && bundle) {
+    cachedSelfDhSigHex = await computeSelfDhSigHex(bundle, localHandle());
+  }
   let signatureHex: string | undefined;
-  if (typeof localIdentityBundle?.signBytes === 'function') {
+  if (typeof bundle?.signBytes === 'function') {
     try {
-      const sigBytes = await localIdentityBundle.signBytes(
+      const sigBytes = await bundle.signBytes(
         buildFriendHandshakeBindingBytes({
           from: localHandle(),
           to: peer,
@@ -3742,6 +3915,7 @@ async function sendFriendHandshakeToPeer(
     action,
     from: localHandle(),
     to: peer,
+    targetHandle: peer,
     displayName: prof.displayName,
     avatarColor: prof.avatarColor || '#2bd968',
     dmChannelId: dmId,
@@ -3761,6 +3935,7 @@ async function sendFriendHandshakeToPeer(
     ts,
   };
 
+  // Path 1: Peer's personal friend-inbox:<peer> (await custom relay readiness briefly if needed)
   let sentInbox = false;
   if (inboxSecret && inboxSecret.length >= 22) {
     const peerInboxId = friendInboxGroupId(peer);
@@ -3770,11 +3945,52 @@ async function sendFriendHandshakeToPeer(
     });
     relayClient.registerGroup(peerInboxId, 1, peerInboxId);
     relayClient.registerGroup(ctrlGroupOf(peerInboxId), 1, peerInboxId);
+    if (!relayClient.isLive(peerInboxId) && friend?.relayUrl) {
+      await relayClient.waitForWorkspaceReady(peerInboxId, 2_000).catch(() => false);
+    }
     sentInbox = await sendSocialControlEnvelope(ctrlGroupOf(peerInboxId), peerInboxId, payload);
   }
 
-  const sentDm = await sendSocialControlEnvelope(ctrlGroupOf(dmId), dmId, payload);
-  return sentInbox || sentDm;
+  // Path 2: Canonical pairwise ws-ctrl:dm:<a>:<b> (and dm:<a>:<b> fallback)
+  let sentDm = false;
+  if (installedWorkspaceSecrets.has(dmId) || (friend?.dmSecretB64Url && friend.dmSecretB64Url.length >= 22)) {
+    if (!installedWorkspaceSecrets.has(dmId) && friend?.dmSecretB64Url) {
+      registerPairwiseDmWorkspace(dmId, peer, friend.dmSecretB64Url, friend.relayUrl);
+    }
+    sentDm = await sendSocialControlEnvelope(ctrlGroupOf(dmId), dmId, payload);
+  }
+
+  // Path 3: EVERY shared server's ws-ctrl:<serverId> where @peer is a known member
+  // (payload carries `targetHandle: peer` so non-target members ignore it cleanly)
+  let sentSharedServer = false;
+  const sharedServerIds = findAllSharedServerIds(peer);
+  for (const srvId of sharedServerIds) {
+    if (!relayClient.isLive(srvId)) continue;
+    const ok = await relayClient
+      .sendControlMessage(ctrlGroupOf(srvId), payload as WorkspaceControlPayload)
+      .catch(() => false);
+    if (ok) sentSharedServer = true;
+  }
+
+  const delivered = sentInbox || sentDm || sentSharedServer;
+  if (action === 'request') {
+    logCallTelemetry('social', 'friend_request_sent', {
+      peer,
+      sentInbox,
+      sentDm,
+      sentSharedServer,
+      sharedServerCount: sharedServerIds.length,
+    });
+  } else if (action === 'accept') {
+    logCallTelemetry('social', 'friend_accept_sent', {
+      peer,
+      sentInbox,
+      sentDm,
+      sentSharedServer,
+      sharedServerCount: sharedServerIds.length,
+    });
+  }
+  return delivered;
 }
 
 const processedHandshakeDigests = new Map<string, number>();
@@ -3783,14 +3999,21 @@ async function handleFriendHandshake(hs: FriendHandshakeControlPayload): Promise
   const me = localHandle();
   const peer = sanitizeHandle(hs.from);
   if (!peer || peer === me) return;
+  if (hs.targetHandle && sanitizeHandle(hs.targetHandle) !== me) return;
   if (hs.to && sanitizeHandle(hs.to) !== me) return;
 
-  const action: 'request' | 'accept' | 'decline' =
-    hs.action === 'accept' || hs.action === 'decline' ? hs.action : 'request';
-  const digest = `${peer}|${action}|${hs.dmSecretB64Url}|${hs.dhPublicKeyHex ?? ''}`;
-  const lastProcessed = processedHandshakeDigests.get(digest) ?? 0;
+  const action: 'request' | 'accept' | 'decline' | 'remove' =
+    hs.action === 'accept' || hs.action === 'decline' || hs.action === 'remove'
+      ? hs.action
+      : 'request';
+  const hsTs = Number(hs.ts) || 0;
+  const exactDigest = `${peer}|${action}|${hsTs}|${hs.dmSecretB64Url}|${hs.dhPublicKeyHex ?? ''}`;
   const now = Date.now();
-  if (now - lastProcessed < 3_500) return;
+  const exactLast = processedHandshakeDigests.get(exactDigest);
+  if (exactLast !== undefined) return;
+  const burstDigest = `${peer}|${action}|${hs.dmSecretB64Url}|${hs.dhPublicKeyHex ?? ''}`;
+  const lastBurst = processedHandshakeDigests.get(burstDigest) ?? 0;
+  if (now - lastBurst < 1_500) return;
 
   const existingFriend = friendsRaw().find((f) => f.handle === peer);
   const incomingPub = typeof hs.publicKeyHex === 'string' ? hs.publicKeyHex.trim().toLowerCase() : '';
@@ -3802,6 +4025,7 @@ async function handleFriendHandshake(hs: FriendHandshakeControlPayload): Promise
     incomingPub !== pinnedPub
   ) {
     setHoverStatusHint(`Rejected friend handshake from @${peer}: publicKeyHex mismatch.`);
+    logCallTelemetry('social', 'friend_rejected', { peer, reason: 'pubkey_mismatch' });
     return;
   }
 
@@ -3810,6 +4034,7 @@ async function handleFriendHandshake(hs: FriendHandshakeControlPayload): Promise
     setHoverStatusHint(
       `Rejected unsigned friend handshake from @${peer} (missing Ed25519 signature or public key).`,
     );
+    logCallTelemetry('social', 'friend_rejected', { peer, reason: 'unsigned' });
     return;
   }
   const sigOk = await verifyEd25519HexSignature(
@@ -3819,6 +4044,7 @@ async function handleFriendHandshake(hs: FriendHandshakeControlPayload): Promise
   );
   if (!sigOk) {
     setHoverStatusHint(`Rejected forged friend handshake from @${peer} (invalid Ed25519 signature).`);
+    logCallTelemetry('social', 'friend_rejected', { peer, reason: 'invalid_signature' });
     return;
   }
   if (hs.dhSigHex && hs.dhPublicKeyHex) {
@@ -3829,23 +4055,66 @@ async function handleFriendHandshake(hs: FriendHandshakeControlPayload): Promise
     );
     if (!dhSigOk) {
       setHoverStatusHint(`Rejected friend handshake from @${peer} (invalid DH key binding).`);
+      logCallTelemetry('social', 'friend_rejected', { peer, reason: 'invalid_dh_binding' });
       return;
     }
+    rememberVerifiedMemberDhSig(peer, verifyPub, hs.dhPublicKeyHex, hs.dhSigHex);
   }
   if (!relayPinPeerPubKey(peer, verifyPub)) {
     setHoverStatusHint(`Rejected friend handshake from @${peer}: TOFU publicKeyHex conflict.`);
+    logCallTelemetry('social', 'friend_rejected', { peer, reason: 'tofu_conflict' });
     return;
   }
 
-  processedHandshakeDigests.set(digest, now);
+  processedHandshakeDigests.set(exactDigest, now);
+  processedHandshakeDigests.set(burstDigest, now);
+  if (processedHandshakeDigests.size > 512) {
+    const oldestKey = processedHandshakeDigests.keys().next().value;
+    if (oldestKey) processedHandshakeDigests.delete(oldestKey);
+  }
 
-  if (action === 'decline') {
-    if (existingFriend && existingFriend.status === 'pending_outgoing') {
-      setFriendsRaw((prev) => prev.filter((f) => f.handle !== peer));
-      persistFriendsSoon();
-      setHoverStatusHint(`@${peer} declined your friend request.`);
+  if (action === 'decline' || action === 'remove') {
+    friendRemovedTombstoneTs.set(
+      peer,
+      Math.max(friendRemovedTombstoneTs.get(peer) ?? 0, hsTs || now),
+    );
+    pendingFriendRetryCounts.delete(peer);
+    recentlyAcceptedFriendsAt.delete(peer);
+    if (existingFriend) {
+      const st = existingFriend.status ?? 'accepted';
+      if (action === 'decline') {
+        if (st === 'pending_outgoing' || st === 'pending_incoming') {
+          removeFriend(peer, false);
+          setHoverStatusHint(
+            st === 'pending_outgoing'
+              ? `@${peer} declined your friend request.`
+              : `@${peer} cancelled their friend request.`,
+          );
+          logCallTelemetry('social', 'friend_rejected', { peer, reason: 'decline', prevStatus: st });
+        }
+      } else {
+        removeFriend(peer, false);
+        setHoverStatusHint(
+          st === 'pending_incoming'
+            ? `@${peer} cancelled their friend request.`
+            : `@${peer} removed you from their friends list.`,
+        );
+        logCallTelemetry('social', 'friend_rejected', { peer, reason: 'remove', prevStatus: st });
+      }
     }
     return;
+  }
+
+  // Tombstone check: ignore older replayed 'request'/'accept' envelopes predating a removal or decline!
+  const tombstoneTs = friendRemovedTombstoneTs.get(peer) ?? 0;
+  if (tombstoneTs > 0 && hsTs > 0 && hsTs <= tombstoneTs) {
+    return;
+  }
+
+  if (action === 'request') {
+    logCallTelemetry('social', 'friend_request_recv', { peer, prevStatus: existingFriend?.status ?? 'none' });
+  } else if (action === 'accept') {
+    logCallTelemetry('social', 'friend_accept_recv', { peer, prevStatus: existingFriend?.status ?? 'none' });
   }
 
   const prevStatus: FriendshipStatus | null = existingFriend
@@ -3853,8 +4122,11 @@ async function handleFriendHandshake(hs: FriendHandshakeControlPayload): Promise
     : null;
 
   // Security gate: NEVER auto-accept an unsolicited `action === 'accept'` unless we actually
-  // sent an outgoing request (`pending_outgoing`) or are already `'accepted'`!
-  if (action === 'accept' && prevStatus !== 'pending_outgoing' && prevStatus !== 'accepted') {
+  // sent an outgoing request (`pending_outgoing`), have a mutual race (`pending_incoming`), or are already `'accepted'`!
+  if (
+    action === 'accept' && prevStatus !== 'pending_outgoing' && prevStatus !== 'accepted' &&
+    prevStatus !== 'pending_incoming'
+  ) {
     return;
   }
 
@@ -3862,17 +4134,13 @@ async function handleFriendHandshake(hs: FriendHandshakeControlPayload): Promise
     friendInboxSecretsByHandle.set(peer, hs.inboxSecretB64Url);
   }
 
-  if (!localIdentityBundle) {
-    localIdentityBundle = await deriveLocalIdentityBundle(userProfile().secretSeedHex).catch(
-      () => null,
-    );
-  }
+  const bundle = await ensureLocalIdentityBundleSynced();
 
   const dmId = canonicalDmChannelId(me, peer);
   let resolved: { dmSecretB64Url: string; mode: 'ecdh' | 'handshake' };
   try {
     resolved = await resolveCanonicalPairwiseDmSecret({
-      myBundle: localIdentityBundle,
+      myBundle: bundle,
       myHandle: me,
       peerHandle: peer,
       peerDhPublicKeyHex: hs.dhPublicKeyHex ?? existingFriend?.dhPublicKeyHex,
@@ -3885,6 +4153,7 @@ async function handleFriendHandshake(hs: FriendHandshakeControlPayload): Promise
     setHoverStatusHint(
       `Rejected friend handshake from @${peer}: ${err instanceof Error ? err.message : 'invalid X25519 key'}`,
     );
+    logCallTelemetry('social', 'friend_rejected', { peer, reason: 'ecdh_failed' });
     return;
   }
 
@@ -3905,8 +4174,12 @@ async function handleFriendHandshake(hs: FriendHandshakeControlPayload): Promise
   // Determine next friendship state:
   // - If already accepted, stays 'accepted'
   // - If we previously sent 'pending_outgoing' (peer accepted or mutual add!), becomes 'accepted'
+  // - If we had 'pending_incoming' and received 'accept' (mutual race), promote to 'accepted'
   // - Otherwise this is a brand-new / pending incoming friend request -> 'pending_incoming' (requires user Accept!)
-  const isMutualOrAccepted = prevStatus === 'accepted' || prevStatus === 'pending_outgoing';
+  const isMutualOrAccepted =
+    prevStatus === 'accepted' ||
+    prevStatus === 'pending_outgoing' ||
+    (action === 'accept' && prevStatus === 'pending_incoming');
   const nextStatus: FriendshipStatus = isMutualOrAccepted ? 'accepted' : 'pending_incoming';
   const becameAcceptedNow = nextStatus === 'accepted' && prevStatus !== 'accepted';
   const isNewIncomingRequest = nextStatus === 'pending_incoming' && prevStatus !== 'pending_incoming';
@@ -3939,9 +4212,14 @@ async function handleFriendHandshake(hs: FriendHandshakeControlPayload): Promise
     const exists = prev.some((f) => f.handle === peer);
     return exists ? prev.map((f) => (f.handle === peer ? nextFriend : f)) : [...prev, nextFriend];
   });
+  syncPriorityDmWorkspacesToRelay();
   persistFriendsSoon();
 
   if (nextStatus === 'accepted') {
+    pendingFriendRetryCounts.delete(peer);
+    if (becameAcceptedNow) {
+      recentlyAcceptedFriendsAt.set(peer, now);
+    }
     ensureDmThread(dmId, peer, dmId, nextFriend.displayName, nextFriend.avatarColor);
   }
 
@@ -3977,11 +4255,19 @@ async function handleFriendHandshake(hs: FriendHandshakeControlPayload): Promise
     webrtcMesh.onRelayConnected(ctrlGroupOf(dmId));
     requestChannelHistory(dmId, dmId, true);
 
-    if (
+    // Fix Bug 3A (Asymmetric Acceptance Deadlock):
+    // When `action === 'request'` arrives and we are ALREADY 'accepted' (or just converged from pending_outgoing),
+    // ALWAYS reply with `action: 'accept'` (throttled per-peer to 2000ms) so @peer immediately transitions to 'accepted'!
+    const shouldReplyAccept =
+      (prevStatus === 'accepted' && action === 'request') ||
       (prevStatus === 'pending_outgoing' && action === 'request') ||
-      (hs.inboxSecretB64Url && resolved.dmSecretB64Url !== hs.dmSecretB64Url)
-    ) {
-      void sendFriendHandshakeToPeer(peer, hs.inboxSecretB64Url, 'accept');
+      (hs.inboxSecretB64Url && resolved.dmSecretB64Url !== hs.dmSecretB64Url);
+    if (shouldReplyAccept) {
+      const lastReply = lastAutoAcceptReplyAt.get(peer) ?? 0;
+      if (Date.now() - lastReply >= 2_000) {
+        lastAutoAcceptReplyAt.set(peer, Date.now());
+        void sendFriendHandshakeToPeer(peer, hs.inboxSecretB64Url, 'accept');
+      }
     }
   }
 }
@@ -4015,7 +4301,10 @@ export async function acceptFriendRequest(handle: string): Promise<boolean> {
     lastSeenMs: now,
   };
   setFriendsRaw((prev) => prev.map((f) => (f.handle === peer ? updated : f)));
+  syncPriorityDmWorkspacesToRelay();
   persistFriendsSoon();
+  recentlyAcceptedFriendsAt.set(peer, now);
+  pendingFriendRetryCounts.delete(peer);
   registerPairwiseDmWorkspace(
     updated.dmChannelId,
     peer,
@@ -4049,10 +4338,12 @@ export async function declineFriendRequest(handle: string): Promise<void> {
   const peer = sanitizeHandle(handle);
   if (!peer) return;
   const existing = friendsRaw().find((f) => f.handle === peer);
+  friendRemovedTombstoneTs.set(peer, Date.now());
   if (existing && relayClient.isLive()) {
     await sendFriendHandshakeToPeer(peer, undefined, 'decline').catch(() => false);
   }
-  removeFriend(peer);
+  logCallTelemetry('social', 'friend_rejected', { peer, reason: 'local_decline' });
+  removeFriend(peer, false);
   setHoverStatusHint(`Declined friend request from @${peer}.`);
 }
 
@@ -4070,6 +4361,7 @@ async function loadPersistedFriends(): Promise<void> {
     if (!Array.isArray(arr)) return;
     const cleaned = arr.filter((f) => f && typeof f.handle === 'string' && f.dmChannelId);
     setFriendsRaw(cleaned);
+    syncPriorityDmWorkspacesToRelay();
     for (const f of cleaned) {
       const peer = sanitizeHandle(f.handle);
       if (f.publicKeyHex) {
@@ -4223,10 +4515,11 @@ function findSharedMemberInfo(handle: string): {
 export async function addFriendByInviteOrHandle(
   input: string,
   displayName?: string,
-): Promise<{ ok: boolean; friend?: FriendRecord; error?: string }> {
+): Promise<{ ok: boolean; friend?: FriendRecord; message?: string; error?: string }> {
   const trimmed = String(input ?? '').trim();
   if (!trimmed) {
-    return { ok: false, error: 'Enter a friend invite link (agora98://friend?...) or @handle.' };
+    const msg = 'Enter a friend invite link (agora98://friend?...) or @handle.';
+    return { ok: false, error: msg, message: msg };
   }
 
   const me = localHandle();
@@ -4236,11 +4529,7 @@ export async function addFriendByInviteOrHandle(
     trimmed.includes('agora98-friend=') ||
     trimmed.startsWith('?');
 
-  if (!localIdentityBundle) {
-    localIdentityBundle = await deriveLocalIdentityBundle(userProfile().secretSeedHex).catch(
-      () => null,
-    );
-  }
+  const bundle = await ensureLocalIdentityBundleSynced();
 
   if (looksLikeUri) {
     try {
@@ -4250,9 +4539,16 @@ export async function addFriendByInviteOrHandle(
         inboxTag?: string;
       };
       const peer = sanitizeHandle(parsed.handle);
-      if (!peer) return { ok: false, error: 'Friend invite link is missing a valid handle.' };
-      if (peer === me) return { ok: false, error: 'You cannot add yourself as a friend.' };
+      if (!peer) {
+        const msg = 'Friend invite link is missing a valid handle.';
+        return { ok: false, error: msg, message: msg };
+      }
+      if (peer === me) {
+        const msg = 'You cannot add yourself as a friend.';
+        return { ok: false, error: msg, message: msg };
+      }
 
+      friendRemovedTombstoneTs.delete(peer);
       const dmId = canonicalDmChannelId(me, peer);
       // `#k=` in a peer's `agora98://friend` URI is their personal `friend-inbox:<peer>` key
       friendInboxSecretsByHandle.set(peer, parsed.dmSecretB64Url);
@@ -4262,7 +4558,7 @@ export async function addFriendByInviteOrHandle(
       const peerDhPub = parsed.dhPublicKeyHex || existingFriend?.dhPublicKeyHex || shared?.dhPublicKeyHex;
 
       const resolved = await resolveCanonicalPairwiseDmSecret({
-        myBundle: localIdentityBundle,
+        myBundle: bundle,
         myHandle: me,
         peerHandle: peer,
         peerDhPublicKeyHex: peerDhPub,
@@ -4314,9 +4610,13 @@ export async function addFriendByInviteOrHandle(
         const exists = prev.some((f) => f.handle === peer);
         return exists ? prev.map((f) => (f.handle === peer ? friend : f)) : [...prev, friend];
       });
+      syncPriorityDmWorkspacesToRelay();
       persistFriendsSoon();
       if (nextStatus === 'accepted') {
+        recentlyAcceptedFriendsAt.set(peer, now);
         ensureDmThread(dmId, peer, dmId, finalDisplay, finalColor);
+      } else {
+        pendingFriendRetryCounts.set(peer, 0);
       }
 
       if (parsed.relayUrl && relayStatus().mode !== 'LIVE') {
@@ -4337,11 +4637,17 @@ export async function addFriendByInviteOrHandle(
         }
       }
 
-      return { ok: true, friend };
+      const okMsg =
+        nextStatus === 'accepted'
+          ? `You and @${peer} are now friends.`
+          : `Friend request sent to @${peer}.`;
+      return { ok: true, friend, message: okMsg };
     } catch (err) {
+      const msg = (err as Error)?.message ?? 'Invalid friend invite link.';
       return {
         ok: false,
-        error: (err as Error)?.message ?? 'Invalid friend invite link.',
+        error: msg,
+        message: msg,
       };
     }
   }
@@ -4349,24 +4655,29 @@ export async function addFriendByInviteOrHandle(
   // Lookup by @handle inside shared servers — NEVER derive DM keys from the shared server's workspaceSecret!
   const peer = sanitizeHandle(trimmed);
   if (!peer) {
-    return { ok: false, error: 'Invalid handle. Enter @username or paste an agora98://friend link.' };
+    const msg = 'Invalid handle. Enter @username or paste an agora98://friend link.';
+    return { ok: false, error: msg, message: msg };
   }
   if (peer === me) {
-    return { ok: false, error: 'You cannot add yourself as a friend.' };
+    const msg = 'You cannot add yourself as a friend.';
+    return { ok: false, error: msg, message: msg };
   }
 
   const shared = findSharedMemberInfo(peer);
   if (!shared) {
+    const msg = `Could not find @${peer} in any shared server. Paste their agora98://friend invite link instead.`;
     return {
       ok: false,
-      error: `Could not find @${peer} in any shared server. Paste their agora98://friend invite link instead.`,
+      error: msg,
+      message: msg,
     };
   }
 
+  friendRemovedTombstoneTs.delete(peer);
   const dmId = canonicalDmChannelId(me, peer);
   const existingFriend = friendsRaw().find((f) => f.handle === peer);
   const resolved = await resolveCanonicalPairwiseDmSecret({
-    myBundle: localIdentityBundle,
+    myBundle: bundle,
     myHandle: me,
     peerHandle: peer,
     peerDhPublicKeyHex: shared.dhPublicKeyHex || existingFriend?.dhPublicKeyHex,
@@ -4418,9 +4729,13 @@ export async function addFriendByInviteOrHandle(
     const exists = prev.some((f) => f.handle === peer);
     return exists ? prev.map((f) => (f.handle === peer ? friend : f)) : [...prev, friend];
   });
+  syncPriorityDmWorkspacesToRelay();
   persistFriendsSoon();
   if (nextStatus === 'accepted') {
+    recentlyAcceptedFriendsAt.set(peer, now);
     ensureDmThread(dmId, peer, dmId, friend.displayName, friend.avatarColor);
+  } else {
+    pendingFriendRetryCounts.set(peer, 0);
   }
 
   if (relayClient.isLive()) {
@@ -4437,28 +4752,94 @@ export async function addFriendByInviteOrHandle(
     }
   }
 
-  return { ok: true, friend };
+  const okMsg =
+    nextStatus === 'accepted'
+      ? `You and @${peer} are now friends.`
+      : `Friend request sent to @${peer}.`;
+  return { ok: true, friend, message: okMsg };
 }
 
-export function removeFriend(handle: string): void {
+export async function resendFriendRequest(
+  handle: string,
+): Promise<{ ok: boolean; message: string }> {
+  const peer = sanitizeHandle(handle);
+  if (!peer || peer === localHandle()) {
+    return { ok: false, message: 'Invalid peer handle.' };
+  }
+  const existing = friendsRaw().find((f) => f.handle === peer);
+  if (!existing) {
+    const res = await addFriendByInviteOrHandle(`@${peer}`);
+    return {
+      ok: res.ok,
+      message:
+        res.message ??
+        res.error ??
+        (res.ok ? `Friend request sent to @${peer}.` : `Could not add @${peer}.`),
+    };
+  }
+  if (!relayClient.isLive()) {
+    return { ok: false, message: 'Relay is offline — reconnect to resend friend request.' };
+  }
+  const action: 'request' | 'accept' =
+    (existing.status ?? 'accepted') === 'accepted' ? 'accept' : 'request';
+  pendingFriendRetryCounts.set(peer, 0);
+  const delivered = await sendFriendHandshakeToPeer(peer, undefined, action);
+  const msg = delivered
+    ? action === 'accept'
+      ? `Re-sent friend acceptance to @${peer}.`
+      : `Re-sent friend request to @${peer}.`
+    : `Queued friend ${action} for @${peer} (waiting for relay delivery).`;
+  setHoverStatusHint(msg);
+  return { ok: delivered, message: msg };
+}
+
+export function removeFriend(handle: string, notifyPeer = true): void {
   const clean = sanitizeHandle(handle);
   if (!clean) return;
   const existing = friendsRaw().find((f) => f.handle === clean);
-  friendInboxSecretsByHandle.delete(clean);
-  dmSecretProposerByHandle.delete(clean);
-  for (const k of [...preRegisteredEcdhPeers.keys()]) {
-    if (k.includes(`:${clean}:`)) preRegisteredEcdhPeers.delete(k);
-  }
-  relayUnpinPeerPubKey(clean);
-
   const dmId = existing?.dmChannelId || canonicalDmChannelId(localHandle(), clean);
-  if (clean !== localHandle()) {
+  const savedInboxSecret = friendInboxSecretsByHandle.get(clean);
+  const peerStatus = existing?.status ?? 'accepted';
+
+  friendRemovedTombstoneTs.set(clean, Date.now());
+  pendingFriendRetryCounts.delete(clean);
+  recentlyAcceptedFriendsAt.delete(clean);
+
+  const performWorkspaceCleanup = () => {
+    if (clean === localHandle()) return;
+    // Only unregister if the user hasn't re-added this peer in the meantime
+    if (friendsRaw().some((f) => f.handle === clean)) return;
     const peerInboxId = friendInboxGroupId(clean);
     relayClient.unregisterWorkspace(peerInboxId);
     installedWorkspaceSecrets.delete(peerInboxId);
     relayClient.unregisterWorkspace(dmId);
     installedWorkspaceSecrets.delete(dmId);
+    relayUnpinPeerPubKey(clean);
+  };
 
+  if (notifyPeer && existing && clean !== localHandle() && relayClient.isLive()) {
+    const notifyAction: 'decline' | 'remove' =
+      peerStatus === 'pending_outgoing' || peerStatus === 'pending_incoming'
+        ? 'decline'
+        : 'remove';
+    // Send signed cancel/remove handshake BEFORE unregistering DM/inbox workspaces!
+    void sendFriendHandshakeToPeer(clean, savedInboxSecret, notifyAction)
+      .catch(() => false)
+      .finally(() => {
+        performWorkspaceCleanup();
+      });
+  } else {
+    performWorkspaceCleanup();
+  }
+
+  friendInboxSecretsByHandle.delete(clean);
+  dmSecretProposerByHandle.delete(clean);
+  for (const k of [...preRegisteredEcdhPeers.keys()]) {
+    if (k.includes(`:${clean}:`)) preRegisteredEcdhPeers.delete(k);
+  }
+
+  if (clean !== localHandle()) {
+    const peerInboxId = friendInboxGroupId(clean);
     if (connectedVoiceRoomId() === dmId || callSession().peerHandle === clean) {
       void hangUpCallInternal(false);
     }
@@ -4508,6 +4889,7 @@ export function removeFriend(handle: string): void {
     }
   }
   setFriendsRaw((prev) => prev.filter((f) => f.handle !== clean));
+  syncPriorityDmWorkspacesToRelay();
   persistFriendsSoon();
 }
 
@@ -4664,6 +5046,12 @@ export async function callFriend(handle: string, withVideo: boolean): Promise<vo
     });
     setMobileCallSheetExpanded(true);
   });
+  logCallTelemetry('call', 'dm_call_start', {
+    callId,
+    peer: clean,
+    roomId: dmId,
+    withVideo: Boolean(withVideo),
+  });
 
   if (withVideo) {
     await startVideoCall(dmId);
@@ -4739,6 +5127,13 @@ export async function acceptIncomingCall(withVideo?: boolean): Promise<void> {
     withVideo: useVideo,
     roomId: dmId,
     ts: Date.now(),
+  });
+  logCallTelemetry('call', 'dm_call_accept', {
+    callId: cur.callId,
+    peer,
+    roomId: dmId,
+    withVideo: useVideo,
+    direction: 'incoming',
   });
 
   if (useVideo) {
@@ -4898,6 +5293,13 @@ function handleCallSignalControl(sig: CallSignalControlPayload): void {
           phase: 'active',
           startedAtMs: prev.startedAtMs ?? Date.now(),
         }));
+        logCallTelemetry('call', 'dm_call_accept', {
+          callId: sig.callId,
+          peer,
+          roomId: sig.roomId,
+          withVideo: Boolean(sig.withVideo),
+          direction: 'remote_accepted',
+        });
         broadcastPresence(sig.roomId);
         webrtcMesh.onRelayConnected(ctrlGroupOf(sig.roomId));
       }
@@ -4926,6 +5328,12 @@ function handleCallSignalControl(sig: CallSignalControlPayload): void {
         (!cur.callId || !sig.callId || sig.callId === cur.callId || sig.callId === 'hangup')
       ) {
         clearCallRingTimers();
+        logCallTelemetry('call', 'dm_call_hangup', {
+          callId: sig.callId,
+          peer,
+          roomId: sig.roomId,
+          reason: 'remote_hangup',
+        });
         if (cur.phase === 'incoming_ringing') {
           batch(() => {
             setCallSession({ ...IDLE_CALL_SESSION });
@@ -5029,23 +5437,26 @@ function selfPresenceFor(workspaceId: string, forWire = false): PresenceMemberSt
   const dev = deviceState();
   const pStatus = normalizePresenceStatus(prof.presenceStatus);
   const onlineFlag = forWire ? pStatus !== 'invisible' : true;
+  // Even if `presenceStatus === 'invisible'`, an operator who explicitly joined a voice room
+  // MUST emit their `voiceRoomId` so peers in the same room can hear and route media cleanly!
+  const activeVoiceVisible = inThisWorkspaceCall && Boolean(roomId);
   return {
     handle: localHandle(),
     displayName: prof.displayName,
     avatarColor: prof.avatarColor || '#2bd968',
     online: onlineFlag,
-    voiceRoomId: onlineFlag && inThisWorkspaceCall ? roomId : null,
+    voiceRoomId: activeVoiceVisible ? roomId : null,
     micMuted: dev.micMuted,
     speakerDeafened: dev.speakerDeafened,
-    cameraOn: onlineFlag && inThisWorkspaceCall && localCameraStream() !== null,
-    screenOn: onlineFlag && inThisWorkspaceCall && liveScreenStats().active,
-    speaking: Boolean(onlineFlag && inThisWorkspaceCall && liveVoiceStats().gateOpen && !dev.micMuted),
+    cameraOn: activeVoiceVisible && localCameraStream() !== null,
+    screenOn: activeVoiceVisible && liveScreenStats().active,
+    speaking: Boolean(activeVoiceVisible && liveVoiceStats().gateOpen && !dev.micMuted),
     lastSeenMs: Date.now(),
     presenceStatus: pStatus,
     statusText: prof.statusText,
     bio: prof.bio ?? '',
-    publicKeyHex: prof.publicKeyHex,
-    dhPublicKeyHex: prof.dhPublicKeyHex,
+    publicKeyHex: localIdentityBundle?.publicKeyHex || prof.publicKeyHex,
+    dhPublicKeyHex: localIdentityBundle?.dhPublicKeyHex || prof.dhPublicKeyHex,
   };
 }
 
@@ -5111,19 +5522,21 @@ function handlePresenceAnnounce(serverId: string, member: PresenceMemberState): 
   const now = Date.now();
   const peerStatus = member.presenceStatus ? normalizePresenceStatus(member.presenceStatus) : 'online';
   const isOnline = member.online !== false && peerStatus !== 'invisible';
+  const rawVoiceRoom = typeof member.voiceRoomId === 'string' && member.voiceRoomId ? member.voiceRoomId : null;
+  const hasVoicePresence = Boolean(rawVoiceRoom);
 
   const entry: PresenceMemberState = {
     handle: cleanHandle,
     displayName: member.displayName || cleanHandle,
     avatarColor: member.avatarColor || '#2bd968',
     online: isOnline,
-    voiceRoomId: isOnline ? (member.voiceRoomId ?? null) : null,
+    voiceRoomId: isOnline || hasVoicePresence ? rawVoiceRoom : null,
     micMuted: Boolean(member.micMuted),
     speakerDeafened: Boolean(member.speakerDeafened),
-    cameraOn: isOnline ? Boolean(member.cameraOn) : false,
-    screenOn: isOnline ? Boolean(member.screenOn) : false,
-    speaking: isOnline ? Boolean(member.speaking) : false,
-    lastSeenMs: isOnline ? now : 0,
+    cameraOn: isOnline || hasVoicePresence ? Boolean(member.cameraOn) : false,
+    screenOn: isOnline || hasVoicePresence ? Boolean(member.screenOn) : false,
+    speaking: isOnline || hasVoicePresence ? Boolean(member.speaking) : false,
+    lastSeenMs: isOnline || hasVoicePresence ? now : 0,
     publicKeyHex: member.publicKeyHex || known?.publicKeyHex,
     dhPublicKeyHex: member.dhPublicKeyHex || known?.dhPublicKeyHex,
     bio: member.bio ?? known?.bio,
@@ -5142,6 +5555,10 @@ function handlePresenceAnnounce(serverId: string, member: PresenceMemberState): 
       setOnlineHandles((prev) => prev.filter((h) => h !== cleanHandle));
     }
   });
+
+  if (connectedVoiceRoomId() !== null) {
+    refreshRelayFallbackSuppression();
+  }
 
   if (entry.dhPublicKeyHex) {
     void preRegisterEcdhDmForKnownPeer(cleanHandle, entry.dhPublicKeyHex);
@@ -6380,10 +6797,60 @@ function syncLocalMediaToMesh(): void {
 
 function refreshRelayFallbackSuppression(): void {
   try {
-    // Only silence the HTTP fallback once EVERY known peer is reachable over WebRTC (3+ peer safe)
-    voiceEngine?.setSuppressRelayFallback(
-      webrtcMesh.hasConnectedPeer() && webrtcMesh.allKnownPeersConnected(),
+    const room = connectedVoiceRoomId();
+    if (!room) {
+      voiceEngine?.setSuppressRelayFallback(false);
+      return;
+    }
+    const me = localHandle();
+    const connectedHandles = new Set(
+      webrtcMesh.connectedPeerHandles().map((h) => sanitizeHandle(h)),
     );
+    if (connectedHandles.size === 0) {
+      voiceEngine?.setSuppressRelayFallback(false);
+      return;
+    }
+    if (room.startsWith('dm:')) {
+      const dmPeer = dmPeerOf(room);
+      voiceEngine?.setSuppressRelayFallback(
+        Boolean(dmPeer && connectedHandles.has(sanitizeHandle(dmPeer))),
+      );
+      return;
+    }
+    // Server voice room: ONLY suppress relay voice fallback when EVERY active occupant in THIS
+    // voice room has an open WebRTC connection (never suppress just because an unrelated DM peer is open!).
+    const now = Date.now();
+    const roomOccupants = new Set<string>();
+    const roster = presenceByServer();
+    for (const wsMap of Object.values(roster)) {
+      for (const p of Object.values(wsMap)) {
+        if (!p || !p.handle) continue;
+        const clean = sanitizeHandle(p.handle);
+        if (!clean || clean === me) continue;
+        if (
+          p.voiceRoomId === room &&
+          p.lastSeenMs > 0 &&
+          now - p.lastSeenMs < PRESENCE_STALE_MS &&
+          (p.online || p.presenceStatus === 'invisible' || Boolean(p.voiceRoomId))
+        ) {
+          roomOccupants.add(clean);
+        }
+      }
+    }
+    const meshExt = webrtcMesh as unknown as {
+      getPeerCallRoomId?: (peerHandle: string) => string | null | undefined;
+    };
+    if (typeof meshExt.getPeerCallRoomId === 'function') {
+      for (const h of connectedHandles) {
+        if (meshExt.getPeerCallRoomId(h) === room) {
+          roomOccupants.add(h);
+        }
+      }
+    }
+    const allRoomOccupantsConnected =
+      roomOccupants.size > 0 &&
+      [...roomOccupants].every((occ) => connectedHandles.has(occ));
+    voiceEngine?.setSuppressRelayFallback(allRoomOccupantsConnected);
   } catch {
     /* ignore */
   }
@@ -6456,6 +6923,15 @@ async function hangUpCallInternal(sendDmHangupSignal = true): Promise<void> {
       from: localHandle(),
       roomId: dmRoom,
       ts: Date.now(),
+    });
+  }
+  if (dmRoom || cur.scope === 'dm-call') {
+    logCallTelemetry('call', 'dm_call_hangup', {
+      callId: cur.callId,
+      peer: cur.peerHandle,
+      roomId: dmRoom,
+      durationMs: cur.startedAtMs ? Math.max(0, Date.now() - cur.startedAtMs) : 0,
+      reason: sendDmHangupSignal ? 'local_hangup' : 'ended',
     });
   }
 
@@ -7648,12 +8124,47 @@ export async function refreshActiveWorkspaceFingerprint(wsId = activeServer().id
 export function applyLocalHandle(rawHandle: string): string {
   const clean = sanitizeHandle(rawHandle);
   if (!clean) return localHandle();
+  const prevHandle = localHandle();
+  const handleChanged = Boolean(prevHandle && prevHandle !== clean);
+
+  // Unregister stale friend-inbox:<oldHandle> BEFORE switching handles so SSE tags never leak
+  if (handleChanged) {
+    const oldInboxId = friendInboxGroupId(prevHandle);
+    relayClient.unregisterWorkspace(oldInboxId);
+    installedWorkspaceSecrets.delete(oldInboxId);
+    cachedSelfDhSigHex = undefined;
+  }
+
   const applied = relayClient.setHandle(clean);
   registerLocalFriendInbox(applied, currentFriendSecretB64Url);
   batch(() => {
     setLocalHandle(applied);
     setOnlineHandles((prev) => (prev.includes(applied) ? prev : [...prev, applied]));
   });
+
+  // Immediately re-pin pubkey, recompute cachedSelfDhSigHex for the NEW handle, and re-broadcast
+  // presence_announce + member_roster_sync so server peers can verify DH keys & send friend invites!
+  void (async () => {
+    const bundle = await ensureLocalIdentityBundleSynced(userProfile().secretSeedHex);
+    if (!bundle || localHandle() !== applied) return;
+    syncBundleToRelayClient(bundle);
+    if (bundle.publicKeyHex) {
+      relayPinPeerPubKey(applied, bundle.publicKeyHex);
+    }
+    const freshSig = await computeSelfDhSigHex(bundle, applied);
+    if (localHandle() !== applied) return;
+    cachedSelfDhSigHex = freshSig;
+    if (relayClient.isLive()) {
+      await relayClient.flushSubscription().catch(() => false);
+      broadcastPresence(undefined, false);
+      for (const srv of servers()) {
+        if (srv.id && !isInternalNonServerWorkspaceId(srv.id)) {
+          broadcastMemberRosterSync(srv.id, true);
+        }
+      }
+    }
+  })();
+
   if (typeof window !== 'undefined' && typeof window.history?.replaceState === 'function') {
     const u = new URL(window.location.href);
     if (u.searchParams.has('handle')) {
@@ -8466,6 +8977,17 @@ export async function toggleVoiceRoom(roomId: string): Promise<void> {
     }
     voiceBatchTimer = globalThis.setInterval(flushVoiceBatch, 90);
 
+    const sigCtrl = isDmRoom
+      ? ctrlGroupOf(roomId)
+      : roomOwner?.id
+        ? ctrlGroupOf(roomOwner.id)
+        : ctrlGroupOf(voiceGroup.id);
+    if (relayClient.isLive()) {
+      // CRITICAL: switch WebRTC signaling control group BEFORE `setActiveCallRoomId` so
+      // `peer-announce` broadcasts on the actual server voice control group (never a stale DM group!).
+      webrtcMesh.onRelayConnected(sigCtrl);
+    }
+
     const meshRoomExt = webrtcMesh as unknown as {
       setActiveCallRoomId?: (id: string | null) => void;
     };
@@ -8511,13 +9033,15 @@ export async function toggleVoiceRoom(roomId: string): Promise<void> {
     applyMicMuteToProcessedStream(dev.micMuted);
     syncLocalMediaToMesh();
     if (relayClient.isLive()) {
-      const sigCtrl = isDmRoom
-        ? ctrlGroupOf(roomId)
-        : roomOwner?.id
-          ? ctrlGroupOf(roomOwner.id)
-          : ctrlGroupOf(voiceGroup.id);
-      webrtcMesh.onRelayConnected(sigCtrl);
+      broadcastPresence(isDmRoom ? roomId : roomOwner?.id);
     }
+    logCallTelemetry('call', 'voice_join', {
+      roomId,
+      scope: isDmRoom ? 'dm-call' : 'server-room',
+      serverId: roomOwner?.id ?? null,
+      sigCtrl,
+      source: voiceEngine?.source ?? 'SYNTH',
+    });
     setLiveVoiceStats((prev) => ({
       ...prev,
       active: true,
@@ -8542,7 +9066,9 @@ export async function toggleVoiceRoom(roomId: string): Promise<void> {
 }
 
 export async function leaveVoiceRoom(): Promise<void> {
-  const wasConnected = connectedVoiceRoomId() !== null;
+  const prevRoomId = connectedVoiceRoomId();
+  const prevStartedAt = callSession().startedAtMs;
+  const wasConnected = prevRoomId !== null;
   if (screenEngine?.active) {
     await stopUncappedScreenShare();
   }
@@ -8572,7 +9098,12 @@ export async function leaveVoiceRoom(): Promise<void> {
   }
   if (wasConnected) {
     dispatchSoundCue('leave');
+    logCallTelemetry('call', 'voice_leave', {
+      roomId: prevRoomId,
+      durationMs: prevStartedAt ? Math.max(0, Date.now() - prevStartedAt) : 0,
+    });
   }
+  relayClient.setFocus({ voice: null });
   const meshRoomExt = webrtcMesh as unknown as {
     setActiveCallRoomId?: (id: string | null) => void;
   };
@@ -8619,13 +9150,22 @@ let epochSoakTimer: ReturnType<typeof setInterval> | null = null;
 export async function startLiveUncappedScreenShare(
   nextConfig: UncappedScreenShareConfig = screenShareConfig(),
 ): Promise<void> {
-  const extCfg = nextConfig as UncappedScreenShareConfig & {
+  const prevCfg = screenShareConfig();
+  const fixed = resolveFixedStreamPreset(nextConfig.width, nextConfig.height, nextConfig.fps);
+  const snappedConfig: UncappedScreenShareConfig = {
+    ...nextConfig,
+    width: fixed.w,
+    height: fixed.h,
+    fps: fixed.fps,
+    uncapped_vrr: false,
+  };
+  const extCfg = snappedConfig as UncappedScreenShareConfig & {
     captureBackend?: 'auto' | 'native_daemon' | 'webview_display_media';
     nativeTargetId?: string;
     audioTargetPid?: number | null;
   };
-  setScreenShareConfig(nextConfig);
-  persistScreenShareConfig(nextConfig);
+  setScreenShareConfig(snappedConfig);
+  persistScreenShareConfig(snappedConfig);
   syncMediaQualityToWebRtcMesh();
   const studio = streamingStudioPrefs();
   if (!screenEngine?.active && !callActive()) {
@@ -8635,12 +9175,16 @@ export async function startLiveUncappedScreenShare(
   const mediaGrp = mediaGroup();
 
   if (screenEngine?.active) {
+    const prevAudioSig = (screenEngine.stream?.getAudioTracks?.() ?? [])
+      .map((t) => `${t.id}:${t.enabled}`)
+      .join(',');
+    const prevVideoId = screenEngine.stream?.getVideoTracks?.()?.[0]?.id ?? '';
     await screenEngine.applyConfig({
-      width: nextConfig.width,
-      height: nextConfig.height,
-      fps: nextConfig.fps,
-      targetBitrateKbps: nextConfig.target_bitrate_kbps,
-      shareSystemAudio: nextConfig.audio_loopback !== 'Disabled',
+      width: snappedConfig.width,
+      height: snappedConfig.height,
+      fps: snappedConfig.fps,
+      targetBitrateKbps: snappedConfig.target_bitrate_kbps,
+      shareSystemAudio: snappedConfig.audio_loopback !== 'Disabled',
       captureBackend: extCfg.captureBackend,
       nativeTargetId: extCfg.nativeTargetId,
       audioTargetPid: extCfg.audioTargetPid,
@@ -8649,8 +9193,44 @@ export async function startLiveUncappedScreenShare(
       hdrMode: studio.hdrMode,
       colorGamut: studio.colorGamut,
     });
+    const activeStream = screenEngine.stream ?? liveScreenStream();
+    if (activeStream) {
+      if (activeStream !== liveScreenStream()) setLiveScreenStream(activeStream);
+      const nextAudioSig = (activeStream.getAudioTracks?.() ?? [])
+        .map((t) => `${t.id}:${t.enabled}`)
+        .join(',');
+      const nextVideoId = activeStream.getVideoTracks?.()?.[0]?.id ?? '';
+      if (
+        nextAudioSig !== prevAudioSig ||
+        nextVideoId !== prevVideoId ||
+        prevCfg.width !== snappedConfig.width ||
+        prevCfg.height !== snappedConfig.height ||
+        prevCfg.fps !== snappedConfig.fps ||
+        prevCfg.audio_loopback !== snappedConfig.audio_loopback
+      ) {
+        attachedLocalMedia.screen = activeStream;
+        try {
+          webrtcMesh.setLocalMediaStream('screen', activeStream);
+        } catch {
+          /* ignore */
+        }
+      }
+      const audioActive = (activeStream.getAudioTracks?.() ?? []).some(
+        (t) => t.readyState === 'live' && t.enabled,
+      );
+      setLiveScreenStats((prev) => ({
+        ...prev,
+        width: snappedConfig.width,
+        height: snappedConfig.height,
+        targetFps: snappedConfig.fps,
+        bitrateKbps: snappedConfig.target_bitrate_kbps,
+        note: audioActive
+          ? `${snappedConfig.width}x${snappedConfig.height} @ ${snappedConfig.fps}fps · System audio ON`
+          : `${snappedConfig.width}x${snappedConfig.height} @ ${snappedConfig.fps}fps · Video only`,
+      }));
+    }
     await syncExportersAndSFrameRing(mediaGrp.id, mediaGrp.epoch, true);
-    const snap = await ipcConfigureUncappedScreenshare(nextConfig);
+    const snap = await ipcConfigureUncappedScreenshare(snappedConfig);
     setMediaTelemetry(snap);
     return;
   }
@@ -8702,11 +9282,11 @@ export async function startLiveUncappedScreenShare(
   try {
     // Invoke start() synchronously before any pre-await so WebView keeps transient user activation!
     started = await screenEngine.start({
-      width: nextConfig.width,
-      height: nextConfig.height,
-      fps: nextConfig.fps,
-      targetBitrateKbps: nextConfig.target_bitrate_kbps,
-      shareSystemAudio: nextConfig.audio_loopback !== 'Disabled',
+      width: snappedConfig.width,
+      height: snappedConfig.height,
+      fps: snappedConfig.fps,
+      targetBitrateKbps: snappedConfig.target_bitrate_kbps,
+      shareSystemAudio: snappedConfig.audio_loopback !== 'Disabled',
       captureBackend: extCfg.captureBackend,
       nativeTargetId: extCfg.nativeTargetId,
       audioTargetPid: extCfg.audioTargetPid,
@@ -8726,7 +9306,7 @@ export async function startLiveUncappedScreenShare(
 
   setLiveScreenStream(started.stream);
   syncLocalMediaToMesh();
-  const wantSystemAudio = nextConfig.audio_loopback !== 'Disabled';
+  const wantSystemAudio = snappedConfig.audio_loopback !== 'Disabled';
   const capturedAudioTracks = started.stream.getAudioTracks?.() ?? [];
   if (wantSystemAudio && started.source === 'DISPLAY' && capturedAudioTracks.length === 0) {
     setHoverStatusHint(
@@ -8738,15 +9318,27 @@ export async function startLiveUncappedScreenShare(
     source: started.source,
     width: started.width,
     height: started.height,
-    targetFps: nextConfig.fps,
-    measuredFps: nextConfig.fps,
-    bitrateKbps: nextConfig.target_bitrate_kbps,
+    targetFps: snappedConfig.fps,
+    measuredFps: snappedConfig.fps,
+    bitrateKbps: snappedConfig.target_bitrate_kbps,
     sframeFrames: 0,
     codecLabel: started.codecLabel,
     note: started.note,
   });
+  logCallTelemetry('stream', 'stream_start', {
+    presetId: fixed.id,
+    width: started.width,
+    height: started.height,
+    fps: snappedConfig.fps,
+    codec: snappedConfig.codec,
+    codecLabel: started.codecLabel,
+    source: started.source,
+    captureBackend: started.captureBackendUsed,
+    audioLoopback: snappedConfig.audio_loopback,
+    audioActive: capturedAudioTracks.some((t) => t.readyState === 'live' && t.enabled),
+  });
 
-  const snap = await ipcConfigureUncappedScreenshare(nextConfig);
+  const snap = await ipcConfigureUncappedScreenshare(snappedConfig);
   setMediaTelemetry({
     ...snap,
     active_stream: true,
@@ -8767,22 +9359,53 @@ export async function startLiveUncappedScreenShare(
 export async function applyUncappedScreenShare(
   nextConfig: UncappedScreenShareConfig,
 ): Promise<void> {
-  const extCfg = nextConfig as UncappedScreenShareConfig & {
+  const prevCfg = screenShareConfig();
+  const fixed = resolveFixedStreamPreset(nextConfig.width, nextConfig.height, nextConfig.fps);
+  const snappedConfig: UncappedScreenShareConfig = {
+    ...nextConfig,
+    width: fixed.w,
+    height: fixed.h,
+    fps: fixed.fps,
+    uncapped_vrr: false,
+  };
+  const extCfg = snappedConfig as UncappedScreenShareConfig & {
     captureBackend?: 'auto' | 'native_daemon' | 'webview_display_media';
     nativeTargetId?: string;
     audioTargetPid?: number | null;
   };
-  setScreenShareConfig(nextConfig);
-  persistScreenShareConfig(nextConfig);
+  setScreenShareConfig(snappedConfig);
+  persistScreenShareConfig(snappedConfig);
+  if (prevCfg.audio_loopback !== snappedConfig.audio_loopback) {
+    logCallTelemetry('stream', 'stream_audio_toggle', {
+      from: prevCfg.audio_loopback,
+      to: snappedConfig.audio_loopback,
+      audioEnabled: snappedConfig.audio_loopback !== 'Disabled',
+      streamActive: Boolean(screenEngine?.active),
+    });
+  }
+  if (prevCfg.width !== snappedConfig.width || prevCfg.height !== snappedConfig.height || prevCfg.fps !== snappedConfig.fps) {
+    logCallTelemetry('stream', 'stream_preset_change', {
+      presetId: fixed.id,
+      width: snappedConfig.width,
+      height: snappedConfig.height,
+      fps: snappedConfig.fps,
+      codec: snappedConfig.codec,
+      audioLoopback: snappedConfig.audio_loopback,
+    });
+  }
   syncMediaQualityToWebRtcMesh();
   const studio = streamingStudioPrefs();
   if (screenEngine?.active) {
+    const prevAudioSig = (screenEngine.stream?.getAudioTracks?.() ?? [])
+      .map((t) => `${t.id}:${t.enabled}`)
+      .join(',');
+    const prevVideoId = screenEngine.stream?.getVideoTracks?.()?.[0]?.id ?? '';
     await screenEngine.applyConfig({
-      width: nextConfig.width,
-      height: nextConfig.height,
-      fps: nextConfig.fps,
-      targetBitrateKbps: nextConfig.target_bitrate_kbps,
-      shareSystemAudio: nextConfig.audio_loopback !== 'Disabled',
+      width: snappedConfig.width,
+      height: snappedConfig.height,
+      fps: snappedConfig.fps,
+      targetBitrateKbps: snappedConfig.target_bitrate_kbps,
+      shareSystemAudio: snappedConfig.audio_loopback !== 'Disabled',
       captureBackend: extCfg.captureBackend,
       nativeTargetId: extCfg.nativeTargetId,
       audioTargetPid: extCfg.audioTargetPid,
@@ -8790,21 +9413,67 @@ export async function applyUncappedScreenShare(
       hdrMode: studio.hdrMode,
       colorGamut: studio.colorGamut,
     });
-    setLiveScreenStats((prev) => ({
-      ...prev,
-      targetFps: nextConfig.fps,
-      bitrateKbps: nextConfig.target_bitrate_kbps,
-    }));
+    const activeStream = screenEngine.stream ?? liveScreenStream();
+    if (activeStream) {
+      if (activeStream !== liveScreenStream()) {
+        setLiveScreenStream(activeStream);
+      }
+      const nextAudioSig = (activeStream.getAudioTracks?.() ?? [])
+        .map((t) => `${t.id}:${t.enabled}`)
+        .join(',');
+      const nextVideoId = activeStream.getVideoTracks?.()?.[0]?.id ?? '';
+      const audioActive = (activeStream.getAudioTracks?.() ?? []).some(
+        (t) => t.readyState === 'live' && t.enabled,
+      );
+      if (
+        nextAudioSig !== prevAudioSig ||
+        nextVideoId !== prevVideoId ||
+        prevCfg.width !== snappedConfig.width ||
+        prevCfg.height !== snappedConfig.height ||
+        prevCfg.fps !== snappedConfig.fps ||
+        prevCfg.audio_loopback !== snappedConfig.audio_loopback
+      ) {
+        attachedLocalMedia.screen = activeStream;
+        try {
+          webrtcMesh.setLocalMediaStream('screen', activeStream);
+        } catch {
+          /* mesh not ready */
+        }
+      }
+      const vSettings = activeStream.getVideoTracks?.()?.[0]?.getSettings?.();
+      const actualW = Number(vSettings?.width) || snappedConfig.width;
+      const actualH = Number(vSettings?.height) || snappedConfig.height;
+      setLiveScreenStats((prev) => ({
+        ...prev,
+        width: actualW,
+        height: actualH,
+        targetFps: snappedConfig.fps,
+        bitrateKbps: snappedConfig.target_bitrate_kbps,
+        note: audioActive
+          ? `${actualW}x${actualH} @ ${snappedConfig.fps}fps · System audio ON`
+          : `${actualW}x${actualH} @ ${snappedConfig.fps}fps · Video only`,
+      }));
+    } else {
+      setLiveScreenStats((prev) => ({
+        ...prev,
+        width: snappedConfig.width,
+        height: snappedConfig.height,
+        targetFps: snappedConfig.fps,
+        bitrateKbps: snappedConfig.target_bitrate_kbps,
+      }));
+    }
   }
-  const snap = await ipcConfigureUncappedScreenshare(nextConfig);
+  const snap = await ipcConfigureUncappedScreenshare(snappedConfig);
   setMediaTelemetry(snap);
 }
 
 export async function stopUncappedScreenShare(): Promise<void> {
+  const prevStats = liveScreenStats();
   if (screenEngine) {
     screenEngine.stop();
     screenEngine = null;
   }
+  void ipcStopAllNativeCaptureSessions().catch(() => 0);
   setLiveScreenStream(null);
   syncLocalMediaToMesh();
   setLiveScreenStats((prev) => ({
@@ -8814,6 +9483,14 @@ export async function stopUncappedScreenShare(): Promise<void> {
     measuredFps: 0,
     note: 'Screen share stopped',
   }));
+  if (prevStats.active) {
+    logCallTelemetry('stream', 'stream_stop', {
+      width: prevStats.width,
+      height: prevStats.height,
+      fps: prevStats.targetFps,
+      sframeFrames: prevStats.sframeFrames,
+    });
+  }
   if (relayClient.isLive()) {
     const pkt = buildMediaPacket(MEDIA_TYPE.SCREEN_STOP, localHandle(), new Uint8Array(0));
     void sframeRing
@@ -10085,23 +10762,53 @@ export function triggerPeerTypoBackspaceDemo(): void {
 
 let lastRelayWasLive = false;
 
+function retryPendingFriendHandshakes(isReconnect = false): void {
+  if (!relayClient.isLive()) return;
+  const now = Date.now();
+  let sentCount = 0;
+  for (const f of friendsRaw()) {
+    if (sentCount >= 8) break;
+    const fStatus = f.status ?? 'accepted';
+    if (fStatus === 'pending_outgoing') {
+      const count = pendingFriendRetryCounts.get(f.handle) ?? 0;
+      if (!isReconnect && count >= MAX_PERIODIC_FRIEND_RETRIES) continue;
+      pendingFriendRetryCounts.set(f.handle, isReconnect ? 1 : count + 1);
+      void sendFriendHandshakeToPeer(f.handle, undefined, 'request');
+      sentCount++;
+    } else if (fStatus === 'accepted') {
+      const acceptedAt = recentlyAcceptedFriendsAt.get(f.handle);
+      if (!acceptedAt) continue;
+      if (now - acceptedAt > 60_000) {
+        recentlyAcceptedFriendsAt.delete(f.handle);
+        continue;
+      }
+      const dmPres = f.dmChannelId ? presenceByServer()[f.dmChannelId]?.[f.handle] : undefined;
+      const seenOnDm = Boolean(dmPres && dmPres.online && dmPres.lastSeenMs >= acceptedAt);
+      if (seenOnDm) {
+        recentlyAcceptedFriendsAt.delete(f.handle);
+        continue;
+      }
+      void sendFriendHandshakeToPeer(f.handle, undefined, 'accept');
+      sentCount++;
+    }
+  }
+}
+
 /** Fired whenever the Blind Relay transitions to LIVE: announce presence + pull missed history. */
 function onRelayBecameLive(): void {
   registerLocalFriendInbox(localHandle(), currentFriendSecretB64Url);
+  syncPriorityDmWorkspacesToRelay();
   const run = () => {
     const srvId = activeServer().id;
     if (srvId) webrtcMesh.onRelayConnected(ctrlGroupOf(srvId));
     for (const f of friendsRaw()) {
       const fStatus = f.status ?? 'accepted';
-      if (f.dmChannelId) {
-        if (fStatus === 'accepted') {
-          webrtcMesh.onRelayConnected(ctrlGroupOf(f.dmChannelId));
-          requestChannelHistory(f.dmChannelId, f.dmChannelId);
-        } else if (fStatus === 'pending_outgoing' && friendInboxSecretsByHandle.has(f.handle)) {
-          void sendFriendHandshakeToPeer(f.handle, undefined, 'request');
-        }
+      if (f.dmChannelId && fStatus === 'accepted') {
+        webrtcMesh.onRelayConnected(ctrlGroupOf(f.dmChannelId));
+        requestChannelHistory(f.dmChannelId, f.dmChannelId);
       }
     }
+    retryPendingFriendHandshakes(true);
     broadcastPresence(undefined, true);
     const historySrvs = [
       ...(srvId ? servers().filter((s) => s.id === srvId) : []),
@@ -10201,10 +10908,10 @@ relayClient.setHandlers({
     }
     const fallbackCtrl = unpackAppFallbackControlText(m.id, m.text);
     if (fallbackCtrl || m.groupId.startsWith(FRIEND_INBOX_PREFIX)) {
-      if (isReplay) return;
       if (fallbackCtrl?._ctrl === 'friend_handshake') {
+        // Allow replayed friend_handshake envelopes (idempotently deduplicated + tombstoned in handleFriendHandshake)
         void handleFriendHandshake(fallbackCtrl);
-      } else if (fallbackCtrl) {
+      } else if (fallbackCtrl && !isReplay) {
         handleCallSignalControl(fallbackCtrl);
       }
       return;
@@ -10368,6 +11075,7 @@ relayClient.setHandlers({
                   );
                   if (sigOk && relayPinPeerPubKey(cleanMemberHandle, pubHex)) {
                     dhVerified = true;
+                    rememberVerifiedMemberDhSig(cleanMemberHandle, pubHex, dhPub, dhSig);
                   }
                 }
                 const existingMember = memberDirectoryByServer()[targetWs]?.[cleanMemberHandle];
@@ -10549,8 +11257,9 @@ relayClient.setHandlers({
                 },
               };
             });
-            // Dual-audio echo fix: skip mu-law relay playback whenever an active WebRTC voice track exists for this peer
-            const hasActiveWebRtcVoiceTrack = remoteMediaStreamsRaw().some(
+            // Dual-audio echo fix: check room-scoped `remoteMediaStreams()` (NEVER raw unfiltered streams!)
+            // so a filtered-out track cannot cause a double-kill total silence bug!
+            const hasActiveWebRtcVoiceTrack = remoteMediaStreams().some(
               (e) =>
                 sanitizeHandle(e.peerHandle) === cleanPeer &&
                 e.kind === 'voice' &&
@@ -10561,7 +11270,7 @@ relayClient.setHandlers({
               remoteVoicePlayer.play(parsed.handle, mulaw);
             }
           } else if (parsed.type === MEDIA_TYPE.SCREEN_THUMB) {
-            const hasWebRtcScreenTrack = remoteMediaStreamsRaw().some(
+            const hasWebRtcScreenTrack = remoteMediaStreams().some(
               (e) => sanitizeHandle(e.peerHandle) === cleanPeer && e.kind === 'screen',
             );
             if (hasWebRtcScreenTrack) return;
@@ -10718,7 +11427,9 @@ export function initConsoleRuntime(): () => void {
 
   const startCoreHydrationAndRelay = () => {
     if (runtimeDisposed) return;
+    void ensureLocalIdentityBundleSynced();
     registerLocalFriendInbox(localHandle(), currentFriendSecretB64Url);
+    syncPriorityDmWorkspacesToRelay();
     if (activeChannel().id) {
       relayClient.setFocus({ active: activeChannel().id });
     }
@@ -10940,6 +11651,11 @@ export function initConsoleRuntime(): () => void {
     setPresenceClock(now);
     pruneExpiredNotificationMutesNow(now);
   }, 3_000);
+  const friendHandshakeRetryTimer = globalThis.setInterval(() => {
+    if (!traySuspended()) {
+      retryPendingFriendHandshakes(false);
+    }
+  }, 15_000);
   scheduleNextMutePrune(notificationMutes());
   const sendKeepalivePresenceBye = () => {
     if (!relayClient.isLive()) return;
@@ -10970,6 +11686,8 @@ export function initConsoleRuntime(): () => void {
     if (unloadByeSent) return;
     unloadByeSent = true;
     sendKeepalivePresenceBye();
+    void ipcStopAllNativeCaptureSessions().catch(() => 0);
+    void callTelemetryLogger.flush().catch(() => undefined);
   };
   if (typeof window !== 'undefined') {
     window.addEventListener('beforeunload', onBeforeUnload);
@@ -11491,7 +12209,8 @@ export function initConsoleRuntime(): () => void {
         if (liveScreenStats().active) {
           void stopUncappedScreenShare();
         } else {
-          void startLiveUncappedScreenShare();
+          // Always respect the user's current screenShareConfig (including audio_loopback toggle!)
+          void startLiveUncappedScreenShare(screenShareConfig());
         }
         break;
       }
@@ -11587,7 +12306,7 @@ export function initConsoleRuntime(): () => void {
       }
       case 'request-sync':
         popoutManager.broadcastSnapshot(buildPopoutSnapshot());
-        pushActiveMediaStreamsToPopouts();
+        pushActiveMediaStreamsToPopouts(true);
         break;
       default:
         break;
@@ -11633,8 +12352,60 @@ export function initConsoleRuntime(): () => void {
     }
   }, 14_000);
 
+  let telemetryTickCount = 0;
+  let runtimeTelemetryPollInFlight = false;
   const telemetryLoop = globalThis.setInterval(() => {
     if (traySuspended()) return;
+    telemetryTickCount++;
+    // Live resource telemetry polling every ~2s so StatusBar RAM & CPU indicators stay live continuously
+    if (telemetryTickCount % 2 === 0 && !runtimeTelemetryPollInFlight) {
+      runtimeTelemetryPollInFlight = true;
+      void ipcGetRuntimeTelemetry()
+        .then((rt) => {
+          setRuntimeTelemetry({
+            ...rt,
+            blind_relay_connected: relayStatus().mode === 'LIVE',
+          });
+          if (callActive() || liveScreenStats().active) {
+            const webrtcSnap = webrtcCallTelemetry();
+            const peerMetrics = Object.values(webrtcSnap.peers ?? {});
+            const primaryPeer = peerMetrics[0];
+            const sc = screenShareConfig();
+            const ls = liveScreenStats();
+            logCallTelemetry('resource', 'call_stream_health', {
+              roomId: connectedVoiceRoomId(),
+              activePeers: webrtcSnap.activePeers,
+              streamActive: ls.active,
+              configuredPreset: `${sc.width}x${sc.height}@${sc.fps}`,
+              audioLoopback: sc.audio_loopback,
+              txWidth: primaryPeer?.txWidth ?? (ls.active ? ls.width : 0),
+              txHeight: primaryPeer?.txHeight ?? (ls.active ? ls.height : 0),
+              txFps: primaryPeer?.txFps ?? (ls.active ? ls.measuredFps : 0),
+              rxWidth: primaryPeer?.rxWidth ?? 0,
+              rxHeight: primaryPeer?.rxHeight ?? 0,
+              rxFps: primaryPeer?.rxFps ?? 0,
+              videoCodec: primaryPeer?.videoCodec ?? sc.codec,
+              encoderImplementation: primaryPeer?.encoderImplementation ?? null,
+              decoderImplementation: primaryPeer?.decoderImplementation ?? null,
+              txVideoBitrateKbps: primaryPeer?.txVideoBitrateKbps ?? 0,
+              rxVideoBitrateKbps: primaryPeer?.rxVideoBitrateKbps ?? 0,
+              audioCodec: primaryPeer?.audioCodec ?? 'opus',
+              txAudioBitrateKbps: primaryPeer?.txAudioBitrateKbps ?? 0,
+              rxAudioBitrateKbps: primaryPeer?.rxAudioBitrateKbps ?? 0,
+              rttMs: primaryPeer?.rttMs ?? webrtcSnap.avgRttMs ?? 0,
+              rssMb: rt.rss_memory_mb,
+              rustCoreMb: rt.rust_core_mb,
+              webviewMb: rt.webview_mb,
+              cpuPct: rt.background_cpu_pct,
+            });
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          runtimeTelemetryPollInFlight = false;
+        });
+    }
+
     // Advance synthetic simulator transfers ONLY when an explicit offline simulator transfer is active
     if (simTransfers().length > 0 && !relayClient.isLive()) {
       const nextTransfers = simAdvanceTransfersTick(activeChannel().id);
@@ -11789,6 +12560,7 @@ export function initConsoleRuntime(): () => void {
     attachedWebAudioPeers.clear();
     globalThis.clearInterval(presenceHeartbeat);
     globalThis.clearInterval(presenceClockTimer);
+    globalThis.clearInterval(friendHandshakeRetryTimer);
     disposePresenceRoot();
     disposePhase10Root();
     disposePopoutActions();

@@ -21,6 +21,7 @@ import {
   combinedLiveStreams,
   commitFlightGhost,
   commitLocalMessage,
+  declineFriendRequest,
   dmThreadsAll,
   dockBackOsWindow,
   ephemeralTransfers,
@@ -644,6 +645,7 @@ const MemberRowView: Component<{
   member: ServerMemberRecord;
   addedFriendHandle: () => string | null;
   onAddFriend: (m: ServerMemberRecord) => void;
+  onCancelFriend: (m: ServerMemberRecord) => void;
 }> = (props) => {
   const m = () => props.member;
   const isSelf = () => m().handle === localHandle();
@@ -738,35 +740,50 @@ const MemberRowView: Component<{
                 <Show
                   when={getFriendshipStatus(m().handle) === 'pending_incoming'}
                   fallback={
-                    <button
-                      type="button"
-                      class={`win98-btn nt98-rightdock-dm-btn ${
-                        props.addedFriendHandle() === m().handle ||
-                        getFriendshipStatus(m().handle) === 'pending_outgoing'
-                          ? 'win98-btn-primary is-active'
-                          : ''
-                      }`}
-                      disabled={getFriendshipStatus(m().handle) === 'pending_outgoing'}
-                      onClick={() => props.onAddFriend(m())}
-                      aria-label={`Send Friend Request to @${m().handle}`}
-                      data-tip-title={
-                        getFriendshipStatus(m().handle) === 'pending_outgoing'
-                          ? `Friend Request Pending (@${m().handle})`
-                          : `Send Friend Request to @${m().handle}`
-                      }
-                      data-tip={
-                        getFriendshipStatus(m().handle) === 'pending_outgoing'
-                          ? 'Waiting for peer to accept your friend request before messaging or calling.'
-                          : 'Send an encrypted friend request. Once accepted, private messaging and 1-on-1 calls unlock.'
+                    <Show
+                      when={getFriendshipStatus(m().handle) === 'pending_outgoing'}
+                      fallback={
+                        <button
+                          type="button"
+                          class={`win98-btn nt98-rightdock-dm-btn ${
+                            props.addedFriendHandle() === m().handle
+                              ? 'win98-btn-primary is-active'
+                              : ''
+                          }`}
+                          onClick={() => props.onAddFriend(m())}
+                          aria-label={`Send Friend Request to @${m().handle}`}
+                          data-tip-title={`Send Friend Request to @${m().handle}`}
+                          data-tip="Send an encrypted friend request. Once accepted, private messaging and 1-on-1 calls unlock."
+                        >
+                          {props.addedFriendHandle() === m().handle ? (
+                            '✓ Sent'
+                          ) : (
+                            <Nt98Icon name="user-plus" />
+                          )}
+                        </button>
                       }
                     >
-                      {getFriendshipStatus(m().handle) === 'pending_outgoing' ||
-                      props.addedFriendHandle() === m().handle ? (
-                        'Pending'
-                      ) : (
-                        <Nt98Icon name="user-plus" />
-                      )}
-                    </button>
+                      <button
+                        type="button"
+                        class="win98-btn win98-btn-primary nt98-rightdock-dm-btn"
+                        onClick={() => props.onAddFriend(m())}
+                        aria-label={`Resend Friend Request to @${m().handle}`}
+                        data-tip-title={`Resend Friend Request to @${m().handle}`}
+                        data-tip="Re-send your encrypted friend request if they missed it or just came online."
+                      >
+                        Resend
+                      </button>
+                      <button
+                        type="button"
+                        class="win98-btn win98-btn-danger nt98-rightdock-dm-btn"
+                        onClick={() => props.onCancelFriend(m())}
+                        aria-label={`Cancel Friend Request to @${m().handle}`}
+                        data-tip-title={`Cancel Request to @${m().handle}`}
+                        data-tip="Cancel your pending outgoing friend request."
+                      >
+                        Cancel
+                      </button>
+                    </Show>
                   }
                 >
                   <button
@@ -812,6 +829,27 @@ const MemberRowView: Component<{
 
 const MembersSection: Component = () => {
   const [addedFriendHandle, setAddedFriendHandle] = createSignal<string | null>(null);
+  const [friendNotice, setFriendNotice] = createSignal<{ kind: 'ok' | 'err'; text: string } | null>(
+    null,
+  );
+  let noticeTimer: number | undefined;
+
+  const showNotice = (kind: 'ok' | 'err', text: string) => {
+    setFriendNotice({ kind, text });
+    if (typeof window !== 'undefined') {
+      if (noticeTimer !== undefined) window.clearTimeout(noticeTimer);
+      noticeTimer = window.setTimeout(() => {
+        noticeTimer = undefined;
+        setFriendNotice(null);
+      }, 4200);
+    }
+  };
+
+  onCleanup(() => {
+    if (noticeTimer !== undefined && typeof window !== 'undefined') {
+      window.clearTimeout(noticeTimer);
+    }
+  });
 
   const onlineList = onlineServerMembers;
   const offlineList = offlineServerMembers;
@@ -819,11 +857,26 @@ const MembersSection: Component = () => {
   const handleAddFriend = (m: ServerMemberRecord) => {
     void addFriendByInviteOrHandle(m.handle, m.displayName).then((res) => {
       if (res.ok) {
+        const st = res.friend?.status ?? getFriendshipStatus(m.handle);
         setAddedFriendHandle(m.handle);
         window.setTimeout(() => {
           setAddedFriendHandle((cur) => (cur === m.handle ? null : cur));
         }, 1800);
+        showNotice(
+          'ok',
+          st === 'accepted'
+            ? `✓ Added @${m.handle} — messaging and calls unlocked!`
+            : `✓ Request Sent to @${m.handle}.`,
+        );
+      } else {
+        showNotice('err', res.error ?? `Could not send friend request to @${m.handle}.`);
       }
+    });
+  };
+
+  const handleCancelFriend = (m: ServerMemberRecord) => {
+    void declineFriendRequest(m.handle).then(() => {
+      showNotice('ok', `Canceled friend request to @${m.handle}.`);
     });
   };
 
@@ -835,6 +888,28 @@ const MembersSection: Component = () => {
         </span>
       </div>
 
+      <Show when={friendNotice()}>
+        {(notice) => (
+          <div
+            role="status"
+            data-testid="nt98-members-friend-notice"
+            class="win98-inset"
+            style={{
+              margin: '0 4px 4px',
+              padding: '4px 6px',
+              'font-size': '10px',
+              color:
+                notice().kind === 'err'
+                  ? 'var(--nt98-status-danger, #ff7a7a)'
+                  : 'var(--nt98-status-accent, #2bd968)',
+              'background-color': '#060606',
+            }}
+          >
+            {notice().text}
+          </div>
+        )}
+      </Show>
+
       <div class="nt98-member-list-scroll win98-inset">
         {/* ONLINE SECTION */}
         <div class="nt98-member-group-header">ONLINE — {onlineList().length}</div>
@@ -844,6 +919,7 @@ const MembersSection: Component = () => {
               member={member}
               addedFriendHandle={addedFriendHandle}
               onAddFriend={handleAddFriend}
+              onCancelFriend={handleCancelFriend}
             />
           )}
         </For>
@@ -859,6 +935,7 @@ const MembersSection: Component = () => {
                 member={member}
                 addedFriendHandle={addedFriendHandle}
                 onAddFriend={handleAddFriend}
+                onCancelFriend={handleCancelFriend}
               />
             )}
           </For>
@@ -869,11 +946,15 @@ const MembersSection: Component = () => {
 };
 
 const DmParticipantsSection: Component<{ peerHandle?: string }> = (props) => {
-  const [justAdded, setJustAdded] = createSignal(false);
+  const [actionLabel, setActionLabel] = createSignal<string | null>(null);
+  const [dmFriendErr, setDmFriendErr] = createSignal<string | null>(null);
   const peer = createMemo(() => {
     const h = props.peerHandle ?? '';
     return friendsList().find((f) => f.handle === h);
   });
+  const peerStatus = createMemo(() =>
+    props.peerHandle ? getFriendshipStatus(props.peerHandle) : 'none',
+  );
 
   const selfDotColor = () => {
     const st = userProfile().presenceStatus;
@@ -893,27 +974,81 @@ const DmParticipantsSection: Component<{ peerHandle?: string }> = (props) => {
 
   const peerName = () => peer()?.displayName || (props.peerHandle ? `@${props.peerHandle}` : 'Peer');
 
+  const sendDmFriendRequest = () => {
+    const h = props.peerHandle;
+    if (!h) return;
+    setDmFriendErr(null);
+    void addFriendByInviteOrHandle(h, peer()?.displayName).then((res) => {
+      if (res.ok) {
+        const st = res.friend?.status ?? getFriendshipStatus(h);
+        setActionLabel(st === 'accepted' ? '✓ Added' : '✓ Request Sent');
+        window.setTimeout(() => setActionLabel(null), 2000);
+      } else {
+        setDmFriendErr(res.error ?? `Could not send friend request to @${h}.`);
+      }
+    });
+  };
+
   return (
     <div class="nt98-rightdock-section nt98-rightdock-members">
       <div class="nt98-rightdock-section-head">
         <div class="nt98-sidebar-section-label">Participants (2)</div>
-        <Show when={props.peerHandle && !peer()}>
-          <button
-            type="button"
-            class={`win98-btn nt98-chan-add-btn ${justAdded() ? 'win98-btn-primary is-active' : ''}`}
-            onClick={() => {
-              if (!props.peerHandle) return;
-              void addFriendByInviteOrHandle(props.peerHandle);
-              setJustAdded(true);
-              window.setTimeout(() => setJustAdded(false), 1400);
-            }}
-            data-tip-title="Add Friend"
-            data-tip="Save this conversation partner to your Friends list."
-          >
-            {justAdded() ? '✓ Added' : '+ Friend'}
-          </button>
+        <Show when={props.peerHandle && peerStatus() !== 'accepted'}>
+          <div style={{ display: 'inline-flex', gap: '4px', 'align-items': 'center' }}>
+            <Show
+              when={peerStatus() === 'pending_outgoing'}
+              fallback={
+                <button
+                  type="button"
+                  class={`win98-btn nt98-chan-add-btn ${actionLabel() ? 'win98-btn-primary is-active' : ''}`}
+                  onClick={sendDmFriendRequest}
+                  data-tip-title="Add Friend"
+                  data-tip="Send an encrypted friend request to unlock messaging and calls."
+                >
+                  {actionLabel() ?? '+ Friend'}
+                </button>
+              }
+            >
+              <button
+                type="button"
+                class="win98-btn win98-btn-primary nt98-chan-add-btn"
+                onClick={sendDmFriendRequest}
+              >
+                {actionLabel() ?? 'Resend'}
+              </button>
+              <button
+                type="button"
+                class="win98-btn win98-btn-danger nt98-chan-add-btn"
+                onClick={() => {
+                  if (!props.peerHandle) return;
+                  setDmFriendErr(null);
+                  void declineFriendRequest(props.peerHandle);
+                }}
+              >
+                Cancel
+              </button>
+            </Show>
+          </div>
         </Show>
       </div>
+
+      <Show when={dmFriendErr()}>
+        {(err) => (
+          <div
+            role="alert"
+            class="win98-inset"
+            style={{
+              margin: '0 4px 4px',
+              padding: '4px 6px',
+              'font-size': '10px',
+              color: 'var(--nt98-status-danger, #ff7a7a)',
+              'background-color': '#060606',
+            }}
+          >
+            {err()}
+          </div>
+        )}
+      </Show>
 
       <div class="nt98-member-list-scroll win98-inset">
         <div class="nt98-member-group-header">IN THIS CONVERSATION</div>

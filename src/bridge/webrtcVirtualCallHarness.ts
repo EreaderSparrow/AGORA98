@@ -45,7 +45,13 @@ export type VirtualCallScenarioId =
   | 'screen-detail-1440p60-renegotiate'
   | 'screen-uhd-4k60'
   | 'perceptual-bandwidth-saver-4k'
-  | 'cloudflare-turn-relay';
+  | 'cloudflare-turn-relay'
+  | 'fixed-720p120'
+  | 'fixed-1680x720p120'
+  | 'fixed-1080p60'
+  | 'fixed-2560x1080p60'
+  | 'fixed-1440p30'
+  | 'fixed-3440x1440p30';
 
 export const DEFAULT_VIRTUAL_CALL_SCENARIOS: ReadonlyArray<VirtualCallScenarioId> = [
   'p2p-1080p60',
@@ -298,6 +304,84 @@ function resolveScenarioSpec(id: VirtualCallScenarioId, opts?: VirtualCallSuiteO
         maxVideoBitrateBps: 3_500_000,
         iceTransportPolicy: 'relay',
         useTurnRelayUrl: true,
+        renegotiateMidCallCamera: false,
+      };
+    case 'fixed-720p120':
+      return {
+        id,
+        mediaKind: 'screen',
+        width: 1280,
+        height: 720,
+        fps: 120,
+        opusBitrateBps: opts?.opusBitrateBps ?? 320_000,
+        maxVideoBitrateBps: 9_000_000,
+        iceTransportPolicy: opts?.iceTransportPolicy ?? 'all',
+        useTurnRelayUrl: false,
+        renegotiateMidCallCamera: false,
+      };
+    case 'fixed-1680x720p120':
+      return {
+        id,
+        mediaKind: 'screen',
+        width: 1680,
+        height: 720,
+        fps: 120,
+        opusBitrateBps: opts?.opusBitrateBps ?? 320_000,
+        maxVideoBitrateBps: 11_000_000,
+        iceTransportPolicy: opts?.iceTransportPolicy ?? 'all',
+        useTurnRelayUrl: false,
+        renegotiateMidCallCamera: false,
+      };
+    case 'fixed-1080p60':
+      return {
+        id,
+        mediaKind: 'screen',
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        opusBitrateBps: opts?.opusBitrateBps ?? 320_000,
+        maxVideoBitrateBps: 10_000_000,
+        iceTransportPolicy: opts?.iceTransportPolicy ?? 'all',
+        useTurnRelayUrl: false,
+        renegotiateMidCallCamera: false,
+      };
+    case 'fixed-2560x1080p60':
+      return {
+        id,
+        mediaKind: 'screen',
+        width: 2560,
+        height: 1080,
+        fps: 60,
+        opusBitrateBps: opts?.opusBitrateBps ?? 320_000,
+        maxVideoBitrateBps: 12_000_000,
+        iceTransportPolicy: opts?.iceTransportPolicy ?? 'all',
+        useTurnRelayUrl: false,
+        renegotiateMidCallCamera: false,
+      };
+    case 'fixed-1440p30':
+      return {
+        id,
+        mediaKind: 'screen',
+        width: 2560,
+        height: 1440,
+        fps: 30,
+        opusBitrateBps: opts?.opusBitrateBps ?? 320_000,
+        maxVideoBitrateBps: 11_000_000,
+        iceTransportPolicy: opts?.iceTransportPolicy ?? 'all',
+        useTurnRelayUrl: false,
+        renegotiateMidCallCamera: false,
+      };
+    case 'fixed-3440x1440p30':
+      return {
+        id,
+        mediaKind: 'screen',
+        width: 3440,
+        height: 1440,
+        fps: 30,
+        opusBitrateBps: opts?.opusBitrateBps ?? 320_000,
+        maxVideoBitrateBps: 14_000_000,
+        iceTransportPolicy: opts?.iceTransportPolicy ?? 'all',
+        useTurnRelayUrl: false,
         renegotiateMidCallCamera: false,
       };
   }
@@ -1613,6 +1697,12 @@ const VALID_SCENARIO_IDS: ReadonlyArray<VirtualCallScenarioId> = [
   'screen-uhd-4k60',
   'perceptual-bandwidth-saver-4k',
   'cloudflare-turn-relay',
+  'fixed-720p120',
+  'fixed-1680x720p120',
+  'fixed-1080p60',
+  'fixed-2560x1080p60',
+  'fixed-1440p30',
+  'fixed-3440x1440p30',
 ] as const;
 
 export function maybeAutoRunVirtualCallFromLocation(): Promise<VirtualCallSuiteReport> | null {

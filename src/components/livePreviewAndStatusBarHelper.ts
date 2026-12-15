@@ -68,12 +68,15 @@ export function computeColumnLockedStatusBarGeometry(
     return null;
   }
 
-  // Fallback when `part3` is absent from the DOM (e.g. Home Friends view or EmptyServersPanel):
-  // carve a clean non-overlapping right-hand slice from `part2` so RAM/CPU + Scale remains visible.
+  // Fallback when `part3` is collapsed/absent from the DOM (e.g. Home Friends view, EmptyServersPanel,
+  // or collapsed right dock): carve a generous non-overlapping right-hand slice from `part2` so
+  // live `RAM xxx MB · CPU x.x%` telemetry is NEVER truncated or hidden on desktop widths.
   if (!p3Box && p2Box && p2Box.width >= 240) {
-    const carvedW = Math.min(216, Math.max(128, Math.round(p2Box.width * 0.28)));
+    const desiredCarvedW = Math.min(310, Math.max(220, Math.round(p2Box.width * 0.34)));
+    const maxSafeCarvedW = Math.max(140, p2Box.width - 116 - gap);
+    const carvedW = Math.min(desiredCarvedW, maxSafeCarvedW);
     const nextP2W = Math.max(104, Math.round((p2Box.width - carvedW - gap) * 100) / 100);
-    const actualCarvedW = Math.max(88, Math.round((p2Box.width - nextP2W - gap) * 100) / 100);
+    const actualCarvedW = Math.max(120, Math.round((p2Box.width - nextP2W - gap) * 100) / 100);
     p3Box = {
       left: Math.round((p2Box.left + nextP2W + gap) * 100) / 100,
       width: actualCarvedW,

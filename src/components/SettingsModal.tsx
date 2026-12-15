@@ -14,6 +14,7 @@ import {
   untrack,
 } from 'solid-js';
 import { installOrDownloadUpdate } from '../bridge/autoUpdater';
+import { callTelemetryLogger } from '../bridge/callTelemetryLogger';
 import { deviceManager } from '../bridge/deviceManager';
 import { identityVaultApi } from '../bridge/identityVault';
 import { ipcOneClickSetupLocalRelay } from '../bridge/tauriIpc';
@@ -101,6 +102,7 @@ import {
   APP_VERSION,
   GITHUB_LATEST_RELEASE_URL,
   type AccentIntensity,
+  type CallTelemetryEvent,
   type LocalRelaySetupStatus,
   type NotificationSoundPolicy,
   type SettingsTabId,
@@ -570,6 +572,95 @@ export const SettingsModal: Component = () => {
   // Tab 6: Gaming & Performance state
   const [diagOpen, setDiagOpen] = createSignal<boolean>(false);
   const [osPermStatus, setOsPermStatus] = createSignal<string>(getSystemNotificationPermission());
+  const [telemetryEvents, setTelemetryEvents] = createSignal<readonly CallTelemetryEvent[]>(
+    callTelemetryLogger.getEvents(150),
+  );
+  const [telemetryDiskPath, setTelemetryDiskPath] = createSignal<string>(
+    callTelemetryLogger.getDiskPath(),
+  );
+  const [telemetryDiskBytes, setTelemetryDiskBytes] = createSignal<number>(
+    callTelemetryLogger.getDiskBytes(),
+  );
+  const [telemetryBusy, setTelemetryBusy] = createSignal<boolean>(false);
+  const [telemetryFeedback, setTelemetryFeedback] = createSignal<string | null>(null);
+
+  createEffect(() => {
+    if (!settingsModalOpen() || settingsActiveTab() !== 'gaming' || !diagOpen()) return;
+    const unsub = callTelemetryLogger.subscribe((evts) => {
+      setTelemetryEvents(evts);
+      const p = callTelemetryLogger.getDiskPath();
+      if (p) setTelemetryDiskPath(p);
+      setTelemetryDiskBytes(callTelemetryLogger.getDiskBytes());
+    });
+    onCleanup(() => unsub());
+  });
+
+  const handleCopyTelemetryJsonl = async () => {
+    const jsonl = callTelemetryLogger.exportJsonl();
+    if (!jsonl) {
+      setTelemetryFeedback('No telemetry events recorded yet.');
+      return;
+    }
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(jsonl);
+      } else if (typeof document !== 'undefined') {
+        const ta = document.createElement('textarea');
+        ta.value = jsonl;
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      setTelemetryFeedback(`Copied ${callTelemetryLogger.getEventCount()} JSONL events to clipboard.`);
+    } catch {
+      setTelemetryFeedback('Clipboard write failed — check browser/OS permissions.');
+    }
+  };
+
+  const handleRefreshTelemetryDisk = async () => {
+    setTelemetryBusy(true);
+    setTelemetryFeedback(null);
+    try {
+      const summary = await callTelemetryLogger.loadPersistedSummary(400);
+      setTelemetryEvents(summary.events);
+      if (summary.path) setTelemetryDiskPath(summary.path);
+      setTelemetryDiskBytes(summary.totalBytes);
+      setTelemetryFeedback(
+        `Loaded ${summary.events.length} events${summary.totalBytes > 0 ? ` (${(summary.totalBytes / 1024).toFixed(1)} KB on disk)` : ''}.`,
+      );
+    } catch {
+      setTelemetryFeedback('Could not load persisted telemetry log.');
+    } finally {
+      setTelemetryBusy(false);
+    }
+  };
+
+  const handleClearTelemetryLog = async () => {
+    setTelemetryBusy(true);
+    try {
+      await callTelemetryLogger.clear();
+      setTelemetryEvents([]);
+      setTelemetryDiskBytes(0);
+      setTelemetryFeedback('Cleared in-memory and disk telemetry logs.');
+    } finally {
+      setTelemetryBusy(false);
+    }
+  };
+
+  const formatTelemetryEventLine = (ev: CallTelemetryEvent): string => {
+    const timePart =
+      typeof ev.tsIso === 'string' && ev.tsIso.length >= 23
+        ? ev.tsIso.slice(11, 23)
+        : new Date(ev.tsMs).toISOString().slice(11, 23);
+    const detailPairs = Object.entries(ev.detail ?? {})
+      .filter(([, v]) => v !== undefined && v !== null && v !== '')
+      .map(([k, v]) => `${k}=${String(v)}`)
+      .join(' ');
+    return `${timePart} [${ev.category}] ${ev.event}${detailPairs ? ` ${detailPairs}` : ''}`;
+  };
 
   // Tab 7: Updates & About state
   const [installingUpdate, setInstallingUpdate] = createSignal<boolean>(false);
@@ -4274,6 +4365,9 @@ export const SettingsModal: Component = () => {
                                 <Show when={peer.rxWidth > 0 || peer.txWidth > 0}>
                                   {` · Video ${peer.rxWidth || peer.txWidth}×${peer.rxHeight || peer.txHeight} @ ${Math.round(peer.rxFps || peer.txFps)} FPS (${Math.round(peer.rxVideoBitrateKbps || peer.txVideoBitrateKbps)} kbps ${peer.videoCodec || ''})`}
                                 </Show>
+                                <Show when={peer.encoderImplementation || peer.decoderImplementation}>
+                                  {` · Impl ${peer.encoderImplementation ? `Enc=${peer.encoderImplementation}` : ''}${peer.encoderImplementation && peer.decoderImplementation ? ' / ' : ''}${peer.decoderImplementation ? `Dec=${peer.decoderImplementation}` : ''}`}
+                                </Show>
                               </div>
                             )}
                           </For>
@@ -4793,39 +4887,274 @@ export const SettingsModal: Component = () => {
 
                     <Show when={diagOpen()}>
                       <div
-                        class="nt98-chip-row"
                         style={{
                           'margin-top': '8px',
-                          'flex-direction': isMobileViewport() ? 'column' : 'row',
-                          gap: isMobileViewport() ? MOBILE_TOUCH_GAP : undefined,
+                          display: 'flex',
+                          'flex-direction': 'column',
+                          gap: '10px',
                         }}
                       >
-                        <button
-                          type="button"
-                          class="win98-btn"
-                          style={mobileActionBtnStyle()}
-                          onClick={() => {
-                            batch(() => {
-                              closeSettingsModal();
-                              setCryptoModalOpen(true);
-                            });
+                        <div
+                          class="nt98-chip-row"
+                          style={{
+                            'flex-direction': isMobileViewport() ? 'column' : 'row',
+                            gap: isMobileViewport() ? MOBILE_TOUCH_GAP : undefined,
                           }}
-                          data-tip-title="Open Crypto & Wire Inspector"
-                          data-tip="Inspect live MLS encryption epochs, 16-byte blind routing tags, and zero-plaintext relay proof."
                         >
-                          Open Crypto &amp; Wire Inspector
-                        </button>
+                          <button
+                            type="button"
+                            class="win98-btn"
+                            style={mobileActionBtnStyle()}
+                            onClick={() => {
+                              batch(() => {
+                                closeSettingsModal();
+                                setCryptoModalOpen(true);
+                              });
+                            }}
+                            data-tip-title="Open Crypto & Wire Inspector"
+                            data-tip="Inspect live MLS encryption epochs, 16-byte blind routing tags, and zero-plaintext relay proof."
+                          >
+                            Open Crypto &amp; Wire Inspector
+                          </button>
 
-                        <button
-                          type="button"
-                          class={`win98-btn ${userPrefs().demoBotEnabled ? 'win98-btn-green is-active' : ''}`}
-                          style={mobileActionBtnStyle()}
-                          onClick={() => toggleInteractiveDemoBot()}
-                          data-tip-title="Toggle Interactive Demo Bot"
-                          data-tip="Enable or disable local simulated peer typing messages for solo testing."
+                          <button
+                            type="button"
+                            class={`win98-btn ${userPrefs().demoBotEnabled ? 'win98-btn-green is-active' : ''}`}
+                            style={mobileActionBtnStyle()}
+                            onClick={() => toggleInteractiveDemoBot()}
+                            data-tip-title="Toggle Interactive Demo Bot"
+                            data-tip="Enable or disable local simulated peer typing messages for solo testing."
+                          >
+                            Toggle Interactive Demo Bot: {userPrefs().demoBotEnabled ? 'ON' : 'OFF'}
+                          </button>
+                        </div>
+
+                        {/* Live WebRTC Peer Telemetry (including Hardware Encoder / Decoder Implementation) */}
+                        <div
+                          class="win98-inset-panel"
+                          data-testid="nt98-diag-webrtc-peer-card"
+                          style={{
+                            padding: '8px',
+                            'background-color': '#050505',
+                            'font-size': '11px',
+                            display: 'flex',
+                            'flex-direction': 'column',
+                            gap: '5px',
+                          }}
                         >
-                          Toggle Interactive Demo Bot: {userPrefs().demoBotEnabled ? 'ON' : 'OFF'}
-                        </button>
+                          <div
+                            style={{
+                              display: 'flex',
+                              'align-items': 'center',
+                              'justify-content': 'space-between',
+                              'flex-wrap': 'wrap',
+                              gap: '6px',
+                            }}
+                          >
+                            <strong style={{ color: 'var(--nt98-ui-text-bright)' }}>
+                              Live WebRTC Peer Telemetry
+                            </strong>
+                            <span
+                              class={`nt98-badge ${
+                                webrtcCallTelemetry().activePeers > 0
+                                  ? webrtcCallTelemetry().usingTurnRelay
+                                    ? 'nt98-badge-amber'
+                                    : 'nt98-badge-green'
+                                  : ''
+                              }`}
+                            >
+                              {webrtcCallTelemetry().activePeers > 0
+                                ? `${webrtcCallTelemetry().activePeers} Active Peer(s) · ${webrtcCallTelemetry().usingTurnRelay ? 'TURN' : 'Direct P2P'} · ${Math.round(webrtcCallTelemetry().avgRttMs)} ms`
+                                : 'No Active Call Peers'}
+                            </span>
+                          </div>
+                          <Show
+                            when={Object.values(webrtcCallTelemetry().peers).length > 0}
+                            fallback={
+                              <div style={{ color: 'var(--nt98-ui-muted)' }}>
+                                Join a voice call or start screen share to inspect real-time HW/SW
+                                encoder &amp; decoder implementations, FPS, and bitrates.
+                              </div>
+                            }
+                          >
+                            <For each={Object.values(webrtcCallTelemetry().peers)}>
+                              {(peer) => (
+                                <div
+                                  style={{
+                                    color: 'var(--nt98-ui-muted)',
+                                    'font-family': 'var(--nt98-font-mono, monospace)',
+                                    'font-size': '10.5px',
+                                  }}
+                                >
+                                  <strong style={{ color: 'var(--nt98-ui-text)' }}>
+                                    @{peer.peerHandle}
+                                  </strong>{' '}
+                                  · {peer.localCandidateType || 'ice'}→
+                                  {peer.remoteCandidateType || 'ice'} · RTT {Math.round(peer.rttMs)}
+                                  ms · TX {Math.round(peer.txVideoBitrateKbps + peer.txAudioBitrateKbps)}
+                                  k / RX {Math.round(peer.rxVideoBitrateKbps + peer.rxAudioBitrateKbps)}
+                                  k
+                                  <Show when={peer.rxWidth > 0 || peer.txWidth > 0}>
+                                    {` · ${peer.rxWidth || peer.txWidth}×${peer.rxHeight || peer.txHeight}@${Math.round(peer.rxFps || peer.txFps)}fps (${peer.videoCodec || 'video'})`}
+                                  </Show>
+                                  {` · Enc=${peer.encoderImplementation || 'n/a'} · Dec=${peer.decoderImplementation || 'n/a'}`}
+                                </div>
+                              )}
+                            </For>
+                          </Show>
+                        </div>
+
+                        {/* Call & Stream Telemetry Logger */}
+                        <div
+                          class="win98-inset-panel"
+                          data-testid="nt98-call-telemetry-panel"
+                          style={{
+                            padding: '8px',
+                            'background-color': '#050505',
+                            display: 'flex',
+                            'flex-direction': 'column',
+                            gap: '8px',
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: 'flex',
+                              'align-items': 'center',
+                              'justify-content': 'space-between',
+                              'flex-wrap': 'wrap',
+                              gap: '6px',
+                            }}
+                          >
+                            <strong
+                              style={{
+                                'font-size': '11px',
+                                color: 'var(--nt98-status-accent)',
+                              }}
+                            >
+                              Call &amp; Stream Telemetry Logger
+                            </strong>
+                            <span class="nt98-badge" style={{ 'font-size': '10px' }}>
+                              Session: {callTelemetryLogger.getSessionId()} ·{' '}
+                              {telemetryEvents().length} events
+                            </span>
+                          </div>
+
+                          <div
+                            style={{
+                              'font-size': '10.5px',
+                              color: 'var(--nt98-ui-muted)',
+                              'word-break': 'break-all',
+                            }}
+                          >
+                            Log File:{' '}
+                            <code style={{ color: 'var(--nt98-ui-text)' }}>
+                              {telemetryDiskPath() ||
+                                callTelemetryLogger.getDiskPath() ||
+                                'localStorage://nt98.call_telemetry_log.v1'}
+                            </code>
+                            <Show when={telemetryDiskBytes() > 0}>
+                              {` (${(telemetryDiskBytes() / 1024).toFixed(1)} KB)`}
+                            </Show>
+                          </div>
+
+                          <div
+                            class="nt98-chip-row"
+                            style={{
+                              'flex-direction': isMobileViewport() ? 'column' : 'row',
+                              gap: isMobileViewport() ? MOBILE_TOUCH_GAP : '6px',
+                            }}
+                          >
+                            <button
+                              type="button"
+                              class="win98-btn win98-btn-primary"
+                              data-testid="nt98-telemetry-copy-jsonl"
+                              style={mobileActionBtnStyle()}
+                              disabled={telemetryBusy()}
+                              onClick={() => void handleCopyTelemetryJsonl()}
+                            >
+                              Copy JSONL
+                            </button>
+                            <button
+                              type="button"
+                              class="win98-btn"
+                              data-testid="nt98-telemetry-refresh-disk"
+                              style={mobileActionBtnStyle()}
+                              disabled={telemetryBusy()}
+                              onClick={() => void handleRefreshTelemetryDisk()}
+                            >
+                              {telemetryBusy() ? 'Loading...' : 'Refresh / Load Disk Log'}
+                            </button>
+                            <button
+                              type="button"
+                              class="win98-btn win98-btn-danger"
+                              data-testid="nt98-telemetry-clear"
+                              style={mobileActionBtnStyle()}
+                              disabled={telemetryBusy()}
+                              onClick={() => void handleClearTelemetryLog()}
+                            >
+                              Clear Log
+                            </button>
+                          </div>
+
+                          <Show when={telemetryFeedback()}>
+                            {(msg) => (
+                              <div
+                                role="status"
+                                style={{
+                                  'font-size': '10.5px',
+                                  color: 'var(--nt98-status-accent)',
+                                }}
+                              >
+                                {msg()}
+                              </div>
+                            )}
+                          </Show>
+
+                          <div
+                            class="win98-inset"
+                            data-testid="nt98-telemetry-log-tail"
+                            style={{
+                              'max-height': '220px',
+                              'overflow-y': 'auto',
+                              'overflow-x': 'auto',
+                              padding: '6px 8px',
+                              'background-color': '#020202',
+                              'font-family': 'var(--nt98-font-mono, monospace)',
+                              'font-size': '10.5px',
+                              'line-height': '1.42',
+                              color: 'var(--nt98-ui-text)',
+                              'white-space': 'pre',
+                            }}
+                          >
+                            <Show
+                              when={telemetryEvents().length > 0}
+                              fallback={
+                                <span style={{ color: 'var(--nt98-ui-muted)' }}>
+                                  No telemetry events recorded yet. Start a call, screen share,
+                                  popout, or friend request to see live zero-plaintext diagnostic
+                                  events here.
+                                </span>
+                              }
+                            >
+                              <For each={[...telemetryEvents()].reverse().slice(0, 120)}>
+                                {(ev) => (
+                                  <div
+                                    style={{
+                                      color:
+                                        ev.event.includes('error') ||
+                                        ev.event.includes('fail') ||
+                                        ev.event.includes('retry')
+                                          ? 'var(--nt98-status-warn)'
+                                          : 'var(--nt98-ui-text)',
+                                    }}
+                                  >
+                                    {formatTelemetryEventLine(ev)}
+                                  </div>
+                                )}
+                              </For>
+                            </Show>
+                          </div>
+                        </div>
                       </div>
                     </Show>
                   </div>

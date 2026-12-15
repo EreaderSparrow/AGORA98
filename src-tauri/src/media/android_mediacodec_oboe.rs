@@ -75,6 +75,7 @@ pub const AUDIO_ATTRIBUTES_USAGE_GAME: u32 = 14;
 /// MediaCodec MIME type for `codec`.
 pub fn media_codec_mime(codec: VideoCodecHw) -> &'static str {
     match codec {
+        VideoCodecHw::H264Hw => "video/avc",
         VideoCodecHw::Av1Hw => "video/av01",
         VideoCodecHw::HevcHw => "video/hevc",
         VideoCodecHw::Vp9Hw => "video/x-vnd.on2.vp9",
@@ -176,9 +177,11 @@ impl MediaCodecSurfaceConfig {
 /// Hardware encoder capabilities by SDK level (4:4:4 is never exposed by MediaCodec surfaces).
 pub fn encoder_caps(sdk_int: u32) -> EncoderCaps {
     EncoderCaps {
+        h264: true,
         av1: sdk_int >= MIN_SDK_AV1_ENCODE,
         hevc: true,
         vp9: true,
+        h264_444: false,
         av1_444: false,
         hevc_444: false,
         vp9_444: false,

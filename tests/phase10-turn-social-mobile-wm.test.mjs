@@ -1300,7 +1300,7 @@ describe('ui-ux-pro-max Navigation, Invite Consolidation & Monochrome SVG Cohere
     assert.match(viewport, /aria-label="Send Encrypted File"/);
 
     const screenLauncher = stripComments(rd('src/components/UncappedScreenShareModal.tsx'));
-    assert.match(screenLauncher, /START SCREEN SHARE \/\/ UNCAPPED HARDWARE STREAM/);
+    assert.match(screenLauncher, /START SCREEN SHARE/);
     assert.match(screenLauncher, /NT98_SCREEN_RES_PRESETS/);
     assert.match(screenLauncher, /openSettingsModal\('screenshare'\)/);
 

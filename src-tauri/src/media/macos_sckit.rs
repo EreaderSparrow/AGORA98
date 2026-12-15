@@ -45,6 +45,8 @@ pub const CV_PIXEL_FORMAT_32BGRA: u32 = fourcc(b"BGRA");
 pub const CV_PIXEL_FORMAT_420V: u32 = fourcc(b"420v");
 /// `kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange` (`'444v'`).
 pub const CV_PIXEL_FORMAT_444V: u32 = fourcc(b"444v");
+/// `kCMVideoCodecType_H264` (`'avc1'`).
+pub const CM_VIDEO_CODEC_H264: u32 = fourcc(b"avc1");
 /// `kCMVideoCodecType_HEVC` (`'hvc1'`).
 pub const CM_VIDEO_CODEC_HEVC: u32 = fourcc(b"hvc1");
 /// `kCMVideoCodecType_AV1` (`'av01'`).
@@ -155,6 +157,7 @@ impl ScStreamDescriptor {
 /// VideoToolbox hardware encode availability reported by the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VtEncoderProbe {
+    pub h264: bool,
     pub hevc: bool,
     pub av1: bool,
     pub vp9: bool,
@@ -162,9 +165,10 @@ pub struct VtEncoderProbe {
 }
 
 impl Default for VtEncoderProbe {
-    /// Conservative default: HEVC hardware only (AV1/VP9 enabled only when probed).
+    /// Conservative default: H.264 + HEVC hardware (AV1/VP9 enabled only when probed).
     fn default() -> Self {
         Self {
+            h264: true,
             hevc: true,
             av1: false,
             vp9: false,
@@ -177,9 +181,11 @@ impl VtEncoderProbe {
     /// Converts the probe into the shared capability matrix.
     pub fn caps(&self, max_fps: u32) -> EncoderCaps {
         EncoderCaps {
+            h264: self.h264,
             av1: self.av1,
             hevc: self.hevc,
             vp9: self.vp9,
+            h264_444: false,
             av1_444: false,
             hevc_444: self.hevc && self.hevc_444,
             vp9_444: false,
@@ -209,6 +215,7 @@ pub struct VtSessionConfig {
 /// `kCMVideoCodecType_*` four-char code for `codec`.
 pub fn vt_codec_type(codec: VideoCodecHw) -> u32 {
     match codec {
+        VideoCodecHw::H264Hw => CM_VIDEO_CODEC_H264,
         VideoCodecHw::Av1Hw => CM_VIDEO_CODEC_AV1,
         VideoCodecHw::HevcHw => CM_VIDEO_CODEC_HEVC,
         VideoCodecHw::Vp9Hw => CM_VIDEO_CODEC_VP9,
@@ -224,6 +231,7 @@ pub fn plan_vt_session(
     let choice = resolve_codec_chroma(cfg.codec, cfg.chroma_444, &probe.caps(EXTERNAL_DISPLAY_MAX_HZ))?;
     let rate = plan_rate_control(cfg, fps);
     let profile_level = match (choice.codec, choice.chroma_444) {
+        (VideoCodecHw::H264Hw, _) => "kVTProfileLevel_H264_High_AutoLevel",
         (VideoCodecHw::HevcHw, true) => "kVTProfileLevel_HEVC_Main42210_AutoLevel",
         (VideoCodecHw::HevcHw, false) => "kVTProfileLevel_HEVC_Main_AutoLevel",
         (VideoCodecHw::Av1Hw, _) => "AV1_Main_AutoLevel",
@@ -443,6 +451,7 @@ mod native {
         MacHostProbe {
             display,
             vt: VtEncoderProbe {
+                h264: true,
                 hevc: true,
                 av1,
                 vp9: false,
@@ -566,9 +575,9 @@ pub mod live_capture {
     use std::sync::Arc;
 
     use crate::media::uncapped_pipeline::{
-        NativeCaptureSessionRequest, NativeCaptureSetupMeta, NativeCaptureTargetDescriptor,
-        OsCaptureBackendSession, PcmLoopbackRing, PCM_LOOPBACK_CHANNELS,
-        PCM_LOOPBACK_SAMPLE_RATE,
+        fit_thumbnail_dimensions, resize_rgba_bilinear, NativeCaptureSessionRequest,
+        NativeCaptureSetupMeta, NativeCaptureTargetDescriptor, OsCaptureBackendSession,
+        PcmLoopbackRing, PCM_LOOPBACK_CHANNELS, PCM_LOOPBACK_SAMPLE_RATE,
     };
 
     type CFTypeRef = *const c_void;
@@ -1733,7 +1742,7 @@ pub mod live_capture {
             low_ram_eco_mode: bool,
             out_rgba: &mut Vec<u8>,
         ) -> Result<(u32, u32), String> {
-            capture_macos_target_rgba_scaled(target_id, None, low_ram_eco_mode, out_rgba)
+            capture_macos_target_rgba_scaled(target_id, None, false, low_ram_eco_mode, out_rgba)
         }
 
         fn capture_rgba_frame_scaled(
@@ -1749,7 +1758,7 @@ pub mod live_capture {
             } else {
                 None
             };
-            capture_macos_target_rgba_scaled(target_id, target_dims, low_ram_eco_mode, out_rgba)
+            capture_macos_target_rgba_scaled(target_id, target_dims, false, low_ram_eco_mode, out_rgba)
         }
 
         fn stop(&mut self) {
@@ -1757,9 +1766,26 @@ pub mod live_capture {
         }
     }
 
+    pub fn capture_thumbnail_rgba(
+        target_id: &str,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let mut out = Vec::new();
+        let (w, h) = capture_macos_target_rgba_scaled(
+            target_id,
+            Some((max_width, max_height)),
+            true,
+            true,
+            &mut out,
+        )?;
+        Ok((w, h, out))
+    }
+
     fn capture_macos_target_rgba_scaled(
         target_id: &str,
         target_dims: Option<(u32, u32)>,
+        fit_aspect: bool,
         low_ram_eco_mode: bool,
         out_rgba: &mut Vec<u8>,
     ) -> Result<(u32, u32), String> {
@@ -1809,9 +1835,14 @@ pub mod live_capture {
             return Err(format!("Unsupported macOS CGImage geometry {w}x{h}"));
         }
 
-        let (dst_w, dst_h) = target_dims
-            .map(|(tw, th)| (tw.max(2) as usize, th.max(2) as usize))
-            .unwrap_or((w, h));
+        let (dst_w, dst_h) = match target_dims {
+            Some((tw, th)) if fit_aspect => {
+                let (fw, fh) = fit_thumbnail_dimensions(w as u32, h as u32, tw, th);
+                (fw as usize, fh as usize)
+            }
+            Some((tw, th)) => (tw.max(2) as usize, th.max(2) as usize),
+            None => (w, h),
+        };
 
         // Fast Path: Hardware-accelerated Quartz / Accelerate CGBitmapContext direct RGBA8 render + scale.
         // Avoids 24–31 MB Retina CGDataProviderCopyData readback, BGRA->RGBA CPU swizzle, and Rust CPU resize!
@@ -1928,6 +1959,13 @@ pub mod live_capture {
                     dp[3] = 255;
                 }
             }
+        }
+
+        if fit_aspect && (w != dst_w || h != dst_h) {
+            let mut scaled = Vec::new();
+            resize_rgba_bilinear(out_rgba, w as u32, h as u32, &mut scaled, dst_w as u32, dst_h as u32);
+            *out_rgba = scaled;
+            return Ok((dst_w as u32, dst_h as u32));
         }
 
         Ok((w as u32, h as u32))

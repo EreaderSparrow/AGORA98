@@ -46,6 +46,7 @@ pub const MAX_UNLOCKED_VIDEO_BITRATE_KBPS: u32 = 150_000;
 /// Hardware-accelerated video codec selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoCodecHw {
+    H264Hw,
     Av1Hw,
     HevcHw,
     Vp9Hw,
@@ -56,6 +57,7 @@ impl VideoCodecHw {
     #[inline]
     pub fn short_name(self) -> &'static str {
         match self {
+            Self::H264Hw => "H.264-HW (AVC)",
             Self::Av1Hw => "AV1-HW",
             Self::HevcHw => "HEVC-HW (H.265)",
             Self::Vp9Hw => "VP9-HW",
@@ -291,9 +293,11 @@ pub fn plan_rate_control(cfg: &UncappedScreenShareConfig, fps: u32) -> RateContr
 /// Per-backend hardware encoder capability matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncoderCaps {
+    pub h264: bool,
     pub av1: bool,
     pub hevc: bool,
     pub vp9: bool,
+    pub h264_444: bool,
     pub av1_444: bool,
     pub hevc_444: bool,
     pub vp9_444: bool,
@@ -304,6 +308,7 @@ impl EncoderCaps {
     /// Whether `codec` has any hardware encode path (4:2:0).
     pub fn supports_codec(&self, codec: VideoCodecHw) -> bool {
         match codec {
+            VideoCodecHw::H264Hw => self.h264,
             VideoCodecHw::Av1Hw => self.av1,
             VideoCodecHw::HevcHw => self.hevc,
             VideoCodecHw::Vp9Hw => self.vp9,
@@ -313,6 +318,7 @@ impl EncoderCaps {
     /// Whether `codec` has a YUV 4:4:4 hardware encode path.
     pub fn supports_444(&self, codec: VideoCodecHw) -> bool {
         match codec {
+            VideoCodecHw::H264Hw => self.h264 && self.h264_444,
             VideoCodecHw::Av1Hw => self.av1 && self.av1_444,
             VideoCodecHw::HevcHw => self.hevc && self.hevc_444,
             VideoCodecHw::Vp9Hw => self.vp9 && self.vp9_444,
@@ -339,6 +345,7 @@ pub fn resolve_codec_chroma(
         requested,
         VideoCodecHw::HevcHw,
         VideoCodecHw::Av1Hw,
+        VideoCodecHw::H264Hw,
         VideoCodecHw::Vp9Hw,
     ];
     let mut fallbacks = Vec::new();
@@ -377,7 +384,7 @@ pub fn resolve_codec_chroma(
             })
         }
         None => Err(Nt98Error::MediaPipeline(
-            "no hardware video encoder (AV1/HEVC/VP9) available on this backend".to_string(),
+            "no hardware video encoder (H.264/AV1/HEVC/VP9) available on this backend".to_string(),
         )),
     }
 }
@@ -497,7 +504,7 @@ pub(crate) fn backend_label(
 
 struct ActivePipelineState {
     active_config: Option<UncappedScreenShareConfig>,
-    audio_dsp: AudioDspPipeline,
+    audio_dsp: Option<AudioDspPipeline>,
     encoder_backend: String,
     resolution_label: String,
     backend_plan: Option<PlatformBackendPlan>,
@@ -517,25 +524,12 @@ impl Default for UncappedMediaEngine {
 
 impl UncappedMediaEngine {
     /// Initializes `UncappedMediaEngine` in ultra-lean voice-ready idle mode (`~18.2 MB` core
-    /// RSS, `< 0.35%` background CPU).
+    /// RSS, `< 0.35%` background CPU) without allocating unused DSP rings until active.
     pub fn new() -> Self {
-        let default_opus = OpusProConfig {
-            bitrate_bps: 96_000,
-            frame_duration_ms: 10,
-            stereo_fullband: true,
-            fec_enabled: true,
-            dtx_enabled: true,
-            rnnoise_enabled: true,
-            aec3_enabled: true,
-            agc_enabled: true,
-        };
-        let audio_dsp = AudioDspPipeline::new(default_opus)
-            .expect("default OpusProConfig is guaranteed valid");
-
         Self {
             inner: Mutex::new(ActivePipelineState {
                 active_config: None,
-                audio_dsp,
+                audio_dsp: None,
                 encoder_backend: format!("{} Idle (Standby)", platform_primary_backend_prefix()),
                 resolution_label: "Idle (Voice-Only Zero-GPU)".to_string(),
                 backend_plan: None,
@@ -564,7 +558,7 @@ impl UncappedMediaEngine {
 
         {
             let mut guard = self.inner.lock();
-            guard.audio_dsp = fresh_dsp;
+            guard.audio_dsp = Some(fresh_dsp);
             guard.encoder_backend = encoder_backend;
             guard.resolution_label = resolution_label;
             guard.backend_plan = Some(backend_plan);
@@ -577,13 +571,17 @@ impl UncappedMediaEngine {
     }
 
     /// Stops any active hardware screen-share session, releasing GPU texture handles and
-    /// returning to zero-GPU standby (`0.0%` GPU, `< 0.35%` voice CPU).
+    /// dropping unused `AudioDspPipeline` buffers to return to zero-GPU standby (`0.0%` GPU).
     pub fn stop_uncapped_share(&self) -> crate::error::Nt98Result<()> {
-        let mut guard = self.inner.lock();
-        guard.active_config = None;
-        guard.backend_plan = None;
-        guard.encoder_backend = format!("{} Idle (Standby)", platform_primary_backend_prefix());
-        guard.resolution_label = "Idle (Voice-Only Zero-GPU)".to_string();
+        let dropped_dsp = {
+            let mut guard = self.inner.lock();
+            guard.active_config = None;
+            guard.backend_plan = None;
+            guard.encoder_backend = format!("{} Idle (Standby)", platform_primary_backend_prefix());
+            guard.resolution_label = "Idle (Voice-Only Zero-GPU)".to_string();
+            guard.audio_dsp.take()
+        };
+        drop(dropped_dsp);
         Ok(())
     }
 
@@ -638,7 +636,11 @@ impl UncappedMediaEngine {
                 target_fps: 0,
                 encoded_fps: 0.0,
                 bitrate_kbps: 0,
-                opus_bitrate_kbps: guard.audio_dsp.opus_config().bitrate_bps / 1_000,
+                opus_bitrate_kbps: guard
+                    .audio_dsp
+                    .as_ref()
+                    .map(|dsp| dsp.opus_config().bitrate_bps / 1_000)
+                    .unwrap_or(96),
                 sframe_encrypted_frames: sframe_count,
                 estimated_cpu_pct: 0.32,
                 estimated_ram_mb: 18.2,
@@ -651,9 +653,14 @@ impl UncappedMediaEngine {
         self.inner.lock().backend_plan.clone()
     }
 
-    /// Returns lock-free telemetry from the inner `AudioDspPipeline`.
+    /// Returns lock-free telemetry from the inner `AudioDspPipeline`, or defaults when idle.
     pub fn audio_dsp_telemetry(&self) -> AudioDspTelemetrySnapshot {
-        self.inner.lock().audio_dsp.telemetry()
+        self.inner
+            .lock()
+            .audio_dsp
+            .as_ref()
+            .map(|dsp| dsp.telemetry())
+            .unwrap_or_default()
     }
 }
 
@@ -713,9 +720,12 @@ fn validate_screen_share_config(cfg: &UncappedScreenShareConfig) -> Nt98Result<(
 /// Classifies standard 16:9, 21:9 ultrawide, 32:9 super-ultrawide, 4K, and custom resolutions.
 pub fn format_resolution_label(width: u32, height: u32, uncapped_vrr: bool) -> String {
     let base = match (width, height) {
-        (1920, 1080) => "1080p FHD (1920x1080)".to_string(),
-        (2560, 1440) => "1440p QHD (2560x1440)".to_string(),
-        (3440, 1440) => "UWQHD 21:9 (3440x1440)".to_string(),
+        (1280, 720) => "1280x720 (720p)".to_string(),
+        (1680, 720) => "1680x720 (720p UW)".to_string(),
+        (1920, 1080) => "1920x1080 (1080p)".to_string(),
+        (2560, 1080) => "2560x1080 (1080p UW)".to_string(),
+        (2560, 1440) => "2560x1440 (1440p)".to_string(),
+        (3440, 1440) => "3440x1440 (UWQHD)".to_string(),
         (5120, 1440) => "DQHD 32:9 (5120x1440)".to_string(),
         (3840, 2160) => "4K UHD (3840x2160)".to_string(),
         (7680, 4320) => "8K UHD (7680x4320)".to_string(),
@@ -927,9 +937,9 @@ mod backend_tests {
 
     #[test]
     fn every_os_backend_plans_all_resolutions_fps_bitrates_and_chroma() {
-        let sizes = [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160), (7680, 4320)];
+        let sizes = [(1280, 720), (1680, 720), (1920, 1080), (2560, 1080), (2560, 1440), (3440, 1440), (3840, 2160), (7680, 4320)];
         let fps_list = [(30, false), (60, false), (144, false), (240, false), (60, true)];
-        let codecs = [VideoCodecHw::Av1Hw, VideoCodecHw::HevcHw, VideoCodecHw::Vp9Hw];
+        let codecs = [VideoCodecHw::H264Hw, VideoCodecHw::Av1Hw, VideoCodecHw::HevcHw, VideoCodecHw::Vp9Hw];
         for os in TargetOsKind::ALL {
             for (w, h) in sizes {
                 for (fps, vrr) in fps_list {
@@ -951,6 +961,20 @@ mod backend_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn format_resolution_label_covers_all_six_presets() {
+        assert_eq!(format_resolution_label(1280, 720, false), "1280x720 (720p)");
+        assert_eq!(format_resolution_label(1680, 720, false), "1680x720 (720p UW)");
+        assert_eq!(format_resolution_label(1920, 1080, false), "1920x1080 (1080p)");
+        assert_eq!(format_resolution_label(2560, 1080, false), "2560x1080 (1080p UW)");
+        assert_eq!(format_resolution_label(2560, 1440, false), "2560x1440 (1440p)");
+        assert_eq!(format_resolution_label(3440, 1440, false), "3440x1440 (UWQHD)");
+        assert_eq!(
+            format_resolution_label(3440, 1440, true),
+            "3440x1440 (UWQHD) [UNCAPPED-VRR]"
+        );
     }
 
     #[test]
@@ -979,7 +1003,7 @@ mod backend_tests {
 
     #[test]
     fn codec_resolution_degrades_without_failing() {
-        let caps = EncoderCaps { av1: false, hevc: true, vp9: false, av1_444: false, hevc_444: false, vp9_444: false, max_fps: 60 };
+        let caps = EncoderCaps { h264: false, av1: false, hevc: true, vp9: false, h264_444: false, av1_444: false, hevc_444: false, vp9_444: false, max_fps: 60 };
         let r = resolve_codec_chroma(VideoCodecHw::Av1Hw, true, &caps).unwrap();
         assert_eq!((r.codec, r.chroma_444), (VideoCodecHw::HevcHw, false));
         let none = EncoderCaps { hevc: false, ..caps };
@@ -1006,6 +1030,12 @@ pub const NT98_FRAME_BIN_HEADER_BYTES: usize = 32;
 pub const NT98_AUDIO_BIN_MAGIC: u32 = 0x4E54_4155;
 /// Binary audio IPC header size in bytes (`16`).
 pub const NT98_AUDIO_BIN_HEADER_BYTES: usize = 16;
+/// Binary thumbnail IPC magic (`0x4854_544E` LE = `"NTTH"`).
+pub const NT98_THUMBNAIL_BIN_MAGIC: u32 = 0x4854_544E;
+/// Binary thumbnail IPC header size in bytes (`16`).
+pub const NT98_THUMBNAIL_BIN_HEADER_BYTES: usize = 16;
+/// Maximum concurrent native capture sessions kept alive before auto-shutting down oldest stale sessions.
+pub const MAX_CONCURRENT_CAPTURE_SESSIONS: usize = 2;
 /// Threshold in MiB at or below which 2010 / 8 GB RAM Eco Mode is recommended.
 pub const ECO_RAM_THRESHOLD_MB: u64 = 8_600;
 /// Logical core threshold at or below which Eco Mode is recommended.
@@ -1430,10 +1460,23 @@ pub fn resize_rgba_bilinear(
     }
 }
 
-/// Bounded 200ms 48kHz stereo `i16` PCM ring buffer shared by OS loopback audio backends.
+#[derive(Debug)]
+struct PcmLoopbackRingState {
+    samples: VecDeque<i16>,
+    resample_phase: f64,
+    prev_l: f32,
+    prev_r: f32,
+    has_prev: bool,
+    last_src_rate: u32,
+}
+
+/// Bounded 1,500ms 48kHz stereo `i16` PCM ring buffer shared by OS loopback audio backends.
+///
+/// Maintains continuous fractional resampling phase across packets with zero per-packet
+/// heap allocations and normalized anti-clipping surround downmix (5.1 / 7.1).
 #[derive(Debug)]
 pub struct PcmLoopbackRing {
-    samples: Mutex<VecDeque<i16>>,
+    state: Mutex<PcmLoopbackRingState>,
     max_samples: usize,
 }
 
@@ -1446,12 +1489,29 @@ impl Default for PcmLoopbackRing {
 impl PcmLoopbackRing {
     pub fn new() -> Self {
         Self {
-            samples: Mutex::new(VecDeque::with_capacity(PCM_LOOPBACK_MAX_SAMPLES)),
+            state: Mutex::new(PcmLoopbackRingState {
+                samples: VecDeque::with_capacity(PCM_LOOPBACK_MAX_SAMPLES),
+                resample_phase: 0.0,
+                prev_l: 0.0,
+                prev_r: 0.0,
+                has_prev: false,
+                last_src_rate: PCM_LOOPBACK_SAMPLE_RATE,
+            }),
             max_samples: PCM_LOOPBACK_MAX_SAMPLES,
         }
     }
 
-    /// Pushes interleaved stereo 48kHz `i16` samples, dropping oldest pairs if >200ms buffered.
+    #[inline]
+    fn push_pair_bounded(samples: &mut VecDeque<i16>, max_samples: usize, l: i16, r: i16) {
+        while samples.len() + 2 > max_samples {
+            let _ = samples.pop_front();
+            let _ = samples.pop_front();
+        }
+        samples.push_back(l);
+        samples.push_back(r);
+    }
+
+    /// Pushes interleaved stereo 48kHz `i16` samples, dropping oldest pairs if >1,500ms buffered.
     pub fn push_stereo_i16(&self, incoming: &[i16]) {
         if incoming.is_empty() {
             return;
@@ -1461,23 +1521,24 @@ impl PcmLoopbackRing {
             return;
         }
         let slice = &incoming[..even_len];
-        let mut guard = self.samples.lock();
+        let mut guard = self.state.lock();
         if slice.len() >= self.max_samples {
-            guard.clear();
+            guard.samples.clear();
             let tail = &slice[slice.len() - self.max_samples..];
-            guard.extend(tail.iter().copied());
+            guard.samples.extend(tail.iter().copied());
             return;
         }
-        let overflow = (guard.len() + slice.len()).saturating_sub(self.max_samples);
+        let overflow = (guard.samples.len() + slice.len()).saturating_sub(self.max_samples);
         if overflow > 0 {
             let drop_n = (overflow + 1) & !1;
-            let actual = drop_n.min(guard.len());
-            guard.drain(..actual);
+            let actual = drop_n.min(guard.samples.len());
+            guard.samples.drain(..actual);
         }
-        guard.extend(slice.iter().copied());
+        guard.samples.extend(slice.iter().copied());
     }
 
-    /// Downmixes and linearly resamples arbitrary `f32` interleaved audio into 48kHz stereo `i16`.
+    /// Downmixes and linearly resamples arbitrary `f32` interleaved audio directly into the
+    /// 48kHz stereo `i16` ring buffer with continuous fractional phase and zero heap allocations.
     pub fn push_f32_resampled(&self, interleaved: &[f32], src_rate: u32, src_channels: u16) {
         if interleaved.is_empty() || src_rate == 0 || src_channels == 0 {
             return;
@@ -1489,62 +1550,139 @@ impl PcmLoopbackRing {
         }
 
         #[inline]
+        fn soft_clamp(v: f32) -> f32 {
+            let a = v.abs();
+            if a <= 0.95 {
+                v
+            } else {
+                let excess = (a - 0.95) / 0.05;
+                v.signum() * (0.95 + 0.05 * excess.tanh())
+            }
+        }
+
+        #[inline]
         fn float_to_i16(v: f32) -> i16 {
-            (v.clamp(-1.0, 1.0) * 32_767.0).round() as i16
+            (soft_clamp(v).clamp(-1.0, 1.0) * 32_767.0).round() as i16
         }
 
         #[inline]
         fn read_stereo(frame: &[f32], ch: usize) -> (f32, f32) {
+            const SQRT_HALF: f32 = 0.707_106_78;
+            const GAIN_51: f32 = 1.0 / (1.0 + SQRT_HALF + SQRT_HALF);
+            const GAIN_71: f32 = 1.0 / (1.0 + SQRT_HALF + SQRT_HALF + SQRT_HALF);
+            const GAIN_QUAD: f32 = 1.0 / (1.0 + SQRT_HALF);
             match ch {
                 1 => (frame[0], frame[0]),
                 2 => (frame[0], frame[1]),
-                _ if ch >= 6 => {
-                    let l = frame[0] + 0.707 * frame[2] + 0.707 * frame[4];
-                    let r = frame[1] + 0.707 * frame[2] + 0.707 * frame[5];
-                    (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
+                3 => {
+                    let l = (frame[0] + SQRT_HALF * frame[2]) * GAIN_QUAD;
+                    let r = (frame[1] + SQRT_HALF * frame[2]) * GAIN_QUAD;
+                    (l, r)
                 }
-                _ => (frame[0], frame[1]),
+                4 | 5 => {
+                    let l = (frame[0] + SQRT_HALF * frame[2]) * GAIN_QUAD;
+                    let r = (frame[1] + SQRT_HALF * frame[3]) * GAIN_QUAD;
+                    (l, r)
+                }
+                6 | 7 => {
+                    let l = (frame[0] + SQRT_HALF * frame[2] + SQRT_HALF * frame[4]) * GAIN_51;
+                    let r = (frame[1] + SQRT_HALF * frame[2] + SQRT_HALF * frame[5]) * GAIN_51;
+                    (l, r)
+                }
+                _ => {
+                    let l = (frame[0]
+                        + SQRT_HALF * frame[2]
+                        + SQRT_HALF * frame[4]
+                        + SQRT_HALF * frame[6])
+                        * GAIN_71;
+                    let r = (frame[1]
+                        + SQRT_HALF * frame[2]
+                        + SQRT_HALF * frame[5]
+                        + SQRT_HALF * frame[7])
+                        * GAIN_71;
+                    (l, r)
+                }
             }
         }
 
+        let mut guard = self.state.lock();
+        if guard.last_src_rate != src_rate {
+            guard.resample_phase = 0.0;
+            guard.has_prev = false;
+            guard.last_src_rate = src_rate;
+        }
+
+        let (last_l, last_r) = read_stereo(&interleaved[(in_frames - 1) * ch..in_frames * ch], ch);
+
         if src_rate == PCM_LOOPBACK_SAMPLE_RATE {
-            let mut tmp = Vec::with_capacity(in_frames * 2);
             for f in 0..in_frames {
                 let (l, r) = read_stereo(&interleaved[f * ch..(f + 1) * ch], ch);
-                tmp.push(float_to_i16(l));
-                tmp.push(float_to_i16(r));
+                Self::push_pair_bounded(
+                    &mut guard.samples,
+                    self.max_samples,
+                    float_to_i16(l),
+                    float_to_i16(r),
+                );
             }
-            self.push_stereo_i16(&tmp);
+            guard.prev_l = last_l;
+            guard.prev_r = last_r;
+            guard.has_prev = true;
+            guard.resample_phase = 0.0;
             return;
         }
 
-        let out_frames = ((in_frames as u64 * PCM_LOOPBACK_SAMPLE_RATE as u64) / src_rate as u64)
-            .max(1) as usize;
-        let mut tmp = Vec::with_capacity(out_frames * 2);
-        let ratio = src_rate as f64 / PCM_LOOPBACK_SAMPLE_RATE as f64;
-        for of in 0..out_frames {
-            let pos = of as f64 * ratio;
-            let idx0 = (pos as usize).min(in_frames - 1);
-            let idx1 = (idx0 + 1).min(in_frames - 1);
+        let step = src_rate as f64 / PCM_LOOPBACK_SAMPLE_RATE as f64;
+        let prev_pair = if guard.has_prev {
+            (guard.prev_l, guard.prev_r)
+        } else {
+            read_stereo(&interleaved[..ch], ch)
+        };
+        let mut pos = guard.resample_phase;
+        let max_pos = (in_frames - 1) as f64;
+
+        while pos <= max_pos {
+            let idx0 = pos.floor() as isize;
             let frac = (pos - idx0 as f64) as f32;
-            let (l0, r0) = read_stereo(&interleaved[idx0 * ch..(idx0 + 1) * ch], ch);
-            let (l1, r1) = read_stereo(&interleaved[idx1 * ch..(idx1 + 1) * ch], ch);
-            tmp.push(float_to_i16(l0 + (l1 - l0) * frac));
-            tmp.push(float_to_i16(r0 + (r1 - r0) * frac));
+            let (l0, r0) = if idx0 < 0 {
+                prev_pair
+            } else {
+                let i0 = (idx0 as usize).min(in_frames - 1);
+                read_stereo(&interleaved[i0 * ch..(i0 + 1) * ch], ch)
+            };
+            let idx1 = idx0 + 1;
+            let (l1, r1) = if idx1 < 0 {
+                prev_pair
+            } else {
+                let i1 = (idx1 as usize).min(in_frames - 1);
+                read_stereo(&interleaved[i1 * ch..(i1 + 1) * ch], ch)
+            };
+            let l = l0 + (l1 - l0) * frac;
+            let r = r0 + (r1 - r0) * frac;
+            Self::push_pair_bounded(
+                &mut guard.samples,
+                self.max_samples,
+                float_to_i16(l),
+                float_to_i16(r),
+            );
+            pos += step;
         }
-        self.push_stereo_i16(&tmp);
+
+        guard.resample_phase = pos - (in_frames as f64);
+        guard.prev_l = last_l;
+        guard.prev_r = last_r;
+        guard.has_prev = true;
     }
 
     /// Drains all buffered stereo `i16` samples into a raw little-endian `s16le` byte vector.
     pub fn drain_s16le_bytes(&self) -> (Vec<u8>, u32) {
-        let mut guard = self.samples.lock();
-        let avail_pairs = guard.len() / 2;
+        let mut guard = self.state.lock();
+        let avail_pairs = guard.samples.len() / 2;
         if avail_pairs == 0 {
             return (Vec::new(), 0);
         }
         let sample_count = avail_pairs * 2;
         let mut bytes = Vec::with_capacity(sample_count * 2);
-        for sample in guard.drain(..sample_count) {
+        for sample in guard.samples.drain(..sample_count) {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
         (bytes, avail_pairs as u32)
@@ -1561,7 +1699,13 @@ impl PcmLoopbackRing {
     }
 
     pub fn clear(&self) {
-        self.samples.lock().clear();
+        let mut guard = self.state.lock();
+        guard.samples.clear();
+        guard.samples.shrink_to_fit();
+        guard.resample_phase = 0.0;
+        guard.prev_l = 0.0;
+        guard.prev_r = 0.0;
+        guard.has_prev = false;
     }
 }
 
@@ -1759,6 +1903,7 @@ enum SessionVideoMode {
 }
 
 struct ActiveCaptureSession {
+    created_seq: u64,
     actual_width: u32,
     actual_height: u32,
     pending_permission: bool,
@@ -1770,17 +1915,30 @@ impl ActiveCaptureSession {
     fn shutdown(&self) {
         match &self.video {
             SessionVideoMode::Background {
+                cached,
                 stop_flag,
                 worker_join,
-                ..
             } => {
                 stop_flag.store(true, Ordering::Release);
+                {
+                    let (_, cvar) = &**cached;
+                    cvar.notify_all();
+                }
                 if let Some(join) = worker_join.lock().take() {
                     let _ = join.join();
                 }
+                let (lock, cvar) = &**cached;
+                let mut g = lock.lock();
+                g.rgba = Vec::new();
+                g.last_error = None;
+                cvar.notify_all();
             }
             SessionVideoMode::Sync(state) => {
-                state.lock().driver.stop();
+                let mut st = state.lock();
+                st.driver.stop();
+                st.raw_rgba = Vec::new();
+                st.scaled_rgba = Vec::new();
+                st.frame_gate.reset();
             }
         }
         self.audio_ring.clear();
@@ -1819,6 +1977,41 @@ fn encode_frame_bin_packet(
     if let Some(bytes) = rgba {
         out.extend_from_slice(bytes);
     }
+    out
+}
+
+#[inline]
+pub fn fit_thumbnail_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let mw = if max_w == 0 { 320 } else { max_w.clamp(16, 320) };
+    let mh = if max_h == 0 { 180 } else { max_h.clamp(16, 180) };
+    if src_w == 0 || src_h == 0 {
+        return (mw & !1, mh & !1);
+    }
+    let scale_w = (mw as u64) * (src_h as u64);
+    let scale_h = (mh as u64) * (src_w as u64);
+    let (w, h) = if scale_w <= scale_h {
+        let out_w = mw.min(src_w);
+        let out_h = (((out_w as u64) * (src_h as u64)) / (src_w as u64).max(1)) as u32;
+        (out_w, out_h.clamp(2, mh))
+    } else {
+        let out_h = mh.min(src_h);
+        let out_w = (((out_h as u64) * (src_w as u64)) / (src_h as u64).max(1)) as u32;
+        (out_w.clamp(2, mw), out_h)
+    };
+    ((w & !1).max(2), (h & !1).max(2))
+}
+
+#[inline]
+pub fn encode_thumbnail_bin_packet(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let expected = (width as usize) * (height as usize) * 4;
+    let payload_len = rgba.len().min(expected);
+    let mut out = Vec::with_capacity(NT98_THUMBNAIL_BIN_HEADER_BYTES + payload_len);
+    out.extend_from_slice(&NT98_THUMBNAIL_BIN_MAGIC.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    debug_assert_eq!(out.len(), NT98_THUMBNAIL_BIN_HEADER_BYTES);
+    out.extend_from_slice(&rgba[..payload_len]);
     out
 }
 
@@ -1864,6 +2057,18 @@ impl NativeCaptureDaemon {
 
     pub fn list_targets(&self) -> Result<Vec<NativeCaptureTargetDescriptor>, String> {
         list_host_capture_targets()
+    }
+
+    pub fn capture_target_thumbnail_binary(
+        &self,
+        target_id: &str,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<Vec<u8>, String> {
+        let mw = if max_width == 0 { 320 } else { max_width.clamp(16, 320) };
+        let mh = if max_height == 0 { 180 } else { max_height.clamp(16, 180) };
+        let (w, h, rgba) = capture_host_target_thumbnail(target_id, mw, mh)?;
+        Ok(encode_thumbnail_bin_packet(w, h, &rgba))
     }
 
     pub fn start_session(
@@ -2040,22 +2245,37 @@ impl NativeCaptureDaemon {
         };
 
         let session = Arc::new(ActiveCaptureSession {
+            created_seq: seq,
             actual_width,
             actual_height,
             pending_permission: meta.pending_permission,
             audio_ring,
             video: video_mode,
         });
-        let mut map = self.sessions.lock();
-        // Bound active capture sessions so zombie tabs cannot exhaust memory.
-        if map.len() >= 8 {
-            if let Some(oldest_key) = map.keys().next().cloned() {
-                if let Some(old) = map.remove(&oldest_key) {
-                    old.shutdown();
+        let evicted: Vec<Arc<ActiveCaptureSession>> = {
+            let mut map = self.sessions.lock();
+            let mut to_evict = Vec::new();
+            // Strictly bound active capture sessions to MAX_CONCURRENT_CAPTURE_SESSIONS (2)
+            // so stale/zombie capture workers never accumulate RAM or GPU handles.
+            while map.len() >= MAX_CONCURRENT_CAPTURE_SESSIONS {
+                let oldest_key = map
+                    .iter()
+                    .min_by_key(|(_, s)| s.created_seq)
+                    .map(|(k, _)| k.clone());
+                if let Some(key) = oldest_key {
+                    if let Some(old) = map.remove(&key) {
+                        to_evict.push(old);
+                    }
+                } else {
+                    break;
                 }
             }
+            map.insert(session_id, session);
+            to_evict
+        };
+        for old in evicted {
+            old.shutdown();
         }
-        map.insert(session_id, session);
         Ok(info)
     }
 
@@ -2388,11 +2608,13 @@ impl NativeCaptureDaemon {
         }
     }
 
-    pub fn stop_all_sessions(&self) {
+    pub fn stop_all_sessions(&self) -> usize {
         let drained: Vec<_> = self.sessions.lock().drain().map(|(_, v)| v).collect();
+        let count = drained.len();
         for sess in drained {
             sess.shutdown();
         }
+        count
     }
 
     #[cfg(test)]
@@ -2426,6 +2648,15 @@ fn start_host_capture_session(
     crate::media::macos_sckit::live_capture::start_capture_session(req, audio_ring)
 }
 
+#[cfg(target_os = "macos")]
+fn capture_host_target_thumbnail(
+    target_id: &str,
+    max_width: u32,
+    max_height: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    crate::media::macos_sckit::live_capture::capture_thumbnail_rgba(target_id, max_width, max_height)
+}
+
 #[cfg(target_os = "windows")]
 fn list_host_capture_targets() -> Result<Vec<NativeCaptureTargetDescriptor>, String> {
     crate::media::windows_dxgi_wasapi::live_capture::list_capture_targets()
@@ -2437,6 +2668,19 @@ fn start_host_capture_session(
     audio_ring: Arc<PcmLoopbackRing>,
 ) -> Result<(Box<dyn OsCaptureBackendSession>, NativeCaptureSetupMeta), String> {
     crate::media::windows_dxgi_wasapi::live_capture::start_capture_session(req, audio_ring)
+}
+
+#[cfg(target_os = "windows")]
+fn capture_host_target_thumbnail(
+    target_id: &str,
+    max_width: u32,
+    max_height: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    crate::media::windows_dxgi_wasapi::live_capture::capture_thumbnail_rgba(
+        target_id,
+        max_width,
+        max_height,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -2452,6 +2696,19 @@ fn start_host_capture_session(
     crate::media::linux_pipewire_vaapi::live_capture::start_capture_session(req, audio_ring)
 }
 
+#[cfg(target_os = "linux")]
+fn capture_host_target_thumbnail(
+    target_id: &str,
+    max_width: u32,
+    max_height: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    crate::media::linux_pipewire_vaapi::live_capture::capture_thumbnail_rgba(
+        target_id,
+        max_width,
+        max_height,
+    )
+}
+
 #[cfg(target_os = "android")]
 fn list_host_capture_targets() -> Result<Vec<NativeCaptureTargetDescriptor>, String> {
     crate::media::android_mediacodec_oboe::live_capture::list_capture_targets()
@@ -2463,6 +2720,15 @@ fn start_host_capture_session(
     audio_ring: Arc<PcmLoopbackRing>,
 ) -> Result<(Box<dyn OsCaptureBackendSession>, NativeCaptureSetupMeta), String> {
     crate::media::android_mediacodec_oboe::live_capture::start_capture_session(req, audio_ring)
+}
+
+#[cfg(target_os = "android")]
+fn capture_host_target_thumbnail(
+    _target_id: &str,
+    _max_width: u32,
+    _max_height: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    Err("Android thumbnails are handled by MediaProjection UI".to_string())
 }
 
 #[cfg(not(any(
@@ -2488,6 +2754,21 @@ fn start_host_capture_session(
     _audio_ring: Arc<PcmLoopbackRing>,
 ) -> Result<(Box<dyn OsCaptureBackendSession>, NativeCaptureSetupMeta), String> {
     Err("Unsupported host OS for native capture".to_string())
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "ios"
+)))]
+fn capture_host_target_thumbnail(
+    _target_id: &str,
+    _max_width: u32,
+    _max_height: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    Err("Unsupported host OS for native thumbnail capture".to_string())
 }
 
 #[cfg(test)]
@@ -2746,5 +3027,125 @@ mod live_capture_tests {
         resize_rgba_bilinear(&frame, 1280, 720, &mut out, 960, 540);
         assert_eq!(out.len(), 960 * 540 * 4);
         assert_eq!(&out[0..4], &[0x5A, 0x5A, 0x5A, 0x5A]);
+    }
+
+    #[test]
+    fn pcm_ring_continuous_phase_and_normalized_surround_downmix() {
+        let ring = PcmLoopbackRing::new();
+        // Push 10ms chunks of a 440Hz sine wave @ 44.1kHz (441 frames each) across 10 packets (= 100ms).
+        // Continuous fractional phase must yield exactly 4,800 stereo frames (100ms @ 48kHz) with no jumps!
+        let mut sample_idx = 0usize;
+        for _ in 0..10 {
+            let mut pkt = Vec::with_capacity(441 * 2);
+            for _ in 0..441 {
+                let t = sample_idx as f32 / 44_100.0;
+                let s = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.5;
+                pkt.push(s);
+                pkt.push(s);
+                sample_idx += 1;
+            }
+            ring.push_f32_resampled(&pkt, 44_100, 2);
+        }
+        let (bytes, frames) = ring.drain_s16le_bytes();
+        assert!((frames as i64 - 4800).abs() <= 1, "expected ~4800 frames, got {frames}");
+        // Verify smooth sample-to-sample derivative across packet boundaries (no phase reset click).
+        let samples: Vec<i16> = bytes
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let mut max_step = 0i32;
+        for pair in samples.chunks_exact(2).collect::<Vec<_>>().windows(2) {
+            let diff = (pair[1][0] as i32 - pair[0][0] as i32).abs();
+            max_step = max_step.max(diff);
+        }
+        // 440Hz sine at amplitude 0.5*32767 = 16384 has max delta ~ 2*pi*440/48000 * 16384 ≈ 944.
+        assert!(max_step < 1400, "detected resampling phase discontinuity (max_step={max_step})");
+
+        // Verify 5.1 full-scale input (+1.0 on all channels) is normalized and never hard-clips.
+        ring.clear();
+        let surround_51 = vec![1.0f32; 6 * 48];
+        ring.push_f32_resampled(&surround_51, 48_000, 6);
+        let (s_bytes, s_frames) = ring.drain_s16le_bytes();
+        assert_eq!(s_frames, 48);
+        let first_l = i16::from_le_bytes([s_bytes[0], s_bytes[1]]);
+        assert!(first_l > 25_000 && first_l < 32_767, "expected normalized non-clipping 5.1 downmix, got {first_l}");
+    }
+
+    #[test]
+    fn daemon_caps_concurrent_sessions_at_two_and_thumbnail_packet_layout() {
+        let daemon = NativeCaptureDaemon::new();
+        let make_req = |tag: &str| NativeCaptureSessionRequest {
+            target_id: format!("display:{tag}"),
+            width: 128,
+            height: 72,
+            fps: 30,
+            capture_video: true,
+            capture_audio: false,
+            exclude_self_audio: true,
+            audio_target_pid: None,
+            low_ram_eco_mode: false,
+        };
+        let make_meta = || NativeCaptureSetupMeta {
+            native_width: 128,
+            native_height: 72,
+            audio_active: false,
+            audio_sample_rate: 48_000,
+            audio_channels: 2,
+            backend: "Test".to_string(),
+            note: "test".to_string(),
+            pending_permission: false,
+        };
+        let f = vec![0x33u8; 128 * 72 * 4];
+        let s1_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s3_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let _i1 = daemon
+            .start_session_with_driver_for_test(
+                make_req("1"),
+                Box::new(SyntheticDriver { frames: vec![(128, 72, f.clone())], cursor: 0, stopped: Arc::clone(&s1_stopped) }),
+                make_meta(),
+                Arc::new(PcmLoopbackRing::new()),
+            )
+            .unwrap();
+        let _i2 = daemon
+            .start_session_with_driver_for_test(
+                make_req("2"),
+                Box::new(SyntheticDriver { frames: vec![(128, 72, f.clone())], cursor: 0, stopped: Arc::clone(&s2_stopped) }),
+                make_meta(),
+                Arc::new(PcmLoopbackRing::new()),
+            )
+            .unwrap();
+        assert_eq!(daemon.active_session_count(), 2);
+        assert!(!s1_stopped.load(Ordering::Acquire));
+
+        // Starting a 3rd session MUST evict & shut down the oldest session (session 1).
+        let _i3 = daemon
+            .start_session_with_driver_for_test(
+                make_req("3"),
+                Box::new(SyntheticDriver { frames: vec![(128, 72, f)], cursor: 0, stopped: Arc::clone(&s3_stopped) }),
+                make_meta(),
+                Arc::new(PcmLoopbackRing::new()),
+            )
+            .unwrap();
+        assert_eq!(daemon.active_session_count(), 2);
+        assert!(s1_stopped.load(Ordering::Acquire));
+        assert!(!s2_stopped.load(Ordering::Acquire));
+
+        let stopped_count = daemon.stop_all_sessions();
+        assert_eq!(stopped_count, 2);
+        assert_eq!(daemon.active_session_count(), 0);
+        assert!(s2_stopped.load(Ordering::Acquire) && s3_stopped.load(Ordering::Acquire));
+
+        // Thumbnail binary header layout: "NTTH" (0x4854544E LE), width, height, reserved=0.
+        assert_eq!(fit_thumbnail_dimensions(3440, 1440, 320, 180), (320, 132));
+        let rgba = vec![0xAAu8; 32 * 18 * 4];
+        let pkt = encode_thumbnail_bin_packet(32, 18, &rgba);
+        assert_eq!(pkt.len(), NT98_THUMBNAIL_BIN_HEADER_BYTES + rgba.len());
+        assert_eq!(&pkt[0..4], b"NTTH");
+        assert_eq!(u32::from_le_bytes(pkt[0..4].try_into().unwrap()), NT98_THUMBNAIL_BIN_MAGIC);
+        assert_eq!(u32::from_le_bytes(pkt[4..8].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(pkt[8..12].try_into().unwrap()), 18);
+        assert_eq!(u32::from_le_bytes(pkt[12..16].try_into().unwrap()), 0);
     }
 }

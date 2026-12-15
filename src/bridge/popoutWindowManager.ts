@@ -28,6 +28,7 @@ import {
   type ThemePresetId,
   type UserPresenceStatus,
 } from '../types/nt98';
+import { logCallTelemetry } from './callTelemetryLogger';
 import { ipcSetWindowClickThrough, isTauriRuntime } from './tauriIpc';
 
 export const POPOUT_BROADCAST_CHANNEL = 'agora98-popout-v1';
@@ -296,7 +297,8 @@ export function isPopoutEcoLowRamMode(): boolean {
   }
   if (typeof navigator !== 'undefined') {
     const nav = navigator as Navigator & { deviceMemory?: number };
-    if (typeof nav.deviceMemory === 'number' && nav.deviceMemory > 0 && nav.deviceMemory <= 8) {
+    // W3C caps `navigator.deviceMemory` at 8 even on 32/64 GB desktops — only trigger eco low-RAM for <= 4 GB!
+    if (typeof nav.deviceMemory === 'number' && nav.deviceMemory > 0 && nav.deviceMemory <= 4) {
       return true;
     }
     if (typeof nav.hardwareConcurrency === 'number' && nav.hardwareConcurrency > 0 && nav.hardwareConcurrency <= 4) {
@@ -445,6 +447,42 @@ export class PopoutWindowManager {
   >();
   private activeStreams = new Map<string, MediaStream>();
   private hostPeers = new Map<string, HostChildLoopbackPeer>();
+  private connectedChildren = new Map<
+    string,
+    {
+      windowLabel: string;
+      kind?: PopoutPanelKind;
+      targetId?: string;
+      width?: number;
+      height?: number;
+      hidden: boolean;
+    }
+  >();
+
+  private kickVideoTracksForInstantFrame(tracks: readonly MediaStreamTrack[]): void {
+    for (const track of tracks) {
+      if (!track || track.readyState === 'ended') continue;
+      try {
+        (track as MediaStreamTrack & { requestFrame?: () => void }).requestFrame?.();
+      } catch {
+        /* requestFrame is optional across capture backends */
+      }
+    }
+  }
+
+  private kickPeerVideoTracks(peer: HostChildLoopbackPeer): void {
+    for (const senders of peer.sendersByTile.values()) {
+      for (const s of senders) {
+        if (s.track && s.track.readyState !== 'ended') {
+          try {
+            (s.track as MediaStreamTrack & { requestFrame?: () => void }).requestFrame?.();
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+  }
 
   private ensureHostChannel(): BroadcastChannel | null {
     if (this.hostChannel) return this.hostChannel;
@@ -521,31 +559,51 @@ export class PopoutWindowManager {
     if (msg.msgType === 'child-ready' && typeof msg.childId === 'string' && typeof msg.windowLabel === 'string') {
       const cleanLbl = normalizePopoutWindowLabel(msg.windowLabel);
       const prevSpec = this.popoutSpecs.get(cleanLbl);
-      if (isPopoutPanelKind(msg.kind)) {
-        const nextTarget = typeof msg.targetId === 'string' && msg.targetId.trim() ? msg.targetId.trim() : 'main';
+      const explicitKind = isPopoutPanelKind(msg.kind) ? msg.kind : undefined;
+      const explicitTarget = typeof msg.targetId === 'string' ? msg.targetId : undefined;
+      const explicitWidth = typeof msg.width === 'number' && msg.width > 0 ? msg.width : undefined;
+      const explicitHeight = typeof msg.height === 'number' && msg.height > 0 ? msg.height : undefined;
+      if (explicitKind) {
+        const nextTarget = explicitTarget && explicitTarget.trim() ? explicitTarget.trim() : 'main';
         this.popoutSpecs.set(cleanLbl, {
-          kind: msg.kind,
+          kind: explicitKind,
           targetId: nextTarget,
-          width: typeof msg.width === 'number' && msg.width > 0 ? msg.width : prevSpec?.width,
-          height: typeof msg.height === 'number' && msg.height > 0 ? msg.height : prevSpec?.height,
+          width: explicitWidth ?? prevSpec?.width,
+          height: explicitHeight ?? prevSpec?.height,
         });
       }
+      this.connectedChildren.set(msg.childId, {
+        windowLabel: cleanLbl,
+        kind: explicitKind ?? prevSpec?.kind,
+        targetId: explicitTarget ?? prevSpec?.targetId,
+        width: explicitWidth ?? prevSpec?.width,
+        height: explicitHeight ?? prevSpec?.height,
+        hidden: Boolean(msg.hidden),
+      });
       if (this.lastSnapshot) {
         this.postHostMessage({ msgType: 'snapshot', snapshot: this.lastSnapshot });
       }
-      this.attachChildLoopbackPeer(
-        msg.childId,
-        cleanLbl,
-        isPopoutPanelKind(msg.kind) ? msg.kind : undefined,
-        typeof msg.targetId === 'string' ? msg.targetId : undefined,
-        typeof msg.width === 'number' && msg.width > 0 ? msg.width : undefined,
-        typeof msg.height === 'number' && msg.height > 0 ? msg.height : undefined,
-        Boolean(msg.hidden),
-      );
+      if (this.activeStreams.size > 0) {
+        this.attachChildLoopbackPeer(
+          msg.childId,
+          cleanLbl,
+          explicitKind,
+          explicitTarget,
+          explicitWidth,
+          explicitHeight,
+          Boolean(msg.hidden),
+        );
+      }
       return;
     }
 
     if (msg.msgType === 'child-viewport' && typeof msg.childId === 'string') {
+      const childMeta = this.connectedChildren.get(msg.childId);
+      if (childMeta) {
+        if (typeof msg.width === 'number' && msg.width > 0) childMeta.width = Math.round(msg.width);
+        if (typeof msg.height === 'number' && msg.height > 0) childMeta.height = Math.round(msg.height);
+        childMeta.hidden = Boolean(msg.hidden);
+      }
       const peer = this.hostPeers.get(msg.childId);
       if (!peer) return;
       const nextW = typeof msg.width === 'number' && msg.width > 0 ? Math.round(msg.width) : peer.width;
@@ -566,7 +624,13 @@ export class PopoutWindowManager {
     }
 
     if (msg.msgType === 'child-bye' && typeof msg.childId === 'string') {
+      const byeLabel =
+        typeof msg.windowLabel === 'string'
+          ? normalizePopoutWindowLabel(msg.windowLabel)
+          : this.connectedChildren.get(msg.childId)?.windowLabel ?? 'unknown';
+      this.connectedChildren.delete(msg.childId);
       this.disposeHostLoopbackPeer(msg.childId);
+      logCallTelemetry('popout', 'popout_close', { windowLabel: byeLabel, reason: 'child_bye' });
       return;
     }
 
@@ -577,7 +641,9 @@ export class PopoutWindowManager {
         .setRemoteDescription({ type: 'answer', sdp: msg.sdp })
         .then(async () => {
           peer.remoteDescSet = true;
-          this.retuneHostPeerVideoSenders(peer);
+          // Kick live video tracks immediately so static screens render frame 1 in <100ms
+          // (without triggering a fractional scaleResolutionDownBy encoder reset!)
+          this.kickPeerVideoTracks(peer);
           const queued = peer.pendingIce.splice(0);
           for (const cand of queued) {
             await peer.pc.addIceCandidate(cand).catch(() => undefined);
@@ -723,6 +789,7 @@ export class PopoutWindowManager {
       }
     }
     if (attachedAny) {
+      this.kickPeerVideoTracks(peer);
       void this.negotiateHostLoopback(peer);
     }
   }
@@ -972,6 +1039,7 @@ export class PopoutWindowManager {
       }
       if (added.length > 0) {
         peer.sendersByTile.set(tileId, added);
+        this.kickVideoTracksForInstantFrame(tracks);
       }
     }
 
@@ -999,10 +1067,11 @@ export class PopoutWindowManager {
       }
       const enc = params.encodings[0] as RTCRtpEncodingParameters & { maxFramerate?: number };
       const origEncKeys = new Set(Object.keys(enc));
-      params.degradationPreference = peer?.hidden ? 'maintain-resolution' : 'balanced';
+      params.degradationPreference = 'maintain-resolution';
       enc.maxFramerate = budget.maxFramerate;
       enc.maxBitrate = budget.maxBitrate;
-      enc.scaleResolutionDownBy = budget.scaleResolutionDownBy;
+      // Keep scaleResolutionDownBy strictly 1.0 to avoid fractional startup encoder resets & 3-5s black screens
+      enc.scaleResolutionDownBy = 1.0;
       try {
         await sender.setParameters(params);
       } catch {
@@ -1020,7 +1089,7 @@ export class PopoutWindowManager {
         }
         retryEnc.maxFramerate = budget.maxFramerate;
         retryEnc.maxBitrate = budget.maxBitrate;
-        retryEnc.scaleResolutionDownBy = budget.scaleResolutionDownBy;
+        retryEnc.scaleResolutionDownBy = 1.0;
         await sender.setParameters(retryParams);
       }
     } catch {
@@ -1141,6 +1210,15 @@ export class PopoutWindowManager {
             attachDestroyed(existingLike);
           }
           this.tauriWindows.set(windowLabel, existingLike);
+          logCallTelemetry('popout', 'popout_open', {
+            kind: spec.kind,
+            targetId: spec.targetId,
+            windowLabel,
+            mode: 'tauri',
+            reused: true,
+            width,
+            height,
+          });
           return { mode: 'tauri', windowLabel };
         }
 
@@ -1199,6 +1277,15 @@ export class PopoutWindowManager {
         const winLike = win as unknown as TauriWebviewWindowLike;
         attachDestroyed(winLike);
         this.tauriWindows.set(windowLabel, winLike);
+        logCallTelemetry('popout', 'popout_open', {
+          kind: spec.kind,
+          targetId: spec.targetId,
+          windowLabel,
+          mode: 'tauri',
+          reused: false,
+          width,
+          height,
+        });
         return { mode: 'tauri', windowLabel };
       } catch {
         // Fall through to browser popup / inline-fallback if capability restricted
@@ -1234,6 +1321,14 @@ export class PopoutWindowManager {
           }, 600);
           (watcher as unknown as { unref?: () => void })?.unref?.();
           this.browserWatchers.set(windowLabel, watcher);
+          logCallTelemetry('popout', 'popout_open', {
+            kind: spec.kind,
+            targetId: spec.targetId,
+            windowLabel,
+            mode: 'browser',
+            width,
+            height,
+          });
           return { mode: 'browser', windowLabel };
         }
       } catch {
@@ -1241,13 +1336,27 @@ export class PopoutWindowManager {
       }
     }
 
+    logCallTelemetry('popout', 'popout_open', {
+      kind: spec.kind,
+      targetId: spec.targetId,
+      windowLabel,
+      mode: 'inline-fallback',
+      width,
+      height,
+    });
     return { mode: 'inline-fallback', windowLabel };
   }
 
   async closeAndDockBack(windowLabel: string): Promise<void> {
     const cleanLabel = normalizePopoutWindowLabel(windowLabel);
+    logCallTelemetry('popout', 'popout_close', { windowLabel: cleanLabel, reason: 'dock_back' });
     this.postHostMessage({ msgType: 'force-close', windowLabel: cleanLabel });
 
+    for (const [childId, child] of [...this.connectedChildren.entries()]) {
+      if (child.windowLabel === cleanLabel) {
+        this.connectedChildren.delete(childId);
+      }
+    }
     for (const [childId, peer] of [...this.hostPeers.entries()]) {
       if (peer.windowLabel === cleanLabel) {
         this.disposeHostLoopbackPeer(childId);
@@ -1312,12 +1421,35 @@ export class PopoutWindowManager {
       this.activeStreams.delete(cleanTileId);
     }
 
-    // Fast-path skip when stream + live video tracks are unchanged and every connected host peer is already synced
-    if (prev === live && this.hostPeers.size === 0) {
+    // RAM diet: when ALL active streams stop, close idle host loopback RTCPeerConnections
+    // so encoder/decoder GPU surfaces and RTP buffers are released immediately!
+    if (this.activeStreams.size === 0) {
+      for (const childId of [...this.hostPeers.keys()]) {
+        this.disposeHostLoopbackPeer(childId);
+      }
+      return;
+    }
+
+    // Fast-path skip when stream + live video tracks are unchanged and every connected child already has a synced peer
+    if (prev === live && this.hostPeers.size === 0 && this.connectedChildren.size === 0) {
       return;
     }
 
     this.ensureHostChannel();
+    // Lazily re-attach loopback RTCPeerConnections for popout children that waited while idle
+    for (const [childId, child] of this.connectedChildren.entries()) {
+      if (!this.hostPeers.has(childId)) {
+        this.attachChildLoopbackPeer(
+          childId,
+          child.windowLabel,
+          child.kind,
+          child.targetId,
+          child.width,
+          child.height,
+          child.hidden,
+        );
+      }
+    }
     for (const peer of this.hostPeers.values()) {
       this.syncTileStreamOnHostPeer(peer, cleanTileId, live, true);
     }
@@ -1454,7 +1586,26 @@ export class PopoutWindowManager {
     const receivedStreams = new Map<string, MediaStream>();
     const receivedStreamsByMid = new Map<string, MediaStream>();
     const deliveredStreamsByTile = new Map<string, { stream: MediaStream; trackSig: string }>();
+    const childTrackCleanups: Array<() => void> = [];
+    const loggedFirstFrameTiles = new Set<string>();
+    const childOpenMs = Date.now();
     let disposed = false;
+
+    const cleanupEndedStream = (stream: MediaStream, mid: string, trackId: string): void => {
+      const remainingLive = (stream.getTracks?.() ?? []).filter((t) => t && t.readyState !== 'ended');
+      if (remainingLive.length > 0) return;
+      receivedStreams.delete(stream.id);
+      if (mid && receivedStreamsByMid.get(mid) === stream) {
+        receivedStreamsByMid.delete(mid);
+      }
+      streamToTile.delete(stream.id);
+      if (trackId) trackToTile.delete(trackId);
+      for (const [tId, delivered] of [...deliveredStreamsByTile.entries()]) {
+        if (delivered.stream === stream) {
+          deliveredStreamsByTile.delete(tId);
+        }
+      }
+    };
 
     const emitTileStreamOnce = (tileId: string, stream: MediaStream): void => {
       const trackSig = stream
@@ -1467,6 +1618,15 @@ export class PopoutWindowManager {
         return;
       }
       deliveredStreamsByTile.set(tileId, { stream, trackSig });
+      if (!loggedFirstFrameTiles.has(tileId)) {
+        loggedFirstFrameTiles.add(tileId);
+        logCallTelemetry('popout', 'popout_first_frame', {
+          windowLabel: cleanLabel,
+          tileId,
+          elapsedMs: Math.max(0, Date.now() - childOpenMs),
+          stage: 'track_delivered',
+        });
+      }
       try {
         handlers.onRemoteStream(tileId, stream);
       } catch {
@@ -1535,6 +1695,56 @@ export class PopoutWindowManager {
           receivedStreamsByMid.set(mid, stream);
         }
         receivedStreams.set(stream.id, stream);
+        const boundStream = stream;
+        const boundTrack = ev.track;
+        let muteCleanupTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+        const onEnded = () => {
+          if (muteCleanupTimer !== null) {
+            globalThis.clearTimeout(muteCleanupTimer);
+            muteCleanupTimer = null;
+          }
+          cleanupEndedStream(boundStream, mid, boundTrack.id);
+        };
+        const onMute = () => {
+          if (muteCleanupTimer !== null) globalThis.clearTimeout(muteCleanupTimer);
+          muteCleanupTimer = globalThis.setTimeout(() => {
+            muteCleanupTimer = null;
+            if (boundTrack.readyState === 'ended' || boundTrack.muted) {
+              receivedStreams.delete(boundStream.id);
+              if (mid && receivedStreamsByMid.get(mid) === boundStream) {
+                receivedStreamsByMid.delete(mid);
+              }
+              streamToTile.delete(boundStream.id);
+              trackToTile.delete(boundTrack.id);
+              for (const [tId, delivered] of [...deliveredStreamsByTile.entries()]) {
+                if (delivered.stream === boundStream) {
+                  deliveredStreamsByTile.delete(tId);
+                }
+              }
+            }
+          }, 2200);
+          (muteCleanupTimer as unknown as { unref?: () => void })?.unref?.();
+        };
+        const onUnmute = () => {
+          if (muteCleanupTimer !== null) {
+            globalThis.clearTimeout(muteCleanupTimer);
+            muteCleanupTimer = null;
+          }
+        };
+        boundTrack.addEventListener?.('ended', onEnded);
+        boundTrack.addEventListener?.('mute', onMute);
+        boundTrack.addEventListener?.('unmute', onUnmute);
+        boundStream.addEventListener?.('removetrack', onEnded);
+        childTrackCleanups.push(() => {
+          if (muteCleanupTimer !== null) {
+            globalThis.clearTimeout(muteCleanupTimer);
+            muteCleanupTimer = null;
+          }
+          boundTrack.removeEventListener?.('ended', onEnded);
+          boundTrack.removeEventListener?.('mute', onMute);
+          boundTrack.removeEventListener?.('unmute', onUnmute);
+          boundStream.removeEventListener?.('removetrack', onEnded);
+        });
         const tileId =
           (mid ? midToTile.get(mid) : undefined) ??
           streamToTile.get(stream.id) ??
@@ -1783,6 +1993,13 @@ export class PopoutWindowManager {
         } catch {
           /* ignore */
         }
+        for (const cleanup of childTrackCleanups.splice(0)) {
+          try {
+            cleanup();
+          } catch {
+            /* ignore */
+          }
+        }
         if (childPc) {
           try {
             childPc.onicecandidate = null;
@@ -1793,9 +2010,18 @@ export class PopoutWindowManager {
           }
           childPc = null;
         }
+        pendingIce.length = 0;
         receivedStreams.clear();
         receivedStreamsByMid.clear();
+        deliveredStreamsByTile.clear();
         midToTile.clear();
+        streamToTile.clear();
+        trackToTile.clear();
+        loggedFirstFrameTiles.clear();
+        logCallTelemetry('popout', 'popout_close', {
+          windowLabel: cleanLabel,
+          reason: 'child_dispose',
+        });
         try {
           childChannel?.close();
         } catch {
@@ -1814,6 +2040,7 @@ export class PopoutWindowManager {
     for (const childId of [...this.hostPeers.keys()]) {
       this.disposeHostLoopbackPeer(childId);
     }
+    this.connectedChildren.clear();
     for (const watcher of this.browserWatchers.values()) {
       globalThis.clearInterval(watcher);
     }

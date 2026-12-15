@@ -82,9 +82,10 @@ export interface DeterministicIdentityBundle {
 
 export interface FriendHandshakeControlPayload {
   _ctrl: 'friend_handshake';
-  action?: 'request' | 'accept' | 'decline';
+  action?: 'request' | 'accept' | 'decline' | 'remove';
   from: string;
   to?: string;
+  targetHandle?: string;
   displayName: string;
   avatarColor: string;
   dmChannelId: string;
@@ -987,40 +988,52 @@ export function filterRoomScopedRemoteStreams(params: {
     if (!peer || peer === me) return false;
 
     const entryRoom = (entry as RemoteMediaTrackEntry & { callRoomId?: string | null }).callRoomId;
-    if (typeof entryRoom === 'string' && entryRoom.length > 0) {
-      return entryRoom === activeVoiceRoomId;
+    if (entryRoom === activeVoiceRoomId) {
+      return true;
     }
 
     const meshRoom = getMeshPeerCallRoomId?.(peer);
-    if (typeof meshRoom === 'string' && meshRoom.length > 0) {
-      return meshRoom === activeVoiceRoomId;
+    if (meshRoom === activeVoiceRoomId) {
+      return true;
+    }
+
+    // Check fresh presence across workspaces (including invisible users who explicitly joined a voice room)
+    let sawFreshInActiveRoom = false;
+    let sawFreshInOtherRoom = false;
+    let sawAnyFreshPresence = false;
+    for (const wsMap of Object.values(presenceByWorkspace)) {
+      const p = wsMap[peer];
+      if (!p) continue;
+      const fresh = p.lastSeenMs > 0 && now - p.lastSeenMs < presenceStaleMs;
+      if (fresh && (p.online || p.presenceStatus === 'invisible' || Boolean(p.voiceRoomId))) {
+        sawAnyFreshPresence = true;
+        if (p.voiceRoomId === activeVoiceRoomId) {
+          sawFreshInActiveRoom = true;
+        } else if (p.voiceRoomId && p.voiceRoomId !== activeVoiceRoomId) {
+          sawFreshInOtherRoom = true;
+        }
+      }
+    }
+
+    if (typeof entryRoom === 'string' && entryRoom.length > 0 && entryRoom !== activeVoiceRoomId) {
+      return false;
+    }
+
+    if (sawFreshInActiveRoom) {
+      return true;
+    }
+
+    if (typeof meshRoom === 'string' && meshRoom.length > 0 && meshRoom !== activeVoiceRoomId) {
+      return false;
     }
 
     if (isDmCall) {
       if (peer !== expectedDmPeer) return false;
       if (callPhase === 'active') return true;
-      // While outgoing_ringing, verify peer isn't actively sitting in an unrelated server voice room
-      for (const wsMap of Object.values(presenceByWorkspace)) {
-        const p = wsMap[peer];
-        if (p && p.online && now - p.lastSeenMs < presenceStaleMs) {
-          if (p.voiceRoomId === activeVoiceRoomId) return true;
-          if (p.voiceRoomId && p.voiceRoomId !== activeVoiceRoomId) return false;
-        }
-      }
+      if (sawFreshInOtherRoom) return false;
       return true;
     }
 
-    // Server voice room: peer MUST be present in this exact voiceRoomId
-    let sawAnyFreshPresence = false;
-    for (const wsMap of Object.values(presenceByWorkspace)) {
-      const p = wsMap[peer];
-      if (p && p.online && now - p.lastSeenMs < presenceStaleMs) {
-        sawAnyFreshPresence = true;
-        if (p.voiceRoomId === activeVoiceRoomId) {
-          return true;
-        }
-      }
-    }
     if (sawAnyFreshPresence) {
       // Peer is online in the server, and their voiceRoomId is null or a DIFFERENT room -> BLOCK!
       return false;

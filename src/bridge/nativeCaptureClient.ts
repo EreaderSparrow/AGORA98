@@ -22,6 +22,7 @@
    - 100% Node-25 native TypeScript strip-only compatible (zero npm deps).
    ========================================================================== */
 
+import { logCallTelemetry } from './callTelemetryLogger';
 import {
   type NativeBinaryFramePacket,
   type NativeCapturePacket,
@@ -38,11 +39,12 @@ import {
 } from './tauriIpc';
 
 export const NATIVE_STATIC_BACKOFF_AFTER_MS = 500;
-export const NATIVE_STATIC_POLL_INTERVAL_MS = 72; // ~13.9 Hz video poll when static (audio pumps independently at 20ms!)
-export const NATIVE_AUDIO_PUMP_INTERVAL_MS = 20;  // 50 Hz dedicated lock-free stereo audio pump
-const AUDIO_RING_FRAMES = 65536; // ~1,365 ms @ 48 kHz stereo (power of 2, matches 1.5s native ring)
+export const NATIVE_STATIC_POLL_INTERVAL_MS = 72; // ~13.9 Hz video poll when static (audio pumps independently at 10ms!)
+export const NATIVE_AUDIO_PUMP_INTERVAL_MS = 10;  // 100 Hz dedicated lock-free stereo audio pump
+const AUDIO_RING_FRAMES = 131072; // ~2,730 ms @ 48 kHz stereo (power of 2, absorbs main-thread jitter cleanly)
 const AUDIO_RING_MASK = AUDIO_RING_FRAMES - 1;
-const WORKLET_POOL_SIZE = 8;
+const AUDIO_PREROLL_RECOVERY_FRAMES = 960; // 20 ms pre-roll recovery margin @ 48 kHz after an underrun
+const WORKLET_POOL_SIZE = 16;
 const WORKLET_CHUNK_MAX_FRAMES = 4800; // 100 ms @ 48 kHz
 
 /* --------------------------------------------------------------------------
@@ -191,14 +193,30 @@ class Nt98NativeLoopbackProcessor extends AudioWorkletProcessor {
     super();
     this.cap = ${AUDIO_RING_FRAMES};
     this.mask = ${AUDIO_RING_MASK};
+    this.preRollTarget = ${AUDIO_PREROLL_RECOVERY_FRAMES};
     this.ringL = new Float32Array(this.cap);
     this.ringR = new Float32Array(this.cap);
     this.readIdx = 0;
     this.writeIdx = 0;
     this.underrunFade = 0;
+    this.lastL = 0;
+    this.lastR = 0;
+    this.recoveringUnderrun = false;
+    this.recoveryWaitQuanta = 0;
     this.port.onmessage = (ev) => {
       const d = ev.data;
-      if (!d || !(d.pcmBuf instanceof ArrayBuffer)) return;
+      if (!d) return;
+      if (d.op === 'flush') {
+        this.readIdx = 0;
+        this.writeIdx = 0;
+        this.underrunFade = 0;
+        this.lastL = 0;
+        this.lastR = 0;
+        this.recoveringUnderrun = false;
+        this.recoveryWaitQuanta = 0;
+        return;
+      }
+      if (!(d.pcmBuf instanceof ArrayBuffer)) return;
       const frames = d.frames | 0;
       const channels = d.channels === 1 ? 1 : 2;
       const f32 = new Float32Array(d.pcmBuf);
@@ -238,18 +256,42 @@ class Nt98NativeLoopbackProcessor extends AudioWorkletProcessor {
     const n = outL.length;
     let r = this.readIdx;
     const w = this.writeIdx;
+    const avail = (w - r) & this.mask;
+
+    if (this.recoveringUnderrun) {
+      if (avail >= this.preRollTarget || this.recoveryWaitQuanta >= 4) {
+        this.recoveringUnderrun = false;
+        this.recoveryWaitQuanta = 0;
+      } else {
+        if (avail > 0) this.recoveryWaitQuanta++;
+        for (let i = 0; i < n; i++) {
+          this.lastL *= 0.92;
+          this.lastR *= 0.92;
+          outL[i] = this.lastL;
+          if (outR) outR[i] = this.lastR;
+        }
+        return true;
+      }
+    }
+
     for (let i = 0; i < n; i++) {
       if (r !== w) {
-        const gain = this.underrunFade < 16 ? (++this.underrunFade) / 16 : 1.0;
+        const gain = this.underrunFade < 32 ? (++this.underrunFade) / 32 : 1.0;
         const sl = this.ringL[r] * gain;
         const sr = this.ringR[r] * gain;
+        this.lastL = sl;
+        this.lastR = sr;
         outL[i] = sl;
         if (outR) outR[i] = sr;
         r = (r + 1) & this.mask;
       } else {
         this.underrunFade = 0;
-        outL[i] = 0;
-        if (outR) outR[i] = 0;
+        this.recoveringUnderrun = true;
+        this.recoveryWaitQuanta = 0;
+        this.lastL *= 0.92;
+        this.lastR *= 0.92;
+        outL[i] = this.lastL;
+        if (outR) outR[i] = this.lastR;
       }
     }
     this.readIdx = r;
@@ -264,6 +306,7 @@ interface NativeAudioPipeline {
   pushS16LeBase64: (b64: string, channels: number) => void;
   pushS16LeBytes: (bytes: Uint8Array, channels: number) => void;
   setEnabled: (enabled: boolean) => void;
+  flush: () => void;
   dispose: () => void;
 }
 
@@ -382,6 +425,8 @@ async function createNativeLoopbackAudioPipeline(sampleRate: number): Promise<Na
   let ringRead = 0;
   let ringWrite = 0;
   let underrunFade = 0;
+  let lastScriptL = 0;
+  let lastScriptR = 0;
 
   if (!workletNode && typeof ctx.createScriptProcessor === 'function') {
     try {
@@ -395,14 +440,20 @@ async function createNativeLoopbackAudioPipeline(sampleRate: number): Promise<Na
         const w = ringWrite;
         for (let i = 0; i < n; i++) {
           if (r !== w && ringL && ringR) {
-            const gain = underrunFade < 16 ? ++underrunFade / 16 : 1.0;
-            outL[i] = ringL[r] * gain;
-            if (outR) outR[i] = ringR[r] * gain;
+            const gain = underrunFade < 32 ? ++underrunFade / 32 : 1.0;
+            const sl = ringL[r] * gain;
+            const sr = ringR[r] * gain;
+            lastScriptL = sl;
+            lastScriptR = sr;
+            outL[i] = sl;
+            if (outR) outR[i] = sr;
             r = (r + 1) & AUDIO_RING_MASK;
           } else {
             underrunFade = 0;
-            outL[i] = 0;
-            if (outR) outR[i] = 0;
+            lastScriptL *= 0.92;
+            lastScriptR *= 0.92;
+            outL[i] = lastScriptL;
+            if (outR) outR[i] = lastScriptR;
           }
         }
         ringRead = r;
@@ -494,6 +545,21 @@ async function createNativeLoopbackAudioPipeline(sampleRate: number): Promise<Na
     }
   };
 
+  const flushRing = (): void => {
+    ringRead = 0;
+    ringWrite = 0;
+    underrunFade = 0;
+    lastScriptL = 0;
+    lastScriptR = 0;
+    if (workletNode) {
+      try {
+        workletNode.port.postMessage({ op: 'flush' });
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
   return {
     track: outTrack,
     pushS16LeBase64: (b64: string, rawChannels: number): void => {
@@ -510,12 +576,21 @@ async function createNativeLoopbackAudioPipeline(sampleRate: number): Promise<Na
     },
     setEnabled: (enabled: boolean): void => {
       outTrack.enabled = Boolean(enabled);
+      if (!enabled) {
+        flushRing();
+      }
     },
+    flush: flushRing,
     dispose: (): void => {
       if (disposed) return;
+      flushRing();
       disposed = true;
+      workletPool.length = 0;
       try {
-        workletNode?.disconnect();
+        if (workletNode) {
+          workletNode.port.onmessage = null;
+          workletNode.disconnect();
+        }
       } catch {
         /* ignore */
       }
@@ -819,8 +894,7 @@ export class NativeOsCaptureClient {
 
     if ('contentHint' in videoTrack) {
       try {
-        (videoTrack as MediaStreamTrack & { contentHint: string }).contentHint =
-          opts.fps >= 60 ? 'motion' : 'detail';
+        (videoTrack as MediaStreamTrack & { contentHint: string }).contentHint = 'detail';
       } catch {
         /* ignore read-only stub */
       }
@@ -898,18 +972,104 @@ export class NativeOsCaptureClient {
     };
   }
 
-  updateConfig(patch: { fps?: number; captureAudio?: boolean }): void {
-    if (!this.opts) return;
-    if (typeof patch.fps === 'number' && Number.isFinite(patch.fps) && patch.fps > 0) {
-      this.opts.fps = Math.max(1, Math.min(360, Math.round(patch.fps)));
-      if (this.unchangedSinceMs === null) {
-        this.currentPollIntervalMs = this.computeMotionIntervalMs();
+  async updateConfig(patch: {
+    width?: number;
+    height?: number;
+    fps?: number;
+    captureAudio?: boolean;
+  }): Promise<{ streamChanged: boolean; stream: MediaStream | null }> {
+    if (!this.opts) {
+      return { streamChanged: false, stream: this.stream };
+    }
+    const prevOpts = { ...this.opts };
+    const nextWidth =
+      typeof patch.width === 'number' && Number.isFinite(patch.width) && patch.width >= 2
+        ? Math.round(patch.width)
+        : prevOpts.width;
+    const nextHeight =
+      typeof patch.height === 'number' && Number.isFinite(patch.height) && patch.height >= 2
+        ? Math.round(patch.height)
+        : prevOpts.height;
+    const nextFps =
+      typeof patch.fps === 'number' && Number.isFinite(patch.fps) && patch.fps > 0
+        ? Math.max(1, Math.min(360, Math.round(patch.fps)))
+        : prevOpts.fps;
+    const nextCaptureAudio =
+      typeof patch.captureAudio === 'boolean' ? patch.captureAudio : Boolean(prevOpts.captureAudio);
+
+    this.opts.fps = nextFps;
+    if (this.unchangedSinceMs === null) {
+      this.currentPollIntervalMs = this.computeMotionIntervalMs();
+    }
+
+    const dimensionsChanged =
+      prevOpts.captureVideo !== false &&
+      (nextWidth !== prevOpts.width || nextHeight !== prevOpts.height);
+    const wantsAudioOnFromOff =
+      nextCaptureAudio &&
+      (!this.audioPipeline || (this.stream?.getAudioTracks?.().filter((t) => t.readyState !== 'ended').length ?? 0) === 0);
+
+    // Dimensions changed or audio toggled ON mid-stream -> cleanly restart native capture session
+    if (dimensionsChanged || wantsAudioOnFromOff) {
+      const restarted = await this.start({
+        ...prevOpts,
+        width: nextWidth,
+        height: nextHeight,
+        fps: nextFps,
+        captureAudio: nextCaptureAudio,
+      });
+      logCallTelemetry('stream', 'native_capture_restarted', {
+        width: nextWidth,
+        height: nextHeight,
+        fps: nextFps,
+        captureAudio: nextCaptureAudio,
+        dimensionsChanged,
+        wantsAudioOnFromOff,
+        ok: Boolean(restarted),
+      });
+      return { streamChanged: true, stream: restarted?.stream ?? this.stream };
+    }
+
+    // Audio toggled OFF mid-stream -> flush ring, stop audio polling, dispose pipeline & strip audio tracks!
+    if (patch.captureAudio === false) {
+      this.opts.captureAudio = false;
+      if (this.audioPumpTimer !== null) {
+        globalThis.clearTimeout(this.audioPumpTimer);
+        this.audioPumpTimer = null;
       }
+      let removedAudio = false;
+      if (this.audioPipeline) {
+        this.audioPipeline.flush();
+        this.audioPipeline.setEnabled(false);
+        this.audioPipeline.dispose();
+        this.audioPipeline = null;
+        removedAudio = true;
+      }
+      if (this.stream) {
+        for (const aTrack of [...(this.stream.getAudioTracks?.() ?? [])]) {
+          try {
+            this.stream.removeTrack?.(aTrack);
+          } catch {
+            /* ignore */
+          }
+          try {
+            aTrack.enabled = false;
+            aTrack.stop();
+          } catch {
+            /* ignore */
+          }
+          removedAudio = true;
+        }
+      }
+      if (removedAudio) {
+        logCallTelemetry('audio', 'native_capture_audio_disabled', {
+          sessionId: this.sessionInfo?.sessionId ?? null,
+        });
+      }
+      return { streamChanged: removedAudio, stream: this.stream };
     }
-    if (typeof patch.captureAudio === 'boolean') {
-      this.opts.captureAudio = patch.captureAudio;
-      this.audioPipeline?.setEnabled(patch.captureAudio);
-    }
+
+    return { streamChanged: false, stream: this.stream };
   }
 
   private computeMotionIntervalMs(): number {
@@ -1002,7 +1162,7 @@ export class NativeOsCaptureClient {
     await this.pollAudioOnce();
     if (this.stopped || !this.audioPipeline || this.isBinaryAudioDisabled()) return;
     const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
-    const nextDelay = Math.max(5, NATIVE_AUDIO_PUMP_INTERVAL_MS - Math.round(elapsed));
+    const nextDelay = Math.max(4, NATIVE_AUDIO_PUMP_INTERVAL_MS - Math.round(elapsed));
     this.scheduleNextAudioPoll(nextDelay);
   }
 
@@ -1350,14 +1510,42 @@ export class NativeOsCaptureClient {
       this.stream = null;
     }
 
-    this.canvasStream = null;
-    this.videoTrack = null;
-    this.canvas = null;
+    if (this.canvasStream) {
+      for (const tr of this.canvasStream.getTracks?.() ?? []) {
+        try {
+          if (tr.readyState !== 'ended') tr.stop();
+        } catch {
+          /* ignore */
+        }
+      }
+      this.canvasStream = null;
+    }
+
+    if (this.videoTrack) {
+      try {
+        if (this.videoTrack.readyState !== 'ended') this.videoTrack.stop();
+      } catch {
+        /* ignore */
+      }
+      this.videoTrack = null;
+    }
+
+    // Explicitly zero canvas backing store before nulling to release GPU/CPU RGBA bitmap RAM immediately
+    if (this.canvas) {
+      try {
+        this.canvas.width = 0;
+        this.canvas.height = 0;
+      } catch {
+        /* ignore */
+      }
+      this.canvas = null;
+    }
     this.ctx2d = null;
     this.reusedImageData = null;
     this.frameScratch = null;
 
     if (prevSessionId) {
+      logCallTelemetry('stream', 'native_capture_stop', { sessionId: prevSessionId });
       await ipcStopNativeCaptureSession(prevSessionId).catch(() => false);
     }
   }

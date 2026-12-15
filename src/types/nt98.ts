@@ -153,7 +153,27 @@ export interface EphemeralTransferDescriptor {
 }
 
 /* 5. Uncapped Hardware Video/Screen Share & 510kbps Opus DSP Pipeline */
-export type VideoCodecHw = 'Av1Hw' | 'HevcHw' | 'Vp9Hw';
+export type VideoCodecHw = 'H264Hw' | 'Av1Hw' | 'HevcHw' | 'Vp9Hw';
+
+export type FixedStreamPresetId =
+  | '720p120'
+  | '1680x720p120'
+  | '1080p60'
+  | '2560x1080p60'
+  | '1440p30'
+  | '3440x1440p30';
+
+export interface FixedStreamPresetSpec {
+  readonly id: FixedStreamPresetId;
+  readonly label: string;
+  readonly sub: string;
+  readonly aspect: '16:9' | '21:9';
+  readonly w: number;
+  readonly h: number;
+  readonly fps: 30 | 60 | 120;
+  readonly targetBitrateKbps: number;
+  readonly maxBitrateKbps: number;
+}
 
 export type SystemAudioLoopbackMode =
   | 'Disabled'
@@ -516,7 +536,7 @@ export interface MlsExporterPreviewSet {
 }
 
 /* 8. Phase 8–10 (v0.5.0) — Profile, Preferences, Hardware Devices, Auto-Updater & Local Relay */
-export const APP_VERSION = '0.5.6';
+export const APP_VERSION = '0.5.7';
 export const GITHUB_REPO_SLUG = 'EreaderSparrow/AGORA98';
 export const GITHUB_LATEST_RELEASE_URL = 'https://github.com/EreaderSparrow/AGORA98/releases/latest';
 
@@ -605,6 +625,29 @@ export interface WebRtcPeerMediaMetrics {
   avgEncodeMs: number;
   qualityLimitationReason: string;
   sframeMediaEncrypted: boolean;
+  encoderImplementation?: string | null;
+  decoderImplementation?: string | null;
+  audioStereo?: boolean | null;
+}
+
+export type CallTelemetryCategory =
+  | 'call'
+  | 'stream'
+  | 'webrtc'
+  | 'audio'
+  | 'popout'
+  | 'social'
+  | 'resource'
+  | 'error';
+
+export interface CallTelemetryEvent {
+  seq: number;
+  tsMs: number;
+  tsIso: string;
+  sessionId: string;
+  category: CallTelemetryCategory;
+  event: string;
+  detail: Record<string, string | number | boolean | null | undefined>;
 }
 
 export interface WebRtcCallTelemetrySnapshot {
@@ -762,6 +805,7 @@ export interface RemoteMediaTrackEntry {
   kind: 'voice' | 'camera' | 'screen';
   stream: MediaStream;
   updatedAtMs: number;
+  callRoomId?: string | null;
 }
 
 // ─── Phase 10 (v0.5.0): Social Hub, Persistent Server Members, TURN & OS Pop-Outs ───

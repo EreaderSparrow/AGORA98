@@ -20,6 +20,7 @@ import {
   onCleanup,
   onMount,
 } from 'solid-js';
+import { logCallTelemetry } from '../bridge/callTelemetryLogger';
 import { shouldMirrorCameraStream } from '../bridge/deviceManager';
 import {
   type PopoutSyncSnapshot,
@@ -49,7 +50,6 @@ import { LivePreviewDeck } from './LivePreviewDeck';
 import { MediaStreamVideo } from './MediaStreamVideo';
 import { Nt98Icon } from './Nt98Icons';
 import { POPOUT_BUS_CHANNEL_NAME } from './stageLayoutHelper';
-import { Win98Tooltip } from './Win98Tooltip';
 import { WindowResizeGrips } from './WindowResizeGrips';
 import { createViewportReceiptObserver } from './viewportReceiptHelper';
 
@@ -284,6 +284,9 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     }
   };
 
+  const popoutMountedAtMs = Date.now();
+  const loggedDecodedFirstFrame = new Set<string>();
+
   onMount(() => {
     const trackCleanups = new Map<string, () => void>();
     let lastAppliedUiScale: number | null = null;
@@ -292,22 +295,51 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
 
     const watchStreamLifecycle = (tileId: string, stream: MediaStream) => {
       trackCleanups.get(tileId)?.();
+      let muteDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearMuteTimer = () => {
+        if (muteDebounceTimer !== null) {
+          globalThis.clearTimeout(muteDebounceTimer);
+          muteDebounceTimer = null;
+        }
+      };
       const checkAlive = () => {
         const tracks = stream.getVideoTracks?.() ?? [];
         if (tracks.length === 0 || tracks.every((t) => t.readyState === 'ended')) {
+          clearMuteTimer();
           trackCleanups.get(tileId)?.();
           trackCleanups.delete(tileId);
           removeStreamTile(tileId);
         }
       };
+      const onMute = () => {
+        clearMuteTimer();
+        muteDebounceTimer = globalThis.setTimeout(() => {
+          muteDebounceTimer = null;
+          const tracks = stream.getVideoTracks?.() ?? [];
+          if (tracks.length === 0 || tracks.every((t) => t.readyState === 'ended' || t.muted)) {
+            trackCleanups.get(tileId)?.();
+            trackCleanups.delete(tileId);
+            removeStreamTile(tileId);
+          }
+        }, 1800);
+        (muteDebounceTimer as unknown as { unref?: () => void })?.unref?.();
+      };
+      const onUnmute = () => {
+        clearMuteTimer();
+      };
       const videoTracks = stream.getVideoTracks?.() ?? [];
       for (const tr of videoTracks) {
         tr.addEventListener?.('ended', checkAlive);
+        tr.addEventListener?.('mute', onMute);
+        tr.addEventListener?.('unmute', onUnmute);
       }
       stream.addEventListener?.('removetrack', checkAlive);
       trackCleanups.set(tileId, () => {
+        clearMuteTimer();
         for (const tr of videoTracks) {
           tr.removeEventListener?.('ended', checkAlive);
+          tr.removeEventListener?.('mute', onMute);
+          tr.removeEventListener?.('unmute', onUnmute);
         }
         stream.removeEventListener?.('removetrack', checkAlive);
       });
@@ -363,7 +395,6 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
     sendChildAction = (type: string, payload?: unknown) => {
       conn.sendAction(type as never, payload);
     };
-    sendChildAction('request-sync', { kind: props.kind, targetId: props.targetId });
 
     // 0.85-threshold post-mount IntersectionObserver in detached Chat / Part 2 window for single-✓ read receipts
     if (hasChatFeed() && logScrollRef) {
@@ -757,6 +788,19 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
                     fit={fitMode()}
                     muted={true}
                     mirror={tileId === 'self:camera' && shouldMirrorCameraStream(stream())}
+                    onIntrinsicSize={(w, h) => {
+                      if (!loggedDecodedFirstFrame.has(tileId)) {
+                        loggedDecodedFirstFrame.add(tileId);
+                        logCallTelemetry('popout', 'popout_first_frame', {
+                          windowLabel,
+                          tileId,
+                          width: w,
+                          height: h,
+                          elapsedMs: Math.max(0, Date.now() - popoutMountedAtMs),
+                          stage: 'video_decoded',
+                        });
+                      }
+                    }}
                   />
                   <span class="nt98-popout-tile-tag">{friendlyPopoutTileTag(tileId)}</span>
                 </div>
@@ -1761,7 +1805,6 @@ export const PopoutShell: Component<PopoutShellProps> = (props) => {
           }}
         />
       </Show>
-      <Win98Tooltip />
     </main>
   );
 };

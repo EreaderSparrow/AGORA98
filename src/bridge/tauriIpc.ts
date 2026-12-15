@@ -1946,6 +1946,138 @@ export async function ipcStopNativeCaptureSession(sessionId: string): Promise<bo
   return false;
 }
 
+export async function ipcStopAllNativeCaptureSessions(): Promise<number> {
+  const androidBridge = getAndroidCaptureBridge();
+  if (androidBridge && typeof androidBridge.stopNativeScreenAudioCapture === 'function') {
+    try {
+      return androidBridge.stopNativeScreenAudioCapture() ? 1 : 0;
+    } catch {
+      return 0;
+    }
+  }
+  if (isTauriRuntime()) {
+    try {
+      return Number(await invoke<number>('stop_all_native_capture_sessions')) || 0;
+    } catch {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+export interface NativeTargetThumbnailResult {
+  targetId: string;
+  width: number;
+  height: number;
+  rgbaBase64?: string;
+  dataUrl?: string;
+}
+
+/**
+ * Captures a lightweight single-frame preview thumbnail for a native display/window target
+ * so the built-in NT98 source picker shows live visual cards without invoking Edge WebView2's OS picker.
+ */
+export async function ipcCaptureNativeTargetThumbnail(
+  targetId: string,
+  maxWidth = 320,
+  maxHeight = 180,
+): Promise<NativeTargetThumbnailResult | null> {
+  if (!isTauriRuntime()) return null;
+  const cleanId = String(targetId ?? '').trim();
+  if (!cleanId) return null;
+  try {
+    const raw = await invoke<unknown>('capture_native_target_thumbnail_bin', {
+      targetId: cleanId,
+      maxWidth: Math.max(64, Math.min(640, Math.round(maxWidth))),
+      maxHeight: Math.max(36, Math.min(360, Math.round(maxHeight))),
+    });
+    const bytes = toUint8View(raw);
+    if (!bytes || bytes.byteLength <= 16) return null;
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    // Magic: "NTTH" = 0x4854544E LE
+    if (dv.getUint32(0, true) !== 0x4854544e) return null;
+    const width = dv.getUint32(4, true);
+    const height = dv.getUint32(8, true);
+    const rgba = bytes.subarray(16);
+    if (width === 0 || height === 0 || rgba.byteLength < width * height * 4) return null;
+    let dataUrl: string | undefined;
+    if (typeof document !== 'undefined') {
+      const cv = document.createElement('canvas');
+      cv.width = width;
+      cv.height = height;
+      const ctx = cv.getContext('2d');
+      if (ctx) {
+        const img = ctx.createImageData(width, height);
+        img.data.set(rgba.subarray(0, width * height * 4));
+        ctx.putImageData(img, 0, 0);
+        dataUrl = cv.toDataURL('image/jpeg', 0.72);
+      }
+      cv.width = 0;
+      cv.height = 0;
+    }
+    return { targetId: cleanId, width, height, dataUrl };
+  } catch {
+    return null;
+  }
+}
+
+export interface CallTelemetryDiskResult {
+  ok: boolean;
+  path: string;
+  totalBytes: number;
+  lines?: string[];
+}
+
+export async function ipcAppendCallTelemetryLog(lines: string[]): Promise<CallTelemetryDiskResult> {
+  if (!isTauriRuntime() || !Array.isArray(lines) || lines.length === 0) {
+    return { ok: false, path: '', totalBytes: 0 };
+  }
+  try {
+    const res = await invoke<{ ok: boolean; path: string; total_bytes: number }>(
+      'append_call_telemetry_log',
+      { lines },
+    );
+    return {
+      ok: Boolean(res?.ok),
+      path: String(res?.path ?? ''),
+      totalBytes: Number(res?.total_bytes ?? 0) || 0,
+    };
+  } catch {
+    return { ok: false, path: '', totalBytes: 0 };
+  }
+}
+
+export async function ipcReadCallTelemetryLog(
+  maxLines = 500,
+): Promise<CallTelemetryDiskResult> {
+  if (!isTauriRuntime()) {
+    return { ok: false, path: '', totalBytes: 0, lines: [] };
+  }
+  try {
+    const res = await invoke<{ path: string; total_bytes: number; lines: string[] }>(
+      'read_call_telemetry_log',
+      { maxLines: Math.max(1, Math.min(5000, Math.round(maxLines))) },
+    );
+    return {
+      ok: true,
+      path: String(res?.path ?? ''),
+      totalBytes: Number(res?.total_bytes ?? 0) || 0,
+      lines: Array.isArray(res?.lines) ? res.lines : [],
+    };
+  } catch {
+    return { ok: false, path: '', totalBytes: 0, lines: [] };
+  }
+}
+
+export async function ipcClearCallTelemetryLog(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return Boolean(await invoke<boolean>('clear_call_telemetry_log'));
+  } catch {
+    return false;
+  }
+}
+
 export async function ipcGetHardwareEcoProfile(): Promise<HardwareEcoProfile> {
   const androidBridge = getAndroidCaptureBridge();
   if (androidBridge && typeof androidBridge.getHardwareEcoProfileJson === 'function') {

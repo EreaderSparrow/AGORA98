@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.5.6)'
+        description: 'Release tag (e.g. v0.5.7)'
         required: false
-        default: 'v0.5.6'
+        default: 'v0.5.7'
 
 permissions:
   contents: write
@@ -397,5 +397,5 @@ jobs:
           } > checksum-stage/COMBINED_RELEASE_NOTES.md
           gh release edit "${RELEASE_TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "AGORA98 (NT98) ${RELEASE_TAG} — Q1 Zero-Stall 1080p60–4K240 Hybrid Streaming, HDR10 Color Pipeline & Broadcast Studio" \
+            --title "AGORA98 (NT98) ${RELEASE_TAG} — Built-In Source Picker, 6 Fixed Locked Stream Presets, Music Audio, Zero-Stall Popout, Social Sync & Call Telemetry" \
             --notes-file checksum-stage/COMBINED_RELEASE_NOTES.md

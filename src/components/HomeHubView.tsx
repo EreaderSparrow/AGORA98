@@ -133,6 +133,9 @@ export const HomeHubView: Component = () => {
   const [friendBanner, setFriendBanner] = createSignal<{ kind: 'ok' | 'err'; text: string } | null>(
     null,
   );
+  const [dmFriendNotice, setDmFriendNotice] = createSignal<{ kind: 'ok' | 'err'; text: string } | null>(
+    null,
+  );
   const [copiedLinkToast, setCopiedLinkToast] = createSignal(false);
 
   const cfg = layoutConfig;
@@ -984,8 +987,47 @@ export const HomeHubView: Component = () => {
                                             />
                                             <button
                                               type="button"
+                                              class="win98-btn win98-btn-primary"
+                                              onClick={() => {
+                                                void addFriendByInviteOrHandle(
+                                                  friend.handle,
+                                                  friend.displayName,
+                                                ).then((res) => {
+                                                  if (res.ok) {
+                                                    const st =
+                                                      res.friend?.status ??
+                                                      getFriendshipStatus(friend.handle);
+                                                    setFriendBanner({
+                                                      kind: 'ok',
+                                                      text:
+                                                        st === 'accepted'
+                                                          ? `✓ Added @${friend.handle} — messaging and calls unlocked!`
+                                                          : `✓ Request Sent again to @${friend.handle}.`,
+                                                    });
+                                                  } else {
+                                                    setFriendBanner({
+                                                      kind: 'err',
+                                                      text:
+                                                        res.error ??
+                                                        `Could not resend friend request to @${friend.handle}.`,
+                                                    });
+                                                  }
+                                                });
+                                              }}
+                                              title={`Resend friend request to @${friend.handle}`}
+                                            >
+                                              <Nt98Icon name="rotate" /> <span>Resend</span>
+                                            </button>
+                                            <button
+                                              type="button"
                                               class="win98-btn win98-btn-danger"
-                                              onClick={() => removeFriend(friend.handle)}
+                                              onClick={() => {
+                                                void declineFriendRequest(friend.handle);
+                                                setFriendBanner({
+                                                  kind: 'ok',
+                                                  text: `Canceled friend request to @${friend.handle}.`,
+                                                });
+                                              }}
                                               title={`Cancel friend request to @${friend.handle}`}
                                             >
                                               <Nt98Icon name="x" /> <span>Cancel Request</span>
@@ -1174,9 +1216,21 @@ export const HomeHubView: Component = () => {
                                     member.displayName,
                                   ).then((res) => {
                                     if (res.ok) {
+                                      const st =
+                                        res.friend?.status ?? getFriendshipStatus(member.handle);
                                       setFriendBanner({
                                         kind: 'ok',
-                                        text: `Sent friend request to @${member.handle}. Messaging and calls unlock once accepted.`,
+                                        text:
+                                          st === 'accepted'
+                                            ? `✓ Added @${member.handle} — messaging and calls unlocked!`
+                                            : `✓ Request Sent to @${member.handle}. Messaging and calls unlock once accepted.`,
+                                      });
+                                    } else {
+                                      setFriendBanner({
+                                        kind: 'err',
+                                        text:
+                                          res.error ??
+                                          `Could not send friend request to @${member.handle}.`,
                                       });
                                     }
                                   });
@@ -1360,16 +1414,96 @@ export const HomeHubView: Component = () => {
                             <Nt98Icon name="x" /> <span>Decline</span>
                           </button>
                         </Show>
+                        <Show when={peerFriendship() === 'pending_outgoing'}>
+                          <button
+                            type="button"
+                            class="win98-btn win98-btn-primary"
+                            onClick={() => {
+                              setDmFriendNotice(null);
+                              void addFriendByInviteOrHandle(thread().peerHandle).then((res) => {
+                                if (res.ok) {
+                                  const st =
+                                    res.friend?.status ?? getFriendshipStatus(thread().peerHandle);
+                                  setDmFriendNotice({
+                                    kind: 'ok',
+                                    text:
+                                      st === 'accepted'
+                                        ? `✓ Added @${thread().peerHandle}!`
+                                        : `✓ Request Sent again to @${thread().peerHandle}.`,
+                                  });
+                                } else {
+                                  setDmFriendNotice({
+                                    kind: 'err',
+                                    text:
+                                      res.error ??
+                                      `Could not resend friend request to @${thread().peerHandle}.`,
+                                  });
+                                }
+                              });
+                            }}
+                          >
+                            <Nt98Icon name="rotate" /> <span>Resend</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="win98-btn win98-btn-danger"
+                            onClick={() => {
+                              setDmFriendNotice(null);
+                              void declineFriendRequest(thread().peerHandle);
+                            }}
+                          >
+                            <Nt98Icon name="x" /> <span>Cancel</span>
+                          </button>
+                        </Show>
                         <Show when={peerFriendship() === 'none'}>
                           <button
                             type="button"
                             class="win98-btn win98-btn-primary"
-                            onClick={() => void addFriendByInviteOrHandle(thread().peerHandle)}
+                            onClick={() => {
+                              setDmFriendNotice(null);
+                              void addFriendByInviteOrHandle(thread().peerHandle).then((res) => {
+                                if (res.ok) {
+                                  const st =
+                                    res.friend?.status ?? getFriendshipStatus(thread().peerHandle);
+                                  setDmFriendNotice({
+                                    kind: 'ok',
+                                    text:
+                                      st === 'accepted'
+                                        ? `✓ Added @${thread().peerHandle}!`
+                                        : `✓ Request Sent to @${thread().peerHandle}.`,
+                                  });
+                                } else {
+                                  setDmFriendNotice({
+                                    kind: 'err',
+                                    text:
+                                      res.error ??
+                                      `Could not send friend request to @${thread().peerHandle}.`,
+                                  });
+                                }
+                              });
+                            }}
                           >
                             <Nt98Icon name="user-plus" /> <span>+ Send Friend Request</span>
                           </button>
                         </Show>
                       </div>
+                      <Show when={dmFriendNotice()}>
+                        {(notice) => (
+                          <div
+                            role="status"
+                            style={{
+                              width: '100%',
+                              'font-size': '10px',
+                              color:
+                                notice().kind === 'err'
+                                  ? 'var(--nt98-status-danger, #ff7a7a)'
+                                  : 'var(--nt98-status-accent, #2bd968)',
+                            }}
+                          >
+                            {notice().text}
+                          </div>
+                        )}
+                      </Show>
                     </div>
                   </Show>
 

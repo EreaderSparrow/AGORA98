@@ -14,7 +14,6 @@ import {
   type Component,
   For,
   Show,
-  createEffect,
   createMemo,
   createSignal,
   onMount,
@@ -49,6 +48,7 @@ import {
   webrtcCallTelemetry,
 } from '../state/consoleStore';
 import type {
+  FixedStreamPresetSpec,
   StreamingColorGamut,
   StreamingContentHint,
   StreamingDegradationPolicy,
@@ -59,7 +59,7 @@ import type {
   SystemAudioLoopbackMode,
   VideoCodecHw,
 } from '../types/nt98';
-import { NT98_SCREEN_RES_PRESETS, Nt98Icon } from './Nt98Icons';
+import { NT98_SCREEN_RES_PRESETS, Nt98Icon, resolveFixedStreamPreset } from './Nt98Icons';
 
 type CaptureBackendChoice = 'auto' | 'native_daemon' | 'webview_display_media';
 
@@ -102,12 +102,11 @@ function probeHostDisplayColorCapabilities(): HostDisplayHdrProbe {
 
 const MOBILE_TOUCH_MIN = 'var(--nt98-mobile-touch-min, 48px)';
 const MOBILE_TOUCH_GAP = '8px';
-const QUICK_FPS_CHIPS = [30, 60, 120, 144, 240] as const;
 
 export const StreamingStudioPanel: Component = () => {
   const savedCapSel = getPreferredNativeCaptureSelection();
   const [captureBackend, setCaptureBackend] = createSignal<CaptureBackendChoice>(
-    savedCapSel.captureBackend ?? 'auto',
+    savedCapSel.captureBackend ?? 'native_daemon',
   );
   const [nativeTargetId, setNativeTargetId] = createSignal<string>(
     savedCapSel.nativeTargetId ?? '',
@@ -125,18 +124,18 @@ export const StreamingStudioPanel: Component = () => {
   >([]);
   const [loadingTargets, setLoadingTargets] = createSignal(false);
   const [customPresetName, setCustomPresetName] = createSignal('');
-  const [customWidthDraft, setCustomWidthDraft] = createSignal(String(screenShareConfig().width));
-  const [customHeightDraft, setCustomHeightDraft] = createSignal(String(screenShareConfig().height));
   const [displayProbe, setDisplayProbe] = createSignal<HostDisplayHdrProbe>(
     probeHostDisplayColorCapabilities(),
   );
   const [startingLive, setStartingLive] = createSignal(false);
 
-  createEffect(() => {
-    const sc = screenShareConfig();
-    setCustomWidthDraft(String(sc.width));
-    setCustomHeightDraft(String(sc.height));
-  });
+  const activeFixedPreset = createMemo<FixedStreamPresetSpec>(() =>
+    resolveFixedStreamPreset(
+      screenShareConfig().width,
+      screenShareConfig().height,
+      screenShareConfig().fps,
+    ),
+  );
 
   const refreshCaptureTargets = async () => {
     setLoadingTargets(true);
@@ -168,7 +167,12 @@ export const StreamingStudioPanel: Component = () => {
       audioTargetPid?: number | null;
     },
   ) => {
-    const nextCfg = updateScreenShareConfigDraft(patch);
+    // Always preserve current audio_loopback unless explicitly patched
+    const preservedAudio =
+      patch.audio_loopback !== undefined
+        ? patch.audio_loopback
+        : screenShareConfig().audio_loopback;
+    const nextCfg = updateScreenShareConfigDraft({ ...patch, audio_loopback: preservedAudio });
     const selectedTarget = nativeTargets().find((t) => t.id === (patch.nativeTargetId ?? nativeTargetId()));
     const inferredPid =
       patch.audioTargetPid !== undefined
@@ -178,6 +182,7 @@ export const StreamingStudioPanel: Component = () => {
           : null;
     void applyUncappedScreenShare({
       ...nextCfg,
+      audio_loopback: preservedAudio,
       captureBackend: patch.captureBackend ?? captureBackend(),
       nativeTargetId:
         (patch.captureBackend ?? captureBackend()) === 'webview_display_media'
@@ -187,16 +192,22 @@ export const StreamingStudioPanel: Component = () => {
     } as ReturnType<typeof screenShareConfig>);
   };
 
-  const handleApplyCustomGeometry = () => {
-    const w = Math.max(320, Math.min(7680, Math.round(Number(customWidthDraft()) || 1920)));
-    const h = Math.max(240, Math.min(4320, Math.round(Number(customHeightDraft()) || 1080)));
-    commitScreenPatch({ width: w, height: h });
+  const handleSelectFixedPreset = (preset: FixedStreamPresetSpec) => {
+    updateStreamingStudioPrefs({ degradationPolicy: 'maintain-resolution' });
+    commitScreenPatch({
+      width: preset.w,
+      height: preset.h,
+      fps: preset.fps,
+      uncapped_vrr: false,
+      target_bitrate_kbps: preset.targetBitrateKbps,
+      max_bitrate_kbps: preset.maxBitrateKbps,
+    });
   };
 
-  const handleToggleSystemAudio = () => {
-    const nextMode: SystemAudioLoopbackMode = systemAudioEnabled()
-      ? 'Disabled'
-      : detectDefaultHostAudioLoopbackMode();
+  const handleSetSystemAudio = (enabled: boolean) => {
+    const nextMode: SystemAudioLoopbackMode = enabled
+      ? detectDefaultHostAudioLoopbackMode()
+      : 'Disabled';
     commitScreenPatch({ audio_loopback: nextMode });
   };
 
@@ -547,169 +558,67 @@ export const StreamingStudioPanel: Component = () => {
       </div>
 
       {/* ==================================================================
-          3. GEOMETRY, CUSTOM RESOLUTION & FRAME RATE SLIDERS (15-240+ FPS)
+          3. EXACT 6 FIXED RESOLUTION & FRAME RATE PRESETS (LOCKED — NO DOWNGRADE)
          ================================================================== */}
       <div class="nt98-fieldset" style={sectionStyle}>
-        <div class="nt98-fieldset-title" style={{ color: 'var(--nt98-ui-text, #dedede)', margin: 0 }}>
-          Resolution Geometry, Frame Rate Slider &amp; VRR Sync
-        </div>
-
-        <div>
-          <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted)', 'margin-bottom': '5px' }}>
-            Standard &amp; Ultrawide Resolution Presets
-          </div>
-          <div class="nt98-chip-row" style={mobileChipRowStyle()}>
-            <For each={NT98_SCREEN_RES_PRESETS}>
-              {(preset) => {
-                const active = () =>
-                  screenShareConfig().width === preset.w &&
-                  screenShareConfig().height === preset.h;
-                return (
-                  <button
-                    type="button"
-                    class={`win98-btn ${active() ? 'win98-btn-green is-active' : ''}`}
-                    style={mobileChipBtnStyle()}
-                    onClick={() => {
-                      const pixels = preset.w * preset.h;
-                      const suggestedTarget =
-                        pixels >= 3840 * 2160
-                          ? Math.max(screenShareConfig().target_bitrate_kbps, 35_000)
-                          : pixels >= 2560 * 1440
-                            ? Math.max(screenShareConfig().target_bitrate_kbps, 22_000)
-                            : pixels >= 1920 * 1080
-                              ? Math.max(screenShareConfig().target_bitrate_kbps, 15_000)
-                              : screenShareConfig().target_bitrate_kbps;
-                      commitScreenPatch({
-                        width: preset.w,
-                        height: preset.h,
-                        target_bitrate_kbps: suggestedTarget,
-                        max_bitrate_kbps: Math.max(
-                          screenShareConfig().max_bitrate_kbps,
-                          Math.round(suggestedTarget * 1.6),
-                        ),
-                      });
-                    }}
-                  >
-                    {preset.label} ({preset.sub})
-                  </button>
-                );
-              }}
-            </For>
-          </div>
-        </div>
-
-        {/* Custom WxH Inputs */}
         <div
           style={{
             display: 'flex',
-            'flex-direction': isMobileViewport() ? 'column' : 'row',
-            'align-items': isMobileViewport() ? 'stretch' : 'center',
-            gap: MOBILE_TOUCH_GAP,
+            'align-items': 'center',
+            'justify-content': 'space-between',
+            gap: '8px',
             'flex-wrap': 'wrap',
           }}
         >
-          <span style={{ 'font-size': '12px', color: 'var(--nt98-ui-muted)' }}>
-            Custom Geometry (320×240 – 7680×4320):
-          </span>
-          <div style={{ display: 'flex', 'align-items': 'center', gap: '6px' }}>
-            <input
-              type="number"
-              aria-label="Custom Stream Width"
-              class="nt98-input"
-              style={{
-                width: '92px',
-                'min-height': isMobileViewport() ? MOBILE_TOUCH_MIN : undefined,
-                'font-size': isMobileViewport() ? '14px' : '0.78rem',
-                padding: '4px 6px',
-              }}
-              min={320}
-              max={7680}
-              step={2}
-              value={customWidthDraft()}
-              onInput={(e) => setCustomWidthDraft(e.currentTarget.value)}
-            />
-            <span style={{ color: 'var(--nt98-ui-muted)' }}>×</span>
-            <input
-              type="number"
-              aria-label="Custom Stream Height"
-              class="nt98-input"
-              style={{
-                width: '92px',
-                'min-height': isMobileViewport() ? MOBILE_TOUCH_MIN : undefined,
-                'font-size': isMobileViewport() ? '14px' : '0.78rem',
-                padding: '4px 6px',
-              }}
-              min={240}
-              max={4320}
-              step={2}
-              value={customHeightDraft()}
-              onInput={(e) => setCustomHeightDraft(e.currentTarget.value)}
-            />
-            <button
-              type="button"
-              class="win98-btn"
-              style={mobileChipBtnStyle()}
-              onClick={handleApplyCustomGeometry}
-            >
-              Apply W×H
-            </button>
+          <div class="nt98-fieldset-title" style={{ color: 'var(--nt98-ui-text, #dedede)', margin: 0 }}>
+            Fixed Resolution &amp; Frame Rate Presets (16:9 &amp; 21:9 Ultrawide)
           </div>
+          <span class="nt98-badge nt98-badge-green">FIXED LOCK — NO DOWNGRADE</span>
         </div>
 
-        {/* Frame Rate Quick Chips + Fine Slider + VRR */}
-        <div class="nt98-chip-row" style={mobileChipRowStyle()}>
-          <For each={QUICK_FPS_CHIPS}>
-            {(fps) => (
-              <button
-                type="button"
-                class={`win98-btn ${!screenShareConfig().uncapped_vrr && screenShareConfig().fps === fps ? 'win98-btn-green is-active' : ''}`}
-                style={mobileChipBtnStyle()}
-                onClick={() => commitScreenPatch({ fps, uncapped_vrr: false })}
-              >
-                {fps} FPS
-              </button>
-            )}
+        <div style={{ 'font-size': '11px', color: 'var(--nt98-ui-muted)' }}>
+          Each preset locks BOTH exact pixel resolution and frame rate (no silent 4K/VRR downgrade
+          or dynamic downscaling).
+        </div>
+
+        <div
+          style={{
+            display: 'grid',
+            'grid-template-columns': isMobileViewport() ? '1fr' : 'repeat(3, minmax(0, 1fr))',
+            gap: isMobileViewport() ? MOBILE_TOUCH_GAP : '6px',
+          }}
+        >
+          <For each={NT98_SCREEN_RES_PRESETS}>
+            {(preset) => {
+              const active = () => activeFixedPreset().id === preset.id;
+              const freqLabel = preset.fps >= 60 ? `${preset.fps}Hz` : `${preset.fps}fps`;
+              return (
+                <button
+                  type="button"
+                  data-testid={`nt98-studio-preset-${preset.id}`}
+                  aria-pressed={active()}
+                  class={`win98-btn ${active() ? 'win98-btn-green is-active' : ''}`}
+                  style={{
+                    display: 'flex',
+                    'flex-direction': 'column',
+                    'align-items': 'flex-start',
+                    gap: '2px',
+                    padding: isMobileViewport() ? '10px' : '7px 9px',
+                    'min-height': isMobileViewport() ? MOBILE_TOUCH_MIN : undefined,
+                    'text-align': 'left',
+                  }}
+                  onClick={() => handleSelectFixedPreset(preset)}
+                >
+                  <strong style={{ 'font-size': isMobileViewport() ? '13px' : '12px' }}>
+                    {`${preset.w}×${preset.h} · ${freqLabel}`}
+                  </strong>
+                  <span style={{ 'font-size': '10px', color: 'var(--nt98-ui-muted)' }}>
+                    {`${preset.aspect} · Target ${(preset.targetBitrateKbps / 1000).toFixed(1)} Mbps (Peak ${(preset.maxBitrateKbps / 1000).toFixed(0)} Mbps)`}
+                  </span>
+                </button>
+              );
+            }}
           </For>
-          <button
-            type="button"
-            aria-pressed={screenShareConfig().uncapped_vrr}
-            class={`win98-btn ${screenShareConfig().uncapped_vrr ? 'win98-btn-amber is-active' : ''}`}
-            style={mobileChipBtnStyle()}
-            onClick={() =>
-              commitScreenPatch({
-                uncapped_vrr: !screenShareConfig().uncapped_vrr,
-                fps: !screenShareConfig().uncapped_vrr
-                  ? Math.max(screenShareConfig().fps, 120)
-                  : screenShareConfig().fps,
-              })
-            }
-          >
-            Uncapped VRR Sync: {screenShareConfig().uncapped_vrr ? 'ON (120–240Hz+)' : 'OFF'}
-          </button>
-        </div>
-
-        <div class="nt98-slider-row" style={mobileSliderRowStyle()}>
-          <span style={{ color: 'var(--nt98-ui-text)' }}>Fine Frame Rate Target:</span>
-          <input
-            type="range"
-            aria-label="Fine Frame Rate Slider"
-            data-testid="nt98-studio-fps-slider"
-            class="nt98-range"
-            style={mobileRangeStyle()}
-            min={15}
-            max={240}
-            step={5}
-            value={Math.min(240, screenShareConfig().fps)}
-            onInput={(e) =>
-              commitScreenPatch({
-                fps: Number(e.currentTarget.value),
-                uncapped_vrr: false,
-              })
-            }
-          />
-          <strong style={{ 'text-align': 'right', color: 'var(--nt98-status-accent)' }}>
-            {screenShareConfig().fps} FPS
-          </strong>
         </div>
       </div>
 
@@ -1097,14 +1006,14 @@ export const StreamingStudioPanel: Component = () => {
             <div class="nt98-chip-row" style={mobileChipRowStyle()}>
               {(
                 [
-                  { id: 'maintain-framerate', label: 'Lock 60+ FPS' },
-                  { id: 'maintain-resolution', label: 'Lock Pixel Sharpness' },
+                  { id: 'maintain-resolution', label: 'Lock Fixed Resolution (Default)' },
+                  { id: 'maintain-framerate', label: 'Lock FPS' },
                   { id: 'balanced', label: 'Balanced' },
                 ] as ReadonlyArray<{ id: StreamingDegradationPolicy; label: string }>
               ).map((dp) => (
                 <button
                   type="button"
-                  class={`win98-btn ${streamingStudioPrefs().degradationPolicy === dp.id ? 'win98-btn-green is-active' : ''}`}
+                  class={`win98-btn ${(streamingStudioPrefs().degradationPolicy ?? 'maintain-resolution') === dp.id ? 'win98-btn-green is-active' : ''}`}
                   style={mobileChipBtnStyle()}
                   onClick={() => updateStreamingStudioPrefs({ degradationPolicy: dp.id })}
                 >
@@ -1269,6 +1178,11 @@ export const StreamingStudioPanel: Component = () => {
         <div class="nt98-chip-row" style={mobileChipRowStyle()}>
           {(
             [
+              {
+                id: 'H264Hw',
+                label: 'H.264 GPU HW (Recommended)',
+                tip: 'Universal zero-latency GPU hardware encode/decode across VideoToolbox, NVENC, AMF, QuickSync, VAAPI, and MediaCodec.',
+              },
               {
                 id: 'Av1Hw',
                 label: 'AV1 (Hardware)',
@@ -1604,10 +1518,20 @@ export const StreamingStudioPanel: Component = () => {
             class={`win98-btn ${systemAudioEnabled() ? 'win98-btn-green is-active' : ''}`}
             aria-pressed={systemAudioEnabled()}
             style={mobileChipBtnStyle()}
-            onClick={handleToggleSystemAudio}
+            onClick={() => handleSetSystemAudio(true)}
           >
-            <Nt98Icon name={systemAudioEnabled() ? 'speaker' : 'speaker-off'} />
-            <span>Share System/Game Audio: {systemAudioEnabled() ? 'ON' : 'OFF'}</span>
+            <Nt98Icon name="speaker" />
+            <span>Share Audio (Stereo Music 320k)</span>
+          </button>
+          <button
+            type="button"
+            class={`win98-btn ${!systemAudioEnabled() ? 'win98-btn-primary is-active' : ''}`}
+            aria-pressed={!systemAudioEnabled()}
+            style={mobileChipBtnStyle()}
+            onClick={() => handleSetSystemAudio(false)}
+          >
+            <Nt98Icon name="speaker-off" />
+            <span>No Audio (Video Only)</span>
           </button>
 
           <For each={[5, 10, 20] as const}>

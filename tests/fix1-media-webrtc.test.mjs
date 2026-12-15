@@ -718,7 +718,7 @@ describe('Fix #1 — Per-Peer 0..200% Volume, Push-to-Talk (200ms Hold) & Retro 
     }
   });
 
-  test('A9 & C4: ScreenShareEngine.start is idempotent on re-entry and mounts/removes a 1x1 offscreen counter <video>', async () => {
+  test('A9 & C4: ScreenShareEngine.start is idempotent on re-entry and mounts 0 redundant offscreen counter <video> decoders', async () => {
     const prevDoc = globalThis.document;
     const prevNav = globalThis.navigator;
     const appended = [];
@@ -747,8 +747,12 @@ describe('Fix #1 — Per-Peer 0..200% Volume, Push-to-Talk (200ms Hold) & Retro 
             setAttribute(k, v) {
               this.attrs[k] = v;
             },
+            removeAttribute(k) {
+              delete this.attrs[k];
+            },
             play: async () => {},
             pause() {},
+            load() {},
             remove() {
               const i = appended.indexOf(this);
               if (i >= 0) appended.splice(i, 1);
@@ -779,20 +783,18 @@ describe('Fix #1 — Per-Peer 0..200% Volume, Push-to-Talk (200ms Hold) & Retro 
     );
 
     try {
-      await engine.start({ width: 1920, height: 1080, fps: 60, targetBitrateKbps: 10000 });
-      assert.equal(appended.length, 1, '1x1 offscreen counter video mounted into document.body');
-      assert.equal(appended[0].style.width, '1px');
-      assert.equal(appended[0].style.height, '1px');
+      await engine.start({ width: 1920, height: 1080, fps: 60, targetBitrateKbps: 6000 });
+      assert.equal(appended.length, 0, 'zero redundant offscreen <video> decoders mounted (RAM diet)');
 
-      // Re-entrant start() MUST stop the first display track & replace the offscreen video without leaking
-      await engine.start({ width: 2560, height: 1440, fps: 120, targetBitrateKbps: 20000 });
+      // Re-entrant start() MUST stop the first display track cleanly without leaking
+      await engine.start({ width: 2560, height: 1440, fps: 30, targetBitrateKbps: 6500 });
       assert.equal(tracks[0].readyState, 'ended', 'first screen track stopped on re-entrant start()');
       assert.equal(tracks[1].readyState, 'live');
-      assert.equal(appended.length, 1, 'no leaked offscreen counter video elements');
+      assert.equal(appended.length, 0, 'no leaked offscreen counter video elements');
 
       engine.stop();
       assert.equal(tracks[1].readyState, 'ended');
-      assert.equal(appended.length, 0, 'offscreen counter video removed from DOM on stop()');
+      assert.equal(appended.length, 0, 'zero DOM video elements remain after stop()');
     } finally {
       engine.stop();
       if (prevDoc === undefined) delete globalThis.document;

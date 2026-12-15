@@ -80,6 +80,26 @@ pub struct P2pDownloadFinishDto {
     pub aborted: bool,
 }
 
+/// Summary returned by `append_call_telemetry_log`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CallTelemetryLogWriteDto {
+    pub ok: bool,
+    pub path: String,
+    pub appended_lines: usize,
+    pub bytes_written: u64,
+    pub total_bytes: u64,
+    pub rotated: bool,
+}
+
+/// Tail snapshot returned by `read_call_telemetry_log`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CallTelemetryLogReadDto {
+    pub path: String,
+    pub lines: Vec<String>,
+    pub total_bytes: u64,
+    pub truncated: bool,
+}
+
 pub mod direct {
     use std::collections::HashMap;
     #[cfg(not(target_os = "android"))]
@@ -97,8 +117,9 @@ pub mod direct {
     use zeroize::Zeroize;
 
     use super::{
-        AppUpdateCheckResult, LocalRelaySetupStatus, P2pDownloadChunkResultDto,
-        P2pDownloadFinishDto, P2pDownloadTargetDto, UpdateInstallResult,
+        AppUpdateCheckResult, CallTelemetryLogReadDto, CallTelemetryLogWriteDto,
+        LocalRelaySetupStatus, P2pDownloadChunkResultDto, P2pDownloadFinishDto,
+        P2pDownloadTargetDto, UpdateInstallResult,
     };
     use crate::crypto::keystore::{MasterSecret, SealedPage};
     use crate::crypto::mls_engine::{MIN_VIEWPORT_INTERSECTION_BP, ViewportRenderReceipt};
@@ -850,10 +871,12 @@ pub mod direct {
         Ok(snapshot)
     }
 
-    /// 9. Stops active hardware screen share capture and returns updated idle media telemetry.
+    /// 9. Stops active hardware screen share capture and all native capture sessions,
+    /// returning updated idle media telemetry.
     pub fn stop_uncapped_screenshare(
         state: &Nt98AppState,
     ) -> Nt98Result<MediaTelemetrySnapshot> {
+        let _ = state.stop_all_native_capture_sessions();
         state.media.stop_uncapped_share()?;
         Ok(state.media.telemetry())
     }
@@ -905,6 +928,23 @@ pub mod direct {
         session_id: String,
     ) -> Result<bool, String> {
         state.native_capture.stop_session(&session_id)
+    }
+
+    /// 9e-all. Stops all active native OS capture sessions and returns the count stopped.
+    pub fn stop_all_native_capture_sessions(state: &Nt98AppState) -> Result<u32, String> {
+        Ok(state.stop_all_native_capture_sessions() as u32)
+    }
+
+    /// 9e-thumb. Captures a single downscaled RGBA thumbnail (`<= 320x180`) with a 16-byte `"NTTH"` header.
+    pub fn capture_native_target_thumbnail_bin(
+        state: &Nt98AppState,
+        target_id: String,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<Vec<u8>, String> {
+        state
+            .native_capture
+            .capture_target_thumbnail_binary(&target_id, max_width, max_height)
     }
 
     /// 9f. Queries physical OS RAM and logical cores for 2010 8 GB-RAM Eco Mode profiling.
@@ -2203,6 +2243,181 @@ pub mod direct {
         write_vault_bytes_atomic(vault_dir, &sealed_bytes)?;
         Ok(true)
     }
+
+    const CALL_TELEMETRY_LOG_FILENAME: &str = "nt98-call-telemetry.jsonl";
+    const CALL_TELEMETRY_LOG_PREV_FILENAME: &str = "nt98-call-telemetry.prev.jsonl";
+    pub const CALL_TELEMETRY_LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+    const CALL_TELEMETRY_MAX_LINE_BYTES: usize = 64 * 1024;
+
+    static CALL_TELEMETRY_LOG_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn append_call_telemetry_log_in_dir_with_limit(
+        logs_dir: &Path,
+        lines: &[String],
+        rotate_bytes: u64,
+    ) -> Result<CallTelemetryLogWriteDto, String> {
+        let _guard = CALL_TELEMETRY_LOG_LOCK
+            .lock()
+            .map_err(|_| "Call telemetry log lock poisoned".to_string())?;
+
+        std::fs::create_dir_all(logs_dir)
+            .map_err(|e| format!("Failed creating telemetry logs dir: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(logs_dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let active_path = logs_dir.join(CALL_TELEMETRY_LOG_FILENAME);
+        let prev_path = logs_dir.join(CALL_TELEMETRY_LOG_PREV_FILENAME);
+
+        let mut payload = Vec::new();
+        let mut appended_lines = 0usize;
+        for raw in lines {
+            let clean = raw.replace(['\r', '\n'], " ");
+            let trimmed = clean.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let capped = if trimmed.len() > CALL_TELEMETRY_MAX_LINE_BYTES {
+                let mut end = CALL_TELEMETRY_MAX_LINE_BYTES;
+                while end > 0 && !trimmed.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &trimmed[..end]
+            } else {
+                trimmed
+            };
+            payload.extend_from_slice(capped.as_bytes());
+            payload.push(b'\n');
+            appended_lines += 1;
+        }
+
+        let current_size = std::fs::metadata(&active_path).map(|m| m.len()).unwrap_or(0);
+        let mut rotated = false;
+        if current_size > 0 && current_size.saturating_add(payload.len() as u64) > rotate_bytes {
+            #[cfg(target_os = "windows")]
+            if prev_path.exists() {
+                let _ = std::fs::remove_file(&prev_path);
+            }
+            let _ = std::fs::rename(&active_path, &prev_path);
+            rotated = true;
+        }
+
+        let bytes_written = payload.len() as u64;
+        if !payload.is_empty() {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts
+                .open(&active_path)
+                .map_err(|e| format!("Failed opening call telemetry log: {e}"))?;
+            f.write_all(&payload)
+                .map_err(|e| format!("Failed writing call telemetry log: {e}"))?;
+            f.flush()
+                .map_err(|e| format!("Failed flushing call telemetry log: {e}"))?;
+        }
+
+        let active_len = std::fs::metadata(&active_path).map(|m| m.len()).unwrap_or(0);
+        let prev_len = std::fs::metadata(&prev_path).map(|m| m.len()).unwrap_or(0);
+
+        Ok(CallTelemetryLogWriteDto {
+            ok: true,
+            path: active_path.display().to_string(),
+            appended_lines,
+            bytes_written,
+            total_bytes: active_len.saturating_add(prev_len),
+            rotated,
+        })
+    }
+
+    pub fn append_call_telemetry_log_in_dir(
+        logs_dir: &Path,
+        lines: &[String],
+    ) -> Result<CallTelemetryLogWriteDto, String> {
+        append_call_telemetry_log_in_dir_with_limit(logs_dir, lines, CALL_TELEMETRY_LOG_ROTATE_BYTES)
+    }
+
+    pub fn read_call_telemetry_log_in_dir(
+        logs_dir: &Path,
+        max_lines: Option<u32>,
+    ) -> Result<CallTelemetryLogReadDto, String> {
+        let _guard = CALL_TELEMETRY_LOG_LOCK
+            .lock()
+            .map_err(|_| "Call telemetry log lock poisoned".to_string())?;
+
+        let limit = max_lines.unwrap_or(500).clamp(1, 10_000) as usize;
+        let active_path = logs_dir.join(CALL_TELEMETRY_LOG_FILENAME);
+        let prev_path = logs_dir.join(CALL_TELEMETRY_LOG_PREV_FILENAME);
+
+        let active_len = std::fs::metadata(&active_path).map(|m| m.len()).unwrap_or(0);
+        let prev_len = std::fs::metadata(&prev_path).map(|m| m.len()).unwrap_or(0);
+        let total_bytes = active_len.saturating_add(prev_len);
+
+        let mut all_lines: Vec<String> = Vec::new();
+        if active_path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&active_path) {
+                for l in raw.lines() {
+                    if !l.trim().is_empty() {
+                        all_lines.push(l.to_string());
+                    }
+                }
+            }
+        }
+
+        // If current active file has fewer lines than requested, prepend tail of rotated `.prev.jsonl`.
+        let mut truncated = false;
+        if all_lines.len() < limit && prev_path.is_file() {
+            if let Ok(raw_prev) = std::fs::read_to_string(&prev_path) {
+                let prev_lines: Vec<String> = raw_prev
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let need = limit - all_lines.len();
+                if prev_lines.len() > need {
+                    truncated = true;
+                }
+                let start = prev_lines.len().saturating_sub(need);
+                let mut combined = Vec::with_capacity(limit);
+                combined.extend_from_slice(&prev_lines[start..]);
+                combined.extend(all_lines);
+                all_lines = combined;
+            }
+        } else if all_lines.len() > limit {
+            truncated = true;
+            let start = all_lines.len() - limit;
+            all_lines = all_lines.split_off(start);
+        }
+
+        Ok(CallTelemetryLogReadDto {
+            path: active_path.display().to_string(),
+            lines: all_lines,
+            total_bytes,
+            truncated,
+        })
+    }
+
+    pub fn clear_call_telemetry_log_in_dir(logs_dir: &Path) -> Result<bool, String> {
+        let _guard = CALL_TELEMETRY_LOG_LOCK
+            .lock()
+            .map_err(|_| "Call telemetry log lock poisoned".to_string())?;
+
+        let active_path = logs_dir.join(CALL_TELEMETRY_LOG_FILENAME);
+        let prev_path = logs_dir.join(CALL_TELEMETRY_LOG_PREV_FILENAME);
+
+        for p in [&active_path, &prev_path] {
+            if p.exists() {
+                std::fs::remove_file(p)
+                    .map_err(|e| format!("Failed removing {}: {e}", p.display()))?;
+            }
+        }
+        Ok(true)
+    }
 }
 
 #[cfg(not(feature = "tauri-shell"))]
@@ -2213,8 +2428,9 @@ pub mod tauri_adapters {
     use tauri::{AppHandle, Emitter, Manager, State};
 
     use super::{
-        direct, AppUpdateCheckResult, LocalRelaySetupStatus, P2pDownloadChunkResultDto,
-        P2pDownloadFinishDto, P2pDownloadTargetDto, UpdateInstallResult,
+        direct, AppUpdateCheckResult, CallTelemetryLogReadDto, CallTelemetryLogWriteDto,
+        LocalRelaySetupStatus, P2pDownloadChunkResultDto, P2pDownloadFinishDto,
+        P2pDownloadTargetDto, UpdateInstallResult,
     };
     use crate::crypto::mls_engine::ViewportRenderReceipt;
     use crate::error::Nt98Result;
@@ -2337,12 +2553,17 @@ pub mod tauri_adapters {
     }
 
     #[tauri::command]
-    pub fn stop_uncapped_screenshare(
+    pub async fn stop_uncapped_screenshare(
         window: tauri::WebviewWindow,
-        state: State<'_, Nt98AppState>,
+        app_handle: AppHandle,
     ) -> Nt98Result<MediaTelemetrySnapshot> {
         ensure_main_window(&window)?;
-        direct::stop_uncapped_screenshare(&state)
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app_handle.state::<Nt98AppState>();
+            direct::stop_uncapped_screenshare(&state)
+        })
+        .await
+        .map_err(|e| crate::error::Nt98Error::Io(format!("Stop screenshare task panicked: {e}")))?
     }
 
     #[tauri::command]
@@ -2396,9 +2617,9 @@ pub mod tauri_adapters {
     }
 
     #[tauri::command]
-    pub fn poll_native_capture_frame_bin(
+    pub async fn poll_native_capture_frame_bin(
         window: tauri::WebviewWindow,
-        state: State<'_, Nt98AppState>,
+        app_handle: AppHandle,
         session_id: String,
         last_frame_seq: u64,
     ) -> Result<tauri::ipc::Response, String> {
@@ -2406,21 +2627,31 @@ pub mod tauri_adapters {
         ensure_main_window(&window).map_err(|e| e.to_string())?;
         #[cfg(target_os = "android")]
         let _ = &window;
-        let bytes = direct::poll_native_capture_frame_bin(&state, session_id, last_frame_seq)?;
+        let bytes = tauri::async_runtime::spawn_blocking(move || {
+            let state = app_handle.state::<Nt98AppState>();
+            direct::poll_native_capture_frame_bin(&state, session_id, last_frame_seq)
+        })
+        .await
+        .map_err(|e| format!("Native capture frame bin task panicked: {e}"))??;
         Ok(tauri::ipc::Response::new(bytes))
     }
 
     #[tauri::command]
-    pub fn poll_native_audio_packet_bin(
+    pub async fn poll_native_audio_packet_bin(
         window: tauri::WebviewWindow,
-        state: State<'_, Nt98AppState>,
+        app_handle: AppHandle,
         session_id: String,
     ) -> Result<tauri::ipc::Response, String> {
         #[cfg(not(target_os = "android"))]
         ensure_main_window(&window).map_err(|e| e.to_string())?;
         #[cfg(target_os = "android")]
         let _ = &window;
-        let bytes = direct::poll_native_audio_packet_bin(&state, session_id)?;
+        let bytes = tauri::async_runtime::spawn_blocking(move || {
+            let state = app_handle.state::<Nt98AppState>();
+            direct::poll_native_audio_packet_bin(&state, session_id)
+        })
+        .await
+        .map_err(|e| format!("Native capture audio bin task panicked: {e}"))??;
         Ok(tauri::ipc::Response::new(bytes))
     }
 
@@ -2440,6 +2671,44 @@ pub mod tauri_adapters {
         })
         .await
         .map_err(|e| format!("Native capture stop task panicked: {e}"))?
+    }
+
+    #[tauri::command]
+    pub async fn stop_all_native_capture_sessions(
+        window: tauri::WebviewWindow,
+        app_handle: AppHandle,
+    ) -> Result<u32, String> {
+        #[cfg(not(target_os = "android"))]
+        ensure_main_window(&window).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "android")]
+        let _ = &window;
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app_handle.state::<Nt98AppState>();
+            direct::stop_all_native_capture_sessions(&state)
+        })
+        .await
+        .map_err(|e| format!("Native capture stop-all task panicked: {e}"))?
+    }
+
+    #[tauri::command]
+    pub async fn capture_native_target_thumbnail_bin(
+        window: tauri::WebviewWindow,
+        app_handle: AppHandle,
+        target_id: String,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<tauri::ipc::Response, String> {
+        #[cfg(not(target_os = "android"))]
+        ensure_main_window(&window).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "android")]
+        let _ = &window;
+        let bytes = tauri::async_runtime::spawn_blocking(move || {
+            let state = app_handle.state::<Nt98AppState>();
+            direct::capture_native_target_thumbnail_bin(&state, target_id, max_width, max_height)
+        })
+        .await
+        .map_err(|e| format!("Native thumbnail capture task panicked: {e}"))??;
+        Ok(tauri::ipc::Response::new(bytes))
     }
 
     #[tauri::command]
@@ -2701,6 +2970,51 @@ pub mod tauri_adapters {
             let _ = (app_handle, window_label, ignore, always_on_top);
             Ok(false)
         }
+    }
+
+    #[tauri::command]
+    pub async fn append_call_telemetry_log(
+        app: AppHandle,
+        lines: Vec<String>,
+    ) -> Result<CallTelemetryLogWriteDto, String> {
+        tauri::async_runtime::spawn_blocking(move || {
+            let app_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("app_data_dir unavailable: {e}"))?;
+            direct::append_call_telemetry_log_in_dir(&app_dir.join("logs"), &lines)
+        })
+        .await
+        .map_err(|e| format!("Append call telemetry log task panicked: {e}"))?
+    }
+
+    #[tauri::command]
+    pub async fn read_call_telemetry_log(
+        app: AppHandle,
+        max_lines: Option<u32>,
+    ) -> Result<CallTelemetryLogReadDto, String> {
+        tauri::async_runtime::spawn_blocking(move || {
+            let app_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("app_data_dir unavailable: {e}"))?;
+            direct::read_call_telemetry_log_in_dir(&app_dir.join("logs"), max_lines)
+        })
+        .await
+        .map_err(|e| format!("Read call telemetry log task panicked: {e}"))?
+    }
+
+    #[tauri::command]
+    pub async fn clear_call_telemetry_log(app: AppHandle) -> Result<bool, String> {
+        tauri::async_runtime::spawn_blocking(move || {
+            let app_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("app_data_dir unavailable: {e}"))?;
+            direct::clear_call_telemetry_log_in_dir(&app_dir.join("logs"))
+        })
+        .await
+        .map_err(|e| format!("Clear call telemetry log task panicked: {e}"))?
     }
 }
 
@@ -3038,6 +3352,7 @@ mod tests {
 
         // Stopping an unknown session returns Ok(false) cleanly.
         assert!(!stop_native_capture_session(&st, "nonexistent-session".to_string()).unwrap());
+        assert_eq!(stop_all_native_capture_sessions(&st).unwrap(), 0);
 
         // Polling an unknown session reports stopped cleanly.
         let pkt = poll_native_capture_packet(&st, "nonexistent-session".to_string(), 7).unwrap();
@@ -3049,5 +3364,63 @@ mod tests {
         assert!(pj.get("skippedStaticFrames").is_some());
         assert!(pj.get("captureCpuUs").is_some());
         assert!(pj.get("audioFrames").is_some());
+    }
+
+    #[test]
+    fn call_telemetry_log_append_rotate_read_and_clear() {
+        let logs_dir = std::env::temp_dir().join(format!(
+            "nt98-telemetry-log-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&logs_dir);
+
+        // Empty read returns 0 lines cleanly.
+        let empty = read_call_telemetry_log_in_dir(&logs_dir, Some(10)).unwrap();
+        assert!(empty.lines.is_empty());
+        assert_eq!(empty.total_bytes, 0);
+
+        // Append initial lines and verify snake_case JSON contract (`ok`, `path`, `total_bytes`).
+        let batch1: Vec<String> = (1..=6)
+            .map(|i| format!(r#"{{"seq":{i},"event":"rtc_tick","bitrateKbps":12000}}"#))
+            .collect();
+        let w1 = append_call_telemetry_log_in_dir_with_limit(&logs_dir, &batch1, 256).unwrap();
+        assert!(w1.ok);
+        assert_eq!(w1.appended_lines, 6);
+        assert!(!w1.rotated);
+        let w1_json = serde_json::to_value(&w1).unwrap();
+        assert_eq!(w1_json.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert!(w1_json.get("total_bytes").is_some());
+        assert!(w1_json.get("path").is_some());
+
+        // Second batch exceeds 256-byte rotate limit -> rotates active file to `.prev.jsonl`.
+        let batch2: Vec<String> = (7..=10)
+            .map(|i| format!(r#"{{"seq":{i},"event":"rtc_tick","bitrateKbps":14000}}"#))
+            .collect();
+        let w2 = append_call_telemetry_log_in_dir_with_limit(&logs_dir, &batch2, 256).unwrap();
+        assert!(w2.ok && w2.rotated);
+        assert!(logs_dir.join("nt98-call-telemetry.prev.jsonl").is_file());
+        assert!(logs_dir.join("nt98-call-telemetry.jsonl").is_file());
+
+        // Tail read spanning active + rotated `.prev.jsonl` preserves exact chronological order.
+        let read6 = read_call_telemetry_log_in_dir(&logs_dir, Some(6)).unwrap();
+        assert_eq!(read6.lines.len(), 6);
+        assert!(read6.lines[0].contains(r#""seq":5"#));
+        assert!(read6.lines[5].contains(r#""seq":10"#));
+        assert!(read6.truncated);
+        let r_json = serde_json::to_value(&read6).unwrap();
+        assert!(r_json.get("total_bytes").is_some());
+        assert!(r_json.get("lines").is_some());
+
+        // Clear removes both active and rotated log files.
+        assert!(clear_call_telemetry_log_in_dir(&logs_dir).unwrap());
+        let after_clear = read_call_telemetry_log_in_dir(&logs_dir, Some(50)).unwrap();
+        assert!(after_clear.lines.is_empty());
+        assert_eq!(after_clear.total_bytes, 0);
+
+        let _ = std::fs::remove_dir_all(&logs_dir);
     }
 }

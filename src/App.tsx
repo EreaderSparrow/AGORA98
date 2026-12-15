@@ -13,74 +13,18 @@ import {
 } from 'solid-js';
 import { parsePopoutQuery } from './bridge/popoutWindowManager';
 import { isMacOsPlatform, isTauriRuntime } from './bridge/tauriIpc';
-import { ConsoleViewport, RightDockPanel } from './components/ConsoleViewport';
-import { GuildRail } from './components/GuildRail';
-import { HomeHubView } from './components/HomeHubView';
-import { IncomingCallBanner } from './components/IncomingCallBanner';
-import {
-  LiveVoiceScreenDeck,
-  mediaStageHasContent,
-  mediaStageHasVideo,
-} from './components/LiveVoiceScreenDeck';
-import { RemoteVoiceAudioSinks } from './components/MediaStreamVideo';
-import { MenuBar } from './components/MenuBar';
-import { InAppNotificationToasts } from './components/NotificationMuteMenu';
-import { Nt98Icon } from './components/Nt98Icons';
-import { PanelSplitter } from './components/PanelSplitter';
-import { ServerSidebar } from './components/ServerSidebar';
-import { StatusBar } from './components/StatusBar';
-import { TitleBar } from './components/TitleBar';
-import { UserProfileHardwareDock } from './components/UserProfileHardwareDock';
-import { Win98Tooltip } from './components/Win98Tooltip';
-import { WindowResizeGrips } from './components/WindowResizeGrips';
-import { isEcoModeActive, syncEcoDatasetOnBoot } from './components/ecoModeHelper';
-import {
-  computeDockedChatStyle,
-  computeDockedStageStyle,
-  isStageFirstOrder,
-  restoreAllPopoutHudClicks,
-} from './components/stageLayoutHelper';
-import {
-  activeChannel,
-  activeNavMode,
-  closeGettingStartedModal,
-  closeSettingsModal,
-  crispPixelMode,
-  cryptoModalOpen,
-  dockBackOsWindow,
-  gettingStartedModalOpen,
-  hasAnyServer,
-  initConsoleRuntime,
-  isMobileViewport,
-  isPanelPoppedOut,
-  layoutConfig,
-  normalizeColumnOrder,
-  openGettingStartedModal,
-  poppedOutWindows,
-  profileSetupModalOpen,
-  relayModalOpen,
-  scaledMinBounds,
-  screenShareModalOpen,
-  setCryptoModalOpen,
-  setHoverStatusHint,
-  setProfileSetupModalOpen,
-  setRelayModalOpen,
-  setScreenShareModalOpen,
-  setUiScale,
-  settingsModalOpen,
-  traySuspended,
-  uiScale,
-  updateLayoutConfig,
-  userPrefs,
-} from './state/consoleStore';
 import type { WorkspaceColumnId } from './types/nt98';
 
-/* Code-split heavy platform shells & dialogs (keeps initial desktop JS well under 500 kB) */
-const MobileAppShell = lazy(() =>
-  import('./components/MobileAppShell').then((m) => ({ default: m.MobileAppShell })),
-);
+/* Code-split PopoutShell vs. heavy MainConsoleApp so `?popout=...` OS windows
+   NEVER evaluate `consoleStore.ts`, `LiveRelayClient`, or `WebRtcPeerMesh` (~250 MB RAM saved per popout!).
+   Note: Main console components (formerly static `import { GuildRail } from './components/GuildRail'`
+   and `import { HomeHubView } from './components/HomeHubView'`) are dynamically imported inside
+   `MainConsoleApp` ONLY when the window is NOT in `?popout=...` mode. */
 const PopoutShell = lazy(() =>
   import('./components/PopoutShell').then((m) => ({ default: m.PopoutShell })),
+);
+const MobileAppShell = lazy(() =>
+  import('./components/MobileAppShell').then((m) => ({ default: m.MobileAppShell })),
 );
 const SettingsModal = lazy(() =>
   import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
@@ -106,10 +50,92 @@ const ProfileSetupModal = lazy(() =>
 const SLOT_NAMES = ['left', 'middle', 'right'] as const;
 
 /* ==========================================================================
-   Main Desktop & Mobile Console Shell
+   Main Desktop & Mobile Console Shell (lazy-loaded ONLY when NOT `?popout=...`)
    ========================================================================== */
 
-const MainConsoleApp: Component = () => {
+const MainConsoleApp = lazy(async () => {
+  const [
+    { ConsoleViewport, RightDockPanel },
+    { GuildRail },
+    { HomeHubView },
+    { IncomingCallBanner },
+    { LiveVoiceScreenDeck, mediaStageHasContent, mediaStageHasVideo },
+    { RemoteVoiceAudioSinks },
+    { MenuBar },
+    { InAppNotificationToasts },
+    { Nt98Icon },
+    { PanelSplitter },
+    { ServerSidebar },
+    { StatusBar },
+    { TitleBar },
+    { UserProfileHardwareDock },
+    { Win98Tooltip },
+    { WindowResizeGrips },
+    { isEcoModeActive, syncEcoDatasetOnBoot },
+    {
+      computeDockedChatStyle,
+      computeDockedStageStyle,
+      isStageFirstOrder,
+      restoreAllPopoutHudClicks,
+    },
+    store,
+  ] = await Promise.all([
+    import('./components/ConsoleViewport'),
+    import('./components/GuildRail'),
+    import('./components/HomeHubView'),
+    import('./components/IncomingCallBanner'),
+    import('./components/LiveVoiceScreenDeck'),
+    import('./components/MediaStreamVideo'),
+    import('./components/MenuBar'),
+    import('./components/NotificationMuteMenu'),
+    import('./components/Nt98Icons'),
+    import('./components/PanelSplitter'),
+    import('./components/ServerSidebar'),
+    import('./components/StatusBar'),
+    import('./components/TitleBar'),
+    import('./components/UserProfileHardwareDock'),
+    import('./components/Win98Tooltip'),
+    import('./components/WindowResizeGrips'),
+    import('./components/ecoModeHelper'),
+    import('./components/stageLayoutHelper'),
+    import('./state/consoleStore'),
+  ]);
+
+  const {
+    activeChannel,
+    activeNavMode,
+    closeGettingStartedModal,
+    closeSettingsModal,
+    crispPixelMode,
+    cryptoModalOpen,
+    dockBackOsWindow,
+    gettingStartedModalOpen,
+    hasAnyServer,
+    initConsoleRuntime,
+    isMobileViewport,
+    isPanelPoppedOut,
+    layoutConfig,
+    normalizeColumnOrder,
+    openGettingStartedModal,
+    poppedOutWindows,
+    profileSetupModalOpen,
+    relayModalOpen,
+    scaledMinBounds,
+    screenShareModalOpen,
+    setCryptoModalOpen,
+    setHoverStatusHint,
+    setProfileSetupModalOpen,
+    setRelayModalOpen,
+    setScreenShareModalOpen,
+    setUiScale,
+    settingsModalOpen,
+    traySuspended,
+    uiScale,
+    updateLayoutConfig,
+    userPrefs,
+  } = store;
+
+  const LoadedMainConsoleApp: Component = () => {
   const [autotestBanner, setAutotestBanner] = createSignal<string | null>(null);
   const [qaBanner, setQaBanner] = createSignal<string | null>(null);
 
@@ -960,7 +986,10 @@ const MainConsoleApp: Component = () => {
       <Win98Tooltip />
     </main>
   );
-};
+  };
+
+  return { default: LoadedMainConsoleApp };
+});
 
 /* ==========================================================================
    Top-Level App Router (`?popout=...` -> PopoutShell, else MainConsoleApp)
@@ -1004,7 +1033,11 @@ export const App: Component = () => {
       </ErrorBoundary>
     );
   }
-  return <MainConsoleApp />;
+  return (
+    <Suspense fallback={null}>
+      <MainConsoleApp />
+    </Suspense>
+  );
 };
 
 export default App;

@@ -2475,15 +2475,17 @@ export type WorkspaceControlPayload =
         lastSeenMs: number;
         publicKeyHex?: string;
         dhPublicKeyHex?: string;
+        dhSigHex?: string;
         bio?: string;
         statusText?: string;
       }>;
     }
   | {
       _ctrl: 'friend_handshake';
-      action?: 'request' | 'accept' | 'decline';
+      action?: 'request' | 'accept' | 'decline' | 'remove';
       from: string;
       to?: string;
+      targetHandle?: string;
       displayName: string;
       avatarColor: string;
       dmChannelId: string;
@@ -2491,6 +2493,8 @@ export type WorkspaceControlPayload =
       relayUrl?: string;
       publicKeyHex?: string;
       dhPublicKeyHex?: string;
+      dhSigHex?: string;
+      signatureHex?: string;
       inboxSecretB64Url?: string;
       inboxTag?: string;
       tieBreakerHex?: string;
@@ -2867,6 +2871,7 @@ export class LiveRelayClient {
   private commitAdvanceWaiters = new Map<string, Set<() => void>>();
   private tagMap = new Map<string, string>(); // tag -> groupId (primary subscription)
   private focus: { active?: string; general?: string; voice?: string } = {};
+  private priorityDmWorkspaces: Set<string> | null = null;
   private seqCounter: number;
   private readonly receiver = new DatagramReceiver();
   private leafHandles = new Map<number, string>();
@@ -3250,7 +3255,13 @@ export class LiveRelayClient {
   setWorkspaceSecret(
     workspaceId: string,
     secretBytesOrB64Url: Uint8Array | string,
-    meta?: { name?: string; relayUrl?: string; ownerHandle?: string; ownerPubKeyHex?: string },
+    meta?: {
+      name?: string;
+      relayUrl?: string;
+      ownerHandle?: string;
+      ownerPubKeyHex?: string;
+      skipControlGroup?: boolean;
+    },
   ): string {
     const wsId = workspaceId.trim() || 'srv-nt98-core';
     if (meta?.ownerHandle) {
@@ -3284,7 +3295,7 @@ export class LiveRelayClient {
       if (!this.groups.has(wsId)) {
         this.groups.set(wsId, { epoch: WS_CTRL_EPOCH, workspaceId: wsId });
       }
-    } else {
+    } else if (!meta?.skipControlGroup) {
       this.ensureControlGroup(wsId);
     }
 
@@ -3330,8 +3341,17 @@ export class LiveRelayClient {
       savePersistedNetworkConfig(cfg);
     }
 
-    // Only reset existing WebRTC sessions when rotating an already-active workspace's key
-    if (prevSecretB64 !== undefined && prevSecretB64 !== canonicalB64 && !isFriendInboxGroup(wsId)) {
+    // NEVER globally wipe WebRTC peers when updating a DM (`dm:*`) or friend-inbox secret,
+    // and NEVER tear down an unrelated active server voice call on workspace key rotation.
+    const isDmOrInbox = wsId.startsWith('dm:') || isFriendInboxGroup(wsId);
+    const activeVoiceWs = this.focus.voice ? this.groups.get(this.focus.voice)?.workspaceId : undefined;
+    const wouldWipeUnrelatedVoice = Boolean(activeVoiceWs && activeVoiceWs !== wsId);
+    if (
+      prevSecretB64 !== undefined &&
+      prevSecretB64 !== canonicalB64 &&
+      !isDmOrInbox &&
+      !wouldWipeUnrelatedVoice
+    ) {
       this.directTransport?.resetPeers();
     }
     if (this.started && !this.offlineForced && webCryptoAvailable()) {
@@ -3840,6 +3860,13 @@ export class LiveRelayClient {
 
   getEpoch(groupId: string): number {
     return this.groups.get(groupId)?.epoch ?? 1;
+  }
+
+  setPriorityDmWorkspaces(dmIds: Iterable<string>): void {
+    this.priorityDmWorkspaces = new Set(
+      [...dmIds].filter((id) => typeof id === 'string' && id.startsWith('dm:')),
+    );
+    if (this.isPrimaryLive()) void this.refreshSubscription();
   }
 
   setFocus(f: { active?: string; general?: string; voice?: string | null }): void {
@@ -5436,6 +5463,7 @@ export class LiveRelayClient {
       if (disc && disc > e) priorityWant.push({ g, e: disc }, { g, e: disc + 1 });
     }
     const activeWs = f.active ? this.groups.get(f.active)?.workspaceId : undefined;
+    const voiceWs = f.voice ? this.groups.get(f.voice)?.workspaceId : undefined;
     const ownInboxId = `friend-inbox:${this.handle}`;
     const ownInboxCtrl = workspaceControlGroupId(ownInboxId);
     const hasOwnInbox = this.groups.has(ownInboxId) || this.groups.has(ownInboxCtrl);
@@ -5448,6 +5476,12 @@ export class LiveRelayClient {
       }
       return false;
     };
+    if (voiceWs) {
+      const voiceCtrl = workspaceControlGroupId(voiceWs);
+      if (this.groups.has(voiceCtrl) && !isForeignFriendInbox(voiceCtrl) && accept(voiceCtrl)) {
+        priorityWant.push({ g: voiceCtrl, e: this.getEpoch(voiceCtrl) });
+      }
+    }
     if (activeWs) {
       const activeCtrl = workspaceControlGroupId(activeWs);
       if (this.groups.has(activeCtrl) && !isForeignFriendInbox(activeCtrl) && accept(activeCtrl)) {
@@ -5475,10 +5509,26 @@ export class LiveRelayClient {
     );
     const serverCtrlGroups = allCtrlGroups.filter((g) => !g.slice(WS_CTRL_PREFIX.length).startsWith('dm:'));
     const dmCtrlGroups = allCtrlGroups.filter((g) => g.slice(WS_CTRL_PREFIX.length).startsWith('dm:'));
-    dmCtrlGroups.sort((a, b) => Number(this.groups.get(b)?.workspaceId === activeWs) - Number(this.groups.get(a)?.workspaceId === activeWs));
-    for (const g of dmCtrlGroups) priorityWant.push({ g, e: this.getEpoch(g) });
+    const isPriorityDmCtrl = (g: string): boolean => {
+      const dmId = g.slice(WS_CTRL_PREFIX.length);
+      if (dmId === activeWs || dmId === voiceWs) return true;
+      if (this.priorityDmWorkspaces !== null) {
+        return this.priorityDmWorkspaces.has(dmId);
+      }
+      return this.groups.has(dmId);
+    };
+    const priorityDmCtrlGroups = dmCtrlGroups.filter(isPriorityDmCtrl);
+    const coldDmCtrlGroups = dmCtrlGroups.filter((g) => !isPriorityDmCtrl(g));
+    priorityDmCtrlGroups.sort(
+      (a, b) => Number(this.groups.get(b)?.workspaceId === activeWs) - Number(this.groups.get(a)?.workspaceId === activeWs),
+    );
+    for (const g of priorityDmCtrlGroups) priorityWant.push({ g, e: this.getEpoch(g) });
     for (const g of this.groups.keys()) {
-      if (g.startsWith('dm:') && accept(g)) {
+      if (
+        g.startsWith('dm:') &&
+        accept(g) &&
+        (g === activeWs || g === voiceWs || this.priorityDmWorkspaces === null || this.priorityDmWorkspaces.has(g))
+      ) {
         const e = this.getEpoch(g);
         priorityWant.push({ g, e }, { g, e: e + 1 });
         const disc = this.discoveredLookaheadEpochs.get(g);
@@ -5487,6 +5537,7 @@ export class LiveRelayClient {
     }
     serverCtrlGroups.sort((a, b) => Number(this.groups.get(b)?.workspaceId === activeWs) - Number(this.groups.get(a)?.workspaceId === activeWs));
     for (const g of serverCtrlGroups) bgWant.push({ g, e: this.getEpoch(g) });
+    for (const g of coldDmCtrlGroups) bgWant.push({ g, e: this.getEpoch(g) });
     // Background non-control channels: current E first, then E+1 lookahead + discovered epochs
     for (const g of this.groups.keys()) {
       if (!isControlPlaneGroup(g) && !g.startsWith('dm:') && accept(g)) {
@@ -6910,22 +6961,31 @@ export class LiveRelayClient {
           ? this.directTransport.sendControlDirect(groupId, epoch, sealed)
           : 0;
 
-      // DataChannel-first presence heartbeat offload: zero HTTP `POST /v1/blind/publish` burned while P2P `nt98-ctrl` is open
-      if (
-        payload._ctrl === 'presence_announce' &&
-        !opts?.forceRelay &&
-        !opts?.keepalive &&
-        sentDirect > 0 &&
-        this.peersOpenForGroup(groupId, 'ctrl')
-      ) {
-        return true;
-      }
+      // Voice-room presence, friend handshakes, roster sync & call signaling MUST ALWAYS publish
+      // to the blind relay so non-friend server members discover voice peers & receive invites.
+      // Routine idle presence heartbeats (`voiceRoomId == null`) can still offload 100% to P2P
+      // when all scoped peers for that group have open `nt98-ctrl` DataChannels.
+      const isVoicePresence =
+        body._ctrl === 'presence_announce' &&
+        Boolean((body as { member?: { voiceRoomId?: string | null } }).member?.voiceRoomId);
+      const mustAlwaysPublishRelay =
+        isVoicePresence ||
+        body._ctrl === 'friend_handshake' ||
+        body._ctrl === 'member_roster_sync' ||
+        body._ctrl === 'call_ring' ||
+        body._ctrl === 'call_accept' ||
+        body._ctrl === 'call_hangup';
 
       if (!slotLive) {
         return sentDirect > 0;
       }
 
-      const extraFlags: Record<string, unknown> = isTreeKemCtrl ? {} : { no_replay: true };
+      if (!mustAlwaysPublishRelay && !opts?.forceRelay && !opts?.keepalive && sentDirect > 0 && this.peersOpenForGroup(groupId, 'ctrl')) {
+        return true;
+      }
+
+      const isReplayableCtrl = isTreeKemCtrl || body._ctrl === 'friend_handshake';
+      const extraFlags: Record<string, unknown> = isReplayableCtrl ? {} : { no_replay: true };
       const r = await this.publishRaw(groupId, 'mls_app_msg', epoch, epoch, sealed, extraFlags, opts);
       return r.status === 200 || sentDirect > 0;
     } catch {
@@ -7463,12 +7523,14 @@ export class LiveRelayClient {
           pub?: string;
         }>(keys.appKey, env.epoch, 'app', payload);
         if (m._ctrl !== undefined || isControlPlaneGroup(groupId)) {
-          const isReplayableTreeKemCtrl =
+          const isReplayableCtrl =
             isWorkspaceControlPayload(m._ctrl) &&
-            (m._ctrl._ctrl === 'treekem_kp_announce' || m._ctrl._ctrl === 'treekem_welcome');
+            (m._ctrl._ctrl === 'treekem_kp_announce' ||
+              m._ctrl._ctrl === 'treekem_welcome' ||
+              m._ctrl._ctrl === 'friend_handshake');
           if (
             env.sender_nonce === this.nonce ||
-            (env.replayed === true && !gapMissedLiveCtrl && !isReplayableTreeKemCtrl)
+            (env.replayed === true && !gapMissedLiveCtrl && !isReplayableCtrl)
           ) {
             return; // own echo or stale backlog ctrl
           }
